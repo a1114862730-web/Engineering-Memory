@@ -35,6 +35,7 @@ e2e/*/durable/
 e2e/*/readmodel-candidate/
 e2e/*/ingestion/
 e2e/*/reports/
+e2e/*/*-report.json
 
 # ---- Runtime / Credential 产物（全局）----
 *.pid
