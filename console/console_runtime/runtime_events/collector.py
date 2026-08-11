@@ -223,14 +223,20 @@ class Collector:
     - write_loop: 默认 intake 用的 WriteLoop；缺省惰性构建（真实路径）
     - intake: 自定义 intake 回调（测试/fixture 注入；签名 intake(event, params)
       -> candidate dict）。缺省 = default_intake_factory(write_loop)
+    - enable_real_intake: 显式授权真实 intake（Pre-B §15）。默认 False：
+      非 dry-run 请求但未显式启用 -> fail closed（INTAKE_DISABLED）。
+      显式注入 intake 视为 test intake 授权（与 enable_real_intake=True 等价）。
     """
 
-    def __init__(self, ledger_path=None, write_loop=None, intake=None):
+    def __init__(self, ledger_path=None, write_loop=None, intake=None,
+                 enable_real_intake=False):
         if ledger_path is None:
             ledger_path = str(run_dir() / LEDGER_FILENAME)
         self._dedup = SemanticDedup(ledger_path)
         self._write_loop = write_loop
         self._intake = intake if intake is not None else None
+        # Pre-B §15：普通 Collector() 不得因调用方忘记参数就写真实 Candidate
+        self._real_intake_enabled = bool(enable_real_intake or intake is not None)
 
     @property
     def dedup(self):
@@ -247,11 +253,18 @@ class Collector:
             self._write_loop = WriteLoop()
         return self._write_loop
 
-    def process(self, event, *, dry_run=False):
+    def process(self, event, *, dry_run=True):
         """受理一个 Runtime Event -> 结构化 receipt。
 
-        dry_run=True：零写入（不创建 Candidate、不写 Journal、不写 ledger、
-        不修改 canonical / Read Model），但会查询 ledger 报告 duplicate。
+        dry_run=True（默认）：零写入（不创建 Candidate、不写 Journal、不写
+        ledger、不修改 canonical / Read Model），但会查询 ledger 报告 duplicate。
+
+        Pre-B §15/§16：非 dry-run 但未显式启用 real intake（enable_real_intake
+        或注入 intake）-> fail closed（accepted=False / INTAKE_DISABLED）。
+        Pre-B §17：真实 write 必须有稳定生产者引用（source_ref 或
+        metadata.report_id），否则 REAL_WRITE_REJECTED。
+        Pre-B §19-§21：真实 intake 前先原子 claim（跨进程去重 gate）；
+        intake 成功 -> confirm；明确失败 -> release（允许安全 retry）。
         """
         # 1) validate（fail closed）
         try:
@@ -267,7 +280,7 @@ class Collector:
                             noise_filtered=True,
                             candidate_would_be_created=False,
                             reason="NOISE_FILTERED: summary 命中保守机械模式")
-        # 3) semantic dedup（dry-run 只查询 ledger，不写入）
+        # 3) semantic dedup 预检（只读；dry-run 只查询 ledger，不写入）
         duplicate = self._dedup.contains(event)
         # 4) mapping
         candidate_type = EVENT_TYPE_TO_CANDIDATE_TYPE[event["event_type"]]
@@ -286,23 +299,50 @@ class Collector:
                 reason="HUMAN_RULING 事件必须经人工通道；Collector 拒绝自动 "
                        "intake（Collector 不是事实源）",
                 dry_run=dry_run, event_key=stable_event_key(event))
-        # 6) intake（dry-run 提前返回，不创建）
         params = build_candidate_params(event)
+        # 6) dry-run：观察模式提前返回（零写入）
         if dry_run:
             return _receipt(
                 accepted=True, event=event, mapped_candidate_type=candidate_type,
                 candidate_would_be_created=True, reason="DRY_RUN",
                 dry_run=True, event_key=stable_event_key(event))
+        # 7) real intake gate（Pre-B §15/§16：漏参数只能少写，不能多写）
+        if not self._real_intake_enabled:
+            return _receipt(
+                accepted=False, event=event, mapped_candidate_type=candidate_type,
+                candidate_would_be_created=False,
+                reason="INTAKE_DISABLED: real intake 未显式启用（Collector "
+                       "enable_real_intake=False 且未注入 intake）",
+                dry_run=False, event_key=stable_event_key(event))
+        # 8) stable producer identity（Pre-B §17：真实 write 必须稳定引用）
+        if not (event.get("source_ref")
+                or (event.get("metadata") or {}).get("report_id")):
+            return _receipt(
+                accepted=False, event=event, mapped_candidate_type=candidate_type,
+                candidate_would_be_created=False,
+                reason="REAL_WRITE_REJECTED: 真实 write 必须带稳定生产者引用 "
+                       "（source_ref 或 metadata.report_id）",
+                dry_run=False, event_key=stable_event_key(event))
+        # 9) 跨进程原子 claim（Pre-B §19：只有 claim 成功者进入 intake）
+        key = self._dedup.claim(event)
+        if key is None:
+            return _receipt(
+                accepted=True, event=event, mapped_candidate_type=candidate_type,
+                duplicate=True, candidate_would_be_created=False,
+                reason="DUPLICATE_RUNTIME_EVENT: %s" % stable_event_key(event),
+                dry_run=False, event_key=stable_event_key(event))
+        # 10) intake（claim 后执行；失败 -> release 允许安全 retry）
         try:
             candidate = self._get_intake()(event, params)
         except Exception as exc:
+            self._dedup.release(event)
             return _receipt(
                 accepted=False, event=event, mapped_candidate_type=candidate_type,
                 candidate_would_be_created=False,
                 reason="INTAKE_FAILED: %r" % (exc,),
                 event_key=stable_event_key(event))
-        # 7) 受理成功 -> 记录 dedup（仅非 dry-run）
-        key = self._dedup.record(event, candidate.get("candidate_id"))
+        # 11) 受理成功 -> confirm（PENDING -> CONFIRMED）
+        self._dedup.confirm(event, candidate.get("candidate_id"))
         return _receipt(
             accepted=True, event=event, mapped_candidate_type=candidate_type,
             candidate_would_be_created=True,

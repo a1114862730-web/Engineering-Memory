@@ -43,17 +43,23 @@ def now_iso():
 
 
 class GenericEmitter:
-    """最小 Generic Emitter：组装/校验事件 -> Collector -> receipt。"""
+    """最小 Generic Emitter：组装/校验事件 -> Collector -> receipt。
+
+    Pre-B §13/§14：默认 dry-run（漏参数只能少写，不能多写）；真实写必须
+    显式 dry_run=False 且 Collector 已启用 real intake。
+    """
 
     def __init__(self, collector=None):
         self.collector = collector if collector is not None else Collector()
 
-    def emit(self, event, *, dry_run=False):
+    def emit(self, event, *, dry_run=True):
         """直接送入完整 Runtime Event（dict）；本地校验先行（fail closed）。
 
         校验失败返回 accepted=False 的结构化 receipt（不抛异常、不创建
         Candidate）；业务拒绝（noise/duplicate/HUMAN_RULING 策略）同样以
         receipt.accepted=False 返回。
+
+        dry_run 默认 True（Pre-B §13）：不带参数只观察，不写真实 Candidate。
         """
         try:
             validate_event(event)
@@ -76,17 +82,34 @@ class GenericEmitter:
     def emit_event(self, *, event_type, source_type, summary, occurred_at=None,
                    project_id=None, room_id=None, goal_id=None, task_id=None,
                    actor=None, source_ref=None, evidence_refs=None,
-                   metadata=None, dry_run=False):
+                   metadata=None, dry_run=True):
         """按字段组装 Runtime Event 并 emit（机器调用主入口）。
 
-        occurred_at 缺省取当前 UTC（稳定 retry 语义要求调用方显式传入
-        occurred_at + source_ref；否则 dedup key 依赖上下文字段）。
+        Pre-B §17/§18：真实写入（dry_run=False）必须显式提供 occurred_at
+        与稳定 producer 引用（source_ref / metadata.report_id，Collector
+        层强制），retry 必须重放第一次生成的原始事件；dry-run 下 occurred_at
+        缺省取当前 UTC 仅供观察。
         """
+        if not dry_run and occurred_at is None:
+            return {
+                "accepted": False,
+                "event_type": event_type,
+                "source_type": source_type,
+                "mapped_candidate_type": None,
+                "noise_filtered": False,
+                "duplicate": False,
+                "candidate_would_be_created": False,
+                "reason": "REAL_WRITE_REJECTED: 真实写入必须显式提供 "
+                           "occurred_at（retry 重放原始事件，不得重新生成）",
+                "candidate_id": None,
+                "dry_run": False,
+                "event_key": None,
+            }
         event = {
             "runtime_event_version": RUNTIME_EVENT_VERSION,
             "event_type": event_type,
             "source_type": source_type,
-            "occurred_at": occurred_at or now_iso(),
+            "occurred_at": occurred_at if not dry_run else (occurred_at or now_iso()),
             "summary": summary,
         }
         for key, value in (
@@ -104,6 +127,7 @@ class GenericEmitter:
 
 def main(argv=None):
     """最小 CLI：emitter.py emit ...（也可 python -m 方式运行）。"""
+    import json
     parser = argparse.ArgumentParser(
         prog="emh-runtime-event-emitter",
         description="EMH Runtime Event Emitter（%s）" % RUNTIME_EVENT_CONTRACT_ID)
@@ -116,9 +140,13 @@ def main(argv=None):
                         help="Source Classification（4 类）")
     emit_p.add_argument("--summary", required=True, help="事件摘要（非空）")
     emit_p.add_argument("--occurred-at", default=None,
-                        help="ISO-8601 时间戳（缺省取当前 UTC）")
-    emit_p.add_argument("--dry-run", action="store_true",
-                        help="只做校验/预测，零写入")
+                        help="ISO-8601 时间戳（缺省取当前 UTC；真实写必须显式提供）")
+    mode = emit_p.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true",
+                      help="只做校验/预测，零写入（默认）")
+    mode.add_argument("--commit", action="store_true",
+                      help="显式真实 intake（与 --dry-run 互斥；要求 Collector "
+                           "enable_real_intake）")
     for field in _CLI_OPTIONAL_FIELDS:
         emit_p.add_argument("--" + field.replace("_", "-"), default=None)
     emit_p.add_argument("--metadata-json", default=None,
@@ -127,7 +155,6 @@ def main(argv=None):
 
     metadata = None
     if args.metadata_json:
-        import json
         try:
             metadata = json.loads(args.metadata_json)
         except json.JSONDecodeError as exc:
@@ -136,7 +163,11 @@ def main(argv=None):
         if not isinstance(metadata, dict):
             print("metadata-json 必须为 JSON 对象", file=sys.stderr)
             return 2
-    emitter = GenericEmitter()
+    # Pre-B §14：默认 dry-run；--commit 才允许真实 intake；
+    # --commit 与 --dry-run 由 argparse 互斥组强制互斥。
+    real_commit = args.commit
+    collector = Collector(enable_real_intake=real_commit)
+    emitter = GenericEmitter(collector=collector)
     try:
         receipt = emitter.emit_event(
             event_type=args.event_type, source_type=args.source_type,
@@ -144,11 +175,12 @@ def main(argv=None):
             project_id=args.project_id, room_id=args.room_id,
             goal_id=args.goal_id, task_id=args.task_id, actor=args.actor,
             source_ref=args.source_ref, metadata=metadata,
-            dry_run=args.dry_run)
+            dry_run=not real_commit)
     except Exception as exc:
         print("EMIT_FAILED: %r" % (exc,), file=sys.stderr)
         return 1
-    print(receipt)
+    # 结构化 receipt 以 JSON 输出（机器可解析；非 dry-run 错误同样 JSON）
+    print(json.dumps(receipt, ensure_ascii=False))
     return 0 if receipt["accepted"] else 1
 
 

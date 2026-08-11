@@ -89,7 +89,7 @@ def emitter(collector):
 def test_fixture_task_started_creates_candidate(emitter, store):
     event = fixture_event("task_started_valid")
     assert fixture_expect("task_started_valid") == "PASS_RUNTIME_OBSERVATION"
-    receipt = emitter.emit(event)
+    receipt = emitter.emit(event, dry_run=False)
     assert receipt["accepted"] is True
     assert receipt["event_type"] == "TASK_STARTED"
     assert receipt["source_type"] == "MACHINE_GENERATED"
@@ -111,7 +111,7 @@ def test_fixture_task_started_creates_candidate(emitter, store):
 def test_fixture_task_completed_maps_to_task_closeout(emitter, store):
     event = fixture_event("task_completed_valid")
     assert fixture_expect("task_completed_valid") == "PASS_TASK_CLOSEOUT"
-    receipt = emitter.emit(event)
+    receipt = emitter.emit(event, dry_run=False)
     assert receipt["accepted"] is True
     assert receipt["mapped_candidate_type"] == "TASK_CLOSEOUT"
     cand = store.all()[0]
@@ -152,9 +152,9 @@ def test_emitter_validate_fail_closed_returns_receipt(emitter, store):
 # IDEMPOTENT：完全相同事件重复送入
 # ---------------------------------------------------------------------------
 def test_fixture_duplicate_is_idempotent(emitter, store):
-    first = emitter.emit(fixture_event("task_started_valid"))
+    first = emitter.emit(fixture_event("task_started_valid"), dry_run=False)
     assert first["accepted"] is True
-    second = emitter.emit(fixture_event("duplicate_task_started"))
+    second = emitter.emit(fixture_event("duplicate_task_started"), dry_run=False)
     assert second["accepted"] is True, "重复事件校验仍通过"
     assert second["duplicate"] is True
     assert second["candidate_would_be_created"] is False
@@ -167,9 +167,11 @@ def test_dedup_ledger_persists_across_instances(tmp_path, store):
     ledger = str(tmp_path / LEDGER_FILENAME)
     intake = make_store_intake(store)
     c1 = Collector(ledger_path=ledger, intake=intake)
-    assert c1.process(fixture_event("task_started_valid"))["accepted"] is True
+    assert c1.process(fixture_event("task_started_valid"),
+                      dry_run=False)["accepted"] is True
     c2 = Collector(ledger_path=ledger, intake=intake)
-    receipt = c2.process(fixture_event("duplicate_task_started"))
+    receipt = c2.process(fixture_event("duplicate_task_started"),
+                         dry_run=False)
     assert receipt["duplicate"] is True
     assert len(store.all()) == 1, "跨实例重放仍不产生重复 Candidate"
 
@@ -189,7 +191,7 @@ def test_stable_event_key_ignores_summary_and_metadata():
 def test_fixture_agent_redteam_pass_no_promotion(emitter, store):
     event = fixture_event("agent_redteam_pass")
     assert fixture_expect("agent_redteam_pass") == "PASS_AGENT_EVIDENCE_NO_PROMOTION"
-    receipt = emitter.emit(event)
+    receipt = emitter.emit(event, dry_run=False)
     assert receipt["accepted"] is True
     assert receipt["mapped_candidate_type"] == "RUNTIME_OBSERVATION"
     cand = store.all()[0]
@@ -236,7 +238,7 @@ def test_fixture_human_ruling_blocked(emitter, store):
 
 def test_fixture_derived_event_creates_candidate(emitter, store):
     event = fixture_event("derived_baseline_verified")
-    receipt = emitter.emit(event)
+    receipt = emitter.emit(event, dry_run=False)
     assert receipt["accepted"] is True
     assert receipt["mapped_candidate_type"] == "RUNTIME_OBSERVATION"
     cand = store.all()[0]
@@ -265,7 +267,8 @@ def test_dry_run_reports_duplicate_without_writing(tmp_path, store):
     ledger = tmp_path / LEDGER_FILENAME
     intake = make_store_intake(store)
     collector = Collector(ledger_path=str(ledger), intake=intake)
-    assert collector.process(fixture_event("task_started_valid"))["accepted"] is True
+    assert collector.process(fixture_event("task_started_valid"),
+                             dry_run=False)["accepted"] is True
     receipt = collector.process(
         fixture_event("duplicate_task_started"), dry_run=True)
     assert receipt["duplicate"] is True
@@ -281,7 +284,8 @@ def test_dry_run_does_not_consume_event(tmp_path, store):
     ledger = tmp_path / LEDGER_FILENAME
     collector = Collector(ledger_path=str(ledger), intake=make_store_intake(store))
     collector.process(fixture_event("task_started_valid"), dry_run=True)
-    receipt = collector.process(fixture_event("task_started_valid"))
+    receipt = collector.process(fixture_event("task_started_valid"),
+                                dry_run=False)
     assert receipt["accepted"] is True
     assert receipt["duplicate"] is False
     assert receipt["candidate_id"]
@@ -297,10 +301,10 @@ def test_default_intake_runtime_receipt_channel(loop, world):
     run_tmp = world["tmp"] / "run-collector-receipt"
     run_tmp.mkdir(exist_ok=True)
     collector = Collector(ledger_path=str(run_tmp / LEDGER_FILENAME),
-                          write_loop=loop)
+                          write_loop=loop, enable_real_intake=True)
     event = fixture_event("task_completed_valid")
     event["project_id"] = "project:sandbox-alpha"
-    receipt = collector.process(event)
+    receipt = collector.process(event, dry_run=False)
     assert receipt["accepted"] is True
     assert receipt["mapped_candidate_type"] == "TASK_CLOSEOUT"
     cand_id = receipt["candidate_id"]
@@ -326,10 +330,10 @@ def test_default_intake_agent_report_channel(loop, world):
     run_tmp = world["tmp"] / "run-collector-agent"
     run_tmp.mkdir(exist_ok=True)
     collector = Collector(ledger_path=str(run_tmp / LEDGER_FILENAME),
-                          write_loop=loop)
+                          write_loop=loop, enable_real_intake=True)
     event = fixture_event("agent_redteam_pass")
     event["project_id"] = "project:sandbox-alpha"
-    receipt = collector.process(event)
+    receipt = collector.process(event, dry_run=False)
     assert receipt["accepted"] is True
     cand = loop.store.get(receipt["candidate_id"])
     assert cand["intake_source"]["adapter_id"] == "agent-report-adapter-v1"
@@ -350,10 +354,10 @@ def test_default_intake_fails_closed_on_unknown_project(world):
         run_dir_path=str(run_tmp),
         readmodel_dir_path=str(world["tmp"] / "readmodel"))
     collector = Collector(ledger_path=str(run_tmp / LEDGER_FILENAME),
-                          write_loop=loop2)
+                          write_loop=loop2, enable_real_intake=True)
     event = fixture_event("task_started_valid")
     event["project_id"] = "synthetic-project"  # 不在 canonical 世界
-    receipt = collector.process(event)
+    receipt = collector.process(event, dry_run=False)
     assert receipt["accepted"] is False
     assert receipt["reason"].startswith("INTAKE_FAILED:")
     assert receipt["candidate_would_be_created"] is False
@@ -386,6 +390,6 @@ def test_emitter_emit_event_assembles_envelope(collector):
         project_id="synthetic-project",
         goal_id="GOAL-SYNTHETIC-1", task_id="TASK-SYNTHETIC-1",
         source_ref="synthetic://emit-event/1",
-        occurred_at="2026-08-12T10:00:00.000Z")
+        occurred_at="2026-08-12T10:00:00.000Z", dry_run=False)
     assert receipt["accepted"] is True
     assert receipt["mapped_candidate_type"] == "RUNTIME_OBSERVATION"
