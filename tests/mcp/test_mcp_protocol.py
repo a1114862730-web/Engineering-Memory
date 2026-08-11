@@ -1,0 +1,428 @@
+import anyio
+import httpx
+import pytest
+import socket
+import threading
+import time
+import uvicorn
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from console_runtime.mcp_server import (
+    MAX_HTTP_BODY_BYTES,
+    RequestSizeLimitMiddleware,
+    build_mcp_server,
+)
+from console_runtime.canonical import CanonicalSession
+
+
+TOOL_NAMES = {
+    "emh_project_context",
+    "emh_recall",
+    "emh_explain",
+    "emh_memory_work",
+    "emh_relation_work",
+    "emh_inspect",
+    "emh_health",
+}
+
+READ_ONLY_TOOL_CALLS = {
+    "emh_project_context": {"project_id": "project:sandbox-alpha"},
+    "emh_recall": {
+        "query": "sandbox alpha",
+        "project_id": "project:sandbox-alpha",
+        "intent": "CURRENT_CONTEXT",
+    },
+    "emh_explain": {
+        "query": "retry budget",
+        "project_id": "project:sandbox-alpha",
+    },
+    "emh_memory_work": {
+        "action": "list",
+        "request": {"project_id": "project:sandbox-alpha",
+                    "actor": {"actor_id": "SPOOFED"}},
+    },
+    "emh_relation_work": {
+        "action": "list",
+        "request": {"project_id": "project:sandbox-alpha"},
+    },
+    "emh_inspect": {
+        "kind": "authority", "project_id": "project:sandbox-alpha",
+    },
+    "emh_health": {"project_id": "project:sandbox-alpha"},
+}
+
+
+def _server(gateway_world, port=8790):
+    return build_mcp_server(
+        canonical_root_dir=str(gateway_world["canonical"]),
+        run_dir_path=str(gateway_world["run_dir"]),
+        readmodel_dir_path=str(gateway_world["readmodel_dir"]),
+        delegation_mode="CONFIRM_ON_HIGH_IMPACT",
+        host="127.0.0.1", port=port,
+    )
+
+
+def test_fastmcp_registers_exactly_seven_tools(gateway_world):
+    mcp, _gateway = _server(gateway_world)
+
+    async def run():
+        tools = await mcp.list_tools()
+        assert {tool.name for tool in tools} == TOOL_NAMES
+        assert len(tools) == 7
+
+    anyio.run(run)
+
+
+def test_real_mcp_client_lists_and_calls_over_streamable_http(gateway_world):
+    mcp, _gateway = _server(gateway_world)
+    base_app = mcp.streamable_http_app()
+    app = RequestSizeLimitMiddleware(base_app)
+
+    async def run():
+        async with base_app.router.lifespan_context(base_app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:8790") as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp", http_client=http) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        initialized = await session.initialize()
+                        assert initialized.serverInfo.name \
+                            == "EMH Engineering Orchestrator Gateway"
+                        tools = await session.list_tools()
+                        assert {tool.name for tool in tools.tools} == TOOL_NAMES
+                        for name in sorted(TOOL_NAMES):
+                            result = await session.call_tool(
+                                name, READ_ONLY_TOOL_CALLS[name])
+                            assert result.isError is False, name
+                            body = result.structuredContent
+                            assert body["status"] in ("OK", "EVIDENCE_GAP"), name
+                            assert {
+                                "status", "actor", "project", "scope",
+                                "canonical_revision", "evidence", "result", "warnings",
+                            }.issubset(body), name
+                            assert body["actor"] == {
+                                "actor_id": "WEB_CHATGPT",
+                                "role": "ENGINEERING_ORCHESTRATOR",
+                            }
+
+    anyio.run(run)
+
+
+def test_http_body_host_origin_and_loopback_boundaries(gateway_world):
+    mcp, _gateway = _server(gateway_world)
+    base_app = mcp.streamable_http_app()
+    app = RequestSizeLimitMiddleware(base_app)
+
+    async def run():
+        async with base_app.router.lifespan_context(base_app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:8790") as client:
+                too_large = await client.post(
+                    "/mcp", content=b"x" * (MAX_HTTP_BODY_BYTES + 1),
+                    headers={"content-type": "application/json"})
+                assert too_large.status_code == 413
+                assert too_large.json() == {"error": "REQUEST_TOO_LARGE"}
+
+                malformed = await client.post(
+                    "/mcp", content=b"{not-json",
+                    headers={"content-type": "application/json",
+                             "accept": "application/json, text/event-stream"})
+                assert malformed.status_code == 400
+
+                bad_host = await client.get("/mcp", headers={"host": "evil.example"})
+                assert bad_host.status_code in (403, 421)
+                bad_origin = await client.get(
+                    "/mcp", headers={"origin": "https://evil.example"})
+                assert bad_origin.status_code in (403, 421)
+
+    anyio.run(run)
+
+    with pytest.raises(Exception):
+        build_mcp_server(
+            canonical_root_dir=str(gateway_world["canonical"]),
+            run_dir_path=str(gateway_world["run_dir"]),
+            readmodel_dir_path=str(gateway_world["readmodel_dir"]),
+            host="0.0.0.0", port=8790)
+
+
+def test_loopback_socket_fastmcp_client_lists_and_calls_all_tools(gateway_world):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    mcp, gateway = _server(gateway_world, port=port)
+    app = RequestSizeLimitMiddleware(mcp.streamable_http_app())
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_config=None,
+        log_level="critical", access_log=False)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        server.should_exit = True
+        thread.join(timeout=5)
+        pytest.fail("loopback MCP server did not become ready")
+
+    async def run():
+        async with streamable_http_client(
+                "http://127.0.0.1:%d/mcp" % port) as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                tools = await session.list_tools()
+                assert {tool.name for tool in tools.tools} == TOOL_NAMES
+                for name in sorted(TOOL_NAMES):
+                    result = await session.call_tool(
+                        name, READ_ONLY_TOOL_CALLS[name])
+                    assert result.isError is False, name
+                    body = result.structuredContent
+                    assert {
+                        "status", "actor", "project", "scope",
+                        "canonical_revision", "evidence", "result", "warnings",
+                    }.issubset(body), name
+                    assert body["actor"]["actor_id"] == "WEB_CHATGPT"
+
+                ids = gateway_world["world"]["ids"]
+                prepared_call = await session.call_tool(
+                    "emh_relation_work", {
+                        "action": "prepare",
+                        "request": {
+                            "project_id": "project:sandbox-alpha",
+                            "from_entity_id": ids["mem_c"],
+                            "to_entity_id": ids["mem_x"],
+                            "relation_type": "SUPERSEDES",
+                            "provenance_refs": [ids["prov_a"]],
+                        },
+                    })
+                prepared = prepared_call.structuredContent
+                assert prepared["status"] == "READY_FOR_REVIEW"
+                operation = prepared["result"]
+                confirmation = await session.call_tool(
+                    "emh_relation_work", {
+                        "action": "commit",
+                        "request": {"operation_id": operation["operation_id"]},
+                    })
+                assert confirmation.structuredContent["status"] \
+                    == "REQUIRE_CONFIRMATION"
+                caller_bound = await session.call_tool(
+                    "emh_relation_work", {
+                        "action": "commit",
+                        "request": {
+                            "operation_id": operation["operation_id"],
+                            "confirm": True,
+                            "review_packet_digest_confirm": operation[
+                                "review_packet_digest"],
+                        },
+                    })
+                assert caller_bound.structuredContent["status"] \
+                    == "REQUIRE_CONFIRMATION"
+                local_confirmation = gateway.relations.confirm_local(
+                    operation["operation_id"],
+                    review_packet_digest_confirm=operation[
+                        "review_packet_digest"],
+                    approved_by="LOCAL_SOCKET_REVIEWER")
+                committed = await session.call_tool(
+                    "emh_relation_work", {
+                        "action": "commit",
+                        "request": {
+                            "operation_id": operation["operation_id"],
+                        },
+                    })
+                committed_body = committed.structuredContent
+                assert committed_body["status"] == "COMMITTED_CHECKPOINTED"
+                assert committed_body["policy"]["confirmation_used"] is True
+                assert committed_body["result"]["approval"]["confirmation_id"] \
+                    == local_confirmation["confirmation_id"]
+                assert committed_body["audit_receipt"]["receipt_digest"]
+
+    try:
+        anyio.run(run)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+
+
+def test_loopback_socket_memory_write_e2e_and_fresh_recall(gateway_world):
+    """Task-card section 24 local-client fallback acceptance on temp canonical."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    mcp, gateway = _server(gateway_world, port=port)
+    app = RequestSizeLimitMiddleware(mcp.streamable_http_app())
+    server = uvicorn.Server(uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_config=None,
+        log_level="critical", access_log=False))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        server.should_exit = True
+        thread.join(timeout=5)
+        pytest.fail("loopback MCP server did not become ready")
+
+    with CanonicalSession(str(gateway_world["canonical"])) as canon:
+        sequence_before = canon.sequence()
+
+    async def run():
+        endpoint = "http://127.0.0.1:%d/mcp" % port
+        async with streamable_http_client(endpoint) as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                created_call = await session.call_tool(
+                    "emh_memory_work", {
+                        "action": "create",
+                        "request": {
+                            "project_id": "project:sandbox-alpha",
+                            "candidate_type": "EXPLICIT_REMEMBER",
+                            "claim": (
+                                "MCP gateway acceptance preserves multi-source "
+                                "provenance links."),
+                            "claim_domain": "RUNTIME",
+                            "evidence_text": (
+                                "Primary local MCP acceptance evidence: a controlled "
+                                "memory write retains every declared source."),
+                            "report_id": "mcp-e2e-primary",
+                            "source_revision": "primary-v1",
+                            "sensitivity_hint": "INTERNAL",
+                            "confidence": "HIGH",
+                        },
+                    })
+                created = created_call.structuredContent
+                assert created["status"] == "DETECTED"
+                assert created["audit_receipt"]["receipt_digest"]
+                candidate_id = created["result"]["candidate_id"]
+                primary_hash = created["result"]["evidence"]["content_hash"]
+
+                attached_call = await session.call_tool(
+                    "emh_memory_work", {
+                        "action": "attach_evidence",
+                        "request": {
+                            "candidate_id": candidate_id,
+                            "evidence_text": (
+                                "Independent supporting local MCP evidence confirms "
+                                "the multi-source provenance contract."),
+                            "report_id": "mcp-e2e-support",
+                            "source_revision": "support-v1",
+                            "sensitivity_hint": "INTERNAL",
+                            "attachment_type": "SUPPORTING",
+                        },
+                    })
+                attached = attached_call.structuredContent
+                assert attached["status"] == "DETECTED"
+                assert attached["audit_receipt"]["receipt_digest"]
+                attachments = attached["result"]["evidence"]["attachments"]
+                assert len(attachments) == 1
+                support_hash = attachments[0]["evidence"]["content_hash"]
+                assert support_hash != primary_hash
+
+                prepared_call = await session.call_tool(
+                    "emh_memory_work", {
+                        "action": "prepare",
+                        "request": {"candidate_id": candidate_id},
+                    })
+                prepared = prepared_call.structuredContent
+                assert prepared["status"] == "READY_FOR_REVIEW"
+                assert prepared["audit_receipt"]["receipt_digest"]
+                candidate = prepared["result"]
+                assert candidate["candidate_digest"]
+                assert candidate["review_packet_digest"]
+                assert candidate["review_packet"]["claim"] == (
+                    "MCP gateway acceptance preserves multi-source provenance links.")
+                assert len(candidate["review_packet"]["attachments"]) == 1
+
+                caller_approval = await session.call_tool(
+                    "emh_memory_work", {
+                        "action": "approve",
+                        "request": {
+                            "candidate_id": candidate_id,
+                            "confirm": True,
+                            "candidate_digest_confirm": candidate["candidate_digest"],
+                            "review_packet_digest_confirm": candidate[
+                                "review_packet_digest"],
+                            "approval_note": "local MCP capability acceptance",
+                        },
+                    })
+                caller_body = caller_approval.structuredContent
+                assert caller_body["status"] == "REQUIRE_CONFIRMATION"
+                assert caller_body["policy"]["confirmation_used"] is False
+                assert caller_body["audit_receipt"]["receipt_digest"]
+
+                # Existing Console/WriteLoop is the out-of-band approval
+                # boundary.  The MCP client can prepare and later consume the
+                # committed fact, but cannot approve its own public digest.
+                approved = gateway.write_loop.approve(
+                    candidate_id,
+                    candidate_digest_confirm=candidate["candidate_digest"],
+                    review_packet_digest_confirm=candidate[
+                        "review_packet_digest"],
+                    approved_by="LOCAL_SOCKET_REVIEWER",
+                    approval_note="local socket capability acceptance")
+                assert approved["status"] == "APPROVED"
+                assert approved["commit_report"]["approval"]["approved_by"] \
+                    == "LOCAL_SOCKET_REVIEWER"
+                assert approved["commit_report"]["audit"]["attempt_status"] \
+                    == "COMMITTED_CHECKPOINTED"
+                refs = approved["canonical_refs"]
+                assert refs["events_appended"] == 3
+                assert len(refs["provenance_ids"]) == 2
+                assert refs["provenance_id"] == refs["provenance_ids"][0]
+                memory_id = refs["memory_id"]
+                provenance_ids = refs["provenance_ids"]
+
+        # A second MCP session proves recall reads canonical/projection state,
+        # not state cached in the write session.
+        async with streamable_http_client(endpoint) as fresh_streams:
+            async with ClientSession(
+                    fresh_streams[0], fresh_streams[1]) as fresh_session:
+                await fresh_session.initialize()
+                recalled_call = await fresh_session.call_tool(
+                    "emh_recall", {
+                        "query": "multi-source provenance links",
+                        "project_id": "project:sandbox-alpha",
+                        "intent": "CURRENT_CONTEXT",
+                        "include_provenance": True,
+                        "budget": 16000,
+                    })
+                recalled = recalled_call.structuredContent
+                assert recalled["status"] == "OK"
+                included = recalled["result"]["included"]
+                recalled_ids = {
+                    item["entity_id"] for bucket in included.values()
+                    for item in bucket}
+                assert memory_id in recalled_ids
+                assert set(provenance_ids).issubset({
+                    item["provenance_id"] for item in recalled["evidence"]})
+
+        return memory_id, provenance_ids, {primary_hash, support_hash}
+
+    try:
+        memory_id, provenance_ids, expected_hashes = anyio.run(run)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+
+    with CanonicalSession(str(gateway_world["canonical"])) as canon:
+        assert canon.sequence() == sequence_before + 3
+        memory = canon.get_entity(memory_id)
+        assert memory["provenance_refs"] == provenance_ids
+        actual_hashes = {
+            canon.get_entity(provenance_id)["content_hash"]
+            for provenance_id in provenance_ids}
+    assert actual_hashes == expected_hashes

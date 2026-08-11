@@ -1,0 +1,309 @@
+"""Secure MCP Tunnel silent-runtime contracts (GOAL-EMH-11).
+
+These tests never read/write a real credential and never register a real task.
+They exercise the credential carrier with a fake subprocess and inspect the
+PowerShell task definitions as data.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from xml.etree import ElementTree
+
+import pytest
+
+
+WORKSPACE = Path(__file__).resolve().parents[2]
+CONSOLE_DIR = WORKSPACE / "console"
+sys.path.insert(0, str(CONSOLE_DIR))
+
+from console_runtime import tunnel_resident  # noqa: E402
+
+
+INSTALL = CONSOLE_DIR / "install_emh_gateway_tunnel.ps1"
+UNINSTALL = CONSOLE_DIR / "uninstall_emh_gateway_tunnel.ps1"
+SET_CREDENTIAL = CONSOLE_DIR / "set_emh_tunnel_credential.ps1"
+REQUIREMENTS = CONSOLE_DIR / "requirements-mcp.txt"
+POWERSHELL_SCRIPTS = (SET_CREDENTIAL, INSTALL, UNINSTALL)
+SECRET = "RUNTIME_KEY_SENTINEL_NOT_A_REAL_CREDENTIAL"
+
+
+def _fake_client(tmp_path):
+    path = tmp_path / "tunnel-client.exe"
+    path.write_bytes(b"not executed")
+    return path
+
+
+def _capture_run(monkeypatch, returncode=0):
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = list(command)
+        captured["kwargs"] = dict(kwargs)
+        # The carrier clears its private dictionary after the child returns;
+        # retain a copy of the child-visible environment for the assertion.
+        captured["child_env"] = dict(kwargs["env"])
+        return SimpleNamespace(returncode=returncode)
+
+    monkeypatch.setattr(tunnel_resident.subprocess, "run", fake_run)
+    return captured
+
+
+def _here_string(script, variable):
+    marker = '$%s = @"' % variable
+    return script.split(marker, 1)[1].split('"@', 1)[0].strip()
+
+
+def _task_values(xml_text):
+    root = ElementTree.fromstring(xml_text)
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    value = lambda path: root.find(path, ns).text
+    return {
+        "command": value(".//t:Exec/t:Command"),
+        "arguments": value(".//t:Exec/t:Arguments"),
+        "working_directory": value(".//t:Exec/t:WorkingDirectory"),
+        "hidden": value(".//t:Settings/t:Hidden"),
+        "network": value(".//t:Settings/t:RunOnlyIfNetworkAvailable"),
+        "restart_interval": value(".//t:RestartOnFailure/t:Interval"),
+        "restart_count": value(".//t:RestartOnFailure/t:Count"),
+        "principal_user": value(".//t:Principals/t:Principal/t:UserId"),
+    }
+
+
+def test_profile_run_injects_credential_only_into_child_environment(
+        tmp_path, monkeypatch):
+    client = _fake_client(tmp_path)
+    run_dir = tmp_path / "run"
+    monkeypatch.setenv("CONTROL_PLANE_API_KEY", "inherited-placeholder")
+    monkeypatch.setattr(tunnel_resident, "read_generic_credential",
+                        lambda target: SECRET)
+    captured = _capture_run(monkeypatch)
+
+    code = tunnel_resident.run_tunnel(
+        client, "local-http", "EMH/OpenAITunnelRuntime", run_dir)
+
+    assert code == 0
+    assert captured["command"] == [
+        str(client.resolve()), "run", "--profile", "local-http"]
+    assert SECRET not in repr(captured["command"])
+    assert captured["child_env"]["CONTROL_PLANE_API_KEY"] == SECRET
+    # The carrier never mutates its own process environment.
+    assert os.environ["CONTROL_PLANE_API_KEY"] == "inherited-placeholder"
+    kwargs = captured["kwargs"]
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["stdout"] is subprocess.DEVNULL
+    assert kwargs["stderr"] is subprocess.DEVNULL
+    assert kwargs.get("shell") in (None, False)
+    assert kwargs["creationflags"] == getattr(
+        subprocess, "CREATE_NO_WINDOW", 0)
+
+    log_text = (run_dir / tunnel_resident.LOG_FILE).read_text(encoding="utf-8")
+    assert SECRET not in log_text
+    assert "CONTROL_PLANE_API_KEY" not in log_text
+    rows = [json.loads(line) for line in log_text.splitlines()]
+    assert [row["status"] for row in rows] == ["STARTING", "EXITED"]
+    assert rows[-1]["returncode"] == 0
+
+
+def test_doctor_uses_official_profile_command_and_silent_process(
+        tmp_path, monkeypatch):
+    client = _fake_client(tmp_path)
+    monkeypatch.setattr(tunnel_resident, "read_generic_credential",
+                        lambda target: SECRET)
+    captured = _capture_run(monkeypatch, returncode=7)
+
+    code = tunnel_resident.run_tunnel(
+        client, "local-http", "EMH/OpenAITunnelRuntime",
+        tmp_path / "run", doctor=True)
+
+    assert code == 7
+    assert captured["command"] == [
+        str(client.resolve()), "doctor", "--profile", "local-http",
+        "--explain"]
+    assert captured["kwargs"]["stdout"] is subprocess.DEVNULL
+    assert captured["kwargs"]["stderr"] is subprocess.DEVNULL
+
+
+@pytest.mark.parametrize("profile,target", [
+    ("../profile", "EMH/OpenAITunnelRuntime"),
+    ("profile with spaces", "EMH/OpenAITunnelRuntime"),
+    ("local-http", "not-emh/runtime"),
+    ("local-http", "EMH/runtime\nsecret"),
+])
+def test_profile_and_credential_target_are_closed_identifiers(
+        tmp_path, monkeypatch, profile, target):
+    calls = []
+    monkeypatch.setattr(tunnel_resident, "read_generic_credential",
+                        lambda value: calls.append(value) or SECRET)
+    with pytest.raises(RuntimeError):
+        tunnel_resident.run_tunnel(
+            _fake_client(tmp_path), profile, target, tmp_path / "run")
+    assert calls == []
+
+
+def test_failure_log_records_error_code_not_secret_message(tmp_path, monkeypatch):
+    client = _fake_client(tmp_path)
+
+    def fail_without_exposing_value(target):
+        raise RuntimeError("credential failure included " + SECRET)
+
+    monkeypatch.setattr(tunnel_resident, "read_generic_credential",
+                        fail_without_exposing_value)
+    with pytest.raises(SystemExit) as stopped:
+        tunnel_resident.main([
+            "--tunnel-client", str(client),
+            "--profile", "local-http",
+            "--credential-target", "EMH/OpenAITunnelRuntime",
+            "--run-dir", str(tmp_path / "run"),
+        ])
+    assert stopped.value.code == 2
+    log_text = (tmp_path / "run" / tunnel_resident.LOG_FILE).read_text(
+        encoding="utf-8")
+    assert SECRET not in log_text
+    assert "credential failure" not in log_text
+    row = json.loads(log_text.splitlines()[-1])
+    assert row["status"] == "FAILED"
+    assert row["error_code"] == "RuntimeError"
+
+
+def test_credential_provisioning_is_manual_secure_store_only():
+    script = SET_CREDENTIAL.read_text(encoding="utf-8")
+    parameter_block = script.split("param(", 1)[1].split(")", 1)[0]
+    assert "ApiKey" not in parameter_block
+    assert "Token" not in parameter_block
+    assert "-AsSecureString" in script
+    assert "CredWrite" in script
+    assert "CRED_TYPE_GENERIC" not in script  # no external credential utility
+    assert "ZeroFreeGlobalAllocUnicode" in script
+    assert "CredentialBlob" in script
+    assert "ValidatePattern" in script
+    assert "CONTROL_PLANE_API_KEY" not in script
+    assert "target only" in script
+
+
+def test_runtime_credential_source_is_windows_credential_manager_only():
+    source = (CONSOLE_DIR / "console_runtime" / "tunnel_resident.py").read_text(
+        encoding="utf-8")
+    reader = source.split("def read_generic_credential", 1)[1].split(
+        "\ndef _log", 1)[0]
+    assert 'ctypes.WinDLL("Advapi32.dll")' in reader
+    assert "CredReadW" in reader
+    assert "CredFree" in reader
+    assert "os.environ" not in reader
+    assert "os.getenv" not in reader
+
+
+def test_scheduled_tasks_are_direct_pythonw_hidden_and_loopback_only():
+    script = INSTALL.read_text(encoding="utf-8")
+    gateway_xml = _here_string(script, "GatewayXml")
+    tunnel_xml = _here_string(script, "TunnelXml")
+    gateway = _task_values(gateway_xml)
+    tunnel = _task_values(tunnel_xml)
+
+    for xml_text, task in ((gateway_xml, gateway), (tunnel_xml, tunnel)):
+        assert task["command"] == "$RuntimePythonwXml"
+        assert task["hidden"] == "true"
+        assert task["principal_user"] == "$UserXml"
+        assert task["restart_interval"] == "PT1M"
+        assert task["restart_count"] == "3"
+        for forbidden in ("powershell.exe", "pwsh.exe", "cmd.exe",
+                          "python.exe"):
+            assert forbidden not in xml_text.lower()
+
+    assert gateway["arguments"] == "$GatewayArgsXml"
+    assert "-m {0}{1} --host 127.0.0.1" in script
+    assert "pyvenv.cfg" in script
+    assert 'Join-Path $RuntimeHome "pythonw.exe"' in script
+    assert 'Join-Path $RuntimePythonRoot "Lib\\site-packages"' in script
+    assert "--runtime-site-packages" in script
+    assert "Selected pythonw.exe cannot load MCP dependencies" in script
+    assert gateway["network"] == "false"
+    assert "console_runtime\\tunnel_resident.py" in script
+    assert tunnel["arguments"] == "$TunnelArgsXml"
+    assert "--credential-target" in script
+    assert tunnel["network"] == "true"
+    assert "--host" not in tunnel["arguments"]
+    assert "0.0.0.0" not in script
+    assert "CONTROL_PLANE_API_KEY" not in script
+    assert 'inbound_firewall_required = $false' in script
+    assert "ValidatePattern" in script
+    assert "tunnel-client must be a file" in script
+
+
+def test_task_state_and_arguments_never_contain_runtime_key():
+    script = INSTALL.read_text(encoding="utf-8")
+    state_block = script.split("$State = [ordered]@{", 1)[1].split(
+        "} | ConvertTo-Json", 1)[0]
+    lowered = state_block.lower()
+    assert "api_key" not in lowered
+    assert "runtime_key" not in lowered
+    assert "token" not in lowered
+    assert "secret" not in lowered
+    assert "credential_target" in lowered  # identifier, never its value
+    assert "$Secret" not in script
+    assert SECRET not in script
+
+
+def test_uninstall_is_exact_and_preserves_credential_and_canonical():
+    script = UNINSTALL.read_text(encoding="utf-8")
+    task_literals = set(re.findall(r"EMH-MCP-[A-Za-z0-9-]+", script))
+    assert task_literals == {"EMH-MCP-Gateway", "EMH-MCP-Tunnel"}
+    assert "/End" in script and "/Delete" in script
+    assert '@("mcp-gateway.pid", "mcp-resident.json")' in script
+    assert '@("task-mcp-gateway.xml", "task-mcp-tunnel.xml")' in script
+    assert "ReparsePoint" in script
+    assert "unexpected content" in script
+    assert "-Recurse" not in script
+    assert "CredDelete" not in script
+    assert "canonical-main" not in script
+    assert "events.jsonl" not in script
+    assert "checkpoint_head" not in script
+
+
+def test_powershell_scripts_parse_without_ast_errors():
+    powershell = shutil.which("pwsh.exe") or shutil.which("powershell.exe")
+    if not powershell:
+        pytest.skip("PowerShell parser is unavailable")
+    for path in POWERSHELL_SCRIPTS:
+        quoted = str(path).replace("'", "''")
+        command = (
+            "$tokens=$null;$errors=$null;"
+            "[System.Management.Automation.Language.Parser]::ParseFile("
+            "'%s',[ref]$tokens,[ref]$errors)|Out-Null;"
+            "if($errors.Count){$errors|ForEach-Object{$_.Message};exit 1}"
+            % quoted)
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", command],
+            text=True, capture_output=True, timeout=15)
+        assert result.returncode == 0, "%s: %s" % (path, result.stdout + result.stderr)
+
+
+def test_mcp_runtime_dependencies_are_exactly_pinned():
+    requirements = {}
+    for line in REQUIREMENTS.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        package, version = line.split("==", 1)
+        requirements[package] = version
+    assert requirements == {
+        "mcp": "1.26.0",
+        "fastapi": "0.133.1",
+        "uvicorn": "0.41.0",
+        "pydantic": "2.13.4",
+        "httpx": "0.28.1",
+        "jsonschema": "4.26.0",
+        "referencing": "0.37.0",
+    }
+
+
+def test_gateway_pythonw_runtime_does_not_require_console_log_handles():
+    source = (CONSOLE_DIR / "console_runtime" / "mcp_server.py").read_text(
+        encoding="utf-8")
+    run_call = source.split("uvicorn.run(app", 1)[1].split(")", 1)[0]
+    assert "log_config=None" in run_call
+    assert "access_log=False" in run_call

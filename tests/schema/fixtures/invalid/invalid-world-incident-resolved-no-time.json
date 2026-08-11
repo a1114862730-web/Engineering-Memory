@@ -1,0 +1,66 @@
+{
+  "world_id": "INVALID-WORLD-INCIDENT-RESOLVED-NO-TIME",
+  "canonical_revision": "rev-canonical-0.1.0",
+  "anchor_time": "2026-08-10T00:00:00+08:00",
+  "note": "违反生命周期不变量：status=RESOLVED 的 Incident 必须给出 resolved_at。",
+  "rooms": [
+    {
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "room_type": "GLOBAL",
+      "title": "GLOBAL",
+      "status": "ALWAYS",
+      "description": "全局 Room。",
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "default_detail_search": true,
+      "catalog_discoverable": true,
+      "summary_readable": true,
+      "sensitivity_class": "PUBLIC",
+      "authority_scope": "GLOBAL",
+      "schema_version": "0.1"
+    }
+  ],
+  "memories": [],
+  "decisions": [],
+  "incidents": [
+    {
+      "incident_id": "INC-16PP8HTR2WEGN9S2CXRNZ6BFEA",
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "title": "RESOLVED 但无 resolved_at（反例）",
+      "description": "已解决但缺少解决时间。",
+      "severity": "MINOR",
+      "started_at": "2026-05-01",
+      "detected_at": "2026-05-02",
+      "resolved_at": null,
+      "status": "RESOLVED",
+      "symptoms": [
+        "症状 A"
+      ],
+      "impact": "无",
+      "root_cause": "配置错误",
+      "evidence_refs": [
+        "PROV-6SE6KATQD05VFDEP4CFXM98Q6C"
+      ],
+      "provenance_refs": [
+        "PROV-6SE6KATQD05VFDEP4CFXM98Q6C"
+      ],
+      "schema_version": "0.1"
+    }
+  ],
+  "provenances": [
+    {
+      "provenance_id": "PROV-6SE6KATQD05VFDEP4CFXM98Q6C",
+      "source_type": "SYNTHETIC_FIXTURE",
+      "source_ref": "synthetic://goal1/invalid/incident-resolved-no-time",
+      "source_timestamp": "2026-08-10T22:23:36+08:00",
+      "captured_at": "2026-08-10T22:23:36+08:00",
+      "authority_level": "SYNTHETIC",
+      "verification_status": "SYNTHETIC",
+      "room_scope": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "schema_version": "0.1",
+      "claim_domain": "INTERPRETATION"
+    }
+  ],
+  "relations": [],
+  "snapshots": [],
+  "promotions": []
+}

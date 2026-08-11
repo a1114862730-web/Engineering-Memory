@@ -1,0 +1,22 @@
+{
+  "decision_id": "DEC-798HYKHJAJ0H1V6GBM0YAMP88C",
+  "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+  "title": "全量迁移到 Kubernetes",
+  "decision": "三个月内全量迁移到 Kubernetes",
+  "decision_status": "REJECTED",
+  "rationale": "迁移成本过高，收益不足以支撑短时间表",
+  "alternatives_considered": [
+    "逐步混合部署"
+  ],
+  "evidence_refs": [
+    "PROV-1F2BRANS8CEYYX9NN0KPSE692F"
+  ],
+  "effective_from": null,
+  "effective_to": null,
+  "decided_at": "2026-05-10",
+  "authority": "USER:zhang",
+  "provenance_refs": [
+    "PROV-1F2BRANS8CEYYX9NN0KPSE692F"
+  ],
+  "schema_version": "0.1"
+}

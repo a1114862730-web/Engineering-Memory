@@ -1,0 +1,142 @@
+"""Append-only, secret-sanitized audit receipts for Gateway write actions."""
+import json
+import os
+import re
+from pathlib import Path
+
+from runtime.ids import ulid
+from runtime.jcs import canonical_json, jcs_sha256_hex
+from runtime.writer_lock import WriterLock
+
+from .candidate_store import now_iso
+from .gateway_contracts import ACTOR, opaque_local_reference, sanitize_remote
+
+
+AUDIT_SCHEMA_VERSION = "EMH_GATEWAY_AUDIT_V1"
+_SENSITIVE_KEYS = (
+    "token", "secret", "password", "credential", "cookie", "authorization",
+    "source_text", "source_bytes", "payload", "envelope",
+)
+_SECRET_VALUE = re.compile(r"(?i)(?:sk-[a-z0-9_-]{12,}|bearer\s+\S+|api[_-]?key\s*[:=])")
+
+
+def _safe(value, key=""):
+    lowered = key.casefold()
+    if any(fragment in lowered for fragment in _SENSITIVE_KEYS):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {str(k): _safe(v, str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_safe(item) for item in value[:128]]
+    if isinstance(value, str):
+        if _SECRET_VALUE.search(value):
+            return "[REDACTED]"
+        return str(sanitize_remote(opaque_local_reference(value), key))[:1024]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:256]
+
+
+class GatewayAudit:
+    def __init__(self, run_dir):
+        self.root = Path(run_dir) / "gateway-audit"
+        self.path = self.root / "receipts.jsonl"
+        self._lock = WriterLock(str(self.root))
+
+    def record(self, *, action, project, scope, input_reference, policy,
+               canonical_before, canonical_after, result, metadata=None):
+        receipt = {
+            "audit_schema_version": AUDIT_SCHEMA_VERSION,
+            "audit_id": "AUD-" + ulid(),
+            "actor": dict(ACTOR),
+            "action": action,
+            "scope": _safe(scope or {}),
+            "project": _safe(project or {}),
+            "input_reference": _safe(input_reference),
+            "policy_decision": _safe(policy or {}),
+            "canonical_before": _safe(canonical_before or {}),
+            "canonical_after": _safe(canonical_after or {}),
+            "result": _safe(result or {}),
+            "timestamp": now_iso(),
+            "metadata": _safe(metadata or {}),
+        }
+        receipt["receipt_digest"] = jcs_sha256_hex(receipt)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._lock.acquire(writer_id="gateway-audit-%d" % os.getpid())
+        try:
+            with self.path.open("a", encoding="utf-8", newline="") as handle:
+                handle.write(canonical_json(receipt) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            self._lock.release()
+        phase = (receipt.get("metadata") or {}).get("audit_phase")
+        return {
+            "audit_id": receipt["audit_id"],
+            "receipt_digest": receipt["receipt_digest"],
+            "timestamp": receipt["timestamp"],
+            "path": "gateway-audit/receipts.jsonl",
+            "phase": phase,
+            "audit_pending": phase == "INTENT",
+        }
+
+    def begin(self, *, action, project, scope, input_reference, policy,
+              canonical_before):
+        """Durably record write intent before any mutable workflow step."""
+        return self.record(
+            action=action, project=project, scope=scope,
+            input_reference=input_reference, policy=policy,
+            canonical_before=canonical_before,
+            canonical_after=canonical_before,
+            result={"status": "ATTEMPT_STARTED", "canonical_write": False},
+            metadata={"audit_phase": "INTENT"})
+
+    def outcome(self, *, attempt_receipt, action, project, scope,
+                input_reference, policy, canonical_before, canonical_after,
+                result):
+        """Append the terminal/continuable outcome for an existing intent."""
+        receipt = self.record(
+            action=action, project=project, scope=scope,
+            input_reference=input_reference, policy=policy,
+            canonical_before=canonical_before,
+            canonical_after=canonical_after, result=result,
+            metadata={
+                "audit_phase": "OUTCOME",
+                "attempt_audit_id": attempt_receipt["audit_id"],
+            })
+        receipt["attempt_audit_id"] = attempt_receipt["audit_id"]
+        receipt["audit_pending"] = False
+        return receipt
+
+    def continuation(self, *, attempt_receipt, action, project, scope,
+                     input_reference, policy, canonical_before,
+                     canonical_after, result, failed_phase):
+        """Append a bounded recovery outcome after the primary outcome failed."""
+        receipt = self.record(
+            action=action, project=project, scope=scope,
+            input_reference=input_reference, policy=policy,
+            canonical_before=canonical_before,
+            canonical_after=canonical_after, result=result,
+            metadata={
+                "audit_phase": "OUTCOME_CONTINUATION",
+                "attempt_audit_id": attempt_receipt["audit_id"],
+                "failed_phase": str(failed_phase)[:128],
+            })
+        receipt["attempt_audit_id"] = attempt_receipt["audit_id"]
+        receipt["audit_pending"] = False
+        return receipt
+
+    def recent(self, limit=50):
+        limit = max(1, min(int(limit), 200))
+        if not self.path.exists():
+            return []
+        rows = []
+        with self.path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+        return rows[-limit:]

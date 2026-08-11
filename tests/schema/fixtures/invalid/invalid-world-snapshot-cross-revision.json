@@ -1,0 +1,48 @@
+{
+  "world_id": "INVALID-WORLD-SNAPSHOT-CROSS-REVISION",
+  "canonical_revision": "rev-canonical-0.1.0",
+  "anchor_time": "2026-08-10T00:00:00+08:00",
+  "note": "违反不变量 6：Snapshot 引用与 world 不同 canonical_revision 且未声明外部引用。",
+  "rooms": [
+    {
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "room_type": "GLOBAL",
+      "title": "GLOBAL",
+      "status": "ALWAYS",
+      "description": "全局 Room。",
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "default_detail_search": true,
+      "catalog_discoverable": true,
+      "summary_readable": true,
+      "sensitivity_class": "PUBLIC",
+      "authority_scope": "GLOBAL",
+      "schema_version": "0.1"
+    }
+  ],
+  "memories": [],
+  "decisions": [],
+  "incidents": [],
+  "provenances": [],
+  "relations": [],
+  "snapshots": [
+    {
+      "snapshot_id": "SNAP-48A34R3V7G7BEPBPGV3QASRE8T",
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "schema_version": "0.1",
+      "canonical_revision": "rev-canonical-9.9.9",
+      "room_states": [
+        {
+          "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+          "room_status": "ALWAYS",
+          "current_memory_ids": [],
+          "current_decision_ids": []
+        }
+      ],
+      "source_revisions": [],
+      "included_memory_ids": [],
+      "included_decision_ids": [],
+      "builder_version": "emh-builder-0.1.0"
+    }
+  ],
+  "promotions": []
+}

@@ -1,0 +1,8 @@
+# GOAL-EMH-11 local Console + MCP runtime (verified 2026-08-11).
+mcp==1.26.0
+fastapi==0.133.1
+uvicorn==0.41.0
+pydantic==2.13.4
+httpx==0.28.1
+jsonschema==4.26.0
+referencing==0.37.0

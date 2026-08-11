@@ -1,0 +1,22 @@
+{
+  "decision_id": "DEC-660C35D1R4FKKHJYXGJ5SVKRSH",
+  "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+  "title": "部署时间窗口为 02:00-04:00",
+  "decision": "部署仅允许在 02:00-04:00 窗口执行",
+  "decision_status": "SUPERSEDED",
+  "rationale": "夜间窗口操作风险高，已被白天低峰窗口替代",
+  "alternatives_considered": [
+    "保持夜间窗口"
+  ],
+  "evidence_refs": [
+    "PROV-78XM3JJVGDCHH448MHDVCBFPXR"
+  ],
+  "effective_from": "2026-02-01",
+  "effective_to": "2026-06-30",
+  "decided_at": "2026-01-25",
+  "authority": "USER:wang",
+  "provenance_refs": [
+    "PROV-78XM3JJVGDCHH448MHDVCBFPXR"
+  ],
+  "schema_version": "0.1"
+}

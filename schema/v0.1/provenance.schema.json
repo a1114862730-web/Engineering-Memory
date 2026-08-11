@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "provenance.schema.json",
+  "title": "EMH Canonical Provenance (v0.1)",
+  "description": "Provenance 记录事实来源。authority_level 使用语义标签（非 1-5 分数），SYNTHETIC 永不升级为 operational authority。source_type=SYNTHETIC_FIXTURE 时 authority_level 必须为 SYNTHETIC（语义不变量）。",
+  "type": "object",
+  "required": [
+    "provenance_id", "source_type", "source_ref", "captured_at", "authority_level",
+    "claim_domain", "verification_status", "room_scope", "schema_version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "provenance_id": { "$ref": "common.schema.json#/$defs/entityId", "description": "Canonical Provenance ID（PROV-ULID）。" },
+    "source_type": { "$ref": "enums.schema.json#/$defs/provenanceSourceType" },
+    "source_ref": { "type": "string", "minLength": 1, "description": "来源 URI 或稳定标识（git sha、文件路径、user-ruling 标识等）。" },
+    "source_locator": { "type": ["string", "null"], "description": "来源定位（文件行、仓库路径等）；null=不适用。" },
+    "source_revision": { "type": ["string", "null"], "description": "来源版本（git sha / receipt id）；null=无版本概念。" },
+    "source_timestamp": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "来源事件自身时间（如 commit 时间）；与 captured_at 独立。" },
+    "captured_at": { "$ref": "common.schema.json#/$defs/timestamp", "description": "来源被捕获进入 Memory Hub 的时间。" },
+    "authority_level": { "$ref": "enums.schema.json#/$defs/authorityLevel" },
+    "claim_domain": { "$ref": "enums.schema.json#/$defs/claimDomain", "description": "声明域（RUNTIME/POLICY/SOURCE/INTERPRETATION），显式必填。source_type 至多是 ingestion-time 默认 hint，绝不决定 canonical claim_domain；evaluation-time authority resolution 禁止从 source_type 静默推导。authority 比较只在同一 claim domain 内构成 partial order。" },
+    "verification_status": { "$ref": "enums.schema.json#/$defs/verificationStatus" },
+    "content_hash": { "oneOf": [{ "$ref": "common.schema.json#/$defs/sha256" }, { "type": "null" }], "description": "source_content_hash = SHA-256(exact source bytes)（Git 文件/原始 receipt/原始 document 的字节级摘要）；null=未计算。与 entity_digest（JCS canonicalized JSON）不同。" },
+    "room_scope": { "type": "string", "minLength": 1, "description": "该来源在哪个 Room 内被引用/有效（GLOBAL 或 ROOM-ULID）。" },
+    "notes": { "type": ["string", "null"] },
+    "schema_version": { "$ref": "enums.schema.json#/$defs/schemaVersion" },
+    "entity_digest": { "$ref": "common.schema.json#/$defs/entityDigest" },
+    "legacy_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/legacyId" }, "description": "GOAL 0 的字符串 ref（如 user-ruling://2026-06-15/relax-approval）。" },
+    "extensions": { "$ref": "common.schema.json#/$defs/extensions" }
+  }
+}

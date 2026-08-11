@@ -1,0 +1,12 @@
+{
+  "provenance_id": "PROV-43GS0ZD9F597Z6Q7XPB3VCTR8W",
+  "source_type": "SYNTHETIC_FIXTURE",
+  "source_ref": "synthetic://goal1/fixture-baseline",
+  "source_timestamp": "2026-08-10T22:23:36+08:00",
+  "captured_at": "2026-08-10T22:23:36+08:00",
+  "authority_level": "SYNTHETIC",
+  "verification_status": "SYNTHETIC",
+  "room_scope": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+  "schema_version": "0.1",
+  "claim_domain": "INTERPRETATION"
+}

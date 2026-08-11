@@ -1,0 +1,320 @@
+"""EMH CLI（GOAL-EMH-9 §24）：emh status/projects/rooms/search/context/candidate。
+
+- 薄 CLI：直接调用 console_runtime（与 API 同层，同一数据事实源）；
+- candidate approve 必须显式确认 candidate_digest + review_packet_digest
+  （交互式；禁止 auto-approve）；
+- 读命令（status/projects/rooms/search/context/candidate show）零副作用。
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+# 引导：工作区根（D:\Engineering-Memory）加入 sys.path（runtime/ingestion 包所在）
+_WORKSPACE = str(Path(__file__).resolve().parents[1])
+if _WORKSPACE not in sys.path:
+    sys.path.insert(0, _WORKSPACE)
+
+from console_runtime.candidate_store import CandidateStore
+from console_runtime.canonical import CanonicalSession
+from console_runtime.contracts import DEFAULT_RECALL_BUDGET
+from console_runtime.health import build_health
+from console_runtime.paths import canonical_root, run_dir
+from console_runtime.projects import known_projects, resolve_project
+from console_runtime.recall import RecallEngine
+from console_runtime.write_loop import WriteLoop
+
+
+def _loop():
+    return WriteLoop()
+
+
+def _store():
+    return CandidateStore(run_dir() / "candidates.jsonl")
+
+
+# ---------------------------------------------------------------------------
+# 读命令
+# ---------------------------------------------------------------------------
+def cmd_status(_args):
+    health = build_health()
+    print("EMH Console V1 — System Health")
+    print("  canonical_root : %s" % health["canonical_root"])
+    print("  revision       : %s" % health["canonical"]["revision"])
+    print("  sequence       : %d" % health["canonical"]["sequence"])
+    print("  state_digest   : %s" % health["canonical"]["state_digest"])
+    print("  sqlite         : %s" % health["sqlite"].get("health")
+          if isinstance(health["sqlite"], dict) else health["sqlite"])
+    print("  fts            : %s" % health["fts"].get("health")
+          if isinstance(health["fts"], dict) else health["fts"])
+    print("  read_model     : %s" % health["read_model"].get("status"))
+    print("  candidates     : total=%d needs_review=%d pending=%d"
+          % (health["candidates"]["total"], health["candidates"]["needs_review"],
+             health["candidates"]["pending"]))
+    print("  rejected_attempts: %s" % (health["rejected_attempts"] or "{}"))
+    if health.get("latest_failure"):
+        lf = health["latest_failure"]
+        print("  latest_failure : %s [%s] %s" % (lf["ingestion_id"], lf["status"],
+                                                 lf.get("error") or ""))
+    return 0
+
+
+def cmd_projects(_args):
+    with CanonicalSession(canonical_root()) as canon:
+        for p in known_projects(canonical=canon):
+            print("%-40s %s" % (p["project_id"], p.get("title", "")))
+            for d in p.get("directories", []):
+                print("    dir: %s" % d)
+    return 0
+
+
+def cmd_rooms(_args):
+    with CanonicalSession(canonical_root()) as canon:
+        for room in canon.rooms():
+            print("%-40s %-8s %-8s %s" % (room["room_id"], room["room_type"],
+                                          room.get("status"),
+                                          room.get("title", "")))
+    return 0
+
+
+def cmd_search(args):
+    with CanonicalSession(canonical_root()) as canon:
+        result = canon.fts.search(args.query, limit=args.limit)
+        for c in result.get("candidates", []):
+            print("%s %s  %s" % (c["entity_type"], c["entity_id"],
+                                 c.get("excerpt", "").replace("\n", " ")[:100]))
+        print("-- %d candidates (scope=%s)" % (
+            len(result.get("candidates", [])), result.get("scope_applied")))
+    return 0
+
+
+def cmd_context(args):
+    req = {"query": args.query, "intent": args.intent, "budget": args.budget,
+           "include_history": args.history, "include_provenance": args.provenance}
+    if args.project:
+        req["project_id"] = args.project
+    pack = RecallEngine(canonical_root()).recall(req)
+    print("EMH_CONTEXT_PACK_V1")
+    print("  project      : %s (%s)" % (pack["project"]["project_id"],
+                                        pack["project"]["method"]))
+    print("  intent       : %s" % pack["intent"])
+    print("  revision     : %s" % pack["canonical_revision"])
+    print("  context_chars: %d" % pack["context_chars"])
+    print("  scope rooms  : %s" % ", ".join(
+        r["room_id"] for r in pack["scope"]["rooms"]))
+    for bucket in ("memories", "decisions", "incidents", "constraints"):
+        items = pack["included"][bucket]
+        print("  included.%s : %d" % (bucket, len(items)))
+        for item in items[:args.detail]:
+            claim = item.get("claim") or item.get("title") or item.get("decision")
+            print("      %s  %s" % (item["entity_id"], (claim or "")[:110]))
+    for bucket in ("stale", "superseded", "closed_room", "wrong_project", "budget"):
+        items = pack["excluded"][bucket]
+        if items:
+            print("  excluded.%s: %d" % (bucket, len(items)))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# candidate 子命令
+# ---------------------------------------------------------------------------
+def cmd_candidate(args):
+    return CANDIDATE_SUBCOMMANDS[args.candidate_action](args)
+
+
+def _candidate_list(args):
+    store = _store()
+    candidates = store.all(status=args.status, candidate_type=args.candidate_type)
+    if not candidates:
+        print("（无 candidate%s）" % (" status=" + args.status if args.status else ""))
+        return 0
+    for c in candidates:
+        print("%-26s %-20s %-17s %-16s %s" % (
+            c["candidate_id"], c["candidate_type"], c["status"],
+            c["project_id"], c["claim"][:60]))
+    return 0
+
+
+def _candidate_show(args):
+    store = _store()
+    c = store.get(args.candidate_id)
+    if c is None:
+        print("candidate 不存在: %s" % args.candidate_id, file=sys.stderr)
+        return 1
+    print(json.dumps(c, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _candidate_prepare(args):
+    result = _loop().prepare(args.candidate_id)
+    print("status=%s" % result["status"])
+    if result.get("prepare_report"):
+        report = result["prepare_report"]
+        print("  sensitivity : %s" % report.get("sensitivity", {}).get("class"))
+        print("  admission   : %s" % report.get("admission", {}).get("decision"))
+        print("  review_packet_digest: %s" % report.get("review_packet_digest"))
+        for cand in report.get("candidates", []):
+            print("  candidate   : %s %s" % (cand["entity_type"], cand["entity_id"]))
+    for err in result.get("errors", []):
+        print("  error: %s" % err, file=sys.stderr)
+    return 0
+
+
+def _candidate_approve(args):
+    """显式确认 digest 后才批准（禁止 auto-approve）。"""
+    store = _store()
+    c = store.get(args.candidate_id)
+    if c is None:
+        print("candidate 不存在: %s" % args.candidate_id, file=sys.stderr)
+        return 1
+    if c["status"] != "READY_FOR_REVIEW":
+        print("candidate 状态 %s，必须先 prepare（READY_FOR_REVIEW 才可批准）"
+              % c["status"], file=sys.stderr)
+        return 1
+    print("候选内容: %s" % c["claim"])
+    print("candidate_digest      : %s" % c["candidate_digest"])
+    print("review_packet_digest  : %s" % c["review_packet_digest"])
+    print("批准将触发 canonical commit（journal + checkpoint + SQLite + FTS + "
+          "Read Model）")
+    print("输入两个 digest 确认（每行一个；Ctrl-C 取消）：")
+    try:
+        d1 = input("candidate_digest> ").strip()
+        d2 = input("review_packet_digest> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\n已取消", file=sys.stderr)
+        return 1
+    if not d1 or not d2:
+        print("digest 不得为空；已取消", file=sys.stderr)
+        return 1
+    result = _loop().approve(
+        args.candidate_id, candidate_digest_confirm=d1,
+        review_packet_digest_confirm=d2, approved_by=args.approved_by)
+    print("status=%s" % result["status"])
+    if result.get("canonical_refs"):
+        refs = result["canonical_refs"]
+        print("  canonical_revision: %s" % refs.get("canonical_revision"))
+        print("  checkpoint_id     : %s" % refs.get("checkpoint_id"))
+        print("  memory_id         : %s" % refs.get("memory_id"))
+        print("  provenance_id     : %s" % refs.get("provenance_id"))
+    return 0
+
+
+def _candidate_reject(args):
+    store = _store()
+    c = store.get(args.candidate_id)
+    if c is None:
+        print("candidate 不存在: %s" % args.candidate_id, file=sys.stderr)
+        return 1
+    print("拒绝: %s" % c["claim"][:120])
+    print("输入原因（Enter 直接取消）：")
+    try:
+        reason = input("reason> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\n已取消", file=sys.stderr)
+        return 1
+    if not reason:
+        print("原因为空；已取消", file=sys.stderr)
+        return 1
+    updated = _loop().reject(args.candidate_id, reason)
+    print("status=%s" % updated["status"])
+    return 0
+
+
+def cmd_remember(args):
+    """explicit remember：`emh remember <claim> --source <path> --project <pid>`。"""
+    if not args.source:
+        print("必须提供 --source <file>（证据文件；只投递 Candidate，不直接写 "
+              "Journal）", file=sys.stderr)
+        return 1
+    loop = _loop()
+    candidate = loop.intake_file(
+        args.source, source_type=args.source_type,
+        candidate_type="EXPLICIT_REMEMBER", claim=args.claim,
+        claim_domain=args.claim_domain, project_id=args.project,
+        working_dir=args.working_dir, sensitivity_hint=args.sensitivity_hint,
+        note="emh remember")
+    print("candidate=%s status=%s room=%s" % (
+        candidate["candidate_id"], candidate["status"], candidate["room_id"]))
+    print("claim=%s" % candidate["claim"])
+    print("（被动投递完成；journal 零写入。接下来: emh candidate prepare %s）"
+          % candidate["candidate_id"])
+    return 0
+
+
+CANDIDATE_SUBCOMMANDS = {
+    "list": _candidate_list,
+    "show": _candidate_show,
+    "prepare": _candidate_prepare,
+    "approve": _candidate_approve,
+    "reject": _candidate_reject,
+}
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+def build_parser():
+    parser = argparse.ArgumentParser(prog="emh", description="EMH CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="系统健康").set_defaults(fn=cmd_status)
+    sub.add_parser("projects", help="已知项目").set_defaults(fn=cmd_projects)
+    sub.add_parser("rooms", help="Room 列表").set_defaults(fn=cmd_rooms)
+
+    p = sub.add_parser("search", help="FTS 搜索")
+    p.add_argument("query")
+    p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(fn=cmd_search)
+
+    p = sub.add_parser("context", help="Recall Context Pack")
+    p.add_argument("query")
+    p.add_argument("--project", default=None)
+    p.add_argument("--intent", default="CURRENT_CONTEXT",
+                   choices=["CURRENT_CONTEXT", "HISTORY", "WHY", "DECISION",
+                            "INCIDENT", "EVIDENCE"])
+    p.add_argument("--budget", type=int, default=DEFAULT_RECALL_BUDGET)
+    p.add_argument("--history", action="store_true")
+    p.add_argument("--provenance", action="store_true")
+    p.add_argument("--detail", type=int, default=10)
+    p.set_defaults(fn=cmd_context)
+
+    p = sub.add_parser("remember", help="Explicit Remember（投递 Candidate）")
+    p.add_argument("claim")
+    p.add_argument("--source", default=None, help="证据文件路径")
+    p.add_argument("--source-type", default="DOCUMENT")
+    p.add_argument("--project", default=None)
+    p.add_argument("--working-dir", default=None)
+    p.add_argument("--claim-domain", default="INTERPRETATION")
+    p.add_argument("--sensitivity-hint", default=None)
+    p.set_defaults(fn=cmd_remember)
+
+    p = sub.add_parser("candidate", help="Candidate 队列操作")
+    csub = p.add_subparsers(dest="candidate_action", required=True)
+    cl = csub.add_parser("list", help="列出 candidates")
+    cl.add_argument("--status", default=None)
+    cl.add_argument("--candidate-type", default=None)
+    cl.set_defaults(fn=cmd_candidate)
+    cs = csub.add_parser("show", help="显示 candidate 详情")
+    cs.add_argument("candidate_id")
+    cs.set_defaults(fn=cmd_candidate)
+    cp = csub.add_parser("prepare", help="全链校验生成 Review Packet")
+    cp.add_argument("candidate_id")
+    cp.set_defaults(fn=cmd_candidate)
+    ca = csub.add_parser("approve", help="显式确认 digest 后批准（禁 auto-approve）")
+    ca.add_argument("candidate_id")
+    ca.add_argument("--approved-by", default="cli-user")
+    ca.set_defaults(fn=cmd_candidate)
+    cr = csub.add_parser("reject", help="拒绝 candidate")
+    cr.add_argument("candidate_id")
+    cr.set_defaults(fn=cmd_candidate)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

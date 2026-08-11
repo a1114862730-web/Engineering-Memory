@@ -1,0 +1,20 @@
+EMH_RUNTIME_OPERATIONAL_RECEIPT
+receipt_kind: RUNTIME_RECEIPT
+observation_time: 2026-08-11T00:37:39.059Z
+repository: quant-research-workbench
+remote: https://github.com/a1114862730-web/quant-research-workbench.git
+commands:
+  - git status -sb --untracked-files=all
+  - git rev-parse HEAD
+git_status_output:
+  ## main...origin/main
+   M docs/project/CURRENT_ROUTE_STATUS.md
+   M src/quant_workbench/models/m2_v7.py
+   M src/quant_workbench/services/m2_information_service.py
+   M tests/test_m2_discovery_runtime.py
+   M tests/test_m2_v7_schema.py
+  ?? src/quant_workbench/services/m2_event_foundation.py
+  ?? taskcards/GOAL-QT-M2-4A-CANONICAL-EVENT-FOUNDATION-1.md
+  ?? tests/test_m2_event_foundation.py
+git_rev_parse_head_output:
+  f03b0d236723513026c7c364d8f94f2863f2dcee

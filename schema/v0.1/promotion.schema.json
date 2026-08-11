@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "promotion.schema.json",
+  "title": "EMH Canonical Promotion Candidate (v0.1)",
+  "description": "项目经验不得自动进入 GLOBAL。Promotion 记录候选、评审与推广全过程。APPROVED/PROMOTED 必须有 review 证据；PROMOTED 必须给出 promoted_entity_id。",
+  "type": "object",
+  "required": [
+    "promotion_id", "source_room_id", "source_entity_refs", "candidate_claim",
+    "reason", "status", "target_room_id", "provenance_refs", "schema_version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "promotion_id": { "$ref": "common.schema.json#/$defs/entityId", "description": "Canonical Promotion ID（PROMO-ULID）。" },
+    "source_room_id": { "$ref": "common.schema.json#/$defs/entityRef" },
+    "source_entity_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" }, "minItems": 1 },
+    "candidate_claim": { "$ref": "common.schema.json#/$defs/nonEmptyString" },
+    "reason": { "$ref": "common.schema.json#/$defs/nonEmptyString" },
+    "cross_project_evidence": { "type": ["array", "null"], "items": { "$ref": "common.schema.json#/$defs/provenanceRef" }, "description": "跨项目证据；target 为 GLOBAL 且 PROMOTED 时必填且须覆盖 ≥2 个来源 Room（语义不变量）。" },
+    "status": { "$ref": "enums.schema.json#/$defs/promotionStatus" },
+    "reviewed_by": { "type": ["string", "null"], "description": "评审者标识；APPROVED/PROMOTED 必填（语义不变量）。" },
+    "reviewed_at": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "评审时间；APPROVED/PROMOTED 必填（语义不变量）。" },
+    "review_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/provenanceRef" }, "description": "评审证据（评审报告、user ruling 等）；APPROVED/PROMOTED 必填（语义不变量）。" },
+    "target_room_id": { "$ref": "common.schema.json#/$defs/entityRef", "description": "推广目标 Room（通常为 GLOBAL）。" },
+    "promoted_entity_id": { "type": ["string", "null"], "description": "推广后生成的目标实体 ID；status=PROMOTED 必填（语义不变量）。" },
+    "provenance_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/provenanceRef" }, "minItems": 1 },
+    "schema_version": { "$ref": "enums.schema.json#/$defs/schemaVersion" },
+    "entity_digest": { "$ref": "common.schema.json#/$defs/entityDigest" },
+    "extensions": { "$ref": "common.schema.json#/$defs/extensions" }
+  }
+}

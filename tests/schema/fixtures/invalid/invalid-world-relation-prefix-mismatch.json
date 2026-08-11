@@ -1,0 +1,103 @@
+{
+  "world_id": "INVALID-WORLD-RELATION-PREFIX-MISMATCH",
+  "canonical_revision": "rev-canonical-0.1.0",
+  "anchor_time": "2026-08-10T00:00:00+08:00",
+  "note": "违反不变量：Relation 两端 entity_type 与 entity_id 前缀不匹配（from_entity_type=MEMORY 却指向 DEC-*；to_entity_type=DECISION 却指向 MEM-*）。",
+  "rooms": [
+    {
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "room_type": "GLOBAL",
+      "title": "GLOBAL",
+      "status": "ALWAYS",
+      "description": "全局 Room。",
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "default_detail_search": true,
+      "catalog_discoverable": true,
+      "summary_readable": true,
+      "sensitivity_class": "PUBLIC",
+      "authority_scope": "GLOBAL",
+      "schema_version": "0.1"
+    }
+  ],
+  "memories": [
+    {
+      "memory_id": "MEM-48X9W37PGN04ARCQ2TTBQ8V57Y",
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "memory_type": "FACT",
+      "claim": "前缀不匹配反例中的目标 memory。",
+      "topics": [
+        "invalid"
+      ],
+      "status": "ACTIVE",
+      "freshness_status": "FRESH",
+      "confidence": "MEDIUM",
+      "authority_scope": "GLOBAL",
+      "valid_from": "2026-01-01",
+      "valid_to": null,
+      "observed_at": "2026-01-01",
+      "created_at": "2026-01-02T09:00:00+08:00",
+      "provenance_refs": [
+        "PROV-62BJ9M53F1W06NQCJ0PGBWVCMR"
+      ],
+      "promotion_state": "LOCAL",
+      "sensitivity_class": "PUBLIC",
+      "schema_version": "0.1"
+    }
+  ],
+  "decisions": [
+    {
+      "decision_id": "DEC-1186MJ8VH9730F0WP5NXH6JB18",
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "title": "前缀不匹配反例中的目标 decision",
+      "decision": "占位裁定",
+      "decision_status": "ACTIVE",
+      "rationale": "占位",
+      "evidence_refs": [
+        "PROV-62BJ9M53F1W06NQCJ0PGBWVCMR"
+      ],
+      "effective_from": "2026-01-01",
+      "effective_to": null,
+      "decided_at": "2026-01-01",
+      "authority": "USER:test",
+      "provenance_refs": [
+        "PROV-62BJ9M53F1W06NQCJ0PGBWVCMR"
+      ],
+      "schema_version": "0.1"
+    }
+  ],
+  "incidents": [],
+  "provenances": [
+    {
+      "provenance_id": "PROV-62BJ9M53F1W06NQCJ0PGBWVCMR",
+      "source_type": "SYNTHETIC_FIXTURE",
+      "source_ref": "synthetic://goal1/invalid/relation-prefix-mismatch",
+      "source_timestamp": "2026-08-10T22:23:36+08:00",
+      "captured_at": "2026-08-10T22:23:36+08:00",
+      "authority_level": "SYNTHETIC",
+      "verification_status": "SYNTHETIC",
+      "room_scope": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "schema_version": "0.1",
+      "claim_domain": "INTERPRETATION"
+    }
+  ],
+  "relations": [
+    {
+      "relation_id": "REL-0N6X4C3ZDYZXQTAD1Y5JWY1033",
+      "from_entity_type": "MEMORY",
+      "from_entity_id": "DEC-1186MJ8VH9730F0WP5NXH6JB18",
+      "relation_type": "DERIVED_FROM",
+      "to_entity_type": "DECISION",
+      "to_entity_id": "MEM-48X9W37PGN04ARCQ2TTBQ8V57Y",
+      "status": "ACTIVE",
+      "valid_from": null,
+      "valid_to": null,
+      "provenance_refs": [
+        "PROV-62BJ9M53F1W06NQCJ0PGBWVCMR"
+      ],
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "schema_version": "0.1"
+    }
+  ],
+  "snapshots": [],
+  "promotions": []
+}

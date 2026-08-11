@@ -1,0 +1,123 @@
+"""Project Resolution（第一版机械解析，禁止瞎猜项目）。
+
+解析顺序：
+1. 显式 project_id（调用方直接给定）——唯一权威路径；
+2. working directory mapping：目录前缀匹配 PROJECT_DIR_MAP（如
+   D:\\quant-research-workbench -> project:quant-research-workbench）；
+3. project registry（run/project-registry.json，用户/CLI 维护的机械映射表）。
+
+无法确定 -> PROJECT_CONTEXT_REQUIRED（显式错误，绝不猜测）。
+"""
+import json
+import os
+from pathlib import Path
+
+from .contracts import PROJECT_CONTEXT_REQUIRED
+from .paths import run_dir
+
+# 机械目录映射（第一版显式白名单；新增项目必须显式扩展）
+PROJECT_DIR_MAP = {
+    "D:\\quant-research-workbench": "project:quant-research-workbench",
+}
+
+# query -> project 机械别名（Recall 输入中检测项目；子串匹配，禁止语义猜测）
+PROJECT_QUERY_ALIASES = {
+    "project:quant-research-workbench": ("quant", "量化"),
+    "project:sandbox-alpha": ("sandbox", "alpha"),
+}
+
+REGISTRY_FILENAME = "project-registry.json"
+
+
+class ProjectResolutionError(ValueError):
+    """项目无法机械解析 -> PROJECT_CONTEXT_REQUIRED。"""
+
+
+def load_registry():
+    """run/project-registry.json -> {project_id: {directories: [], title}}。"""
+    path = run_dir() / REGISTRY_FILENAME
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def resolve_project(project_id=None, working_dir=None, canonical=None):
+    """机械解析 project_id。
+
+    canonical: CanonicalSession（可选）——校验 project 存在且为 ACTIVE PROJECT
+    Room；不存在时仍返回解析结果但带 verified=False。
+    返回 {"project_id", "method", "verified"}；无法解析抛 ProjectResolutionError。
+    """
+    if project_id is not None:
+        if not isinstance(project_id, str) or not project_id.startswith("project:"):
+            raise ProjectResolutionError("project_id 必须形如 project:<name>: %r"
+                                         % (project_id,))
+        return _verified(project_id, "explicit_project_id", canonical)
+
+    if working_dir is not None:
+        wd = str(Path(working_dir).resolve())
+        for prefix, pid in PROJECT_DIR_MAP.items():
+            if wd == prefix or wd.startswith(prefix + os.sep) or wd.startswith(prefix + "/"):
+                return _verified(pid, "working_directory_map", canonical)
+        registry = load_registry()
+        for pid, entry in registry.items():
+            for d in entry.get("directories", []):
+                abs_d = str(Path(d).resolve())
+                if wd == abs_d or wd.startswith(abs_d + os.sep):
+                    return _verified(pid, "project_registry", canonical)
+
+    raise ProjectResolutionError(
+        "%s: 无法机械解析项目（显式 project_id 或已知目录映射均不可用）"
+        % PROJECT_CONTEXT_REQUIRED)
+
+
+def _verified(project_id, method, canonical):
+    verified = False
+    if canonical is not None:
+        for room in canonical.rooms():
+            if (room.get("project_id") == project_id
+                    and room.get("room_type") == "PROJECT"
+                    and room.get("status") in ("ACTIVE", "ALWAYS")):
+                verified = True
+                break
+    return {"project_id": project_id, "method": method, "verified": verified}
+
+
+def detect_project_from_query(query):
+    """query -> project_id 机械检测（别名子串匹配，全排序 deterministic）。
+
+    命中多个项目 -> ProjectResolutionError（多义，禁止猜测）；无命中 -> None
+    （调用方回退显式 project_id 或 PROJECT_CONTEXT_REQUIRED）。
+    """
+    if not isinstance(query, str) or not query.strip():
+        return None
+    q = query.strip().lower()
+    hits = []
+    for pid in sorted(PROJECT_QUERY_ALIASES):
+        if any(a.lower() in q for a in PROJECT_QUERY_ALIASES[pid]):
+            hits.append(pid)
+    if len(hits) > 1:
+        raise ProjectResolutionError(
+            "%s: query 命中多个项目（%s），请显式指定 project_id"
+            % (PROJECT_CONTEXT_REQUIRED, ", ".join(hits)))
+    return hits[0] if hits else None
+
+
+def known_projects(canonical=None):
+    """全部已知 project（registry + canonical ACTIVE PROJECT Room 并集）。"""
+    projects = {}
+    for pid, entry in load_registry().items():
+        projects[pid] = {"project_id": pid, "title": entry.get("title", pid),
+                         "directories": entry.get("directories", [])}
+    if canonical is not None:
+        for room in canonical.rooms():
+            pid = room.get("project_id")
+            if pid and room.get("room_type") == "PROJECT" and pid not in projects:
+                projects[pid] = {"project_id": pid,
+                                 "title": room.get("title") or pid,
+                                 "directories": []}
+    return sorted(projects.values(), key=lambda p: p["project_id"])

@@ -1,0 +1,17 @@
+{
+  "incident_id": "INC-75CYNDYDMFHEMX574FNGJNA518",
+  "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+  "title": "API 延迟异常",
+  "description": "API P99 延迟从 200ms 升至 2s，正在排查",
+  "severity": "CRITICAL",
+  "started_at": "2026-08-09T14:00:00+08:00",
+  "detected_at": "2026-08-09T14:30:00+08:00",
+  "resolved_at": null,
+  "status": "OPEN",
+  "symptoms": ["P99 延迟 2s", "错误率 5%"],
+  "impact": "核心 API 可用性受影响",
+  "root_cause": null,
+  "evidence_refs": ["PROV-78XM3JJVGDCHH448MHDVCBFPXR"],
+  "provenance_refs": ["PROV-78XM3JJVGDCHH448MHDVCBFPXR"],
+  "schema_version": "0.1"
+}

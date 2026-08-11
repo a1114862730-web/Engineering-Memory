@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "incident.schema.json",
+  "title": "EMH Canonical Incident (v0.1)",
+  "description": "Incident 是正式一级实体（不是 Memory type）。root_cause 允许为空：没有证据时不得强制填充，读取端应返回 EVIDENCE_GAP。",
+  "type": "object",
+  "required": [
+    "incident_id", "room_id", "title", "description", "severity", "started_at",
+    "detected_at", "status", "symptoms", "evidence_refs", "provenance_refs", "schema_version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "incident_id": { "$ref": "common.schema.json#/$defs/entityId", "description": "Canonical Incident ID（INC-ULID）。" },
+    "room_id": { "$ref": "common.schema.json#/$defs/entityRef" },
+    "title": { "$ref": "common.schema.json#/$defs/nonEmptyString" },
+    "description": { "$ref": "common.schema.json#/$defs/nonEmptyString" },
+    "severity": { "$ref": "enums.schema.json#/$defs/incidentSeverity" },
+    "started_at": { "$ref": "common.schema.json#/$defs/timeValue", "description": "问题开始时间。" },
+    "detected_at": { "$ref": "common.schema.json#/$defs/timeValue", "description": "被发现时间，可与 started_at 不同。" },
+    "resolved_at": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "status=RESOLVED/CLOSED 时必填（语义不变量）；null=未解决。" },
+    "status": { "$ref": "enums.schema.json#/$defs/incidentStatus" },
+    "symptoms": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
+    "impact": { "type": ["string", "null"] },
+    "root_cause": { "type": ["string", "null"], "description": "可为 null；无证据时禁止脑补填充。" },
+    "evidence_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/provenanceRef" }, "minItems": 1 },
+    "triggered_decisions": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" }, "description": "本 Incident 触发的 Decision（与 relation TRIGGERED_BY 互为冗余表达，读取端统一）。" },
+    "related_memories": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" } },
+    "provenance_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/provenanceRef" }, "minItems": 1 },
+    "schema_version": { "$ref": "enums.schema.json#/$defs/schemaVersion" },
+    "entity_digest": { "$ref": "common.schema.json#/$defs/entityDigest" },
+    "legacy_ids": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/legacyId" } },
+    "extensions": { "$ref": "common.schema.json#/$defs/extensions" }
+  }
+}

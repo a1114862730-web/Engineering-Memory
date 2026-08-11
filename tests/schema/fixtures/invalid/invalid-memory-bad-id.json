@@ -1,0 +1,19 @@
+{
+  "memory_id": "MEM-123",
+  "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+  "memory_type": "FACT",
+  "claim": "非法 memory_id 格式",
+  "topics": ["bad-id"],
+  "status": "ACTIVE",
+  "freshness_status": "FRESH",
+  "confidence": "HIGH",
+  "authority_scope": "ROOM",
+  "valid_from": "2026-08-01",
+  "valid_to": null,
+  "observed_at": "2026-08-01",
+  "created_at": "2026-08-01T09:00:00+08:00",
+  "provenance_refs": ["PROV-5BEK1C9VX3KQ8MA6QPRFNT58C3"],
+  "promotion_state": "LOCAL",
+  "sensitivity_class": "PUBLIC",
+  "schema_version": "0.1"
+}

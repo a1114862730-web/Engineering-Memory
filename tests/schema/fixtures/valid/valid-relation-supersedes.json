@@ -1,0 +1,14 @@
+{
+  "relation_id": "REL-0VWCTZKQR5R8K58Y872EWD9EQP",
+  "from_entity_type": "DECISION",
+  "from_entity_id": "DEC-1WPS1YGKN75JKTE9P7TEWDGQ4A",
+  "relation_type": "SUPERSEDES",
+  "to_entity_type": "DECISION",
+  "to_entity_id": "DEC-1186MJ8VH9730F0WP5NXH6JB18",
+  "status": "ACTIVE",
+  "valid_from": "2026-06-15",
+  "valid_to": null,
+  "provenance_refs": ["PROV-32QKZK0GR7TPKP0WX1Z6XZGJQY"],
+  "created_at": "2026-08-10T22:23:36+08:00",
+  "schema_version": "0.1"
+}

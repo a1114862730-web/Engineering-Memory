@@ -1,0 +1,422 @@
+"""Candidate Operational Store（明确非 Canonical）。
+
+OPERATIONAL_STORE:
+  canonical: false
+  authority: none
+  rebuildable_where_possible: true
+
+- 持久化：console/run/candidates.jsonl（JSONL，逐行一个 candidate 记录）；
+- 只存操作层状态：Candidate Queue / Review Status / 审计信息；
+- 禁止复制 current_truth / canonical_memory / canonical_decision 作为第二事实源
+  （canonical 事实一律经 CanonicalSession 实时读取）；
+- 禁止存 secret：DETECTED 阶段不存档 source payload（未过 sensitivity gate）；
+  prepare 通过 gate 后才把 envelope 快照写入 candidate（与 ingestion pipeline
+  的 save_envelope 时机一致）。
+
+candidate_digest（approval binding 组成之一）：
+JCS-SHA256({candidate_id, candidate_type, project_id, room_id, claim,
+claim_domain, evidence, evidence_attachments, revision, created_at})——任何内容
+变化都会改变 digest；旧记录缺少新增字段时仍保持原 digest 兼容。
+"""
+import hashlib
+import json
+import os
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+
+from runtime.jcs import canonical_json, jcs_sha256_hex
+from runtime.ids import ulid
+from runtime.writer_lock import WriterAlreadyActiveError, WriterLock
+
+from .contracts import (
+    CANDIDATE_CONTRACT_VERSION,
+    CANDIDATE_REQUIRED_FIELDS,
+    CANDIDATE_TYPES,
+    CANDIDATE_STATUSES,
+)
+from .paths import candidates_path, ensure_run_dir
+
+PREFIX = "CAND-"
+_UNSET = object()
+_LOCK_TIMEOUT_SECONDS = 10.0
+_RAW_PAYLOAD_KEYS = frozenset({
+    "payload", "exact_source_bytes", "source_bytes", "raw", "raw_text",
+    "report", "report_text", "text", "content",
+})
+_PREPARED_FIELDS = frozenset({
+    "envelope", "review_packet", "review_packet_digest", "prepared_digest",
+    "sensitivity", "admission", "authority_proposal", "prepare_report",
+    "commit_report", "errors", "prepared_at", "approved_at", "rejected_at",
+    "reject_reason", "stale_report", "canonical_refs",
+})
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def new_candidate_id():
+    return PREFIX + ulid()
+
+
+def candidate_digest(candidate):
+    """确定性 candidate digest（binding 用；排除 status/audit 字段）。"""
+    preimage = {
+        "candidate_id": candidate["candidate_id"],
+        "candidate_type": candidate["candidate_type"],
+        "project_id": candidate["project_id"],
+        "room_id": candidate["room_id"],
+        "claim": candidate["claim"],
+        "claim_domain": candidate["claim_domain"],
+        "evidence": candidate["evidence"],
+        "created_at": candidate["created_at"],
+    }
+    # 兼容 EMH_MEMORY_CANDIDATE_V1 既有记录：仅当新字段真实存在时纳入
+    # preimage，避免加载旧 JSONL 后无内容变化却改变 approval binding。
+    if "evidence_attachments" in candidate:
+        preimage["evidence_attachments"] = candidate["evidence_attachments"]
+    if "revision" in candidate:
+        preimage["revision"] = candidate["revision"]
+    return jcs_sha256_hex(preimage)
+
+
+class CandidateConflictError(ValueError):
+    """候选在调用方读取后已被其他 writer 修改（乐观并发冲突）。"""
+
+
+def _copy(value):
+    return json.loads(canonical_json(value))
+
+
+def _assert_metadata_only(value, path="evidence"):
+    """附加证据只允许 metadata/ref；禁止把未审查原文塞进 candidate store。"""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if str(key).lower() in _RAW_PAYLOAD_KEYS:
+                raise ValueError("%s.%s 不允许包含 source 原文" % (path, key))
+            _assert_metadata_only(item, "%s.%s" % (path, key))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _assert_metadata_only(item, "%s[%d]" % (path, index))
+    elif isinstance(value, (bytes, bytearray)):
+        raise ValueError("%s 不允许包含 source bytes" % path)
+
+
+class CandidateStore:
+    """进程安全 JSONL candidate 队列（排他锁 + 原子全量替换）。"""
+
+    def __init__(self, path=None):
+        self._path = os.fspath(path if path is not None else candidates_path())
+        self._candidates = {}
+        self._thread_lock = threading.RLock()
+        parent = os.path.dirname(os.path.abspath(self._path))
+        self._lock_dir = os.path.join(
+            parent, ".%s.lock" % os.path.basename(self._path))
+        # Windows 的 os.replace 与无锁 open 之间可能出现 sharing violation；
+        # 初始化读取也必须与 writer 共用同一 OS 锁。
+        with self._mutation():
+            pass
+
+    # ---- 持久化 ----
+    def _load(self):
+        self._candidates = {}
+        if not os.path.exists(self._path):
+            return
+        with open(self._path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                cid = rec.get("candidate_id")
+                if cid:
+                    self._candidates[cid] = rec
+
+    def _save(self):
+        parent = os.path.dirname(os.path.abspath(self._path))
+        os.makedirs(parent, exist_ok=True)
+        lines = []
+        for cid in sorted(self._candidates):
+            lines.append(canonical_json(self._candidates[cid]))
+        payload = "\n".join(lines) + ("\n" if lines else "")
+        fd, tmp_path = tempfile.mkstemp(
+            dir=parent, prefix=".%s." % os.path.basename(self._path),
+            suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self._path)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+
+    def _acquire_process_lock(self):
+        lock = WriterLock(self._lock_dir)
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                lock.acquire("candidate-store-pid-%d" % os.getpid())
+                return lock
+            except WriterAlreadyActiveError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+    @contextmanager
+    def _mutation(self):
+        """串行化 snapshot/read-modify-replace；reload 防止 lost update。"""
+        with self._thread_lock:
+            lock = self._acquire_process_lock()
+            try:
+                self._load()
+                yield
+            finally:
+                lock.release()
+
+    # ---- 查询 ----
+    def get(self, candidate_id):
+        with self._mutation():
+            rec = self._candidates.get(candidate_id)
+            return None if rec is None else _copy(rec)
+
+    def all(self, status=None, candidate_type=None):
+        with self._mutation():
+            out = [self._candidates[cid] for cid in sorted(self._candidates)]
+            if status is not None:
+                out = [c for c in out if c["status"] == status]
+            if candidate_type is not None:
+                out = [c for c in out if c["candidate_type"] == candidate_type]
+            return [_copy(c) for c in out]
+
+    def needs_review(self):
+        return self.all(status="READY_FOR_REVIEW")
+
+    def pending_count(self):
+        with self._mutation():
+            return len([c for c in self._candidates.values()
+                        if c["status"] in (
+                            "DETECTED", "PREPARED", "READY_FOR_REVIEW")])
+
+    # ---- 变更 ----
+    def create(self, *, candidate_type, project_id, room_id, claim, claim_domain,
+               evidence, created_at=None, envelope=None, normalize_params=None,
+               sensitivity_hint=None, intake_source=None, authority_proposal=None,
+               extra=None):
+        """intake 创建（DETECTED；envelope 默认不落盘——未过 sensitivity gate）。
+
+        intake_source: 操作层取数元数据（adapter + fetch 参数），prepare 时
+        实时重建 envelope（DETECTED 阶段不保存 payload，零 secret bytes）；
+        normalize_params: dry_run/approve 复用（claim_text/memory_type/confidence
+        /authority_level/claim_domain/verification_status/sensitivity_class）。
+        """
+        if candidate_type not in CANDIDATE_TYPES:
+            raise ValueError("未知 candidate_type: %r" % (candidate_type,))
+        if not (isinstance(claim, str) and claim.strip()):
+            raise ValueError("claim 必须为非空字符串")
+        if not isinstance(evidence, dict):
+            raise ValueError("evidence 必须为对象")
+        _assert_metadata_only(evidence)
+        if intake_source is not None:
+            _assert_metadata_only(intake_source, "intake_source")
+        created_at = created_at or now_iso()
+        with self._mutation():
+            candidate = {
+                "candidate_contract_version": CANDIDATE_CONTRACT_VERSION,
+                "candidate_id": new_candidate_id(),
+                "candidate_type": candidate_type,
+                "project_id": project_id,
+                "room_id": room_id,
+                "claim": claim.strip(),
+                "claim_domain": claim_domain,
+                "evidence": dict(evidence),
+                "evidence_attachments": [],
+                "revision": 1,
+                "revision_history": [],
+                "provenance": extra.get("provenance") if extra else None,
+                "sensitivity_hint": sensitivity_hint,
+                "intake_source": intake_source,
+                "normalize_params": dict(normalize_params or {}),
+                "authority_proposal": authority_proposal,
+                "created_at": created_at,
+                "candidate_digest": None,
+                "status": "DETECTED",
+                "audit": {"intake_method": (extra or {}).get("intake_method", "api")},
+            }
+            for k in CANDIDATE_REQUIRED_FIELDS:
+                if k not in candidate:
+                    raise ValueError("candidate 缺字段: %s" % k)
+            candidate["candidate_digest"] = candidate_digest(candidate)
+            self._candidates[candidate["candidate_id"]] = candidate
+            self._save()
+            return _copy(candidate)
+
+    def update(self, candidate_id, expected_candidate_digest=None, **fields):
+        with self._mutation():
+            rec = self._candidates.get(candidate_id)
+            if rec is None:
+                raise KeyError("candidate 不存在: %s" % candidate_id)
+            if (expected_candidate_digest is not None
+                    and rec.get("candidate_digest") != expected_candidate_digest):
+                raise CandidateConflictError(
+                    "CANDIDATE_CONCURRENT_MODIFICATION: %s" % candidate_id)
+            allowed = {"status", "envelope", "normalize_params", "review_packet",
+                       "review_packet_digest", "prepared_digest", "sensitivity",
+                       "admission", "authority_proposal", "intake_source",
+                       "prepare_report", "commit_report", "errors",
+                       "prepared_at", "approved_at", "rejected_at", "reject_reason",
+                       "stale_report", "canonical_refs", "updated_at"}
+            unknown = set(fields) - allowed
+            if unknown:
+                raise ValueError("不允许更新字段: %s" % sorted(unknown))
+            if "status" in fields and fields["status"] not in CANDIDATE_STATUSES:
+                raise ValueError("未知 candidate status: %r" % (fields["status"],))
+            rec.update(fields)
+            rec["updated_at"] = now_iso()
+            self._save()
+            return _copy(rec)
+
+    @staticmethod
+    def _assert_mutable(rec):
+        if rec["status"] in ("APPROVED", "REJECTED", "PREPARED"):
+            raise ValueError("candidate %s 状态 %s 不允许修改"
+                             % (rec["candidate_id"], rec["status"]))
+
+    @staticmethod
+    def _start_revision(rec, action, changed_fields):
+        stamp = now_iso()
+        history = list(rec.get("revision_history") or [])
+        history.append({
+            "revision": rec.get("revision", 1),
+            "candidate_digest": rec.get("candidate_digest"),
+            "status": rec.get("status"),
+            "action": action,
+            "changed_fields": sorted(changed_fields),
+            "superseded_at": stamp,
+        })
+        rec["revision_history"] = history[-64:]
+        rec["revision"] = rec.get("revision", 1) + 1
+        for field in _PREPARED_FIELDS:
+            rec.pop(field, None)
+        rec["status"] = "DETECTED"
+        rec["updated_at"] = stamp
+
+    def revise(self, candidate_id, *, claim=_UNSET, claim_domain=_UNSET,
+               evidence=_UNSET, intake_source=_UNSET,
+               normalize_params=_UNSET, sensitivity_hint=_UNSET,
+               authority_proposal=_UNSET):
+        """版本化修改候选；清除旧 prepare/binding，原 revision 仅留 digest 审计。"""
+        changes = {
+            "claim": claim, "claim_domain": claim_domain, "evidence": evidence,
+            "intake_source": intake_source, "normalize_params": normalize_params,
+            "sensitivity_hint": sensitivity_hint,
+            "authority_proposal": authority_proposal,
+        }
+        supplied = {key: value for key, value in changes.items()
+                    if value is not _UNSET}
+        if not supplied:
+            raise ValueError("revise 至少需要一个变更字段")
+        if "claim" in supplied:
+            if not (isinstance(supplied["claim"], str)
+                    and supplied["claim"].strip()):
+                raise ValueError("claim 必须为非空字符串")
+            supplied["claim"] = supplied["claim"].strip()
+        if "evidence" in supplied:
+            if not isinstance(supplied["evidence"], dict):
+                raise ValueError("evidence 必须为对象")
+            _assert_metadata_only(supplied["evidence"])
+            supplied["evidence"] = dict(supplied["evidence"])
+        if "intake_source" in supplied:
+            _assert_metadata_only(supplied["intake_source"], "intake_source")
+        if "normalize_params" in supplied:
+            supplied["normalize_params"] = dict(supplied["normalize_params"] or {})
+        with self._mutation():
+            rec = self._candidates.get(candidate_id)
+            if rec is None:
+                raise KeyError("candidate 不存在: %s" % candidate_id)
+            self._assert_mutable(rec)
+            changed = [key for key, value in supplied.items()
+                       if rec.get(key) != value]
+            if not changed:
+                return _copy(rec)
+            self._start_revision(rec, "REVISE", changed)
+            rec.update(supplied)
+            if "claim" in supplied:
+                params = dict(rec.get("normalize_params") or {})
+                params["claim_text"] = supplied["claim"]
+                rec["normalize_params"] = params
+            if "claim_domain" in supplied:
+                params = dict(rec.get("normalize_params") or {})
+                params["claim_domain"] = supplied["claim_domain"]
+                rec["normalize_params"] = params
+            rec["candidate_digest"] = candidate_digest(rec)
+            self._save()
+            return _copy(rec)
+
+    def attach_evidence(self, candidate_id, *, evidence, intake_source,
+                        attachment_type="SUPPORTING"):
+        """附加 metadata-only evidence；原文必须留在已过 gate 的 source store。"""
+        if not isinstance(evidence, dict):
+            raise ValueError("evidence 必须为对象")
+        if not isinstance(intake_source, dict):
+            raise ValueError("intake_source 必须为对象")
+        _assert_metadata_only(evidence)
+        _assert_metadata_only(intake_source, "intake_source")
+        attachment = {
+            "attachment_type": attachment_type,
+            "evidence": dict(evidence),
+            "intake_source": dict(intake_source),
+            "attached_at": now_iso(),
+        }
+        with self._mutation():
+            rec = self._candidates.get(candidate_id)
+            if rec is None:
+                raise KeyError("candidate 不存在: %s" % candidate_id)
+            self._assert_mutable(rec)
+            attachments = list(rec.get("evidence_attachments") or [])
+            identity = (evidence.get("source_ref"), evidence.get("source_revision"),
+                        evidence.get("content_hash"))
+            primary = rec.get("evidence") or {}
+            if identity == (primary.get("source_ref"), primary.get("source_revision"),
+                            primary.get("content_hash")):
+                raise ValueError("attached evidence duplicates primary evidence")
+            for existing in attachments:
+                meta = existing.get("evidence") or {}
+                if identity == (meta.get("source_ref"), meta.get("source_revision"),
+                                meta.get("content_hash")):
+                    return _copy(rec)
+            self._start_revision(rec, "ATTACH_EVIDENCE", ["evidence_attachments"])
+            attachments.append(attachment)
+            rec["evidence_attachments"] = attachments
+            rec["candidate_digest"] = candidate_digest(rec)
+            self._save()
+            return _copy(rec)
+
+
+def evidence_from_envelope(envelope, source_filename=None, observation_time=None):
+    """ingestion envelope -> candidate evidence 块（机械映射）。"""
+    return {
+        "source_type": envelope["source_type"],
+        "source_ref": envelope["source_ref"],
+        "source_revision": envelope.get("source_revision"),
+        "content_hash": envelope["source_content_hash"],
+        "observation_time": observation_time or envelope["received_at"],
+        "source_filename": source_filename
+        or envelope.get("payload", {}).get("source_filename"),
+    }
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()

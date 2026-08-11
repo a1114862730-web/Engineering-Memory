@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "relation.schema.json",
+  "title": "EMH Canonical Relation (v0.1)",
+  "description": "Canonical Relation 统一表达实体间因果/替代/派生关系，禁止依赖文本脑补。方向性关系只保存 from→to 单边；CONTRADICTS/RELATES_TO 为对称语义只保存一条。两端实体必须存在且不得自引用（语义不变量）。",
+  "type": "object",
+  "required": [
+    "relation_id", "from_entity_type", "from_entity_id", "relation_type",
+    "to_entity_type", "to_entity_id", "status", "provenance_refs", "created_at", "schema_version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "relation_id": { "$ref": "common.schema.json#/$defs/entityId", "description": "Canonical Relation ID（REL-ULID）。" },
+    "from_entity_type": {
+      "type": "string",
+      "enum": ["ROOM", "MEMORY", "DECISION", "INCIDENT", "PROVENANCE", "SNAPSHOT", "PROMOTION"]
+    },
+    "from_entity_id": { "$ref": "common.schema.json#/$defs/entityId", "description": "from 端 ID；前缀必须与 from_entity_type 匹配（语义不变量）。" },
+    "relation_type": { "$ref": "enums.schema.json#/$defs/relationType" },
+    "to_entity_type": {
+      "type": "string",
+      "enum": ["ROOM", "MEMORY", "DECISION", "INCIDENT", "PROVENANCE", "SNAPSHOT", "PROMOTION"]
+    },
+    "to_entity_id": { "$ref": "common.schema.json#/$defs/entityId", "description": "to 端 ID；前缀必须与 to_entity_type 匹配（语义不变量）。" },
+    "status": { "$ref": "enums.schema.json#/$defs/relationStatus" },
+    "valid_from": { "$ref": "common.schema.json#/$defs/nullableTimeValue" },
+    "valid_to": { "$ref": "common.schema.json#/$defs/nullableTimeValue" },
+    "provenance_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/provenanceRef" }, "minItems": 1 },
+    "created_at": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "schema_version": { "$ref": "enums.schema.json#/$defs/schemaVersion" },
+    "entity_digest": { "$ref": "common.schema.json#/$defs/entityDigest" },
+    "extensions": { "$ref": "common.schema.json#/$defs/extensions" }
+  }
+}

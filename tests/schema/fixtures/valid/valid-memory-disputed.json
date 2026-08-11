@@ -1,0 +1,19 @@
+{
+  "memory_id": "MEM-14A134E70ABX8KAVJET70CRAVK",
+  "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+  "memory_type": "HYPOTHESIS",
+  "claim": "连接池上限可能受配置中心覆盖（与 receipt 冲突，待人工裁定）",
+  "topics": ["runtime", "dispute"],
+  "status": "DISPUTED",
+  "freshness_status": "NEEDS_REVERIFY",
+  "confidence": "LOW",
+  "authority_scope": "ROOM",
+  "valid_from": "2026-07-21",
+  "valid_to": null,
+  "observed_at": "2026-07-21",
+  "created_at": "2026-07-21T11:00:00+08:00",
+  "provenance_refs": ["PROV-1F2BRANS8CEYYX9NN0KPSE692F"],
+  "promotion_state": "LOCAL",
+  "sensitivity_class": "PUBLIC",
+  "schema_version": "0.1"
+}

@@ -1,0 +1,22 @@
+{
+  "decision_id": "DEC-6RVWMKDSN8C2T03PHT6ZJHYPBQ",
+  "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+  "title": "日志保留 180 天",
+  "decision": "生产日志保留 180 天",
+  "decision_status": "DEPRECATED",
+  "rationale": "合规需要更长保留期，新方案评审中；旧方案未被正式替代但不再推荐",
+  "alternatives_considered": [
+    "保留 365 天"
+  ],
+  "evidence_refs": [
+    "PROV-3TJ28Y7YMYKJY0EXGD92K6VD3E"
+  ],
+  "effective_from": "2026-01-01",
+  "effective_to": null,
+  "decided_at": "2025-12-20",
+  "authority": "USER:li",
+  "provenance_refs": [
+    "PROV-3TJ28Y7YMYKJY0EXGD92K6VD3E"
+  ],
+  "schema_version": "0.1"
+}

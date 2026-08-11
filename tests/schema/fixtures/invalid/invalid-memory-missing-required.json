@@ -1,0 +1,18 @@
+{
+  "memory_id": "MEM-0XF9SFRE2WDRSYYCDMPFH5F0R4",
+  "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+  "memory_type": "FACT",
+  "topics": ["missing-claim"],
+  "status": "ACTIVE",
+  "freshness_status": "FRESH",
+  "confidence": "HIGH",
+  "authority_scope": "ROOM",
+  "valid_from": "2026-08-01",
+  "valid_to": null,
+  "observed_at": "2026-08-01",
+  "created_at": "2026-08-01T09:00:00+08:00",
+  "provenance_refs": ["PROV-5BEK1C9VX3KQ8MA6QPRFNT58C3"],
+  "promotion_state": "LOCAL",
+  "sensitivity_class": "PUBLIC",
+  "schema_version": "0.1"
+}

@@ -1,0 +1,81 @@
+{
+  "world_id": "INVALID-WORLD-SELF-SUPERSEDE",
+  "canonical_revision": "rev-canonical-0.1.0",
+  "anchor_time": "2026-08-10T00:00:00+08:00",
+  "note": "违反 S13：SUPERSEDES Relation from==to 自引用（Final Hardening H2 后 supersession 只由 Relation 表达，自引用仍需拒绝）。",
+  "rooms": [
+    {
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "room_type": "GLOBAL",
+      "title": "GLOBAL",
+      "status": "ALWAYS",
+      "description": "全局 Room。",
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "default_detail_search": true,
+      "catalog_discoverable": true,
+      "summary_readable": true,
+      "sensitivity_class": "PUBLIC",
+      "authority_scope": "GLOBAL",
+      "schema_version": "0.1"
+    }
+  ],
+  "memories": [
+    {
+      "memory_id": "MEM-23TNV4MF67SXH4SVF99WKGZ3WZ",
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "memory_type": "FACT",
+      "claim": "自引用 supersede 反例",
+      "topics": [
+        "invalid"
+      ],
+      "status": "SUPERSEDED",
+      "freshness_status": "FRESH",
+      "confidence": "HIGH",
+      "authority_scope": "GLOBAL",
+      "valid_from": "2026-01-01",
+      "valid_to": null,
+      "observed_at": "2026-01-01",
+      "created_at": "2026-01-02T09:00:00+08:00",
+      "provenance_refs": [
+        "PROV-43GS0ZD9F597Z6Q7XPB3VCTR8W"
+      ],
+      "promotion_state": "LOCAL",
+      "sensitivity_class": "PUBLIC",
+      "schema_version": "0.1"
+    }
+  ],
+  "decisions": [],
+  "incidents": [],
+  "provenances": [
+    {
+      "provenance_id": "PROV-43GS0ZD9F597Z6Q7XPB3VCTR8W",
+      "source_type": "SYNTHETIC_FIXTURE",
+      "source_ref": "synthetic://goal1/invalid",
+      "source_timestamp": "2026-08-10T22:23:36+08:00",
+      "captured_at": "2026-08-10T22:23:36+08:00",
+      "authority_level": "SYNTHETIC",
+      "verification_status": "SYNTHETIC",
+      "room_scope": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "schema_version": "0.1",
+      "claim_domain": "INTERPRETATION"
+    }
+  ],
+  "relations": [
+    {
+      "relation_id": "REL-6X9QMEAR25CD1S8H8XZQ7N47GF",
+      "from_entity_type": "MEMORY",
+      "from_entity_id": "MEM-23TNV4MF67SXH4SVF99WKGZ3WZ",
+      "relation_type": "SUPERSEDES",
+      "to_entity_type": "MEMORY",
+      "to_entity_id": "MEM-23TNV4MF67SXH4SVF99WKGZ3WZ",
+      "status": "ACTIVE",
+      "provenance_refs": [
+        "PROV-43GS0ZD9F597Z6Q7XPB3VCTR8W"
+      ],
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "schema_version": "0.1"
+    }
+  ],
+  "snapshots": [],
+  "promotions": []
+}

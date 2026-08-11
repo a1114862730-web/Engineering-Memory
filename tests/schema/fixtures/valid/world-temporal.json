@@ -1,0 +1,245 @@
+{
+  "world_id": "WORLD-TEMPORAL",
+  "canonical_revision": "rev-canonical-0.1.0",
+  "anchor_time": "2026-08-10T00:00:00+08:00",
+  "note": "Temporal Model 五个 synthetic 示例：1=6月发生7月写入（observed_at < created_at）；2=6月决定7月生效（decided_at < effective_from）；3=8月未验证变 stale（last_verified_at 早于 stale_since）；4=新 Decision supersede 旧 Decision（见 WORLD-APPROVAL-LINEAGE 的 DEC-1WPS1YGKN75JKTE9P7TEWDGQ4A SUPERSEDES DEC-1186MJ8VH9730F0WP5NXH6JB18）；5=后来发现真实发生时间更早（append-only 修正：MEM-1ZNXQXKT9NH3CPGXA22RS5WER7 修正 MEM-5XB5DAZ4S9M9S6CF2B6WCCF20D）。",
+  "rooms": [
+    {
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "room_type": "GLOBAL",
+      "title": "GLOBAL",
+      "status": "ALWAYS",
+      "description": "全局规则 Room。",
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "default_detail_search": true,
+      "catalog_discoverable": true,
+      "summary_readable": true,
+      "sensitivity_class": "PUBLIC",
+      "authority_scope": "GLOBAL",
+      "schema_version": "0.1",
+      "legacy_ids": [
+        "GLOBAL"
+      ]
+    },
+    {
+      "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+      "room_type": "PROJECT",
+      "title": "sandbox-alpha",
+      "status": "ACTIVE",
+      "project_id": "sandbox-alpha",
+      "description": "temporal 示例承载 Room。",
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "default_detail_search": true,
+      "catalog_discoverable": true,
+      "summary_readable": true,
+      "sensitivity_class": "PUBLIC",
+      "authority_scope": "ROOM",
+      "schema_version": "0.1",
+      "legacy_ids": [
+        "project:sandbox-alpha"
+      ]
+    }
+  ],
+  "memories": [
+    {
+      "memory_id": "MEM-5HPF53AFNSMS2N10NAT7T87VHF",
+      "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+      "memory_type": "EVENT",
+      "claim": "示例1：数据库连接池参数变更事件于 2026-06-10 发生，但直到 2026-07-02 才写入 memory",
+      "topics": [
+        "temporal-example",
+        "observability"
+      ],
+      "status": "ACTIVE",
+      "freshness_status": "FRESH",
+      "confidence": "MEDIUM",
+      "authority_scope": "ROOM",
+      "valid_from": "2026-06-10",
+      "valid_to": null,
+      "observed_at": "2026-06-10",
+      "created_at": "2026-07-02T09:00:00+08:00",
+      "provenance_refs": [
+        "PROV-78XM3JJVGDCHH448MHDVCBFPXR"
+      ],
+      "promotion_state": "LOCAL",
+      "sensitivity_class": "PUBLIC",
+      "schema_version": "0.1"
+    },
+    {
+      "memory_id": "MEM-2208YZ64QS5VAJJPCHZ10SFC6P",
+      "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+      "memory_type": "FACT",
+      "claim": "示例3：示例环境证书有效期至 2026-12-31；曾正确，但 2026-04-01 后未重新验证，2026-08 起标记 stale",
+      "topics": [
+        "temporal-example",
+        "environment"
+      ],
+      "status": "ACTIVE",
+      "freshness_status": "STALE",
+      "confidence": "MEDIUM",
+      "authority_scope": "ROOM",
+      "valid_from": "2026-01-01",
+      "valid_to": null,
+      "observed_at": "2026-01-01",
+      "created_at": "2026-01-05T09:00:00+08:00",
+      "last_verified_at": "2026-04-01",
+      "stale_since": "2026-08-01",
+      "provenance_refs": [
+        "PROV-78XM3JJVGDCHH448MHDVCBFPXR"
+      ],
+      "promotion_state": "LOCAL",
+      "sensitivity_class": "PUBLIC",
+      "schema_version": "0.1"
+    },
+    {
+      "memory_id": "MEM-5XB5DAZ4S9M9S6CF2B6WCCF20D",
+      "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+      "memory_type": "EVENT",
+      "claim": "示例5a（旧记录）：部署窗口事件记录为 2026-07-05 发生（记录时间有误）",
+      "topics": [
+        "temporal-example",
+        "correction"
+      ],
+      "status": "SUPERSEDED",
+      "freshness_status": "FRESH",
+      "confidence": "LOW",
+      "authority_scope": "ROOM",
+      "valid_from": "2026-07-05",
+      "valid_to": "2026-07-10",
+      "observed_at": "2026-07-05",
+      "created_at": "2026-07-06T09:00:00+08:00",
+      "provenance_refs": [
+        "PROV-76M9F5G48E7N1RFC92KFWG1M5K"
+      ],
+      "promotion_state": "LOCAL",
+      "sensitivity_class": "PUBLIC",
+      "schema_version": "0.1"
+    },
+    {
+      "memory_id": "MEM-1ZNXQXKT9NH3CPGXA22RS5WER7",
+      "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+      "memory_type": "EVENT",
+      "claim": "示例5b（修正记录）：复查 receipts 后发现部署窗口真实发生时间为 2026-06-28（早于旧记录），旧记录保持不动，新记录 DERIVED_FROM 旧记录",
+      "topics": [
+        "temporal-example",
+        "correction"
+      ],
+      "status": "ACTIVE",
+      "freshness_status": "FRESH",
+      "confidence": "HIGH",
+      "authority_scope": "ROOM",
+      "valid_from": "2026-06-28",
+      "valid_to": null,
+      "observed_at": "2026-06-28",
+      "created_at": "2026-07-10T14:00:00+08:00",
+      "derived_from": [
+        "MEM-5XB5DAZ4S9M9S6CF2B6WCCF20D"
+      ],
+      "provenance_refs": [
+        "PROV-78XM3JJVGDCHH448MHDVCBFPXR",
+        "PROV-76M9F5G48E7N1RFC92KFWG1M5K"
+      ],
+      "promotion_state": "LOCAL",
+      "sensitivity_class": "PUBLIC",
+      "schema_version": "0.1"
+    }
+  ],
+  "decisions": [
+    {
+      "decision_id": "DEC-13QS3V79CJ468N70YXMG47AFY2",
+      "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+      "title": "示例2：夜间自动部署窗口",
+      "decision": "低风险变更允许在夜间窗口自动部署",
+      "decision_status": "ACTIVE",
+      "rationale": "示例2：规则于 2026-06-20 决定，2026-07-01 才正式生效",
+      "alternatives_considered": [
+        "保持手动部署"
+      ],
+      "evidence_refs": [
+        "PROV-32QKZK0GR7TPKP0WX1Z6XZGJQY"
+      ],
+      "effective_from": "2026-07-01",
+      "effective_to": null,
+      "decided_at": "2026-06-20",
+      "authority": "USER:zhang",
+      "provenance_refs": [
+        "PROV-32QKZK0GR7TPKP0WX1Z6XZGJQY"
+      ],
+      "schema_version": "0.1"
+    }
+  ],
+  "incidents": [],
+  "provenances": [
+    {
+      "provenance_id": "PROV-32QKZK0GR7TPKP0WX1Z6XZGJQY",
+      "source_type": "USER_RULING",
+      "source_ref": "user-ruling://2026-06-20/night-window",
+      "source_timestamp": "2026-06-20T15:00:00+08:00",
+      "captured_at": "2026-08-10T22:23:36+08:00",
+      "authority_level": "AUTHORITATIVE_RULING",
+      "verification_status": "VERIFIED",
+      "room_scope": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+      "schema_version": "0.1",
+      "claim_domain": "POLICY"
+    },
+    {
+      "provenance_id": "PROV-78XM3JJVGDCHH448MHDVCBFPXR",
+      "source_type": "RUNTIME_RECEIPT",
+      "source_ref": "receipt://runtime/deployment-window-2026",
+      "source_timestamp": "2026-07-02T08:30:00+08:00",
+      "captured_at": "2026-08-10T22:23:36+08:00",
+      "authority_level": "OPERATIONAL_SECONDARY",
+      "verification_status": "VERIFIED",
+      "content_hash": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+      "room_scope": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+      "schema_version": "0.1",
+      "claim_domain": "RUNTIME"
+    },
+    {
+      "provenance_id": "PROV-76M9F5G48E7N1RFC92KFWG1M5K",
+      "source_type": "POWERSHELL_FACT",
+      "source_ref": "ps://probe/deploy-log-2026-07",
+      "source_timestamp": "2026-07-10T13:00:00+08:00",
+      "captured_at": "2026-08-10T22:23:36+08:00",
+      "authority_level": "OPERATIONAL_SECONDARY",
+      "verification_status": "VERIFIED",
+      "room_scope": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+      "schema_version": "0.1",
+      "claim_domain": "RUNTIME"
+    }
+  ],
+  "relations": [
+    {
+      "relation_id": "REL-5Z2N7Q2M1XAYPGHR30QYM093GF",
+      "from_entity_type": "MEMORY",
+      "from_entity_id": "MEM-1ZNXQXKT9NH3CPGXA22RS5WER7",
+      "relation_type": "DERIVED_FROM",
+      "to_entity_type": "MEMORY",
+      "to_entity_id": "MEM-5XB5DAZ4S9M9S6CF2B6WCCF20D",
+      "status": "ACTIVE",
+      "provenance_refs": [
+        "PROV-78XM3JJVGDCHH448MHDVCBFPXR"
+      ],
+      "created_at": "2026-07-10T14:00:00+08:00",
+      "schema_version": "0.1"
+    },
+    {
+      "relation_id": "REL-01KZMFG5EP34WMQCMBJ7FDG0CH",
+      "from_entity_type": "MEMORY",
+      "from_entity_id": "MEM-1ZNXQXKT9NH3CPGXA22RS5WER7",
+      "relation_type": "SUPERSEDES",
+      "to_entity_type": "MEMORY",
+      "to_entity_id": "MEM-5XB5DAZ4S9M9S6CF2B6WCCF20D",
+      "status": "ACTIVE",
+      "valid_from": "2026-07-10",
+      "valid_to": null,
+      "provenance_refs": [
+        "PROV-78XM3JJVGDCHH448MHDVCBFPXR"
+      ],
+      "created_at": "2026-07-10T14:00:00+08:00",
+      "schema_version": "0.1"
+    }
+  ],
+  "snapshots": [],
+  "promotions": []
+}

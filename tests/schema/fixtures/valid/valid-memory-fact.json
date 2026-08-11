@@ -1,0 +1,20 @@
+{
+  "memory_id": "MEM-0N2PM7X4T2E00ZV68F73KQ19EW",
+  "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+  "memory_type": "FACT",
+  "claim": "sandbox-alpha 发布流程：feature → review → gate → release；gate 步骤需人工确认",
+  "topics": ["release-pipeline", "execution-guard"],
+  "status": "ACTIVE",
+  "freshness_status": "FRESH",
+  "confidence": "MEDIUM",
+  "authority_scope": "ROOM",
+  "valid_from": "2026-03-01",
+  "valid_to": null,
+  "observed_at": "2026-03-01",
+  "created_at": "2026-08-10T22:23:36+08:00",
+  "provenance_refs": ["PROV-3PTJEKXP0RC0F96KFN3MTQGP91"],
+  "promotion_state": "LOCAL",
+  "sensitivity_class": "PUBLIC",
+  "schema_version": "0.1",
+  "legacy_ids": ["MEM-ALPHA-009"]
+}

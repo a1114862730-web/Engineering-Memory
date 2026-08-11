@@ -1,0 +1,22 @@
+{
+  "decision_id": "DEC-6MHSHX8RC2P3T0Q0XC2HEFPC59",
+  "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+  "title": "缓存 TTL 统一为 30 秒",
+  "decision": "所有缓存 TTL 统一为 30 秒",
+  "decision_status": "ACTIVE",
+  "rationale": "统一缓存策略，降低过期数据风险",
+  "alternatives_considered": [
+    "按服务差异化配置"
+  ],
+  "evidence_refs": [
+    "PROV-78XM3JJVGDCHH448MHDVCBFPXR"
+  ],
+  "effective_from": "2026-07-01",
+  "effective_to": null,
+  "decided_at": "2026-06-28",
+  "authority": "USER:zhang",
+  "provenance_refs": [
+    "PROV-78XM3JJVGDCHH448MHDVCBFPXR"
+  ],
+  "schema_version": "0.1"
+}

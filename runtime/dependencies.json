@@ -1,0 +1,56 @@
+{
+  "manifest_version": 1,
+  "purpose": "Runtime reproducibility manifest（GOAL-EMH-2 §19）：新环境能明确知道 Journal/Projection/FTS5 Discovery Runtime 依赖什么。只记录当前实际验证版本，禁止联网升级包。",
+  "python": {
+    "version": "3.11.15",
+    "interpreter": "CPython (MSC v.1944 64 bit AMD64, Windows 25H2)"
+  },
+  "sqlite_extensions": {
+    "sqlite_version": "3.53.1",
+    "fts5": true,
+    "tokenizers": {
+      "trigram": true,
+      "unicode61": true
+    },
+    "selected_tokenizer": "trigram",
+    "verification": "probe_fts5_capability() 真实建表验证（GOAL-EMH-2 §3），非 compile option 推断",
+    "known_limit": "<3 字符 token（如中文 2 字词）trigram 与 unicode61 均不命中（GOAL-EMH-2 §4 如实记录，不静默降级）"
+  },
+  "stdlib_only_modules": [
+    "sqlite3 (SQLite 3.53.1, FTS5 + trigram + unicode61)",
+    "json",
+    "hashlib",
+    "struct",
+    "os",
+    "sys",
+    "re",
+    "tempfile",
+    "pathlib",
+    "datetime",
+    "copy",
+    "unittest"
+  ],
+  "third_party_packages": [
+    {
+      "name": "jsonschema",
+      "version": "4.26.0",
+      "used_by": ["runtime/schema_gate.py"],
+      "notes": "Draft 2020-12 full entity validation（冻结 schema/v0.1 文件）"
+    },
+    {
+      "name": "referencing",
+      "version": "0.37.0",
+      "used_by": ["runtime/schema_gate.py"],
+      "notes": "$ref 解析（common.schema.json / enums.schema.json 按文件名）"
+    }
+  ],
+  "verified_at": "2026-08-11",
+  "policy": "no network upgrade; record only actually verified versions",
+  "fts5_discovery": {
+    "module": "runtime/fts5_discovery.py",
+    "new_python_packages": [],
+    "note": "FTS5 由 SQLite 3.53.1 内建提供（C 扩展），无需任何新 Python 包（GOAL-EMH-2 §19）",
+    "index_file": "fts5_discovery.sqlite3",
+    "fts_schema_version": 1
+  }
+}

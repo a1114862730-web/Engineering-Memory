@@ -1,0 +1,176 @@
+"""System Health 组装（GOAL-EMH-9 §37；健康结果来自 runtime，UI 不自行猜）。
+
+健康事实源：
+- canonical: engine（read-only）+ checkpoint store；
+- sqlite projection / fts5: runtime health() 判定；
+- readmodel: 目录 + manifest/catalog 存在性（Builder 输出产物）；
+- candidates: 操作层队列统计；rejected attempts / latest failure 来自
+  ingestion receipts（non-sensitive 摘要）。
+"""
+import json
+import os
+from pathlib import Path
+
+from ingestion.pipeline import REJECTION_STATUSES, STATUS_AUDIT_PERSISTENCE_FAILED
+from ingestion.receipt import load_receipt
+from ingestion.registry import (
+    STATUS_COMMITTED_UNCHECKPOINTED,
+    STATUS_DUPLICATE_SOURCE,
+    STATUS_DOWNSTREAM_PROJECTION_FAILED,
+    STATUS_IDEMPOTENT_REPLAY,
+    STATUS_PARTIALLY_COMMITTED,
+)
+
+from .candidate_store import CandidateStore
+from .canonical import CanonicalSession
+from .paths import canonical_root, readmodel_dir, run_dir
+
+
+_PENDING_CANDIDATE_STATUSES = frozenset({
+    "DETECTED", "PREPARED", "READY_FOR_REVIEW",
+})
+_NON_FAILURE_REJECTIONS = frozenset({
+    STATUS_IDEMPOTENT_REPLAY, STATUS_DUPLICATE_SOURCE,
+})
+FAILURE_STATUSES = frozenset(
+    (REJECTION_STATUSES - _NON_FAILURE_REJECTIONS) | {
+        STATUS_PARTIALLY_COMMITTED,
+        STATUS_COMMITTED_UNCHECKPOINTED,
+        STATUS_DOWNSTREAM_PROJECTION_FAILED,
+        STATUS_AUDIT_PERSISTENCE_FAILED,
+    })
+
+
+def build_health(canonical_root_dir=None, run_dir_path=None,
+                 readmodel_dir_path=None, store=None, project_id=None,
+                 allowed_room_ids=None):
+    """System Health 报告（全 read-only；可选 project/room 操作层过滤）。"""
+    data_dir = str(Path(canonical_root_dir or canonical_root()).resolve())
+    run_path = Path(run_dir_path or run_dir())
+    rm_dir = Path(readmodel_dir_path or readmodel_dir())
+    store = (store if store is not None
+             else CandidateStore(run_path / "candidates.jsonl"))
+    report = {"canonical_root": data_dir}
+    with CanonicalSession(data_dir) as canon:
+        report["canonical"] = {
+            "revision": canon.canonical_revision(),
+            "sequence": canon.sequence(),
+            "state_digest": canon.state_digest(),
+            "rooms": len(canon.rooms()),
+            "entities": self_entity_count(canon),
+        }
+        try:
+            report["sqlite"] = canon.projection.health(
+                journal_head=canon.engine.head)
+        except Exception as exc:
+            report["sqlite"] = {"health": "ERROR", "error": repr(exc)}
+        try:
+            report["fts"] = canon.fts.health()
+        except Exception as exc:
+            report["fts"] = {"health": "ERROR", "error": repr(exc)}
+    report["read_model"] = readmodel_health(rm_dir)
+    candidates = store.all()
+    if project_id is not None:
+        candidates = [candidate for candidate in candidates
+                      if candidate.get("project_id") == project_id]
+    report["candidates"] = candidate_summary(candidates)
+    report["candidate_queue"] = {
+        "needs_review": len([candidate for candidate in candidates
+                             if candidate.get("status") == "READY_FOR_REVIEW"]),
+        "latest": [{"candidate_id": c["candidate_id"],
+                    "status": c["status"], "candidate_type": c["candidate_type"],
+                    "claim": c["claim"][:120], "created_at": c["created_at"]}
+                   for c in candidates[-8:][::-1]],
+    }
+    rejected, latest_failure = ingestion_audit(
+        data_dir, allowed_room_ids=allowed_room_ids)
+    report["rejected_attempts"] = rejected
+    report["latest_failure"] = latest_failure
+    return report
+
+
+def candidate_summary(candidates):
+    """Candidate queue summary over an already project-scoped record set."""
+    counts = {}
+    for candidate in candidates:
+        status = candidate.get("status")
+        counts[status] = counts.get(status, 0) + 1
+    return {
+        "total": len(candidates),
+        "by_status": counts,
+        "needs_review": counts.get("READY_FOR_REVIEW", 0),
+        "pending": sum(counts.get(status, 0)
+                       for status in _PENDING_CANDIDATE_STATUSES),
+    }
+
+
+def self_entity_count(canon):
+    counts = {}
+    for row in canon.projection.entities():
+        et = row["entity_type"]
+        counts[et] = counts.get(et, 0) + 1
+    return counts
+
+
+def readmodel_health(rm_dir):
+    """Read Model 输出目录健康：目录/清单/catalog 存在 + 条目计数。"""
+    if not rm_dir.exists():
+        return {"status": "MISSING", "path": str(rm_dir)}
+    manifest = rm_dir / "manifest.json"
+    catalog = rm_dir / "catalog" / "catalog.json"
+    if not manifest.exists() or not catalog.exists():
+        return {"status": "PARTIAL", "path": str(rm_dir),
+                "manifest": manifest.exists(), "catalog": catalog.exists()}
+    try:
+        catalog_data = json.loads(catalog.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"status": "CORRUPT", "path": str(rm_dir)}
+    rooms = catalog_data.get("rooms") if isinstance(catalog_data, dict) else None
+    return {"status": "OK", "path": str(rm_dir),
+            "room_count": len(rooms) if isinstance(rooms, list) else 0}
+
+
+def ingestion_audit(data_dir, allowed_room_ids=None):
+    """ingestion receipts（non-sensitive 摘要）：rejection 计数 + 最新失败。
+
+    receipts 位于 <data_dir>/ingestion/receipts/（canonical ingestion root）。
+    rejection 计数沿用 REJECTION_STATUSES；latest_failure 只接受显式拒绝、
+    partial/uncheckpointed/downstream/audit persistence 等真实失败状态。传入
+    allowed_room_ids 时，未知或越界 room 的 receipt fail-closed 排除。
+    """
+    receipts_dir = Path(data_dir) / "ingestion" / "receipts"
+    allowed_rooms = (None if allowed_room_ids is None
+                     else frozenset(allowed_room_ids))
+    counts = {}
+    latest = None
+    if receipts_dir.is_dir():
+        for name in sorted(os.listdir(receipts_dir)):
+            if not name.endswith(".json"):
+                continue
+            # load_receipt(root, id) 自行拼接 ingestion/receipts；root 必须是
+            # canonical data_dir，不能再次传 receipts_dir。
+            receipt = load_receipt(str(data_dir), name[:-5])
+            if receipt is None:
+                continue
+            if (allowed_rooms is not None
+                    and receipt_room_id(receipt) not in allowed_rooms):
+                continue
+            status = receipt.get("status")
+            if status in REJECTION_STATUSES:
+                counts[status] = counts.get(status, 0) + 1
+            if status in FAILURE_STATUSES:
+                attempt = (receipt.get("audit") or {}).get("attempted_at")
+                entry = {"ingestion_id": name[:-5], "status": status,
+                         "attempted_at": attempt,
+                         "error": (receipt.get("errors") or [None])[0]}
+                if latest is None or (attempt or "") > (latest.get("attempted_at") or ""):
+                    latest = entry
+    return counts, latest
+
+
+def receipt_room_id(receipt):
+    """Resolve the attempted room without exposing any receipt payload."""
+    admitted = (receipt.get("admission") or {}).get("room_id")
+    if admitted:
+        return admitted
+    return (receipt.get("envelope") or {}).get("requested_room_id")

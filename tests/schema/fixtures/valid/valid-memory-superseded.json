@@ -1,0 +1,24 @@
+{
+  "memory_id": "MEM-3B9HHQKWN08SHNFN4CZ7G6CEG8",
+  "room_id": "ROOM-0DVHWV1244DF7SGCG2MJ9JZ44Y",
+  "memory_type": "FACT",
+  "claim": "缓存 TTL 曾配置为 60 秒（已被新配置替代）",
+  "topics": [
+    "cache",
+    "history"
+  ],
+  "status": "SUPERSEDED",
+  "freshness_status": "FRESH",
+  "confidence": "HIGH",
+  "authority_scope": "ROOM",
+  "valid_from": "2026-04-01",
+  "valid_to": "2026-07-01",
+  "observed_at": "2026-04-01",
+  "created_at": "2026-04-02T09:00:00+08:00",
+  "provenance_refs": [
+    "PROV-3PTJEKXP0RC0F96KFN3MTQGP91"
+  ],
+  "promotion_state": "LOCAL",
+  "sensitivity_class": "PUBLIC",
+  "schema_version": "0.1"
+}

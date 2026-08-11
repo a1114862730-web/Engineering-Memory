@@ -1,0 +1,81 @@
+{
+  "world_id": "INVALID-WORLD-DANGLING-RELATION",
+  "canonical_revision": "rev-canonical-0.1.0",
+  "anchor_time": "2026-08-10T00:00:00+08:00",
+  "note": "违反不变量 5：Relation 的 to 端实体不存在（dangling）。",
+  "rooms": [
+    {
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "room_type": "GLOBAL",
+      "title": "GLOBAL",
+      "status": "ALWAYS",
+      "description": "全局 Room。",
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "default_detail_search": true,
+      "catalog_discoverable": true,
+      "summary_readable": true,
+      "sensitivity_class": "PUBLIC",
+      "authority_scope": "GLOBAL",
+      "schema_version": "0.1"
+    }
+  ],
+  "memories": [
+    {
+      "memory_id": "MEM-0XF9SFRE2WDRSYYCDMPFH5F0R4",
+      "room_id": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "memory_type": "FACT",
+      "claim": "dangling relation 的 from 端",
+      "topics": [
+        "invalid"
+      ],
+      "status": "ACTIVE",
+      "freshness_status": "FRESH",
+      "confidence": "HIGH",
+      "authority_scope": "GLOBAL",
+      "valid_from": "2026-01-01",
+      "valid_to": null,
+      "observed_at": "2026-01-01",
+      "created_at": "2026-01-02T09:00:00+08:00",
+      "provenance_refs": [
+        "PROV-43GS0ZD9F597Z6Q7XPB3VCTR8W"
+      ],
+      "promotion_state": "LOCAL",
+      "sensitivity_class": "PUBLIC",
+      "schema_version": "0.1"
+    }
+  ],
+  "decisions": [],
+  "incidents": [],
+  "provenances": [
+    {
+      "provenance_id": "PROV-43GS0ZD9F597Z6Q7XPB3VCTR8W",
+      "source_type": "SYNTHETIC_FIXTURE",
+      "source_ref": "synthetic://goal1/invalid",
+      "source_timestamp": "2026-08-10T22:23:36+08:00",
+      "captured_at": "2026-08-10T22:23:36+08:00",
+      "authority_level": "SYNTHETIC",
+      "verification_status": "SYNTHETIC",
+      "room_scope": "ROOM-7G4D9ATMRD04MNNQGP4C67AED1",
+      "schema_version": "0.1",
+      "claim_domain": "INTERPRETATION"
+    }
+  ],
+  "relations": [
+    {
+      "relation_id": "REL-0Z4T8F6SB45M19ZWXRH3Y54PGS",
+      "from_entity_type": "MEMORY",
+      "from_entity_id": "MEM-0XF9SFRE2WDRSYYCDMPFH5F0R4",
+      "relation_type": "RELATES_TO",
+      "to_entity_type": "MEMORY",
+      "to_entity_id": "MEM-11111111111111111111111111",
+      "status": "ACTIVE",
+      "provenance_refs": [
+        "PROV-43GS0ZD9F597Z6Q7XPB3VCTR8W"
+      ],
+      "created_at": "2026-08-10T22:23:36+08:00",
+      "schema_version": "0.1"
+    }
+  ],
+  "snapshots": [],
+  "promotions": []
+}
