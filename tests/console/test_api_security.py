@@ -25,7 +25,24 @@ from console_runtime.security import (  # noqa: E402
     verify_origin, verify_token)
 from console_runtime.write_loop import WriteLoop  # noqa: E402
 
-from conftest import journal_snapshot  # noqa: E402
+
+def journal_snapshot(root):
+    """journal bytes + head + checkpoint 快照（不变性断言用）。
+
+    本地内联实现：不依赖 `from conftest import`（tests/mcp/conftest.py
+    定义了同名不同结构的 journal_snapshot，多目录收集时顶层 conftest
+    模块互相遮蔽 -> KeyError 'bytes'，pre-existing 顺序依赖 bug）。
+    """
+    from pathlib import Path as _Path
+
+    root = _Path(root)
+    journal = root / "events.jsonl"
+    return {
+        "bytes": journal.stat().st_size if journal.exists() else 0,
+        "head": (root / "journal_head.json").read_text(encoding="utf-8"),
+        "checkpoint": (root / "checkpoint_head.json").read_text(encoding="utf-8"),
+    }
+
 
 pytestmark = pytest.mark.usefixtures("world")
 

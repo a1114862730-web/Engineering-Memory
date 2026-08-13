@@ -148,3 +148,21 @@ def test_wrong_version_fail_closed():
 def test_non_dict_fail_closed():
     with pytest.raises(RuntimeEventError):
         validate_event(["not", "a", "dict"])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("runtime_event_version", ["0.1"]),
+    ("event_type", ["TASK_STARTED"]),
+    ("source_type", {"MACHINE_GENERATED": True}),
+])
+def test_unhashable_enum_values_raise_only_runtime_event_error(field, value):
+    with pytest.raises(RuntimeEventError):
+        validate_event(valid_event(**{field: value}))
+
+
+def test_non_string_top_level_key_raise_only_runtime_event_error():
+    event = valid_event()
+    event[1] = "hostile"
+    with pytest.raises(RuntimeEventError) as caught:
+        validate_event(event)
+    assert caught.value.error_code == "INVALID_FIELD_TYPE"

@@ -327,7 +327,7 @@ def test_intake_failure_release_allows_retry(tmp_path):
 
     first = collector.process(event, dry_run=False)
     assert first["accepted"] is False
-    assert first["reason"].startswith("INTAKE_FAILED:")
+    assert first["reason"] == "INTAKE_FAILED"
     assert first["candidate_would_be_created"] is False
     # release 已生效：ledger 无 PENDING 残留，状态回到未受理
     assert collector.dedup.status(event) is None

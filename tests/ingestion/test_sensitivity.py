@@ -18,7 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # D:\Engineering-M
 
 from ingestion.sensitivity import (CONFIDENTIAL, INTERNAL, PUBLIC_SAFE,
                                    SECRET_BLOCKED, UNKNOWN_REVIEW_REQUIRED,
-                                   SensitivityClassifier)
+                                   SEMANTIC_INVALID_INPUT, SEMANTIC_SAFE,
+                                   SEMANTIC_SECRET_BLOCKED,
+                                   SensitivityClassifier,
+                                   inspect_semantic_content)
 
 
 class TestSensitivityMatrix(unittest.TestCase):
@@ -93,6 +96,77 @@ class TestSensitivityMatrix(unittest.TestCase):
         # UNKNOWN 裁定前保守 INTERNAL
         self.assertEqual(self.cls.canonical_sensitivity(UNKNOWN_REVIEW_REQUIRED),
                          "INTERNAL")
+
+    def test_semantic_inspection_uses_raw_control_characters(self):
+        for separator in ("\n", "\t", "\r", "\n\t\r", "\u2028", "\u2029"):
+            canary = "api_key=" + separator + "abcdefghijklmnop"
+            self.assertEqual(self.cls.classify(canary)[0], SECRET_BLOCKED)
+            result = inspect_semantic_content({"nested": ["ok", canary]})
+            self.assertEqual(result["decision"], SEMANTIC_SECRET_BLOCKED)
+            self.assertEqual(result["reason_code"], "SECRET_PATTERN_MATCH")
+
+    def test_semantic_inspection_covers_dict_keys_and_all_string_leaves(self):
+        canary = "token=\nabcdefghijklmnop"
+        attacks = [
+            {canary: "benign"},
+            {"metadata": {"value": canary}},
+            {"evidence_refs": ["safe", canary]},
+            {"a": {"b": [{"c": canary}]}},
+            {"a": canary, "b": [canary], "c": {canary: canary}},
+        ]
+        for value in attacks:
+            self.assertEqual(
+                inspect_semantic_content(value)["decision"],
+                SEMANTIC_SECRET_BLOCKED)
+
+    def test_semantic_inspection_type_domain(self):
+        safe_values = [None, True, False, 0, 9007199254740991,
+                       {"nested": [None, False, 42, "plain"]}]
+        for value in safe_values:
+            self.assertEqual(
+                inspect_semantic_content(value)["decision"], SEMANTIC_SAFE)
+
+        hostile = [
+            (1.25, "FLOAT_FORBIDDEN"),
+            (float("nan"), "FLOAT_FORBIDDEN"),
+            (float("inf"), "FLOAT_FORBIDDEN"),
+            (9007199254740992, "INTEGER_OUT_OF_RANGE"),
+            ({1: "value"}, "NON_STRING_KEY"),
+            (("tuple",), "UNSUPPORTED_TYPE"),
+            ({"set": {"value"}}, "UNSUPPORTED_TYPE"),
+            ({"surrogate": "\ud800"}, "INVALID_UNICODE"),
+        ]
+        for value, reason in hostile:
+            result = inspect_semantic_content(value)
+            self.assertEqual(result["decision"], SEMANTIC_INVALID_INPUT)
+            self.assertEqual(result["reason_code"], reason)
+
+    def test_semantic_inspection_cycle_depth_and_classifier_failure_are_total(self):
+        cycle = []
+        cycle.append(cycle)
+        self.assertEqual(
+            inspect_semantic_content(cycle)["reason_code"], "CYCLIC_STRUCTURE")
+
+        deep = "leaf"
+        for _ in range(70):
+            deep = [deep]
+        self.assertEqual(
+            inspect_semantic_content(deep)["reason_code"], "MAX_DEPTH_EXCEEDED")
+
+        class BrokenClassifier:
+            def classify(self, *args, **kwargs):
+                raise RuntimeError("attacker-controlled classifier failure")
+
+        result = inspect_semantic_content("plain", classifier=BrokenClassifier())
+        self.assertEqual(result["decision"], SEMANTIC_INVALID_INPUT)
+        self.assertEqual(result["reason_code"], "INSPECTION_FAILURE")
+
+    def test_literal_json_escape_text_follows_existing_classifier_semantics(self):
+        # 两字符 "\\n" 不是 whitespace；不得发明第二套规则把它误判为 secret。
+        text = r"api_key=\nabcdefghijklmnop"
+        self.assertNotEqual(self.cls.classify(text)[0], SECRET_BLOCKED)
+        self.assertEqual(
+            inspect_semantic_content(text)["decision"], SEMANTIC_SAFE)
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ from console_runtime.runtime_events.collector import Collector  # noqa: E402
 from console_runtime.runtime_events.contract import (  # noqa: E402
     RUNTIME_EVENT_CONTRACT_ID, RUNTIME_EVENT_VERSION,
     EVENT_TYPES, SOURCE_TYPES, RuntimeEventError,
-    validate_event)
+    safe_validation_diagnostic, validate_event)
 
 # 可选字段的 CLI 开关（映射到契约 optional 字段）
 _CLI_OPTIONAL_FIELDS = ("project_id", "room_id", "goal_id", "task_id",
@@ -64,15 +64,17 @@ class GenericEmitter:
         try:
             validate_event(event)
         except RuntimeEventError as exc:
+            diagnostic = safe_validation_diagnostic(exc)
             return {
                 "accepted": False,
-                "event_type": event.get("event_type"),
-                "source_type": event.get("source_type"),
+                "event_type": None,
+                "source_type": None,
                 "mapped_candidate_type": None,
                 "noise_filtered": False,
                 "duplicate": False,
                 "candidate_would_be_created": False,
-                "reason": "VALIDATION_FAILED: %s" % exc,
+                "reason": "VALIDATION_FAILED:%s" %
+                          diagnostic["reason_code"],
                 "candidate_id": None,
                 "dry_run": dry_run,
                 "event_key": None,

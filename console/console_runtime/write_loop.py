@@ -15,6 +15,7 @@
 - 禁止 auto-approve / 自动 supersession；UI/CLI 永远不直接写 Journal/SQLite/FTS
   （全部 canonical 写入经由 frozen IngestionPipeline 的 dry_run/approve 链）。
 """
+import json
 import os
 from pathlib import Path
 
@@ -26,7 +27,9 @@ from ingestion.adapters.runtime_receipt import RuntimeReceiptAdapter
 from ingestion.envelope import validate_envelope
 from ingestion.pipeline import IngestionPipeline
 from ingestion.receipt import load_envelope, save_envelope
-from ingestion.sensitivity import SECRET_BLOCKED
+from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
+                                   SEMANTIC_SECRET_BLOCKED,
+                                   inspect_semantic_content)
 
 from .candidate_store import (CandidateConflictError, CandidateStore,
                               candidate_digest, evidence_from_envelope, now_iso)
@@ -44,6 +47,40 @@ PIPELINE_REJECT_STATUSES = frozenset({
     "IDEMPOTENT_REPLAY", "DUPLICATE_SOURCE",
 })
 _UNSET = object()
+
+
+def _preflight_runtime_semantics(raw, runtime_event=None):
+    """Runtime Event 下游二次防线；必须在 envelope/Candidate 落盘前运行。
+
+    Collector 传入完整 semantic event；同时解析 exact receipt bytes，防止调用方
+    给 benign context 却夹带 escaped JSON payload。非 Runtime Event 的普通
+    AgentReport/RuntimeReceipt 保持既有 ingestion 行为。
+    """
+    values = []
+    if runtime_event is not None:
+        values.append(runtime_event)
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        parsed = None
+    if type(parsed) is dict and "runtime_event_version" in parsed:
+        values.append(parsed)
+    for value in values:
+        inspection = inspect_semantic_content(value)
+        if inspection["decision"] == SEMANTIC_SECRET_BLOCKED:
+            raise WriteLoopError(
+                "SECRET_BLOCKED: runtime event semantic content 未持久化")
+        if inspection["decision"] == SEMANTIC_INVALID_INPUT:
+            raise WriteLoopError(
+                "INVALID_SEMANTIC_INPUT:%s" % inspection["reason_code"])
+
+
+def _runtime_event_audit_context(runtime_event):
+    """Candidate 只保存固定的非 payload 上下文字段。"""
+    if type(runtime_event) is not dict:
+        return None
+    return {key: runtime_event.get(key) for key in (
+        "event_type", "source_type", "goal_id", "task_id", "occurred_at")}
 
 
 class WriteLoopError(ValueError):
@@ -149,7 +186,7 @@ class WriteLoop:
                             source_revision=None, sensitivity_hint=None,
                             confidence="MEDIUM", authority_level=None,
                             verification_status=None, source_filename=None,
-                            note=None):
+                            note=None, runtime_event=None):
         """Inline AgentReport -> Candidate（硬上限 1 MiB，先 gate 后存原文）。
 
         report 只接受 inline str/bytes；Adapter 的 1 MiB / UTF-8 strict 守卫在
@@ -163,6 +200,7 @@ class WriteLoop:
             raw = bytes(report)
         else:
             raise WriteLoopError("inline AgentReport 必须为 str 或 bytes")
+        _preflight_runtime_semantics(raw, runtime_event)
         claim = claim.strip()
         if not claim:
             raise WriteLoopError("claim 必须为非空字符串")
@@ -236,6 +274,7 @@ class WriteLoop:
             raw = bytes(receipt)
         else:
             raise WriteLoopError("runtime receipt 必须为 str 或 bytes")
+        _preflight_runtime_semantics(raw, runtime_event)
         claim = claim.strip()
         if not claim:
             raise WriteLoopError("claim 必须为非空字符串")
@@ -273,7 +312,8 @@ class WriteLoop:
             "sensitivity_hint": sensitivity_hint,
         }
         if runtime_event is not None:
-            intake_source["fetch"]["runtime_event"] = dict(runtime_event)
+            intake_source["fetch"]["runtime_event"] = (
+                _runtime_event_audit_context(runtime_event))
         evidence = evidence_from_envelope(
             envelope, source_filename=result.source_filename)
         extra = dict(extra or {})

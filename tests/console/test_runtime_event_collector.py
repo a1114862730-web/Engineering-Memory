@@ -140,12 +140,54 @@ def test_fixture_invalid_fail_closed(emitter, store, fid, expect):
 def test_emitter_validate_fail_closed_returns_receipt(emitter, store):
     """本地校验失败：结构化 receipt（accepted=False），零写入。"""
     bad = dict(fixture_event("task_started_valid"))
-    bad["event_type"] = "TASK_FINISHED"
+    canary = "PASSWORD_CANARY_EMITTER_7f2a"
+    bad["event_type"] = canary
     receipt = emitter.emit(bad)
     assert receipt["accepted"] is False
-    assert receipt["reason"].startswith("VALIDATION_FAILED:")
+    assert receipt["reason"] == "VALIDATION_FAILED:INVALID_EVENT_TYPE"
+    assert canary not in json.dumps(receipt, ensure_ascii=False)
     assert receipt["candidate_would_be_created"] is False
     assert store.all() == []
+
+
+def test_collector_semantic_secret_blocks_before_ledger_and_candidate(
+        tmp_path, store):
+    canary = "api_key=\nabcdefghijklmnop"
+    ledger = tmp_path / LEDGER_FILENAME
+    intake_calls = []
+
+    def intake(event, params):
+        intake_calls.append((event, params))
+        raise AssertionError("semantic secret must not reach intake")
+
+    collector = Collector(ledger_path=str(ledger), intake=intake)
+    event = fixture_event("task_started_valid")
+    event["metadata"] = {"nested": [canary]}
+    receipt = collector.process(event, dry_run=False)
+
+    assert receipt["accepted"] is False
+    assert receipt["reason"] == "SECRET_BLOCKED"
+    assert canary not in json.dumps(receipt, ensure_ascii=False)
+    assert intake_calls == []
+    assert store.all() == []
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("hostile", [1.5, float("nan"), float("inf"),
+                                     9007199254740992, {1: "value"}])
+def test_collector_type_hostility_is_structured_before_jcs(
+        tmp_path, store, hostile):
+    ledger = tmp_path / LEDGER_FILENAME
+    collector = Collector(
+        ledger_path=str(ledger), intake=make_store_intake(store))
+    event = fixture_event("task_started_valid")
+    event["metadata"] = {"hostile": hostile}
+    receipt = collector.process(event, dry_run=False)
+    assert receipt["accepted"] is False
+    assert receipt["reason"] == "VALIDATION_FAILED:INVALID_SEMANTIC_INPUT"
+    assert receipt["event_key"] is None
+    assert store.all() == []
+    assert not ledger.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +385,44 @@ def test_default_intake_agent_report_channel(loop, world):
     assert cand["normalize_params"].get("authority_level") is None
 
 
+@pytest.mark.parametrize("channel", ["runtime_receipt", "agent_report"])
+def test_write_loop_runtime_event_semantic_preflight_blocks_escaped_secret(
+        loop, world, channel):
+    """绕过 Collector 直打 WriteLoop：JCS 已把 newline 表示为 \\n，
+    下游仍须解析回语义值并在 envelope/Candidate durable write 前拒绝。"""
+    from console_runtime.write_loop import WriteLoopError
+    from runtime.jcs import canonical_json
+
+    event = fixture_event("task_started_valid")
+    event["project_id"] = "project:sandbox-alpha"
+    canary = "token=\nabcdefghijklmnop"
+    event["metadata"] = {"nested": [canary]}
+    raw = canonical_json(event).encode("utf-8")
+    before = loop.store.all()
+    canonical_before = journal_snapshot(world["data_dir"])
+
+    with pytest.raises(WriteLoopError, match="SECRET_BLOCKED"):
+        if channel == "runtime_receipt":
+            loop.intake_runtime_receipt(
+                raw, receipt_kind="RUNTIME_RECEIPT",
+                candidate_type="RUNTIME_OBSERVATION", claim="blocked",
+                claim_domain="INTERPRETATION",
+                project_id="project:sandbox-alpha",
+                source_ref="synthetic://semantic/downstream")
+        else:
+            loop.intake_agent_report(
+                raw, agent_name="attacker", report_id="semantic-downstream",
+                candidate_type="RUNTIME_OBSERVATION", claim="blocked",
+                claim_domain="INTERPRETATION",
+                project_id="project:sandbox-alpha")
+    assert loop.store.all() == before
+    assert journal_snapshot(world["data_dir"]) == canonical_before
+    durable = b"".join(
+        path.read_bytes() for path in world["tmp"].rglob("*")
+        if path.is_file())
+    assert durable.count(canary.encode("utf-8")) == 0
+
+
 def test_default_intake_fails_closed_on_unknown_project(world):
     """canonical 中不存在的 project -> intake 拒绝（fail closed），零写入。"""
     from console_runtime.write_loop import WriteLoop
@@ -359,7 +439,7 @@ def test_default_intake_fails_closed_on_unknown_project(world):
     event["project_id"] = "synthetic-project"  # 不在 canonical 世界
     receipt = collector.process(event, dry_run=False)
     assert receipt["accepted"] is False
-    assert receipt["reason"].startswith("INTAKE_FAILED:")
+    assert receipt["reason"] == "INTAKE_FAILED"
     assert receipt["candidate_would_be_created"] is False
     assert loop2.store.all() == []
 

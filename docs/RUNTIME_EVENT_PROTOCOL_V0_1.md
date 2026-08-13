@@ -132,16 +132,49 @@ canonical / Read Model），但可查询 ledger 报告 duplicate。receipt 字�
 noise_filtered / duplicate / candidate_would_be_created / reason /
 candidate_id / dry_run / event_key`。
 
-## 10. 边界（Package A）
+## 9.1 Runtime Capture Persistent Error Contract
 
-- 不接真实 AI 触发器（Codex / DeepSeek / Gemini / MiMo / Hermes 配置、
-  终端监听、聊天解析、memory bridge 全部禁止，属下一包）；
-- 不接 Execution Guard / M2-4A（禁止修改 D:\quant-research-workbench）；
+`RUNTIME_CAPTURE_PERSISTENT_ERROR_CONTRACT` 冻结以下边界：任何 durable
+quarantine / receipt / sidecar / runtime metadata 的 validation diagnostic
+只能由结构化固定错误码产生。允许持久化固定 `reason_code`、validator class、
+contract version 与 schema-known `safe_field`；未知或攻击者可控字段名必须降级
+为 `UNKNOWN_FIELD`。validator exception 只可在当前 call stack 内用于分类，
+禁止持久化 `str(exc)` / `repr(exc)` / raw message / actual input value / raw
+event。开发期 console traceback 与隔离测试失败输出不属于 durable artifact，
+不受本条隐藏要求约束。
+
+## 10. 边界（Package B：Runtime Capture Bridge 后）
+
+- **Sensor 激活边界**：Execution Guard / Git / Agent Receipt 三类 Sensor 已通过
+  薄 hooks 接线（`console/console_runtime/runtime_capture/` + Quant 侧
+  `execution_guard/lib/memory_runtime_hooks.ps1`），但真实 Sensor 默认
+  `EMH_RUNTIME_CAPTURE=off`；K3 独立红队 review 通过前不得持续激活
+  （dry-run / outbox 受控模式允许）；
+- **Mode 解析（Final Closure §6）**：normalization 只允许 case（ON / On → on），
+  禁止 Trim / auto-correct / prefix / fuzzy；`"on "` / `" on"` / `"dry-run "`
+  一律 `INVALID_MODE`（零 submit 零 Candidate，机器可读记录）。合法集合 exact
+  match：`off` / `dry-run` / `outbox` / `on`。**OFF = 零文件写**（无 sidecar /
+  outbox / temp_log / candidate；不要为了告诉别人 "memory is off" 制造 memory
+  文件；INVALID_MODE 例外仅记录）；
+- **Agent Receipt 缺口（Final Closure §11/§12）**：Agent 无可信结构化 final
+  receipt 时上报 `NO_RECEIPT`（禁止终端抓取 / stdout 扫描 / 会话解析 / 从 exit
+  code 猜 PASS）。`TASK_STARTED` / `TASK_COMPLETED` / `TASK_BLOCKED` /
+  `GIT_CLOSEOUT` 等 Machine Facts 独立于 Agent Receipt——receipt 失败不破坏
+  机器事实链，只是少一层 Agent Evidence；
+- **空上下文字段（Final Closure §6）**：goal_id / task_id 为空时 contract 要求
+  omit 字段（不传空字符串）；Guard 在脚本内部 validate（PowerShell binder 不设
+  Mandatory，避免 binder 阶段失败被 trap 吞掉），业务失败以机器可读 capture
+  status + `TASK_BLOCKED`（GUARD_TRAP）事件呈现，不产生假 normal 事件；
+- 不接终端监听 / 聊天解析 / memory bridge（属后续包）；
 - 不修改 Journal / checkpoint / projection / readmodel / canonical-main /
-  github-readmodel；不引入 daemon / broker / Redis / Kafka / 新数据库；
+  github-readmodel；不引入 daemon / broker / Redis / Kafka / 新数据库
+  （outbox 为 local-first 文件系统实现，见
+  `docs/RUNTIME_CAPTURE_BRIDGE_V0_1.md`）；
 - Runtime Event 进入 Candidate 后仍走 prepare → review → approve
   （AUTO_APPROVE = FORBIDDEN）；成功标准是事件自然进入 Candidate 层，
-  而非全自动写进长期记忆。
+  而非全自动写进长期记忆；
+- Agent Receipt 权威固定 `AGENT_INTERPRETATION`（`AGENT_REPORTED`），绝不
+  自动提升为 HUMAN_RULING / CURRENT FACT / GOAL_CLOSED。
 
 ## 11. 实现入口
 
@@ -153,3 +186,8 @@ candidate_id / dry_run / event_key`。
 - WriteLoop 受控通道：`WriteLoop.intake_runtime_receipt`
   （`console/console_runtime/write_loop.py`，镜像 intake_agent_report 模式）
 - 合成 fixture：`fixtures/runtime_events/fixtures.json`
+- **Runtime Capture Bridge（Package B）**：
+  `console/console_runtime/runtime_capture/`（outbox / submitter / bridge /
+  sensor_contract）；CLI：`python console/emh.py capture|capture-agent-receipt|
+  capture-flush|capture-status|capture-git-closeout`；运行说明见
+  `docs/RUNTIME_CAPTURE_BRIDGE_V0_1.md`

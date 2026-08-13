@@ -33,11 +33,14 @@ import hashlib
 import re
 
 from runtime.jcs import canonical_json
+from ingestion.sensitivity import (SEMANTIC_INVALID_INPUT,
+                                   SEMANTIC_SECRET_BLOCKED,
+                                   inspect_semantic_content)
 
 from console_runtime.paths import run_dir
 from console_runtime.runtime_events.contract import (  # noqa: E402
     RUNTIME_EVENT_VERSION, SOURCE_TYPES_SET,
-    RuntimeEventError, validate_event)
+    RuntimeEventError, safe_validation_diagnostic, validate_event)
 from console_runtime.runtime_events.dedup import (  # noqa: E402
     LEDGER_FILENAME, SemanticDedup, stable_event_key)
 
@@ -170,7 +173,8 @@ def default_intake_factory(write_loop):
                 project_id=params["project_id"],
                 sensitivity_hint="NONE",
                 source_filename=params["evidence"]["source_filename"],
-                note="runtime_event:%s" % event["event_type"])
+                note="runtime_event:%s" % event["event_type"],
+                runtime_event=event)
         receipt_kind = SOURCE_TYPE_TO_RECEIPT_KIND[event["source_type"]]
         return write_loop.intake_runtime_receipt(
             canonical_json(event).encode("utf-8"),
@@ -183,13 +187,7 @@ def default_intake_factory(write_loop):
             sensitivity_hint="NONE",
             source_filename=params["evidence"]["source_filename"],
             note="runtime_event:%s" % event["event_type"],
-            runtime_event={
-                "event_type": event["event_type"],
-                "source_type": event["source_type"],
-                "goal_id": event.get("goal_id"),
-                "task_id": event.get("task_id"),
-                "occurred_at": event.get("occurred_at"),
-            })
+            runtime_event=event)
     return intake
 
 
@@ -270,9 +268,20 @@ class Collector:
         try:
             validate_event(event)
         except RuntimeEventError as exc:
-            return _receipt(accepted=False, event=event,
-                            reason="VALIDATION_FAILED: %s" % exc)
-        # 2) noise filter（机械）
+            diagnostic = safe_validation_diagnostic(exc)
+            return _receipt(accepted=False, event={},
+                            reason="VALIDATION_FAILED:%s" %
+                            diagnostic["reason_code"])
+        # 2) semantic secret/type gate：必须早于 dedup/mapping 的任何 JCS，
+        # 并与 Bridge/WriteLoop 复用同一个 raw-leaf inspection primitive。
+        inspection = inspect_semantic_content(event)
+        if inspection["decision"] == SEMANTIC_SECRET_BLOCKED:
+            return _receipt(accepted=False, event={}, reason="SECRET_BLOCKED")
+        if inspection["decision"] == SEMANTIC_INVALID_INPUT:
+            return _receipt(
+                accepted=False, event={},
+                reason="VALIDATION_FAILED:INVALID_SEMANTIC_INPUT")
+        # 3) noise filter（机械）
         if is_noise(event):
             return _receipt(accepted=False, event=event,
                             mapped_candidate_type=EVENT_TYPE_TO_CANDIDATE_TYPE[
@@ -280,9 +289,9 @@ class Collector:
                             noise_filtered=True,
                             candidate_would_be_created=False,
                             reason="NOISE_FILTERED: summary 命中保守机械模式")
-        # 3) semantic dedup 预检（只读；dry-run 只查询 ledger，不写入）
+        # 4) semantic dedup 预检（只读；dry-run 只查询 ledger，不写入）
         duplicate = self._dedup.contains(event)
-        # 4) mapping
+        # 5) mapping
         candidate_type = EVENT_TYPE_TO_CANDIDATE_TYPE[event["event_type"]]
         if duplicate:
             return _receipt(
@@ -291,7 +300,7 @@ class Collector:
                 reason="DUPLICATE_RUNTIME_EVENT: %s"
                        % stable_event_key(event),
                 dry_run=dry_run, event_key=stable_event_key(event))
-        # 5) HUMAN_RULING：治理裁决必须人工通道（fail closed，不自动 intake）
+        # 6) HUMAN_RULING：治理裁决必须人工通道（fail closed，不自动 intake）
         if event["source_type"] == "HUMAN_RULING":
             return _receipt(
                 accepted=False, event=event, mapped_candidate_type=candidate_type,
@@ -300,13 +309,13 @@ class Collector:
                        "intake（Collector 不是事实源）",
                 dry_run=dry_run, event_key=stable_event_key(event))
         params = build_candidate_params(event)
-        # 6) dry-run：观察模式提前返回（零写入）
+        # 7) dry-run：观察模式提前返回（零写入）
         if dry_run:
             return _receipt(
                 accepted=True, event=event, mapped_candidate_type=candidate_type,
                 candidate_would_be_created=True, reason="DRY_RUN",
                 dry_run=True, event_key=stable_event_key(event))
-        # 7) real intake gate（Pre-B §15/§16：漏参数只能少写，不能多写）
+        # 8) real intake gate（Pre-B §15/§16：漏参数只能少写，不能多写）
         if not self._real_intake_enabled:
             return _receipt(
                 accepted=False, event=event, mapped_candidate_type=candidate_type,
@@ -314,7 +323,7 @@ class Collector:
                 reason="INTAKE_DISABLED: real intake 未显式启用（Collector "
                        "enable_real_intake=False 且未注入 intake）",
                 dry_run=False, event_key=stable_event_key(event))
-        # 8) stable producer identity（Pre-B §17：真实 write 必须稳定引用）
+        # 9) stable producer identity（Pre-B §17：真实 write 必须稳定引用）
         if not (event.get("source_ref")
                 or (event.get("metadata") or {}).get("report_id")):
             return _receipt(
@@ -323,7 +332,7 @@ class Collector:
                 reason="REAL_WRITE_REJECTED: 真实 write 必须带稳定生产者引用 "
                        "（source_ref 或 metadata.report_id）",
                 dry_run=False, event_key=stable_event_key(event))
-        # 9) 跨进程原子 claim（Pre-B §19：只有 claim 成功者进入 intake）
+        # 10) 跨进程原子 claim（Pre-B §19：只有 claim 成功者进入 intake）
         key = self._dedup.claim(event)
         if key is None:
             return _receipt(
@@ -331,7 +340,7 @@ class Collector:
                 duplicate=True, candidate_would_be_created=False,
                 reason="DUPLICATE_RUNTIME_EVENT: %s" % stable_event_key(event),
                 dry_run=False, event_key=stable_event_key(event))
-        # 10) intake（claim 后执行；失败 -> release 允许安全 retry）
+        # 11) intake（claim 后执行；失败 -> release 允许安全 retry）
         try:
             candidate = self._get_intake()(event, params)
         except Exception as exc:
@@ -339,9 +348,9 @@ class Collector:
             return _receipt(
                 accepted=False, event=event, mapped_candidate_type=candidate_type,
                 candidate_would_be_created=False,
-                reason="INTAKE_FAILED: %r" % (exc,),
+                reason="INTAKE_FAILED",
                 event_key=stable_event_key(event))
-        # 11) 受理成功 -> confirm（PENDING -> CONFIRMED）
+        # 12) 受理成功 -> confirm（PENDING -> CONFIRMED）
         self._dedup.confirm(event, candidate.get("candidate_id"))
         return _receipt(
             accepted=True, event=event, mapped_candidate_type=candidate_type,

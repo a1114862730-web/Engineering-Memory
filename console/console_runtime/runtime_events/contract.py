@@ -35,6 +35,19 @@ from datetime import datetime
 RUNTIME_EVENT_CONTRACT_ID = "EMH_RUNTIME_EVENT_V0_1"
 RUNTIME_EVENT_VERSION = "0.1"
 
+PERSISTENT_VALIDATION_REASON_CODES = frozenset((
+    "INVALID_EVENT_OBJECT",
+    "MISSING_REQUIRED_FIELD",
+    "UNKNOWN_FIELD",
+    "INVALID_CONTRACT_VERSION",
+    "INVALID_EVENT_TYPE",
+    "INVALID_SOURCE_TYPE",
+    "INVALID_OCCURRED_AT",
+    "INVALID_FIELD_TYPE",
+    "INVALID_SEMANTIC_INPUT",
+    "INVALID_EVENT_CONTRACT",
+))
+
 # 首版 domain event types（白名单；Collector 只处理白名单内事件）
 EVENT_TYPES = (
     "TASK_STARTED",
@@ -90,15 +103,69 @@ _STRING_OPTIONAL_FIELDS = (
 class RuntimeEventError(ValueError):
     """Runtime Event 非法（写入前 REJECT；fail closed）。"""
 
+    def __init__(self, message, *, error_code="INVALID_EVENT_CONTRACT",
+                 field_name="UNKNOWN_FIELD"):
+        super().__init__(message)
+        self.error_code = error_code
+        self.field_name = (field_name if field_name in
+                           set(REQUIRED_EVENT_FIELDS + OPTIONAL_EVENT_FIELDS)
+                           else "UNKNOWN_FIELD")
+
+    def persistent_diagnostic(self):
+        """返回唯一允许持久化的 validation diagnostic。
+
+        message 可能含攻击者控制的 value，只能留在当前 call stack；durable
+        runtime artifact 只能保存这里的固定 code/validator/known field。
+        """
+        return {
+            "reason_code": self.error_code,
+            "validator_class": RUNTIME_EVENT_CONTRACT_ID,
+            "safe_field": self.field_name,
+            "contract_version": RUNTIME_EVENT_VERSION,
+        }
+
+
+def safe_validation_diagnostic(exc):
+    """将 validation exception 降为固定、无输入值的持久化诊断。"""
+    if isinstance(exc, RuntimeEventError):
+        return exc.persistent_diagnostic()
+    return {
+        "reason_code": "INVALID_EVENT_CONTRACT",
+        "validator_class": RUNTIME_EVENT_CONTRACT_ID,
+        "safe_field": "UNKNOWN_FIELD",
+        "contract_version": RUNTIME_EVENT_VERSION,
+    }
+
+
+def normalize_persistent_validation_diagnostic(diagnostic):
+    """防御性规范化持久化诊断；任何未知值都降级为固定常量。"""
+    data = diagnostic if isinstance(diagnostic, dict) else {}
+    reason_code = data.get("reason_code")
+    if reason_code not in PERSISTENT_VALIDATION_REASON_CODES:
+        reason_code = "INVALID_EVENT_CONTRACT"
+    safe_fields = set(REQUIRED_EVENT_FIELDS + OPTIONAL_EVENT_FIELDS)
+    safe_field = data.get("safe_field")
+    if safe_field not in safe_fields:
+        safe_field = "UNKNOWN_FIELD"
+    return {
+        "reason_code": reason_code,
+        "validator_class": RUNTIME_EVENT_CONTRACT_ID,
+        "safe_field": safe_field,
+        "contract_version": RUNTIME_EVENT_VERSION,
+    }
+
 
 def _check_iso_timestamp(value, field):
-    if not isinstance(value, str):
-        raise RuntimeEventError("%s 必须为 ISO-8601 字符串" % field)
+    if type(value) is not str:
+        raise RuntimeEventError(
+            "%s 必须为 ISO-8601 字符串" % field,
+            error_code="INVALID_FIELD_TYPE", field_name=field)
     try:
         datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         raise RuntimeEventError(
-            "%s 不是合法 ISO-8601 时间戳: %r" % (field, value))
+            "%s 不是合法 ISO-8601 时间戳: %r" % (field, value),
+            error_code="INVALID_OCCURRED_AT", field_name=field)
 
 
 def validate_event(event):
@@ -107,40 +174,64 @@ def validate_event(event):
     校验不修改 event；失败抛 RuntimeEventError。未知字段一律拒绝
     （与 ingestion envelope 行为一致，防止 emitter 端拼写错误静默通过）。
     """
-    if not isinstance(event, dict):
-        raise RuntimeEventError("runtime event 必须为对象")
+    if type(event) is not dict:
+        raise RuntimeEventError(
+            "runtime event 必须为对象", error_code="INVALID_EVENT_OBJECT")
+    if not all(type(key) is str for key in event):
+        raise RuntimeEventError(
+            "runtime event 的字段名必须为字符串",
+            error_code="INVALID_FIELD_TYPE", field_name="UNKNOWN_FIELD")
     for field in REQUIRED_EVENT_FIELDS:
         if field not in event:
-            raise RuntimeEventError("runtime event 缺 required 字段: %s" % field)
+            raise RuntimeEventError(
+                "runtime event 缺 required 字段: %s" % field,
+                error_code="MISSING_REQUIRED_FIELD", field_name=field)
     unknown = set(event) - set(REQUIRED_EVENT_FIELDS) - set(OPTIONAL_EVENT_FIELDS)
     if unknown:
-        raise RuntimeEventError("runtime event 含未知字段: %s" % sorted(unknown))
-    if event["runtime_event_version"] != RUNTIME_EVENT_VERSION:
+        raise RuntimeEventError(
+            "runtime event 含未知字段: %s" % sorted(unknown),
+            error_code="UNKNOWN_FIELD", field_name="UNKNOWN_FIELD")
+    if (type(event["runtime_event_version"]) is not str
+            or event["runtime_event_version"] != RUNTIME_EVENT_VERSION):
         raise RuntimeEventError(
             "不支持的 runtime_event_version: %r（当前 %s）"
-            % (event["runtime_event_version"], RUNTIME_EVENT_VERSION))
-    if event["event_type"] not in EVENT_TYPES_SET:
+            % (event["runtime_event_version"], RUNTIME_EVENT_VERSION),
+            error_code="INVALID_CONTRACT_VERSION",
+            field_name="runtime_event_version")
+    if (type(event["event_type"]) is not str
+            or event["event_type"] not in EVENT_TYPES_SET):
         raise RuntimeEventError(
             "未知 event_type: %r（不在 EMH_RUNTIME_EVENT_V0_1 白名单）"
-            % (event["event_type"],))
-    if event["source_type"] not in SOURCE_TYPES_SET:
+            % (event["event_type"],), error_code="INVALID_EVENT_TYPE",
+            field_name="event_type")
+    if (type(event["source_type"]) is not str
+            or event["source_type"] not in SOURCE_TYPES_SET):
         raise RuntimeEventError(
             "未知 source_type: %r（须为 4 类 Source Classification 之一）"
-            % (event["source_type"],))
+            % (event["source_type"],), error_code="INVALID_SOURCE_TYPE",
+            field_name="source_type")
     _check_iso_timestamp(event["occurred_at"], "occurred_at")
     summary = event["summary"]
-    if not (isinstance(summary, str) and summary.strip()):
-        raise RuntimeEventError("summary 必须为非空字符串")
+    if not (type(summary) is str and summary.strip()):
+        raise RuntimeEventError(
+            "summary 必须为非空字符串", error_code="INVALID_FIELD_TYPE",
+            field_name="summary")
     for field in _STRING_OPTIONAL_FIELDS:
         value = event.get(field)
-        if value is not None and not (isinstance(value, str) and value):
-            raise RuntimeEventError("%s 必须为非空字符串或 null" % field)
+        if value is not None and not (type(value) is str and value):
+            raise RuntimeEventError(
+                "%s 必须为非空字符串或 null" % field,
+                error_code="INVALID_FIELD_TYPE", field_name=field)
     evidence_refs = event.get("evidence_refs")
     if evidence_refs is not None:
-        if not (isinstance(evidence_refs, list)
-                and all(isinstance(ref, str) and ref for ref in evidence_refs)):
-            raise RuntimeEventError("evidence_refs 必须为字符串数组或 null")
+        if not (type(evidence_refs) is list
+                and all(type(ref) is str and ref for ref in evidence_refs)):
+            raise RuntimeEventError(
+                "evidence_refs 必须为字符串数组或 null",
+                error_code="INVALID_FIELD_TYPE", field_name="evidence_refs")
     metadata = event.get("metadata")
-    if metadata is not None and not isinstance(metadata, dict):
-        raise RuntimeEventError("metadata 必须为对象或 null")
+    if metadata is not None and type(metadata) is not dict:
+        raise RuntimeEventError(
+            "metadata 必须为对象或 null", error_code="INVALID_FIELD_TYPE",
+            field_name="metadata")
     return event
