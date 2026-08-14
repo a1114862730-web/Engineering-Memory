@@ -80,6 +80,10 @@ def candidate_digest(candidate):
         preimage["evidence_attachments"] = candidate["evidence_attachments"]
     if "revision" in candidate:
         preimage["revision"] = candidate["revision"]
+    if "synthesis" in candidate:
+        preimage["synthesis"] = candidate["synthesis"]
+    if "material_set_digest" in candidate:
+        preimage["material_set_digest"] = candidate["material_set_digest"]
     return jcs_sha256_hex(preimage)
 
 
@@ -210,11 +214,24 @@ class CandidateStore:
                         if c["status"] in (
                             "DETECTED", "PREPARED", "READY_FOR_REVIEW")])
 
+    def find_by_material_set_digest(self, digest, *, project_id, room_id):
+        """Idempotent lookup scoped to the exact project and Room identity."""
+        with self._mutation():
+            matches = [item for item in self._candidates.values()
+                       if (item.get("material_set_digest") == digest
+                           and item.get("project_id") == project_id
+                           and item.get("room_id") == room_id)]
+            if not matches:
+                return None
+            matches.sort(key=lambda item: item["candidate_id"])
+            return _copy(matches[0])
+
     # ---- 变更 ----
     def create(self, *, candidate_type, project_id, room_id, claim, claim_domain,
                evidence, created_at=None, envelope=None, normalize_params=None,
                sensitivity_hint=None, intake_source=None, authority_proposal=None,
-               extra=None):
+               extra=None, evidence_attachments=None, synthesis=None,
+               material_set_digest=None):
         """intake 创建（DETECTED；envelope 默认不落盘——未过 sensitivity gate）。
 
         intake_source: 操作层取数元数据（adapter + fetch 参数），prepare 时
@@ -231,6 +248,10 @@ class CandidateStore:
         _assert_metadata_only(evidence)
         if intake_source is not None:
             _assert_metadata_only(intake_source, "intake_source")
+        attachments = list(evidence_attachments or [])
+        _assert_metadata_only(attachments, "evidence_attachments")
+        if synthesis is not None:
+            _assert_metadata_only(synthesis, "synthesis")
         created_at = created_at or now_iso()
         with self._mutation():
             candidate = {
@@ -242,7 +263,7 @@ class CandidateStore:
                 "claim": claim.strip(),
                 "claim_domain": claim_domain,
                 "evidence": dict(evidence),
-                "evidence_attachments": [],
+                "evidence_attachments": attachments,
                 "revision": 1,
                 "revision_history": [],
                 "provenance": extra.get("provenance") if extra else None,
@@ -255,6 +276,10 @@ class CandidateStore:
                 "status": "DETECTED",
                 "audit": {"intake_method": (extra or {}).get("intake_method", "api")},
             }
+            if synthesis is not None:
+                candidate["synthesis"] = dict(synthesis)
+            if material_set_digest is not None:
+                candidate["material_set_digest"] = material_set_digest
             for k in CANDIDATE_REQUIRED_FIELDS:
                 if k not in candidate:
                     raise ValueError("candidate 缺字段: %s" % k)

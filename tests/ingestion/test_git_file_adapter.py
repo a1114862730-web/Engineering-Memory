@@ -200,6 +200,10 @@ class TestGitFileAdapter(unittest.TestCase):
         self.assertEqual(result.source_ref,
                          "git:file://repo/docs/notes.txt")
         self.assertEqual(result.source_metadata["remote"], "LOCAL_PATH_REMOTE")
+        self.assertFalse(sanitize_remote_url(r"C:\other\repo.git").is_url)
+        replay = self.adapter.read_source(
+            self.repo, "main", "docs/notes.txt", requested_room_id=ROOM)
+        self.assertEqual(replay.source_ref, result.source_ref)
 
     def test_g6_no_remote_uses_logical_name(self):
         result = self.adapter.read_source(
@@ -207,6 +211,9 @@ class TestGitFileAdapter(unittest.TestCase):
         self.assertEqual(result.source_ref,
                          "git:file://repo/docs/notes.txt")
         self.assertIsNone(result.source_metadata["remote"])
+        replay = self.adapter.read_source(
+            self.repo, "main", "docs/notes.txt", requested_room_id=ROOM)
+        self.assertEqual(replay.source_ref, result.source_ref)
 
     def test_g6_sanitize_helper(self):
         san = sanitize_remote_url("https://user:pass@example.com/org/repo.git")
@@ -216,6 +223,49 @@ class TestGitFileAdapter(unittest.TestCase):
         # 本地路径 remote 不构成长期 identity
         self.assertFalse(sanitize_remote_url(r"D:\local\repo").is_url)
         self.assertFalse(sanitize_remote_url("").is_url)
+
+    def test_g6_scp_remote_is_stable_and_distinguishes_same_basename(self):
+        first = make_repo(
+            self.root / "origin-a", {"notes.txt": FILE_A}, name="repo",
+            remote_url="git@host-a:org/repo.git")
+        second = make_repo(
+            self.root / "origin-b", {"notes.txt": FILE_A}, name="repo",
+            remote_url="git@host-b:org/repo.git")
+        result_a = self.adapter.read_source(
+            first, "main", "notes.txt", requested_room_id=ROOM)
+        result_b = self.adapter.read_source(
+            second, "main", "notes.txt", requested_room_id=ROOM)
+        self.assertEqual(result_a.source_metadata["remote"],
+                         "git@host-a:org/repo.git")
+        self.assertEqual(result_b.source_metadata["remote"],
+                         "git@host-b:org/repo.git")
+        self.assertNotEqual(result_a.source_ref, result_b.source_ref)
+        replay_a = self.adapter.read_source(
+            first, "main", "notes.txt", requested_room_id=ROOM)
+        self.assertEqual(replay_a.source_ref, result_a.source_ref)
+        self.assertFalse(sanitize_remote_url(r"C:\repo").is_url)
+
+    def test_g6_https_and_ssh_scheme_remote_identity_stable(self):
+        cases = (
+            ("https", "https://example.com/org/repo.git",
+             "https://example.com/org/repo.git"),
+            ("ssh", "ssh://git@example.com/org/repo.git",
+             "ssh://example.com/org/repo.git"),
+        )
+        for label, remote, expected_identity in cases:
+            with self.subTest(remote=label):
+                repo = make_repo(
+                    self.root / label, {"notes.txt": FILE_A}, name="repo",
+                    remote_url=remote)
+                first = self.adapter.read_source(
+                    repo, "main", "notes.txt", requested_room_id=ROOM)
+                second = self.adapter.read_source(
+                    repo, "main", "notes.txt", requested_room_id=ROOM)
+                self.assertEqual(first.source_metadata["remote"],
+                                 expected_identity)
+                self.assertEqual(first.source_ref, second.source_ref)
+                self.assertIn(expected_identity, first.source_ref)
+                self.assertNotIn("git@", first.source_ref)
 
     # ---- G7: oversize ----
     def test_g7_oversize_rejected(self):

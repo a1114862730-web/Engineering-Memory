@@ -19,10 +19,14 @@ from console_runtime.candidate_store import CandidateStore
 from console_runtime.canonical import CanonicalSession
 from console_runtime.contracts import DEFAULT_RECALL_BUDGET
 from console_runtime.health import build_health
+from console_runtime.material_mainline import MaterialMainline
 from console_runtime.paths import canonical_root, run_dir
-from console_runtime.projects import known_projects, resolve_project
+from console_runtime.projects import (ProjectResolutionError, known_projects,
+                                      resolve_project)
 from console_runtime.recall import RecallEngine
-from console_runtime.write_loop import WriteLoop
+from console_runtime.write_loop import WriteLoop, WriteLoopError
+from ingestion.batch import (MaterialBatchError, bounded_directory,
+                             load_manifest)
 
 
 def _loop():
@@ -250,152 +254,44 @@ CANDIDATE_SUBCOMMANDS = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Runtime Capture Bridge（GOAL-EMH-RUNTIME-CAPTURE-BRIDGE-1 §21/§22）
-# 统一机器入口：capture / capture-agent-receipt / capture-flush / capture-status
-# 输出结构化 JSON（stdout，机器可解析）；默认 dry-run，--commit 才真写。
-# ---------------------------------------------------------------------------
-def _capture_bridge():
-    from console_runtime.runtime_capture.bridge import RuntimeCaptureBridge
-    return RuntimeCaptureBridge()
-
-
-def _emit_json(result):
-    print(json.dumps(result, ensure_ascii=False))
-    return 0 if result.get("accepted") else 1
-
-
-def cmd_capture(args):
-    """capture 一条 Runtime Event（Pre-B：默认 dry-run；--commit 显式真写）。"""
-    from console_runtime.runtime_events.emitter import now_iso
-    event = {
-        "runtime_event_version": "0.1",
-        "event_type": args.event_type,
-        "source_type": args.source_type,
-        "summary": args.summary,
-        # dry-run 观察模式缺省取当前 UTC（与 emitter CLI 一致）；真实写
-        # （--commit）必须显式 occurred_at（Pre-B §17，bridge 层强制）
-        "occurred_at": args.occurred_at or (now_iso() if not args.commit
-                                            else None),
-    }
-    for key in ("occurred_at", "project_id", "room_id", "goal_id",
-                "task_id", "actor", "source_ref"):
-        value = getattr(args, key.replace("-", "_"), None)
-        if value:
-            event[key] = value
-    if args.metadata_json:
-        try:
-            metadata = json.loads(args.metadata_json)
-        except json.JSONDecodeError as exc:
-            print("metadata-json 不是合法 JSON: %s" % exc, file=sys.stderr)
-            return 2
-        if not isinstance(metadata, dict):
-            print("metadata-json 必须为 JSON 对象", file=sys.stderr)
-            return 2
-        event["metadata"] = metadata
-    result = _capture_bridge().capture(
-        event, commit=args.commit, submit=not args.no_submit)
-    return _emit_json(result)
-
-
-def cmd_capture_agent_receipt(args):
-    """Agent Receipt（stdin / JSON 文件 / --receipt-json）-> Runtime Event。
-
-    统一接口（§37）；authority 固定 AGENT_REPORTED / AGENT_INTERPRETATION，
-    绝不自动提升（§36）。
-    """
-    from console_runtime.runtime_capture.sensor_contract import (
-        AgentReceiptError, build_agent_receipt_event)
-    if args.receipt_json == "-":
-        raw = sys.stdin.read()
-    else:
-        path = Path(args.receipt_json)
-        if not path.is_file():
-            print("receipt 文件不存在: %s" % path, file=sys.stderr)
-            return 2
-        try:
-            # utf-8-sig：容错 Windows PowerShell 写文件时的 UTF-8 BOM
-            # （complete_task.ps1 / emit_agent_receipt.ps1 落盘 receipt）
-            raw = path.read_text(encoding="utf-8-sig")
-        except OSError as exc:
-            print("receipt 读取失败: %s" % exc, file=sys.stderr)
-            return 2
+def cmd_material_batch(args):
+    """Formal post-hoc material batch -> synthesis Candidate."""
     try:
-        receipt = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        print("receipt 不是合法 JSON: %s" % exc, file=sys.stderr)
-        return 2
-    try:
-        event = build_agent_receipt_event(receipt)
-    except AgentReceiptError as exc:
-        result = {"accepted": False, "outbox_status": "REJECT",
-                  "reason": "AGENT_RECEIPT_INVALID",
-                  "dry_run": not args.commit}
-        return _emit_json(result)
-    result = _capture_bridge().capture(
-        event, commit=args.commit, submit=not args.no_submit)
-    return _emit_json(result)
-
-
-def cmd_capture_flush(args):
-    """flush pending（§19/§49）：遍历 pending -> submit -> receipt -> cleanup。
-
-    退出码（红队 §12 整改）：全部成功（ACKNOWLEDGED / ACKNOWLEDGED_DUPLICATE /
-    FILTERED）或空队列 -> 0；存在 PENDING（可重试）或 QUARANTINED（永久失败）
-    -> 2（显式 partial / permanent failure 状态）。机器调用不得误判成功。
-    """
-    from console_runtime.runtime_capture.outbox import (
-        STATUS_ACKNOWLEDGED, STATUS_ACKNOWLEDGED_DUPLICATE, STATUS_FILTERED)
-    result = _capture_bridge().flush()
-    ok = all(r["outbox_status"] in (STATUS_ACKNOWLEDGED,
-                                     STATUS_ACKNOWLEDGED_DUPLICATE,
-                                     STATUS_FILTERED)
-             for r in result["results"]) if result["results"] else True
-    result["flush_ok"] = ok
-    print(json.dumps(result, ensure_ascii=False))
-    return 0 if ok else 2
-
-
-def cmd_capture_git_closeout(args):
-    """Git closeout 机器事实 capture（§15/§16：generic EMH Git Fact Sensor）。
-
-    只读探测 closeout 前置判定（post_head 存在 / worktree clean / staged
-    empty / untracked empty / index.lock absent），全部满足才形成
-    GIT_CLOSEOUT；任一不满足 -> 结构化 BLOCKED 输出（exit 3），不产生事件。
-    与 emh.py capture 同层（同一 RuntimeCaptureBridge 数据事实源）。
-    """
-    from console_runtime.runtime_capture.sensor_contract import (
-        GitCloseoutBlocked, GitFactError, build_git_closeout_event,
-        probe_git_facts)
-    try:
-        facts = probe_git_facts(args.repo_root)
-        event = build_git_closeout_event(
-            facts, project_id=args.project_id, goal_id=args.goal_id,
-            task_id=args.task_id)
-    except GitCloseoutBlocked as exc:
+        items = []
+        if args.manifest:
+            items.extend(load_manifest(args.manifest))
+        if args.directory:
+            items.extend(bounded_directory(
+                args.directory, recursive=args.recursive,
+                source_type=args.source_type))
+        items.extend({"kind": "file", "path": path,
+                      "source_type": args.source_type}
+                     for path in (args.file or []))
+        items.extend({"kind": "handoff", "path": path}
+                     for path in (args.handoff or []))
+        if not items:
+            raise MaterialBatchError("MATERIAL_INPUT_REQUIRED")
+        result = MaterialMainline(_loop()).intake(
+            items, project_id=args.project, working_dir=args.working_dir,
+            candidate_type=args.candidate_type,
+            claim_domain=args.claim_domain, explicit_claim=args.claim,
+            prepare=args.prepare)
+    except (MaterialBatchError, ProjectResolutionError, WriteLoopError) as exc:
+        if isinstance(exc, MaterialBatchError):
+            reason_code = str(exc)
+        elif isinstance(exc, ProjectResolutionError):
+            reason_code = "PROJECT_CONTEXT_REQUIRED"
+        else:
+            reason_code = "MATERIAL_MAINLINE_FAILED"
         print(json.dumps({
-            "accepted": False,
-            "outbox_status": "BLOCKED",
-            "event_type": "GIT_CLOSEOUT",
-            "reason": "GIT_CLOSEOUT_BLOCKED",
-            "reasons": exc.reasons,
-            "facts": {"head": exc.facts.get("head"),
-                      "branch": exc.facts.get("branch"),
-                      "clean": exc.facts.get("clean")},
+            "status": "BATCH_FAILED",
+            "reason_code": reason_code,
+            "machine_reason": reason_code,
+            "message": "material-batch 输入或项目上下文未通过受控校验",
         }, ensure_ascii=False))
-        return 3
-    except GitFactError as exc:
-        print("git closeout 探测失败: %s" % exc, file=sys.stderr)
         return 2
-    result = _capture_bridge().capture(
-        event, commit=args.commit, submit=not args.no_submit)
-    return _emit_json(result)
-
-
-def cmd_capture_status(args):
-    """通用只读 status（§48）：计数 + 最近 submit / error，不读全部 payload。"""
-    print(json.dumps(_capture_bridge().status(), ensure_ascii=False))
-    return 0
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("candidate") is not None else 2
 
 
 # ---------------------------------------------------------------------------
@@ -419,7 +315,7 @@ def build_parser():
     p.add_argument("--project", default=None)
     p.add_argument("--intent", default="CURRENT_CONTEXT",
                    choices=["CURRENT_CONTEXT", "HISTORY", "WHY", "DECISION",
-                            "INCIDENT", "EVIDENCE"])
+                            "INCIDENT", "EVIDENCE", "PROVENANCE", "TIMELINE"])
     p.add_argument("--budget", type=int, default=DEFAULT_RECALL_BUDGET)
     p.add_argument("--history", action="store_true")
     p.add_argument("--provenance", action="store_true")
@@ -456,69 +352,26 @@ def build_parser():
     cr.add_argument("candidate_id")
     cr.set_defaults(fn=cmd_candidate)
 
-    # Runtime Capture Bridge（§21：capture / flush / status）
-    p = sub.add_parser("capture", help="Capture 一条 Runtime Event（默认 dry-run）")
-    p.add_argument("--event-type", required=True,
-                   choices=["TASK_STARTED", "TASK_BLOCKED", "TASK_RESUMED",
-                            "SCOPE_CHANGE_REQUESTED", "SCOPE_CHANGED",
-                            "TASK_COMPLETED", "READONLY_VERDICT",
-                            "REDTEAM_VERDICT", "DECISION", "BASELINE_VERIFIED",
-                            "WORKTREE_VERIFIED", "GIT_CLOSEOUT", "GOAL_CLOSED",
-                            "GOAL_REOPENED"])
-    p.add_argument("--source-type", required=True,
-                   choices=["MACHINE_GENERATED", "AGENT_REPORTED",
-                            "HUMAN_RULING", "DERIVED"])
-    p.add_argument("--summary", required=True)
-    p.add_argument("--occurred-at", default=None,
-                   help="ISO-8601（真实 capture 必须显式提供）")
-    p.add_argument("--project-id", default=None)
-    p.add_argument("--room-id", default=None)
-    p.add_argument("--goal-id", default=None)
-    p.add_argument("--task-id", default=None)
-    p.add_argument("--actor", default=None)
-    p.add_argument("--source-ref", default=None)
-    p.add_argument("--metadata-json", default=None)
-    mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true",
-                      help="只校验/预测，零写入（默认）")
-    mode.add_argument("--commit", action="store_true",
-                      help="显式真实 capture（persist outbox + best-effort submit）")
-    p.add_argument("--no-submit", action="store_true",
-                   help="outbox-only（capture 后不投递；受控探针用）")
-    p.set_defaults(fn=cmd_capture)
-
-    p = sub.add_parser("capture-agent-receipt",
-                       help="Agent Receipt -> Runtime Event（stdin/文件）")
-    p.add_argument("--receipt-json", default="-",
-                   help="receipt JSON 文件路径或 -（stdin，默认）")
-    mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true",
-                      help="只校验/预测，零写入（默认）")
-    mode.add_argument("--commit", action="store_true",
-                      help="显式真实 capture")
-    p.add_argument("--no-submit", action="store_true")
-    p.set_defaults(fn=cmd_capture_agent_receipt)
-
-    sub.add_parser("capture-flush", help="flush pending -> submit -> receipt") \
-        .set_defaults(fn=cmd_capture_flush)
-    sub.add_parser("capture-status", help="Outbox 只读状态") \
-        .set_defaults(fn=cmd_capture_status)
-
-    p = sub.add_parser("capture-git-closeout",
-                       help="Git closeout 机器事实（generic；前置判定）")
-    p.add_argument("--repo-root", required=True,
-                   help="Git 仓库根（只读探测，不修改任何状态）")
-    p.add_argument("--project-id", default=None)
-    p.add_argument("--goal-id", default=None)
-    p.add_argument("--task-id", default=None)
-    mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true",
-                      help="只校验/预测，零写入（默认）")
-    mode.add_argument("--commit", action="store_true",
-                      help="显式真实 capture（persist outbox + best-effort submit）")
-    p.add_argument("--no-submit", action="store_true",
-                   help="outbox-only（capture 后不投递；受控探针用）")
-    p.set_defaults(fn=cmd_capture_git_closeout)
+    p = sub.add_parser(
+        "material-batch",
+        help="Post-hoc materials -> synthesis Candidate（不自动批准）")
+    p.add_argument("--manifest", default=None, help="JSON material manifest")
+    p.add_argument("--directory", default=None, help="bounded material directory")
+    p.add_argument("--recursive", action="store_true")
+    p.add_argument("--file", action="append", default=[],
+                   help="普通工程材料文件；可重复")
+    p.add_argument("--handoff", action="append", default=[],
+                   help="handoff Markdown/TXT/JSON；可重复")
+    p.add_argument("--source-type", default="DOCUMENT")
+    p.add_argument("--project", default=None)
+    p.add_argument("--working-dir", default=None)
+    p.add_argument("--candidate-type", default="TASK_CLOSEOUT")
+    p.add_argument("--claim-domain", default="INTERPRETATION")
+    p.add_argument("--claim", default=None,
+                   help="显式 claim；缺省执行 deterministic synthesis")
+    p.add_argument("--prepare", action="store_true",
+                   help="生成 Review Packet；仍不 approve/canonical write")
+    p.set_defaults(fn=cmd_material_batch)
     return parser
 
 

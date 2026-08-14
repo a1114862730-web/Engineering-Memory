@@ -4,9 +4,8 @@
   R2  GLOBAL（GLOBAL/ALWAYS 或 GLOBAL/ACTIVE）-> DENIED（ROOM_GLOBAL_FORBIDDEN）
   R3  CLOSED Room -> DENIED（ROOM_NOT_ACTIVE）；unknown room -> DENIED
       （ROOM_NOT_FOUND）
-  R4  非 scope project（project:sandbox-beta 等）-> DENIED（ROOM_OUT_OF_SCOPE）
-  R5  project:quant-research-workbench 的 ACTIVE PROJECT Room -> ADMITTED
-      （GOAL-EMH-5 §6 显式 bounded admission policy 扩展）
+  R4  缺 project identity 的 ACTIVE non-project shape -> DENIED
+  R5  任意 canonical ACTIVE PROJECT Room -> ADMITTED（无第二份 allowlist）
 
 运行：python -m unittest tests.ingestion.test_router
 """
@@ -19,8 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # D:\Engineering-M
 from runtime.ids import ulid
 from runtime.state import CanonicalState
 
-from ingestion.router import (ALLOWED_PROJECT_IDS, DECISION_ADMITTED,
-                              DECISION_DENIED, REASON_OK,
+from ingestion.router import (DECISION_ADMITTED, DECISION_DENIED, REASON_OK,
                               REASON_ROOM_GLOBAL_FORBIDDEN, REASON_ROOM_NOT_ACTIVE,
                               REASON_ROOM_NOT_FOUND, REASON_ROOM_OUT_OF_SCOPE,
                               admit, assert_admitted, RoomAdmissionError)
@@ -79,9 +77,9 @@ class TestRoomAdmissionMatrix(unittest.TestCase):
         self.assertEqual(reason, REASON_ROOM_NOT_FOUND)
         self.assertIsNone(room)
 
-    # ---- R4: 非 scope project deny ----
-    def test_r4_other_project_denied(self):
-        room = _room(project_id="project:sandbox-beta")
+    # ---- R4: malformed project shape deny ----
+    def test_r4_missing_project_identity_denied(self):
+        room = _room(project_id=None)
         decision, reason, _ = admit(_state_with(room), room["room_id"])
         self.assertEqual(decision, DECISION_DENIED)
         self.assertEqual(reason, REASON_ROOM_OUT_OF_SCOPE)
@@ -99,11 +97,12 @@ class TestRoomAdmissionMatrix(unittest.TestCase):
         self.assertEqual(reason, REASON_OK)
         self.assertEqual(returned["project_id"], "project:quant-research-workbench")
 
-    def test_r5_allowed_set_is_explicit_and_bounded(self):
-        # §6：显式 bounded policy——不是"所有 ACTIVE Room 自动允许"
-        self.assertEqual(ALLOWED_PROJECT_IDS,
-                         frozenset({"project:sandbox-alpha",
-                                    "project:quant-research-workbench"}))
+    def test_r5_new_canonical_project_admitted_without_second_allowlist(self):
+        room = _room(project_id="project:new-stack")
+        decision, reason, returned = admit(_state_with(room), room["room_id"])
+        self.assertEqual(decision, DECISION_ADMITTED)
+        self.assertEqual(reason, REASON_OK)
+        self.assertEqual(returned["project_id"], "project:new-stack")
 
 
 if __name__ == "__main__":

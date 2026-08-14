@@ -150,13 +150,15 @@ def verify_candidate():
 # ---------------------------------------------------------------------------
 # §4 独立字节级 sanitization 扫描
 # ---------------------------------------------------------------------------
-def sanitize_scan():
+def sanitize_scan(root=None):
+    root = Path(root) if root is not None else CANDIDATE_DIR
     report = {"gate": "BYTE_SANITIZATION", "result": "PASS",
+              "target": str(root),
               "blocked": False, "review_required": False,
               "scanned_files": 0, "high_risk_hits": [], "leak_hits": [],
               "keyword_only_hits": [], "exemptions": []}
-    for rel in sorted(tree_hashes(CANDIDATE_DIR)):
-        path = CANDIDATE_DIR / rel
+    for rel in sorted(tree_hashes(root)):
+        path = root / rel
         text = path.read_text(encoding="utf-8", errors="replace")
         report["scanned_files"] += 1
         for pat in HIGH_RISK_PATTERNS:
@@ -175,7 +177,9 @@ def sanitize_scan():
                                                     "word": m.group(0)})
 
     # 已知豁免（对照 builder 语义核实过的模式字面量 / fixture 人造值）
-    manifest = json.loads((CANDIDATE_DIR / "manifest.json").read_text(encoding="utf-8"))
+    manifest_path = root / "manifest.json"
+    manifest = (json.loads(manifest_path.read_text(encoding="utf-8"))
+                if manifest_path.is_file() else {})
     flagged = manifest.get("sanitization", {}).get("flagged_keyword_only", [])
     report["exemptions"] = [
         {"note": "manifest.json flagged_keyword_only 正则字面量（模式描述，非内容）",
@@ -193,6 +197,19 @@ def sanitize_scan():
         report["result"] = "WARN_REVIEW_REQUIRED"
         report["review_required"] = True
     return report
+
+
+def validate_release_tree(root):
+    """Independent semantic + byte-sanitization contract for a release tree."""
+    semantic = validate_readmodel_tree(root)
+    sanitization = sanitize_scan(root)
+    return {
+        "gate": "READMODEL_RELEASE_VALIDATION",
+        "target": str(Path(root)),
+        "semantic": semantic,
+        "sanitization": sanitization,
+        "pass": bool(semantic["pass"] and not sanitization["blocked"]),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -514,6 +531,10 @@ def main():
     if cmd == "sanitize":
         print(json.dumps(sanitize_scan(), ensure_ascii=False, indent=2))
         return 0
+    if cmd == "validate-release":
+        rep = validate_release_tree(sys.argv[2])
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0 if rep["pass"] else 1
     if cmd == "validate-tree":
         rep = validate_readmodel_tree(sys.argv[2])
         print(json.dumps(rep, ensure_ascii=False, indent=2))

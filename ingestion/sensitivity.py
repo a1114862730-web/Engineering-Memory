@@ -34,7 +34,7 @@ SENSITIVITY_CLASSES = (
     PUBLIC_SAFE, INTERNAL, CONFIDENTIAL, SECRET_BLOCKED, UNKNOWN_REVIEW_REQUIRED,
 )
 
-# Runtime Event semantic inspection：判定域与 durable JCS 域保持一致，但
+# Structured material semantic inspection：判定域与 durable JCS 域保持一致，但
 # secret 判定永远针对原始 semantic string leaf，而不是 JSON/JCS representation。
 SEMANTIC_SAFE = "SAFE"
 SEMANTIC_SECRET_BLOCKED = SECRET_BLOCKED

@@ -49,38 +49,23 @@ PIPELINE_REJECT_STATUSES = frozenset({
 _UNSET = object()
 
 
-def _preflight_runtime_semantics(raw, runtime_event=None):
-    """Runtime Event 下游二次防线；必须在 envelope/Candidate 落盘前运行。
-
-    Collector 传入完整 semantic event；同时解析 exact receipt bytes，防止调用方
-    给 benign context 却夹带 escaped JSON payload。非 Runtime Event 的普通
-    AgentReport/RuntimeReceipt 保持既有 ingestion 行为。
-    """
-    values = []
-    if runtime_event is not None:
-        values.append(runtime_event)
+def _preflight_structured_material(raw, context=None):
+    """所有结构化 Engineering Material 落盘前的语义 secret 二次防线。"""
+    values = [context] if context is not None else []
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         parsed = None
-    if type(parsed) is dict and "runtime_event_version" in parsed:
+    if type(parsed) is dict:
         values.append(parsed)
     for value in values:
         inspection = inspect_semantic_content(value)
         if inspection["decision"] == SEMANTIC_SECRET_BLOCKED:
             raise WriteLoopError(
-                "SECRET_BLOCKED: runtime event semantic content 未持久化")
+                "SECRET_BLOCKED: structured material 未持久化")
         if inspection["decision"] == SEMANTIC_INVALID_INPUT:
             raise WriteLoopError(
                 "INVALID_SEMANTIC_INPUT:%s" % inspection["reason_code"])
-
-
-def _runtime_event_audit_context(runtime_event):
-    """Candidate 只保存固定的非 payload 上下文字段。"""
-    if type(runtime_event) is not dict:
-        return None
-    return {key: runtime_event.get(key) for key in (
-        "event_type", "source_type", "goal_id", "task_id", "occurred_at")}
 
 
 class WriteLoopError(ValueError):
@@ -186,7 +171,7 @@ class WriteLoop:
                             source_revision=None, sensitivity_hint=None,
                             confidence="MEDIUM", authority_level=None,
                             verification_status=None, source_filename=None,
-                            note=None, runtime_event=None):
+                            note=None):
         """Inline AgentReport -> Candidate（硬上限 1 MiB，先 gate 后存原文）。
 
         report 只接受 inline str/bytes；Adapter 的 1 MiB / UTF-8 strict 守卫在
@@ -200,7 +185,7 @@ class WriteLoop:
             raw = bytes(report)
         else:
             raise WriteLoopError("inline AgentReport 必须为 str 或 bytes")
-        _preflight_runtime_semantics(raw, runtime_event)
+        _preflight_structured_material(raw)
         claim = claim.strip()
         if not claim:
             raise WriteLoopError("claim 必须为非空字符串")
@@ -257,16 +242,14 @@ class WriteLoop:
                                source_revision=None, sensitivity_hint=None,
                                confidence="MEDIUM", authority_level=None,
                                verification_status=None, source_filename=None,
-                               note=None, extra=None, runtime_event=None):
+                               note=None, extra=None):
         """Inline runtime receipt bytes -> Candidate（DETECTED，进 Inbox）。
 
-        Runtime Event Collector 的既有受控通道（镜像 intake_agent_report
-        模式）：receipt_kind 必须是 RuntimeReceiptAdapter 白名单内的 frozen
+        普通材料 intake 通道（镜像 intake_agent_report 模式）：receipt_kind
+        必须是 RuntimeReceiptAdapter 白名单内的 frozen
         source_type 形态（TEST_RESULT / RUNTIME_RECEIPT / POWERSHELL_FACT），
         adapter 自身强制该约束；exact bytes 先过只读 gate 再进入既有
         envelope store；candidate JSONL 仅存 source ref/hash，不复制 payload。
-        runtime_event: 采集层上下文元数据（event_type/source_type/goal_id/
-        task_id 等），只入 intake_source.fetch 审计，不参与 canonical。
         """
         if isinstance(receipt, str):
             raw = receipt.encode("utf-8")
@@ -274,7 +257,7 @@ class WriteLoop:
             raw = bytes(receipt)
         else:
             raise WriteLoopError("runtime receipt 必须为 str 或 bytes")
-        _preflight_runtime_semantics(raw, runtime_event)
+        _preflight_structured_material(raw)
         claim = claim.strip()
         if not claim:
             raise WriteLoopError("claim 必须为非空字符串")
@@ -311,9 +294,6 @@ class WriteLoop:
             "source_content_hash": envelope["source_content_hash"],
             "sensitivity_hint": sensitivity_hint,
         }
-        if runtime_event is not None:
-            intake_source["fetch"]["runtime_event"] = (
-                _runtime_event_audit_context(runtime_event))
         evidence = evidence_from_envelope(
             envelope, source_filename=result.source_filename)
         extra = dict(extra or {})
@@ -787,6 +767,30 @@ class WriteLoop:
         if not isinstance(intake_source, dict) or "fetch" not in intake_source:
             raise WriteLoopError("intake_source.fetch 缺失")
         fetch = intake_source["fetch"]
+        if intake_source.get("source_store") == "INGESTION_ENVELOPE_STORE":
+            ingestion_id = fetch.get("ingestion_id")
+            if not ingestion_id:
+                raise WriteLoopError("stored material 缺 ingestion_id")
+            envelope = load_envelope(self.pipeline.root, ingestion_id)
+            if envelope is None:
+                raise WriteLoopError(
+                    "stored material 不存在: %s" % ingestion_id)
+            validate_envelope(envelope)
+            expected_hash = intake_source.get("source_content_hash")
+            if (expected_hash
+                    and envelope["source_content_hash"] != expected_hash):
+                raise WriteLoopError(
+                    "stored material content_hash 不匹配: %s" % ingestion_id)
+            if envelope["requested_room_id"] != requested_room_id:
+                raise WriteLoopError(
+                    "stored material requested_room_id 不匹配: %s"
+                    % ingestion_id)
+            if (envelope["adapter_id"] != intake_source.get("adapter_id")
+                    or envelope["source_type"]
+                    != intake_source.get("source_type")):
+                raise WriteLoopError(
+                    "stored material adapter/type 不匹配: %s" % ingestion_id)
+            return envelope
         if intake_source["adapter_id"] == GitFileAdapter.adapter_id:
             result = GitFileAdapter().read_source(
                 fetch["repo_root"], fetch["commit_revision"],

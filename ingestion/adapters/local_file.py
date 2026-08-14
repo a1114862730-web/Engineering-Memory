@@ -1,7 +1,7 @@
-"""LocalFileAdapter v1：本地文件 exact bytes 摄入（GOAL-EMH-3 §6）。
+"""LocalFileAdapter v1：统一普通工程材料 exact bytes 摄入。
 
 只做三件事（与 Adapter 契约一致）：
-1. read exact bytes——不解析内容、不做目录扫描，单个文件显式指定路径；
+1. read exact bytes——不解析内容；目录发现由 Batch Driver 负责；
 2. identify source——source_ref = 规范化绝对路径 URI（file://），
    source_revision = 文件 mtime（ISO-8601 UTC，毫秒）；
 3. produce envelope——source_content_hash = SHA-256(exact bytes)（§3 immutable
@@ -13,7 +13,10 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..envelope import EnvelopeError, build_envelope
+from .contract import (DEFAULT_MAX_SOURCE_BYTES, AdapterError, AdapterResult,
+                       ERR_INVALID_SOURCE_REF, ERR_OVERSIZE_SOURCE,
+                       ERR_SOURCE_NOT_FOUND, ERR_UNSUPPORTED_SOURCE_ENCODING)
+from ..envelope import EnvelopeError, source_bytes_sha256
 
 
 class LocalFileAdapterError(ValueError):
@@ -32,20 +35,89 @@ class LocalFileAdapter:
     adapter_id = "local-file-adapter-v1"
     adapter_version = "0.1.0"
 
-    def read_source(self, path):
-        """读取 exact bytes + source identity；目录/不存在 -> 显式拒绝。"""
+    def read_source(self, path, *, source_type="DOCUMENT",
+                    requested_room_id=None, source_ref=None,
+                    source_revision=None, source_filename=None,
+                    max_source_bytes=DEFAULT_MAX_SOURCE_BYTES,
+                    authority_hint=None, claim_domain_hint=None,
+                    sensitivity_hint=None):
+        """单个 Markdown/TXT/JSON 等工程材料 -> AdapterResult。"""
         p = Path(path)
         if p.is_dir():
-            raise LocalFileAdapterError("目录不可作为 source（仅接受单个文件）: %s" % p)
+            raise AdapterError(ERR_INVALID_SOURCE_REF,
+                               "目录不可作为单项 source: %s" % p)
         if not p.is_file():
-            raise LocalFileAdapterError("source 文件不存在: %s" % p)
+            raise AdapterError(ERR_SOURCE_NOT_FOUND,
+                               "source 文件不存在: %s" % p)
         try:
             source_bytes = p.read_bytes()
         except OSError as exc:
-            raise LocalFileAdapterError("source 读取失败: %s: %s" % (p, exc)) from exc
+            raise AdapterError(ERR_SOURCE_NOT_FOUND,
+                               "source 读取失败: %s: %s" % (p, exc)) from exc
+        if len(source_bytes) > max_source_bytes:
+            raise AdapterError(
+                ERR_OVERSIZE_SOURCE,
+                "source 超过 max_source_bytes=%d（实际 %d bytes）"
+                % (max_source_bytes, len(source_bytes)),
+                {"source_size": len(source_bytes),
+                 "max_source_bytes": max_source_bytes})
+        try:
+            source_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AdapterError(ERR_UNSUPPORTED_SOURCE_ENCODING,
+                               "source 不是 UTF-8 文本: %s" % exc) from exc
         resolved = p.resolve()
-        source_ref = "file://" + str(resolved).replace(os.sep, "/")
-        return source_bytes, source_ref, _mtime_iso(p)
+        result = AdapterResult(
+            adapter_id=self.adapter_id,
+            adapter_version=self.adapter_version,
+            source_type=source_type,
+            source_ref=source_ref or (
+                "file://" + str(resolved).replace(os.sep, "/")),
+            source_revision=source_revision or _mtime_iso(p),
+            exact_source_bytes=source_bytes,
+            source_content_hash=source_bytes_sha256(source_bytes),
+            source_metadata={"source_form": "file"},
+            requested_room_id=requested_room_id,
+            authority_hint=authority_hint,
+            claim_domain_hint=claim_domain_hint,
+            sensitivity_hint=sensitivity_hint,
+            source_filename=source_filename or p.name,
+        )
+        return result.check_size(max_source_bytes).check_supported_encoding()
+
+    def read_inline(self, content, *, source_ref, source_type="CHAT_RECORD",
+                    requested_room_id=None, source_revision=None,
+                    source_filename="handoff.txt",
+                    max_source_bytes=DEFAULT_MAX_SOURCE_BYTES,
+                    authority_hint=None, claim_domain_hint=None,
+                    sensitivity_hint=None):
+        """显式 inline handoff/text material；source_ref 必须稳定且非空。"""
+        if isinstance(content, str):
+            raw = content.encode("utf-8")
+        elif isinstance(content, (bytes, bytearray)):
+            raw = bytes(content)
+        else:
+            raise AdapterError(ERR_INVALID_SOURCE_REF,
+                               "inline content 必须为 str/bytes")
+        if not (isinstance(source_ref, str) and source_ref.strip()):
+            raise AdapterError(ERR_INVALID_SOURCE_REF,
+                               "inline material 必须显式 source_ref")
+        result = AdapterResult(
+            adapter_id=self.adapter_id,
+            adapter_version=self.adapter_version,
+            source_type=source_type,
+            source_ref=source_ref.strip(),
+            source_revision=source_revision,
+            exact_source_bytes=raw,
+            source_content_hash=source_bytes_sha256(raw),
+            source_metadata={"source_form": "inline"},
+            requested_room_id=requested_room_id,
+            authority_hint=authority_hint,
+            claim_domain_hint=claim_domain_hint,
+            sensitivity_hint=sensitivity_hint,
+            source_filename=source_filename,
+        )
+        return result.check_size(max_source_bytes).check_supported_encoding()
 
     def ingest(self, path, requested_room_id, source_type, *, producer="INGESTOR",
                source_ref=None, source_revision=None, source_filename=None,
@@ -55,21 +127,14 @@ class LocalFileAdapter:
         返回完整校验过的 envelope；任何失败抛 LocalFileAdapterError /
         EnvelopeError（写入前 REJECT）。
         """
-        source_bytes, auto_ref, auto_revision = self.read_source(path)
-        filename = source_filename if source_filename is not None else Path(path).name
         try:
-            return build_envelope(
-                source_bytes=source_bytes,
-                source_ref=source_ref or auto_ref,
-                source_type=source_type,
+            result = self.read_source(
+                path, source_type=source_type,
                 requested_room_id=requested_room_id,
-                producer=producer,
-                adapter_id=self.adapter_id,
-                adapter_version=self.adapter_version,
-                source_filename=filename,
-                source_revision=source_revision or auto_revision,
+                source_ref=source_ref, source_revision=source_revision,
+                source_filename=source_filename,
                 sensitivity_hint=sensitivity_hint,
-                claim_domain_hint=claim_domain_hint,
-            )
+                claim_domain_hint=claim_domain_hint)
+            return result.to_envelope(producer=producer)
         except EnvelopeError as exc:
             raise LocalFileAdapterError("envelope 构造失败: %s" % exc) from exc

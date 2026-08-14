@@ -9,6 +9,7 @@ replay / 审计无需原始文件仍可核验字节 identity。
 """
 import json
 import os
+import tempfile
 
 from runtime.jcs import canonical_json
 
@@ -33,10 +34,7 @@ def write_receipt(root, ingestion_id, payload):
     if "ingestion_id" not in payload or payload["ingestion_id"] != ingestion_id:
         raise ReceiptError("receipt payload.ingestion_id 与路径不一致")
     path = os.path.join(_receipt_dir(root), ingestion_id + ".json")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(canonical_json(payload))
-        fh.write("\n")
+    _atomic_write_json(path, payload)
     return path
 
 
@@ -55,11 +53,28 @@ def load_receipt(root, ingestion_id):
 def save_envelope(root, envelope):
     """完整 envelope 持久化（canonical JSON；用于 replay 与字节级核验）。"""
     path = os.path.join(_envelope_dir(root), envelope["ingestion_id"] + ".json")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(canonical_json(envelope))
-        fh.write("\n")
+    _atomic_write_json(path, envelope)
     return path
+
+
+def _atomic_write_json(path, payload):
+    """Write one canonical JSON snapshot via same-filesystem fsync + replace."""
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(
+        prefix=".%s." % os.path.basename(path), suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write((canonical_json(payload) + "\n").encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def load_envelope(root, ingestion_id):

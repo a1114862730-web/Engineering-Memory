@@ -1,11 +1,8 @@
 """RoomAdmission：requested_room_id -> canonical ROOM 实体准入判定（GOAL-EMH-3 §8）。
 
-显式 bounded admission policy（GOAL-EMH-5 §6）：
-- 只接受 ALLOWED_PROJECT_IDS 中 project 的 ACTIVE PROJECT Room；
-- 当前允许：project:sandbox-alpha（GOAL-3 proving）、
-  project:quant-research-workbench（GOAL-EMH-5 首个真实项目）；
-- 禁止改为"所有 ACTIVE Room 自动允许 ingestion"；新增项目必须显式扩展
-  ALLOWED_PROJECT_IDS（第一版仍使用显式 bounded admission policy）；
+Canonical-backed admission policy：
+- 只接受 canonical state 中明确存在的 ACTIVE PROJECT Room；
+- 项目身份与 room 生命周期由 canonical 决定，不维护第二份项目 allowlist；
 - 该 policy 是运行期判定事实，不是 Canonical Truth（Room 创建/状态变更
   仍以 canonical Journal 为准）；
 - GLOBAL（room_type=GLOBAL / status=ALWAYS）-> DENIED（GLOBAL promotion 禁用，
@@ -21,15 +18,6 @@
 class RoomAdmissionError(ValueError):
     """准入拒绝（DENIED）；message 即 reason。"""
 
-
-# 显式 bounded admission policy：允许摄入的 project_id 白名单（GOAL-EMH-5 §6）
-ALLOWED_PROJECT_IDS = frozenset({
-    "project:sandbox-alpha",
-    "project:quant-research-workbench",
-})
-
-# 向后兼容别名（错误消息引用第一个允许项目）
-SCOPE_PROJECT_ID = "project:sandbox-alpha"
 
 DECISION_ADMITTED = "ADMITTED"
 DECISION_DENIED = "DENIED"
@@ -58,7 +46,9 @@ def admit(state, requested_room_id):
         return DECISION_DENIED, REASON_ROOM_GLOBAL_FORBIDDEN, room
     if status != "ACTIVE":
         return DECISION_DENIED, REASON_ROOM_NOT_ACTIVE, room
-    if room.get("room_type") != "PROJECT" or room.get("project_id") not in ALLOWED_PROJECT_IDS:
+    if (room.get("room_type") != "PROJECT"
+            or not isinstance(room.get("project_id"), str)
+            or not room.get("project_id")):
         return DECISION_DENIED, REASON_ROOM_OUT_OF_SCOPE, room
     return DECISION_ADMITTED, REASON_OK, room
 
@@ -68,7 +58,6 @@ def assert_admitted(state, requested_room_id):
     decision, reason, room = admit(state, requested_room_id)
     if decision != DECISION_ADMITTED:
         raise RoomAdmissionError(
-            "ROOM_ADMISSION_DENIED %s: %s（显式 bounded admission policy 仅接受 "
-            "%s 的 ACTIVE PROJECT Room）"
-            % (requested_room_id, reason, "、".join(sorted(ALLOWED_PROJECT_IDS))))
+            "ROOM_ADMISSION_DENIED %s: %s（仅接受 canonical 中明确存在的 "
+            "ACTIVE PROJECT Room）" % (requested_room_id, reason))
     return room

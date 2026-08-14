@@ -1,43 +1,47 @@
-# Engineering Memory Hub — GOAL 0
+# Engineering Memory Hub
 
-> 验证一个问题：**一个完全新的 ChatGPT 会话，在没有旧聊天上下文帮助的情况下，
-> 能否通过一个稳定 Front Door，找到正确的 Room、当前事实、历史事实、supersession 和 provenance？**
-
-当前工作模式：`MEMORY_WORK`（见 [work_mode.json](work_mode.json)）
-
----
-
-## 机器锚点（Front Door）
+Engineering Memory Hub（EMH）在工程完成或暂停后读取已有材料，将有来源、可审核的工程总结发布为未来 AI 可回读的长期记忆。
 
 ```text
-EMH_FRONTDOOR_V1
+Existing Engineering Materials
+            ↓
+Material Intake（取料）
+            ↓
+Memory Synthesis（炒菜）
+            ↓
+Memory Publishing（上菜）
+            ↓
+Fresh AI / Future Chat Readback
 ```
 
-- Schema：`EMH_SCHEMA=0.1`（实验 Schema，正式 v0.1 属于下一 Goal）
-- 当前 Active Room：`EMH_ACTIVE_ROOM=project:sandbox-alpha`
-- 当前快照：`EMH_SNAPSHOT=EMH-SNAP-0001`
-- 校验状态：`EMH_VALIDATION=PASS`（fixture schema 与结构校验，见 tests/goal0/validate.py）
+工程不需要为了 EMH 改变执行方式。Goal、Task Card、Guard、Runtime Event、emitter、daemon 或 resident worker 都不是正式主线的前置条件；延迟整理是正常产品行为。
 
-Front Door 完整入口位于 [readmodel/engineering-memory-catalog/README.md](readmodel/engineering-memory-catalog/README.md)。
-定位方式：**repository + unique marker**，不依赖记住某个具体文件名。
+## 当前架构
 
----
+| 层 | 入口 | 责任 |
+|---|---|---|
+| Material Intake | `ingestion/` | 普通项目材料、Git 历史与 handoff；exact bytes、SHA-256、来源身份、UTF-8/size、secret gate、批量逐项隔离 |
+| Memory Synthesis | `ingestion/synthesis.py` + `console/console_runtime/write_loop.py` | 多材料归纳、冲突与 `EVIDENCE_GAP` 保留、Candidate、人工 review/approve |
+| Memory Publishing | frozen `runtime/` + `readmodel/` | Journal、Checkpoint、SQLite、FTS、Read Model、Publish Gate |
+| Readback | `console/console_runtime/recall.py` + API/MCP | Current / History / Why / Decision / Evidence / Provenance / Timeline |
 
-## 目录导航
+Active architecture source：[`docs/POST_HOC_MEMORY_MAINLINE_V1.md`](docs/POST_HOC_MEMORY_MAINLINE_V1.md)。Canonical 合同：[`docs/CANONICAL_MEMORY_CONTRACT_V0_1.md`](docs/CANONICAL_MEMORY_CONTRACT_V0_1.md)。
 
-| 路径 | 内容 |
-|---|---|
-| [docs/GOAL0_READ_PATH_TEST_PLAN.md](docs/GOAL0_READ_PATH_TEST_PLAN.md) | 固定测试问题 Q1-Q10 与期望答案（评测基准） |
-| [readmodel/engineering-memory-catalog](readmodel/engineering-memory-catalog) | Catalog：房间注册、知识地图、关闭房间摘要 |
-| [readmodel/engineering-memory-room-sandbox](readmodel/engineering-memory-room-sandbox) | Sandbox Room：memories / decisions / timeline / provenance |
-| [fixtures/goal0](fixtures/goal0) | 24 条人工 fixture（答案已知的人造测试数据）与期望答案 |
-| [tests/goal0](tests/goal0) | 校验脚本与 ChatGPT Read Path Matrix |
-| [sandbox](sandbox) | 本地实验载体（未整理输入区说明） |
+## 安全与权威边界
 
-## 核心规则（GOAL 0 实验范围）
+- Adapter 只获取来源并形成统一 envelope；不直接写 canonical。
+- Secret rejection 保持 zero-footprint；未知或矛盾事实不得静默折成成功结论。
+- Agent interpretation 不等于 Human Ruling，人工批准也不自动改变来源 authority。
+- Canonical write 只通过既有受控 pipeline；approval 与 candidate/review-packet digest 绑定。
+- `runtime/` 与 `schema/v0.1/` 是冻结核心；派生 Read Model 可重建，Publish Gate 独立校验。
+- generated 与最终 publish tree 均由同一独立字节级 sanitization oracle 校验；语义 gate 不能替代敏感内容 gate。
 
-- `GLOBAL + ACTIVE Room` = 默认 Detail Search 空间。
-- `CLOSED Room`：Catalog 可发现、Summary 可读、Detail 默认不进入普通检索。
-- 本轮不安装任何外部服务（TencentDB / Mem0 / Hindsight / Graphiti / Cognee / MFS / 向量库 / MCP 全部 HOLD）。
-- 现有项目仓库为 READ_ONLY_SOURCE，本轮不修改、不提交。
-- 不读取/不复制 secrets、token、credentials；不导入真实历史聊天。
+## 测试执行合同
+
+从仓库根运行 `tools/run_tests.ps1 -Python <python.exe> -Suite full`。也可显式设置 `EMH_TEST_PYTHON`，或使用项目本地 `.venv\Scripts\python.exe`；runner 不猜 PATH、不自动安装依赖或创建环境。`-Suite targeted` 只运行本轮 Material Mainline 定向回归，不能替代 full closeout evidence。
+
+## 历史路线
+
+Runtime Event / Runtime Capture 已退出 active product path。两份原协议文档仅作为历史记录，说明曾经探索的安全不变量；旧 capture CLI、activation mode、emitter/collector/outbox wiring 不是当前入口。
+
+GOAL-0 fixture、旧 catalog、历史 final reports 与旧 E2E 仍可用于回归和考古，但不代表当前产品事实。

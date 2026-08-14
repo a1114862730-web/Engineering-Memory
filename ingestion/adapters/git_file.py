@@ -36,9 +36,11 @@ from pathlib import Path
 
 from .contract import (DEFAULT_MAX_SOURCE_BYTES, AdapterError, AdapterResult,
                        ERR_CREDENTIAL_METADATA, ERR_INVALID_SOURCE_REF,
+                       ERR_HISTORY_RANGE_EXCEEDED, ERR_REPOSITORY_MISMATCH,
                        ERR_OVERSIZE_SOURCE, ERR_SOURCE_NOT_FOUND,
                        ERR_UNSUPPORTED_OBJECT_TYPE)
 from ..envelope import source_bytes_sha256
+from runtime.jcs import canonical_json
 
 # ls-tree 输出：<mode> <type> <object>\t<path>
 _LS_TREE_LINE = re.compile(r"^(\d{6}) (blob|tree|commit)\s+([0-9a-f]{40})\t")
@@ -54,6 +56,13 @@ _CREDENTIAL_URL = re.compile(r"^(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@"
 # 可作为长期 source identity 的 URL scheme（§7：Windows 本机绝对路径
 # 不得持久化为长期 source identity，只留在 operation metadata）
 _URL_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+# SCP-style SSH remote.  The required user@host prefix keeps Windows C:\repo
+# and other local paths out of this branch.
+_SCP_REMOTE = re.compile(
+    r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s]+$")
+
+MAX_HISTORY_COMMITS = 100
+DEFAULT_MAX_PATCH_BYTES = 512 * 1024
 
 
 class _SanitizedRemote:
@@ -64,7 +73,8 @@ class _SanitizedRemote:
     def __init__(self, url, had_credential):
         self.url = url
         self.had_credential = had_credential
-        self.is_url = bool(url) and bool(_URL_SCHEME.match(url))
+        self.is_url = bool(url) and bool(
+            _URL_SCHEME.match(url) or _SCP_REMOTE.match(url))
 
 
 def sanitize_remote_url(url):
@@ -77,6 +87,8 @@ def sanitize_remote_url(url):
     if not isinstance(url, str) or not url.strip():
         return _SanitizedRemote(None, False)
     stripped = url.strip()
+    if _SCP_REMOTE.match(stripped):
+        return _SanitizedRemote(stripped, False)
     if not _URL_SCHEME.match(stripped):
         return _SanitizedRemote(None, False)  # 本地路径：不构成长期 identity
     match = _CREDENTIAL_URL.match(stripped)
@@ -284,6 +296,222 @@ class GitFileAdapter:
         )
         result.check_size(max_source_bytes)
         return result
+
+    def _git_bytes(self, repo_root, label, *args):
+        proc = self._git(repo_root, *args)
+        if proc.returncode != 0:
+            raise AdapterError(
+                ERR_SOURCE_NOT_FOUND,
+                "%s 失败" % label,
+                {"operation": label, "returncode": proc.returncode})
+        return proc.stdout
+
+    @staticmethod
+    def _utf8(raw, label):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AdapterError(
+                ERR_INVALID_SOURCE_REF,
+                "%s 不是 UTF-8 可表达的 Git material" % label) from exc
+
+    @staticmethod
+    def _assert_repository_identity(actual, expected):
+        if expected is not None and actual != expected:
+            raise AdapterError(
+                ERR_REPOSITORY_MISMATCH,
+                "repository identity 与期望不匹配",
+                {"expected_repository_identity": expected,
+                 "actual_repository_identity": actual})
+
+    def _changed_files(self, repo_root, commit_sha):
+        raw = self._git_bytes(
+            repo_root, "git changed-files", "diff-tree", "--root",
+            "--no-commit-id", "--name-status", "-r", "-M", "-z",
+            commit_sha)
+        fields = raw.split(b"\0")
+        if fields and fields[-1] == b"":
+            fields.pop()
+        changed = []
+        index = 0
+        while index < len(fields):
+            status = self._utf8(fields[index], "git change status")
+            index += 1
+            path_count = 2 if status[:1] in ("R", "C") else 1
+            if index + path_count > len(fields):
+                raise AdapterError(ERR_INVALID_SOURCE_REF,
+                                   "git changed-files 输出不完整")
+            paths = [self._utf8(item, "git changed path")
+                     for item in fields[index:index + path_count]]
+            index += path_count
+            item = {"status": status, "path": paths[-1]}
+            if path_count == 2:
+                item["previous_path"] = paths[0]
+            changed.append(item)
+        return changed
+
+    def _commit_record(self, repo_root, commit_sha, *, include_patch,
+                       max_patch_bytes):
+        raw = self._git_bytes(
+            repo_root, "git commit metadata", "show", "-s",
+            "--format=%H%x00%P%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B",
+            commit_sha)
+        parts = self._utf8(raw, "git commit metadata").split("\x00", 8)
+        if len(parts) != 9:
+            raise AdapterError(ERR_INVALID_SOURCE_REF,
+                               "git commit metadata 输出无法解析")
+        record = {
+            "commit_sha": parts[0],
+            "parent_shas": [item for item in parts[1].split(" ") if item],
+            "author": {"name": parts[2], "email": parts[3],
+                       "date": parts[4]},
+            "committer": {"name": parts[5], "email": parts[6],
+                          "date": parts[7]},
+            "message": parts[8].rstrip("\n"),
+            "changed_files": self._changed_files(repo_root, commit_sha),
+        }
+        diffstat = self._git_bytes(
+            repo_root, "git diffstat", "show", "--format=", "--stat",
+            "--no-renames", "--no-color", commit_sha)
+        record["diffstat"] = self._utf8(diffstat, "git diffstat").rstrip("\n")
+        if include_patch:
+            patch = self._git_bytes(
+                repo_root, "git patch", "show", "--format=", "--patch",
+                "--no-ext-diff", "--no-color", "--find-renames", commit_sha)
+            if len(patch) > max_patch_bytes:
+                raise AdapterError(
+                    ERR_OVERSIZE_SOURCE,
+                    "commit patch 超过 max_patch_bytes=%d" % max_patch_bytes,
+                    {"patch_size": len(patch),
+                     "max_patch_bytes": max_patch_bytes,
+                     "commit_sha": commit_sha})
+            record["patch"] = self._utf8(patch, "git patch")
+        return record
+
+    def _head_facts(self, repo_root):
+        head = self._resolve_commit(repo_root, "HEAD")
+        branch_proc = self._git(repo_root, "symbolic-ref", "--quiet", "--short",
+                                "HEAD")
+        branch = None
+        if branch_proc.returncode == 0:
+            branch = self._utf8(branch_proc.stdout,
+                                "git symbolic-ref").strip() or None
+        return {"head_sha": head, "branch": branch,
+                "detached_head": branch is None}
+
+    def read_commit(self, repo_root, commit_revision, *,
+                    requested_room_id=None, include_patch=True,
+                    expected_repository_identity=None,
+                    max_patch_bytes=DEFAULT_MAX_PATCH_BYTES,
+                    max_source_bytes=DEFAULT_MAX_SOURCE_BYTES,
+                    source_filename=None, sensitivity_hint=None,
+                    authority_hint=None, claim_domain_hint=None):
+        """只读取得单个 commit 的 identity/metadata/files/diff material。"""
+        root = Path(repo_root).resolve()
+        if not root.is_dir():
+            raise AdapterError(ERR_SOURCE_NOT_FOUND,
+                               "repo_root 不存在: %s" % root)
+        commit_sha = self._resolve_commit(root, commit_revision)
+        identity, meta = self._repo_identity(root)
+        self._assert_repository_identity(identity, expected_repository_identity)
+        document = {
+            "material_contract_version": "EMH_GIT_MATERIAL_V1",
+            "material_kind": "GIT_COMMIT",
+            "repository_identity": identity,
+            "commit": self._commit_record(
+                root, commit_sha, include_patch=include_patch,
+                max_patch_bytes=max_patch_bytes),
+        }
+        raw = (canonical_json(document) + "\n").encode("utf-8")
+        result = AdapterResult(
+            adapter_id=self.adapter_id,
+            adapter_version=self.adapter_version,
+            source_type="GIT_COMMIT",
+            source_ref="git:commit://%s/%s" % (identity, commit_sha),
+            source_revision=commit_sha,
+            exact_source_bytes=raw,
+            source_content_hash=source_bytes_sha256(raw),
+            source_metadata={**meta, "material_kind": "GIT_COMMIT",
+                             "commit_sha": commit_sha},
+            requested_room_id=requested_room_id,
+            authority_hint=authority_hint,
+            claim_domain_hint=claim_domain_hint,
+            sensitivity_hint=sensitivity_hint,
+            source_filename=source_filename or (
+                "commit-%s.json" % commit_sha[:12]),
+        )
+        return result.check_size(max_source_bytes).check_supported_encoding()
+
+    def read_history(self, repo_root, *, end_revision, start_revision=None,
+                     max_commits=50, include_patches=False,
+                     requested_room_id=None,
+                     expected_repository_identity=None,
+                     max_patch_bytes=DEFAULT_MAX_PATCH_BYTES,
+                     max_source_bytes=DEFAULT_MAX_SOURCE_BYTES,
+                     source_filename=None, sensitivity_hint=None,
+                     authority_hint=None, claim_domain_hint=None):
+        """只读取得 bounded commit history；显式 range 超限时拒绝不截断。"""
+        if not (isinstance(max_commits, int) and not isinstance(max_commits, bool)
+                and 0 < max_commits <= MAX_HISTORY_COMMITS):
+            raise AdapterError(
+                ERR_INVALID_SOURCE_REF,
+                "max_commits 必须为 1..%d" % MAX_HISTORY_COMMITS)
+        root = Path(repo_root).resolve()
+        if not root.is_dir():
+            raise AdapterError(ERR_SOURCE_NOT_FOUND,
+                               "repo_root 不存在: %s" % root)
+        end_sha = self._resolve_commit(root, end_revision)
+        start_sha = (self._resolve_commit(root, start_revision)
+                     if start_revision is not None else None)
+        revision_range = ("%s..%s" % (start_sha, end_sha)
+                          if start_sha else end_sha)
+        limit = max_commits + 1 if start_sha else max_commits
+        raw_shas = self._git_bytes(
+            root, "git bounded history", "rev-list", "--reverse",
+            "--topo-order", "--max-count=%d" % limit, revision_range)
+        shas = [line for line in self._utf8(
+            raw_shas, "git bounded history").splitlines() if line]
+        if start_sha and len(shas) > max_commits:
+            raise AdapterError(
+                ERR_HISTORY_RANGE_EXCEEDED,
+                "显式 history range 超过 max_commits=%d" % max_commits,
+                {"max_commits": max_commits, "start_sha": start_sha,
+                 "end_sha": end_sha})
+        identity, meta = self._repo_identity(root)
+        self._assert_repository_identity(identity, expected_repository_identity)
+        records = [self._commit_record(
+            root, sha, include_patch=include_patches,
+            max_patch_bytes=max_patch_bytes) for sha in shas]
+        document = {
+            "material_contract_version": "EMH_GIT_MATERIAL_V1",
+            "material_kind": "GIT_HISTORY",
+            "repository_identity": identity,
+            "range": {"start_exclusive": start_sha, "end_inclusive": end_sha,
+                      "max_commits": max_commits},
+            "head_facts": self._head_facts(root),
+            "commits": records,
+        }
+        raw = (canonical_json(document) + "\n").encode("utf-8")
+        result = AdapterResult(
+            adapter_id=self.adapter_id,
+            adapter_version=self.adapter_version,
+            source_type="GIT_COMMIT",
+            source_ref="git:history://%s/%s..%s" % (
+                identity, start_sha or "ROOT", end_sha),
+            source_revision=end_sha,
+            exact_source_bytes=raw,
+            source_content_hash=source_bytes_sha256(raw),
+            source_metadata={**meta, "material_kind": "GIT_HISTORY",
+                             "start_sha": start_sha, "end_sha": end_sha,
+                             "commit_count": len(records)},
+            requested_room_id=requested_room_id,
+            authority_hint=authority_hint,
+            claim_domain_hint=claim_domain_hint,
+            sensitivity_hint=sensitivity_hint,
+            source_filename=source_filename or (
+                "history-%s.json" % end_sha[:12]),
+        )
+        return result.check_size(max_source_bytes).check_supported_encoding()
 
     def ingest(self, repo_root, commit_revision, relative_path, *,
                requested_room_id, **kw):

@@ -120,7 +120,12 @@ root_readme = ROOT.joinpath("README.md").read_text(encoding="utf-8")
 for marker in ["EMH_FRONTDOOR_V1", "EMH_SCHEMA=0.1", "EMH_ACTIVE_ROOM=project:sandbox-alpha",
                "EMH_SNAPSHOT=EMH-SNAP-0001", "EMH_VALIDATION=PASS"]:
     check(f"frontdoor_{marker.replace('=', '_')}", marker in cat_readme)
-check("frontdoor_marker_in_root_readme", "EMH_FRONTDOOR_V1" in root_readme)
+check("historical_frontdoor_not_current_root",
+      "EMH_ACTIVE_ROOM=project:sandbox-alpha" not in root_readme)
+check("post_hoc_mainline_in_root_readme",
+      "Material Intake（取料）" in root_readme
+      and "Memory Synthesis（炒菜）" in root_readme
+      and "Memory Publishing（上菜）" in root_readme)
 
 # --- 12. secrets scan (fixtures + readmodel only) -------------------------------
 SENSITIVE = re.compile(
