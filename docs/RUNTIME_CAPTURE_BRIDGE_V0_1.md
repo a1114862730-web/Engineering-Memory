@@ -124,13 +124,16 @@ python console/emh.py capture-git-closeout --repo-root D:\quant-research-workben
    git 收口再"记得"运行 memory sensor）。职责分层：
    - Orchestrator：existing closeout validation → 明确授权的 Git closeout
      动作（`-CommitPaths` + `-Message`，可选 `-Push`）→ verify post-head →
-     verify clean → **自动** invoke Generic EMH Git Sensor（零额外 memory 动作，
-     `extra_memory_action_required=false`）；
+     verify clean → 冻结 Git facts → **自动**进入 Memory preflight 与 Generic
+     EMH Git Sensor（零额外 memory 动作，`extra_memory_action_required=false`）；
+     Memory preflight 只裁决 Memory Capture 是否可运行，**不得否决已授权的 Git
+     动作，也不得回滚已经完成的 Git 动作**（完整权力边界见 §8.7）；
    - Generic EMH Git Sensor（`emh.py capture-git-closeout`）：永远只读 Git
      facts，永远不能 git add/commit/push。
    前置全 clean（post_head 存在 / worktree / staged / untracked /
    index.lock）才形成 `GIT_CLOSEOUT`；任一不满足 → `GIT_CLOSEOUT_BLOCKED`
-   （不产生事件，机器原因输出）。
+   （不产生事件，机器原因输出）。这里的“前置”仅是 Sensor 事件形成条件，
+   **不是** Git action 的执行条件。
 3. **Agent Receipt（Official Agent Task Completion Carrier）**：
    `scripts/complete_task.ps1` 是模型无关的正式任务完成载体（Final Closure
    §9/§10/§11）：建立 structured receipt destination（`<RuntimeRoot>/<TaskId>/agent-receipt.json`）→
@@ -279,6 +282,95 @@ temp_log none / filesystem_write none`——off 是彻底没有 Memory Runtime �
   自动 AGENT_REPORTED；无 receipt → `NO_RECEIPT`）；
 - 禁止终端抓取 / tail / stdout 猜测（§11）；Agent Receipt failure 不影响
   Machine Facts 链（§12）。
+
+### 8.7 Git / Memory Independence（合同同步）
+
+本节同步两个独立且共同构成 Git / Memory Independence 的修复；两者不得混为
+同一个修复：
+
+1. **Fact Separation**（Quant `facad6b`）：Git Fact 与 Memory Delivery Fact
+   分域表达。`receipt_v3` 必须保留四个事实域：
+
+   ```yaml
+   receipt_v3:
+     git_operation:
+     git_verification:
+     memory_capture:
+     closeout_verified:
+   ```
+
+   `closeout_verified` **只由 Git verification 决定**，不得由
+   `memory_capture.status` 决定。
+2. **Execution Separation**（Quant `b63099b`）：Git Execution Authorization
+   与 Memory Runtime Availability 分离。Memory runtime preflight 仍然是
+   Memory domain 的必经检查，但其裁决权只限于 Memory Capture；它不得决定
+   已获授权的 Git action 是否执行。
+
+权力与事实边界如下；这是概念顺序，不把实现代码的逐行顺序写死：
+
+```text
+authorized Git closeout
+→ Git action
+→ Git facts frozen
+→ Git verification
+→ Memory preflight
+→ Memory capture
+→ receipt combines independent facts
+```
+
+Memory preflight **没有被废除**。它继续检查 EMH runtime identity resolution、
+EMH CLI sanity、runtime dependency readiness 与 capture import graph readiness。
+例如 `EMH_CLI_NOT_FOUND`、`EMH_PYTHON_OVERRIDE_INVALID`、
+`EMH_RESIDENT_RUNTIME_NOT_FOUND`、`EMH_RESIDENT_RUNTIME_INVALID`、
+`EMH_RUNTIME_DEPENDENCY_CHECK_FAILED` 或
+`EMH_CAPTURE_IMPORT_GRAPH_CHECK_FAILED`，必须记录为：
+
+```yaml
+memory_capture:
+  status: PRECHECK_FAILED
+```
+
+这些 Memory 失败不得改写为 `Git action = skipped`。同理，Memory capture
+失败不得把已经完成的 Git action 回滚或重写为 Git 失败。以下混合状态均为
+合法且互不矛盾的事实组合：
+
+```yaml
+# Case A — Git closeout 成功；Memory Capture 本轮不可用
+git_operation: { committed: true, pushed: true }
+git_verification: { status: VERIFIED }
+memory_capture: { status: PRECHECK_FAILED }
+
+# Case B — Git push 与 Memory preflight 分别失败
+git_operation: { committed: true, pushed: false }
+git_verification: { status: NOT_VERIFIED }
+memory_capture: { status: PRECHECK_FAILED }
+
+# Case C — Git 与 Memory 两域均成功
+git_operation: { committed: true, pushed: true }
+memory_capture: { status: DURABLY_CAPTURED }
+
+# Case D — Git 成功；capture mode 为 off
+git_operation: { committed: true, pushed: true }
+memory_capture: { status: SKIPPED_MODE_OFF }
+```
+
+Orchestrator 的进程退出码只表达 Git closeout 成败，不把 Memory availability
+提升为 Git execution veto：
+
+| 结果 | exit |
+|---|---:|
+| Git 成功、Memory 成功 | `0` |
+| Git 成功、Memory preflight 失败 | `0` |
+| Git 成功、Memory capture 失败 | `0` |
+| Git commit 失败 | `1` |
+| Git push 失败 | `1` |
+
+因此 `Memory failure != Git closeout process failure`，而真实 Git failure 仍是
+真实 closeout failure。本节不改变 §6 的 mode 合同：missing / empty
+`EMH_RUNTIME_CAPTURE` 仍默认为 `off`，合法值仍仅为 `off` / `dry-run` /
+`outbox` / `on`，invalid mode 仍 fail closed；也不改变 Runtime Event →
+Candidate → human review/approve → Canonical Journal 的 authority boundary，或
+`AGENT_REPORTED = AGENT_INTERPRETATION` 且不等于 `HUMAN_RULING` 的合同。
 
 ## 9. 测试入口
 
