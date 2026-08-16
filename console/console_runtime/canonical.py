@@ -15,6 +15,10 @@ from runtime.fts5_discovery import Fts5DiscoveryIndex
 from runtime.sqlite_projection import SQLiteProjection
 
 
+class ProjectRoomBindingError(ValueError):
+    """A project must resolve to exactly one canonical ACTIVE detail Room."""
+
+
 class CanonicalSession:
     """一个 read-only canonical 快照会话（engine + projection + fts）。"""
 
@@ -104,10 +108,14 @@ class CanonicalSession:
         return rooms
 
     def active_project_room(self, project_id):
-        for room in self.project_rooms(project_id):
-            if room.get("status") == "ACTIVE" and room.get("default_detail_search"):
-                return room
-        return None
+        active = [room for room in self.project_rooms(project_id)
+                  if room.get("status") == "ACTIVE"
+                  and room.get("default_detail_search")]
+        if len(active) > 1:
+            raise ProjectRoomBindingError(
+                "PROJECT_ROOM_NOT_UNIQUE: %s has %d ACTIVE detail Rooms"
+                % (project_id, len(active)))
+        return active[0] if active else None
 
     def global_room(self):
         for room in self.rooms():

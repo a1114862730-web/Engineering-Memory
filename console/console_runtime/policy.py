@@ -11,6 +11,7 @@ READ_ACTIONS = frozenset({
 OPERATIONAL_ACTIONS = frozenset({
     "candidate.create", "candidate.revise", "candidate.attach_evidence",
     "candidate.reject", "candidate.prepare", "relation.prepare",
+    "receipt.submit",
 })
 PERMANENT_DENY_ACTIONS = frozenset({
     "direct_journal_mutation", "direct_sqlite_mutation", "history_overwrite",

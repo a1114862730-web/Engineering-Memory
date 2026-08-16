@@ -1,0 +1,459 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+WORKSPACE = Path(__file__).resolve().parents[2]
+for entry in (WORKSPACE, WORKSPACE / "console", WORKSPACE / "tests" / "runtime"):
+    if str(entry) not in sys.path:
+        sys.path.insert(0, str(entry))
+
+from ingestion.receipt import write_receipt
+from runtime.fts5_discovery import Fts5DiscoveryIndex
+
+from console_runtime.canonical import CanonicalSession, ProjectRoomBindingError
+from console_runtime.health import ingestion_audit
+from console_runtime.orchestrator import OrchestratorGateway
+from console_runtime.recall import RecallEngine
+from console_runtime.receipt_schema import RECEIPT_VERSION
+
+from readmodel_fixture_world import build_world
+
+
+@pytest.fixture
+def receipt_world(tmp_path):
+    canonical = tmp_path / "canonical"
+    world = build_world(canonical)
+    world["eng"].close()
+    world["proj"].close()
+    fts = Fts5DiscoveryIndex(str(canonical))
+    fts.rebuild()
+    fts.close()
+    run = tmp_path / "run"
+    readmodel = tmp_path / "readmodel"
+    run.mkdir()
+    readmodel.mkdir()
+    gateway = OrchestratorGateway(
+        canonical_root_dir=str(canonical), run_dir_path=str(run),
+        readmodel_dir_path=str(readmodel),
+        delegation_mode="CONFIRM_ON_HIGH_IMPACT")
+    return {"root": canonical, "run": run, "readmodel": readmodel,
+            "world": world, "gateway": gateway}
+
+
+def make_receipt(gateway, **changes):
+    revision = gateway.project_context("project:sandbox-alpha")[
+        "canonical_revision"]
+    value = {
+        "receipt_version": RECEIPT_VERSION,
+        "project_id": "project:sandbox-alpha",
+        "goal_id": "GOAL-RECEIPT-TEST",
+        "task_id": "TASK-1",
+        "actor": "CODEX",
+        "actor_role": "CONSTRUCTOR",
+        "receipt_type": "CONSTRUCTION",
+        "baseline": {"revision": revision, "starting_state": {"status": "OPEN"}},
+        "outcome": {"result": "PASS", "resulting_state": {"status": "DONE"}},
+        "facts": [{"fact": "bounded receipt fact"}],
+        "decisions": [], "friction": [],
+        "verification": [{"test": "targeted", "result": "PASS"}],
+        "unresolved": [], "next_actions": [{"action": "independent review"}],
+        "constraints": ["no git closeout"], "evidence": [],
+        "git": {"before": None, "after": None},
+    }
+    value.update(changes)
+    return value
+
+
+def journal_bytes(root):
+    return {
+        name: (Path(root) / name).read_bytes()
+        for name in ("events.jsonl", "journal_head.json", "checkpoint_head.json")
+    }
+
+
+def test_submit_binds_project_prepares_once_and_never_writes_canonical(receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    before = journal_bytes(receipt_world["root"])
+
+    first = gateway.submit_engineering_receipt(receipt)
+    assert first["transport_status"] == "OK"
+    assert first["ingestion_status"] == "REVIEW_REQUIRED"
+    assert first["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW"
+    assert first["project_id"] == "project:sandbox-alpha"
+    assert first["room_resolved"] == receipt_world["world"]["ids"]["active_room"]
+    assert first["candidate_status"] == "READY_FOR_REVIEW"
+    assert journal_bytes(receipt_world["root"]) == before
+
+    second = gateway.submit_engineering_receipt(receipt)
+    assert second["idempotent_replay"] is True
+    assert second["candidate_id"] == first["candidate_id"]
+    assert len(gateway.write_loop.store.all()) == 1
+    assert journal_bytes(receipt_world["root"]) == before
+
+
+def test_receipt_human_digest_approval_then_recall_uses_existing_path_a(receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "APPROVE-READBACK"
+    submitted = gateway.submit_engineering_receipt(receipt)
+    candidate = gateway.write_loop.store.get(submitted["candidate_id"])
+    assert submitted["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW"
+
+    approved = gateway.write_loop.approve(
+        candidate["candidate_id"],
+        candidate_digest_confirm=candidate["candidate_digest"],
+        review_packet_digest_confirm=candidate["review_packet_digest"],
+        approved_by="test-human")
+    assert approved["status"] == "APPROVED"
+    assert approved["commit_report"]["status"] == "COMMITTED_CHECKPOINTED"
+    recalled = gateway.recall(
+        query="bounded receipt fact",
+        project_id="project:sandbox-alpha",
+        intent="CURRENT_CONTEXT")
+    claims = [item.get("claim") or ""
+              for item in recalled["result"]["included"]["memories"]]
+    assert any("bounded receipt fact" in claim for claim in claims)
+
+
+def test_approved_receipt_replay_reuses_first_handoff_without_writes(receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "APPROVE-THEN-REPLAY"
+    submitted = gateway.submit_engineering_receipt(receipt)
+    candidate = gateway.write_loop.store.get(submitted["candidate_id"])
+    snapshot = submitted["handoff_snapshot"]
+
+    approved = gateway.write_loop.approve(
+        candidate["candidate_id"],
+        candidate_digest_confirm=candidate["candidate_digest"],
+        review_packet_digest_confirm=candidate["review_packet_digest"],
+        approved_by="test-human")
+    assert approved["status"] == "APPROVED"
+    after_approval = gateway.project_context("project:sandbox-alpha")
+    assert after_approval["canonical_revision"] != receipt["baseline"]["revision"]
+    journal_after_approval = journal_bytes(receipt_world["root"])
+
+    replayed = gateway.submit_engineering_receipt(receipt)
+    assert replayed["idempotent_replay"] is True
+    assert replayed["ingestion_status"] == "ACCEPTED"
+    assert replayed["candidate_id"] == submitted["candidate_id"]
+    assert replayed["handoff_snapshot"] == snapshot
+    assert len(gateway.write_loop.store.all()) == 1
+    assert len(gateway.receipts.handoffs.all()) == 1
+    assert journal_bytes(receipt_world["root"]) == journal_after_approval
+    assert gateway.project_context("project:sandbox-alpha")[
+        "canonical_revision"] == after_approval["canonical_revision"]
+
+
+def test_unrelated_revision_change_replay_reuses_first_handoff(receipt_world):
+    gateway = receipt_world["gateway"]
+    original = make_receipt(gateway)
+    original["task_id"] = "ORIGINAL-RECEIPT"
+    first = gateway.submit_engineering_receipt(original)
+
+    unrelated = make_receipt(gateway)
+    unrelated["task_id"] = "UNRELATED-RECEIPT"
+    other = gateway.submit_engineering_receipt(unrelated)
+    other_candidate = gateway.write_loop.store.get(other["candidate_id"])
+    gateway.write_loop.approve(
+        other_candidate["candidate_id"],
+        candidate_digest_confirm=other_candidate["candidate_digest"],
+        review_packet_digest_confirm=other_candidate["review_packet_digest"],
+        approved_by="test-human")
+    journal_after_unrelated = journal_bytes(receipt_world["root"])
+
+    replayed = gateway.submit_engineering_receipt(original)
+    assert replayed["idempotent_replay"] is True
+    assert replayed["candidate_id"] == first["candidate_id"]
+    assert replayed["handoff_snapshot"] == first["handoff_snapshot"]
+    assert len(gateway.write_loop.store.all()) == 2
+    assert len(gateway.receipts.handoffs.all()) == 2
+    assert journal_bytes(receipt_world["root"]) == journal_after_unrelated
+
+
+def test_baseline_conflict_and_cross_project_write_create_no_candidate(receipt_world):
+    gateway = receipt_world["gateway"]
+    stale = make_receipt(gateway)
+    stale["baseline"]["revision"] = "journal:stale"
+    conflict = gateway.submit_engineering_receipt(stale)
+    assert conflict["ingestion_status"] == "CONFLICT"
+    assert conflict["reason_code"] == "BASELINE_REVISION_CONFLICT"
+
+    closed = make_receipt(gateway, project_id="project:sandbox-beta")
+    rejected = gateway.submit_engineering_receipt(closed)
+    assert rejected["ingestion_status"] == "REJECTED"
+    assert rejected["room_resolved"] is None
+    assert gateway.write_loop.store.all() == []
+
+
+def test_same_receipt_id_with_different_content_is_rejected(receipt_world):
+    gateway = receipt_world["gateway"]
+    original = make_receipt(gateway)
+    normalized = gateway.receipts.submit(original)
+    collision = make_receipt(gateway)
+    collision["receipt_id"] = normalized["receipt_id"]
+    collision["facts"] = [{"fact": "different content under reused identity"}]
+
+    rejected = gateway.submit_engineering_receipt(collision)
+    assert rejected["ingestion_status"] == "REJECTED"
+    assert rejected["reason_code"] == "RECEIPT_ID_DIGEST_MISMATCH"
+    assert len(gateway.write_loop.store.all()) == 1
+
+
+def test_failed_and_design_receipts_preserve_semantics_without_auto_current(receipt_world):
+    gateway = receipt_world["gateway"]
+    failed = make_receipt(gateway)
+    failed["outcome"] = {"result": "FAILED",
+                         "resulting_state": {"status": "FAILED"}}
+    failed["task_id"] = "FAILED-TASK"
+    body = gateway.submit_engineering_receipt(failed)
+    candidate = gateway.write_loop.store.get(body["candidate_id"])
+    assert body["ingestion_status"] == "REVIEW_REQUIRED"
+    assert candidate["candidate_type"] == "INCIDENT"
+    assert "outcome=FAILED" in candidate["claim"]
+
+    design = make_receipt(gateway)
+    design["task_id"] = "DESIGN-TASK"
+    design["actor_role"] = "DESIGNER"
+    design["receipt_type"] = "ARCHITECTURE_DESIGN"
+    design["decisions"] = [{"decision": "MCP and CLI share one gateway"}]
+    design_body = gateway.submit_engineering_receipt(design)
+    design_candidate = gateway.write_loop.store.get(design_body["candidate_id"])
+    assert design_body["ingestion_status"] == "REVIEW_REQUIRED"
+    assert design_candidate["candidate_type"] == "DECISION"
+    assert design["git"] == {"before": None, "after": None}
+
+
+def test_read_only_blocker_is_saved_as_incident_without_git_or_closure(receipt_world):
+    gateway = receipt_world["gateway"]
+    value = make_receipt(gateway)
+    value["task_id"] = "READONLY-BLOCKER"
+    value["actor"] = "DEEPSEEK"
+    value["actor_role"] = "READ_ONLY_REVIEWER"
+    value["receipt_type"] = "READ_ONLY_REVIEW"
+    value["outcome"] = {"result": "BLOCKED",
+                        "resulting_state": {"status": "BLOCKED"}}
+    value["facts"] = []
+    value["unresolved"] = [{"blocker": "independent evidence gap"}]
+    result = gateway.submit_engineering_receipt(value)
+    candidate = gateway.write_loop.store.get(result["candidate_id"])
+    assert result["ingestion_status"] == "REVIEW_REQUIRED"
+    assert result["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW"
+    assert candidate["candidate_type"] == "INCIDENT"
+    assert value["git"] == {"before": None, "after": None}
+
+
+def test_git_machine_conflict_is_explicit_and_precedes_candidate_write(
+        receipt_world, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email",
+                    "receipt@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name",
+                    "Receipt Test"], check=True)
+    (repo / "evidence.txt").write_text("machine fact", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "evidence.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "fixture"],
+                   check=True)
+    registry = {
+        "registry_version": "EMH_PROJECT_REGISTRY_V1",
+        "projects": {"project:sandbox-alpha": {
+            "title": "Sandbox Alpha", "directories": [str(repo)]}},
+    }
+    (receipt_world["run"] / "project-registry.json").write_text(
+        json.dumps(registry), encoding="utf-8")
+    receipt = make_receipt(receipt_world["gateway"])
+    receipt["git"] = {"before": None, "after": {"head": "0" * 40}}
+    result = receipt_world["gateway"].submit_engineering_receipt(receipt)
+    assert result["ingestion_status"] == "CONFLICT"
+    assert result["reason_code"] == "GIT_EVIDENCE_CONFLICT"
+    assert result["git_verification"]["reason_code"] == "GIT_HEAD_MISMATCH"
+    assert receipt_world["gateway"].write_loop.store.all() == []
+
+
+def test_git_evidence_gap_is_visible_in_candidate_and_review_packet(receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "GIT-EVIDENCE-GAP"
+    receipt["git"] = {"before": None, "after": {"head": "a" * 40}}
+
+    result = gateway.submit_engineering_receipt(receipt)
+    candidate = gateway.write_loop.store.get(result["candidate_id"])
+    review = json.dumps(candidate["review_packet"], sort_keys=True)
+    assert result["ingestion_status"] == "REVIEW_REQUIRED"
+    assert result["git_verification"] == {
+        "status": "EVIDENCE_GAP",
+        "machine_checked": False,
+        "reason_code": "PROJECT_GIT_ROOT_NOT_UNIQUE",
+    }
+    assert "git_verification_status=EVIDENCE_GAP" in candidate["claim"]
+    assert "git_verification_reason=PROJECT_GIT_ROOT_NOT_UNIQUE" in candidate["claim"]
+    assert "git_verification_status=EVIDENCE_GAP" in review
+    assert "git_verification_reason=PROJECT_GIT_ROOT_NOT_UNIQUE" in review
+
+
+def test_git_not_applicable_remains_reviewable_and_explicit(receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "NO-GIT-DESIGN"
+    receipt["actor_role"] = "DESIGNER"
+    receipt["receipt_type"] = "ARCHITECTURE_DESIGN"
+    receipt["decisions"] = [{"decision": "No Git evidence is applicable"}]
+
+    result = gateway.submit_engineering_receipt(receipt)
+    candidate = gateway.write_loop.store.get(result["candidate_id"])
+    assert result["ingestion_status"] == "REVIEW_REQUIRED"
+    assert result["git_verification"]["status"] == "NOT_APPLICABLE"
+    assert "git_verification_status=NOT_APPLICABLE" in candidate["claim"]
+
+
+def test_secret_rejection_has_zero_candidate_and_zero_canary_bytes(receipt_world):
+    receipt = make_receipt(receipt_world["gateway"])
+    canary = "sk-abcdefghijklmnopqrstuvwxyz123456"
+    receipt["facts"] = [{"credential": canary}]
+    result = receipt_world["gateway"].submit_engineering_receipt(receipt)
+    assert result["ingestion_status"] == "REJECTED"
+    assert result["reason_code"] == "SECRET_BLOCKED"
+    assert receipt_world["gateway"].write_loop.store.all() == []
+    for root in (receipt_world["root"], receipt_world["run"]):
+        for path in Path(root).rglob("*"):
+            if path.is_file():
+                assert canary.encode("utf-8") not in path.read_bytes()
+
+
+def test_transport_retry_is_separate_and_same_receipt_can_resume(
+        receipt_world, monkeypatch):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    real = gateway.write_loop.intake_agent_report
+    calls = {"count": 0}
+
+    def fail_once(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError("temporary carrier failure")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gateway.write_loop, "intake_agent_report", fail_once)
+    first = gateway.submit_engineering_receipt(receipt)
+    second = gateway.submit_engineering_receipt(receipt)
+    assert first["transport_status"] == "RETRYABLE_ERROR"
+    assert first["ingestion_status"] is None
+    assert second["transport_status"] == "OK"
+    assert second["ingestion_status"] == "REVIEW_REQUIRED"
+
+
+def test_handoff_is_pointer_only_and_not_a_current_source(receipt_world):
+    gateway = receipt_world["gateway"]
+    before = gateway.recall(query="sandbox alpha", project_id="project:sandbox-alpha")
+    body = gateway.submit_engineering_receipt(make_receipt(gateway))
+    snapshot = body["handoff_snapshot"]
+    assert snapshot["authority"] == "NAVIGATION_ONLY"
+    assert snapshot["canonical_source"] is False
+    assert snapshot["current_projection_source"] is False
+    assert "bounded receipt fact" not in json.dumps(snapshot)
+    after = gateway.recall(query="sandbox alpha", project_id="project:sandbox-alpha")
+    assert before["canonical_revision"] == after["canonical_revision"]
+    assert before["result"]["included"] == after["result"]["included"]
+    inspected = gateway.inspect(
+        kind="handoff_snapshots", project_id="project:sandbox-alpha")
+    assert inspected["result"][0]["snapshot_id"] == snapshot["snapshot_id"]
+
+
+def test_handoff_replay_does_not_overwrite_existing_snapshot(receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "EXISTING-HANDOFF"
+    first = gateway.submit_engineering_receipt(receipt)
+    snapshot_id = first["handoff_snapshot"]["snapshot_id"]
+    path = receipt_world["run"] / "handoff-snapshots" / (snapshot_id + ".json")
+    existing = json.loads(path.read_text(encoding="utf-8"))
+    existing["current_revision_ref"] = "journal:older-compatible-revision"
+    existing["canonical_effect"] = "NONE_PENDING_HUMAN_REVIEW"
+    path.write_text(json.dumps(existing, sort_keys=True), encoding="utf-8")
+    before = path.read_bytes()
+
+    replayed = gateway.submit_engineering_receipt(receipt)
+    assert replayed["idempotent_replay"] is True
+    assert replayed["handoff_snapshot"] == existing
+    assert path.read_bytes() == before
+
+
+def test_cli_uses_the_same_internal_receipt_gateway(
+        receipt_world, tmp_path, monkeypatch, capsys):
+    from console.emh import main
+
+    receipt = make_receipt(receipt_world["gateway"])
+    receipt["task_id"] = "CLI-SUBMIT"
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    monkeypatch.setenv("EMH_CANONICAL_ROOT", str(receipt_world["root"]))
+    monkeypatch.setenv("EMH_RUN_DIR", str(receipt_world["run"]))
+    monkeypatch.setenv("EMH_READMODEL_DIR", str(receipt_world["readmodel"]))
+    assert main(["submit-receipt", "--file", str(path)]) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["transport_status"] == "OK"
+    assert body["ingestion_status"] == "REVIEW_REQUIRED"
+
+
+def test_health_aggregates_legacy_and_live_ingestion_roots(tmp_path):
+    legacy = {
+        "ingestion_id": "ING-LEGACY", "status": "ROOM_ADMISSION_DENIED",
+        "envelope": {"requested_room_id": "ROOM-A"},
+        "audit": {"attempted_at": "2026-01-01T00:00:00Z"},
+        "errors": ["legacy"],
+    }
+    live = {
+        "ingestion_id": "ING-LIVE", "status": "SECRET_BLOCKED",
+        "envelope": {"requested_room_id": "ROOM-A"},
+        "audit": {"attempted_at": "2026-01-02T00:00:00Z"},
+        "errors": ["live"],
+    }
+    write_receipt(str(tmp_path), "ING-LEGACY", legacy)
+    write_receipt(str(tmp_path / "ingestion"), "ING-LIVE", live)
+    counts, latest = ingestion_audit(str(tmp_path), allowed_room_ids={"ROOM-A"})
+    assert counts == {"ROOM_ADMISSION_DENIED": 1, "SECRET_BLOCKED": 1}
+    assert latest["ingestion_id"] == "ING-LIVE"
+
+
+def test_post_fts_room_check_populates_wrong_project(receipt_world, monkeypatch):
+    engine = RecallEngine(str(receipt_world["root"]))
+    closed_id = receipt_world["world"]["ids"]["mem_cl"]
+
+    def injected(canon, req, scope_rooms):
+        entity = canon.get_entity(closed_id)
+        return {"candidates": {closed_id: {
+            "candidate": {"entity_id": closed_id, "entity_type": "MEMORY",
+                          "score": 0.0, "rank": 1, "excerpt": "forged"},
+            "entity": entity, "bucket": "memories"}}, "index_state": None}
+
+    monkeypatch.setattr(engine, "_l2_relevant", injected)
+    pack = engine.recall({"query": "sandbox alpha",
+                          "project_id": "project:sandbox-alpha"})
+    assert [item["memory_id"] for item in pack["excluded"]["wrong_project"]] \
+        == [closed_id]
+    assert all(item["entity_id"] != closed_id
+               for item in pack["included"]["memories"])
+
+
+def test_exactly_one_active_room_fails_closed():
+    canon = CanonicalSession("unused")
+    canon.project_rooms = lambda _project: [
+        {"room_id": "ROOM-A", "status": "ACTIVE", "default_detail_search": True},
+        {"room_id": "ROOM-B", "status": "ACTIVE", "default_detail_search": True},
+    ]
+    with pytest.raises(ProjectRoomBindingError):
+        canon.active_project_room("project:ambiguous")
+
+
+def test_receipt_gateway_contains_no_direct_journal_writer():
+    source = (Path(__file__).resolve().parents[2] / "console" / "console_runtime" /
+              "receipt_gateway.py").read_text(encoding="utf-8")
+    assert "append_event(" not in source
+    assert "create_checkpoint(" not in source

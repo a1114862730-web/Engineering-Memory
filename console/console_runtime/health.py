@@ -138,33 +138,39 @@ def ingestion_audit(data_dir, allowed_room_ids=None):
     partial/uncheckpointed/downstream/audit persistence 等真实失败状态。传入
     allowed_room_ids 时，未知或越界 room 的 receipt fail-closed 排除。
     """
-    receipts_dir = Path(data_dir) / "ingestion" / "receipts"
     allowed_rooms = (None if allowed_room_ids is None
                      else frozenset(allowed_room_ids))
     counts = {}
     latest = None
-    if receipts_dir.is_dir():
+    # Legacy sandbox root: data_dir/ingestion/receipts.
+    # Live WriteLoop root: data_dir/ingestion/ingestion/receipts.
+    # Aggregate both without migration/deletion; live entries win on duplicate id.
+    rows = {}
+    for root in (Path(data_dir), Path(data_dir) / "ingestion"):
+        receipts_dir = root / "ingestion" / "receipts"
+        if not receipts_dir.is_dir():
+            continue
         for name in sorted(os.listdir(receipts_dir)):
             if not name.endswith(".json"):
                 continue
-            # load_receipt(root, id) 自行拼接 ingestion/receipts；root 必须是
-            # canonical data_dir，不能再次传 receipts_dir。
-            receipt = load_receipt(str(data_dir), name[:-5])
-            if receipt is None:
-                continue
-            if (allowed_rooms is not None
-                    and receipt_room_id(receipt) not in allowed_rooms):
-                continue
-            status = receipt.get("status")
-            if status in REJECTION_STATUSES:
-                counts[status] = counts.get(status, 0) + 1
-            if status in FAILURE_STATUSES:
-                attempt = (receipt.get("audit") or {}).get("attempted_at")
-                entry = {"ingestion_id": name[:-5], "status": status,
-                         "attempted_at": attempt,
-                         "error": (receipt.get("errors") or [None])[0]}
-                if latest is None or (attempt or "") > (latest.get("attempted_at") or ""):
-                    latest = entry
+            receipt = load_receipt(str(root), name[:-5])
+            if receipt is not None:
+                rows[name[:-5]] = receipt
+    for ingestion_id in sorted(rows):
+        receipt = rows[ingestion_id]
+        if (allowed_rooms is not None
+                and receipt_room_id(receipt) not in allowed_rooms):
+            continue
+        status = receipt.get("status")
+        if status in REJECTION_STATUSES:
+            counts[status] = counts.get(status, 0) + 1
+        if status in FAILURE_STATUSES:
+            attempt = (receipt.get("audit") or {}).get("attempted_at")
+            entry = {"ingestion_id": ingestion_id, "status": status,
+                     "attempted_at": attempt,
+                     "error": (receipt.get("errors") or [None])[0]}
+            if latest is None or (attempt or "") > (latest.get("attempted_at") or ""):
+                latest = entry
     return counts, latest
 
 

@@ -119,6 +119,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         instructions=(
             "Use EMH when project context is fresh/uncertain, for historical WHY, "
             "evidence verification, decision reconstruction, or controlled memory work. "
+            "Submit completed or blocked engineering work through the versioned "
+            "engineering receipt tool. "
             "Do not repeat recall when the current conversation already has a current pack. "
             "The server fixes actor identity to WEB_CHATGPT and enforces canonical policy."),
         host=host, port=port, streamable_http_path="/mcp",
@@ -167,6 +169,16 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=False, openWorldHint=False))
     def emh_memory_work(action: str, request: dict) -> dict[str, Any]:
         return gateway.memory_work(action=action, request=request)
+
+    @mcp.tool(
+        name="emh_submit_engineering_receipt", structured_output=True,
+        description=("Submit EMH_ENGINEERING_FACT_RECEIPT_V1 through the shared "
+                     "Receipt Gateway. Submission prepares a review-bound Candidate; "
+                     "it never auto-approves or directly writes the Journal."),
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                    idempotentHint=True, openWorldHint=False))
+    def emh_submit_engineering_receipt(receipt: dict) -> dict[str, Any]:
+        return gateway.submit_engineering_receipt(receipt, transport="MCP")
 
     @mcp.tool(
         name="emh_relation_work", structured_output=True,

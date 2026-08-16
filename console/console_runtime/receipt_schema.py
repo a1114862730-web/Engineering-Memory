@@ -1,0 +1,182 @@
+"""ENGINEERING_FACT_RECEIPT_V1 deterministic envelope validation.
+
+The receipt fixes the transport envelope while leaving business content inside
+the list fields open.  It never accepts a caller-selected Room identifier.
+"""
+import re
+
+from runtime.jcs import canonical_json, jcs_sha256_hex
+
+
+RECEIPT_VERSION = "EMH_ENGINEERING_FACT_RECEIPT_V1"
+RECEIPT_ID_PREFIX = "EFR-"
+MAX_RECEIPT_BYTES = 1024 * 1024
+MAX_ITEMS_PER_SECTION = 256
+MAX_TEXT_CHARS = 32768
+
+ACTOR_ROLES = frozenset({
+    "CONSTRUCTOR", "READ_ONLY_REVIEWER", "DESIGNER", "ORCHESTRATOR", "OTHER",
+})
+OUTCOME_RESULTS = frozenset({
+    "PASS", "PARTIAL", "FAILED", "BLOCKED", "NO_CHANGE", "EVIDENCE_GAP",
+})
+CONTENT_SECTIONS = (
+    "facts", "decisions", "friction", "verification", "unresolved",
+    "next_actions", "constraints", "evidence",
+)
+REQUIRED_FIELDS = frozenset({
+    "receipt_version", "project_id", "goal_id", "task_id", "actor",
+    "actor_role", "receipt_type", "baseline", "outcome", "git",
+    *CONTENT_SECTIONS,
+})
+OPTIONAL_FIELDS = frozenset({"receipt_id", "extensions"})
+_TOKEN = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_RECEIPT_ID = re.compile(r"^EFR-[A-F0-9]{32}$")
+
+
+class ReceiptValidationError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def _text(value, field, *, nullable=False):
+    if value is None and nullable:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ReceiptValidationError("INVALID_FIELD", "%s must be non-empty text" % field)
+    if len(value) > MAX_TEXT_CHARS:
+        raise ReceiptValidationError("INPUT_TOO_LARGE", "%s exceeds text limit" % field)
+    return value.strip()
+
+
+def _json_value(value, field, depth=0):
+    if depth > 8:
+        raise ReceiptValidationError("INPUT_TOO_DEEP", "%s exceeds nesting limit" % field)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        raise ReceiptValidationError("INVALID_FIELD", "%s must not contain floats" % field)
+    if isinstance(value, str):
+        if len(value) > MAX_TEXT_CHARS:
+            raise ReceiptValidationError("INPUT_TOO_LARGE", "%s text exceeds limit" % field)
+        return value
+    if isinstance(value, list):
+        if len(value) > MAX_ITEMS_PER_SECTION:
+            raise ReceiptValidationError("INPUT_TOO_LARGE", "%s has too many items" % field)
+        return [_json_value(item, "%s[]" % field, depth + 1) for item in value]
+    if isinstance(value, dict):
+        if len(value) > MAX_ITEMS_PER_SECTION:
+            raise ReceiptValidationError("INPUT_TOO_LARGE", "%s has too many fields" % field)
+        out = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not key or len(key) > 128:
+                raise ReceiptValidationError("INVALID_FIELD", "%s keys must be short text" % field)
+            out[key] = _json_value(item, "%s.%s" % (field, key), depth + 1)
+        return out
+    raise ReceiptValidationError("INVALID_FIELD", "%s must be JSON-compatible" % field)
+
+
+def _state_block(value, field):
+    if not isinstance(value, dict):
+        raise ReceiptValidationError("INVALID_FIELD", "%s must be an object" % field)
+    allowed = ({"revision", "starting_state"} if field == "baseline"
+               else {"result", "resulting_state"})
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise ReceiptValidationError(
+            "INVALID_FIELD", "%s has unsupported fields: %s" % (field, ", ".join(unknown)))
+    if field == "baseline":
+        return {
+            "revision": _text(value.get("revision"), "baseline.revision", nullable=True),
+            "starting_state": _json_value(value.get("starting_state"),
+                                          "baseline.starting_state"),
+        }
+    result = _text(value.get("result"), "outcome.result").upper()
+    if result not in OUTCOME_RESULTS:
+        raise ReceiptValidationError("INVALID_OUTCOME", "unsupported outcome.result")
+    return {"result": result,
+            "resulting_state": _json_value(value.get("resulting_state"),
+                                           "outcome.resulting_state")}
+
+
+def _git_block(value, actor_role):
+    if not isinstance(value, dict) or set(value) - {"before", "after"}:
+        raise ReceiptValidationError(
+            "INVALID_FIELD", "git must contain only before and after")
+    before = _json_value(value.get("before"), "git.before")
+    after = _json_value(value.get("after"), "git.after")
+    for name, item in (("before", before), ("after", after)):
+        if item is not None and not isinstance(item, dict):
+            raise ReceiptValidationError("INVALID_FIELD", "git.%s must be object or null" % name)
+    if actor_role == "READ_ONLY_REVIEWER" and (before is not None or after is not None):
+        raise ReceiptValidationError(
+            "ROLE_GIT_CONFLICT", "read-only reviewer receipts cannot claim Git state")
+    return {"before": before, "after": after}
+
+
+def normalize_receipt(value):
+    """Validate and return a normalized, content-addressed receipt."""
+    if not isinstance(value, dict):
+        raise ReceiptValidationError("INVALID_RECEIPT", "receipt must be an object")
+    unknown = sorted(set(value) - REQUIRED_FIELDS - OPTIONAL_FIELDS)
+    missing = sorted(REQUIRED_FIELDS - set(value))
+    if unknown:
+        if any(field in ("room_id", "canonical_room_id") for field in unknown):
+            raise ReceiptValidationError(
+                "CALLER_ROOM_FORBIDDEN", "caller must not select a canonical Room")
+        raise ReceiptValidationError(
+            "INVALID_FIELD", "unsupported receipt fields: %s" % ", ".join(unknown))
+    if missing:
+        raise ReceiptValidationError(
+            "MISSING_FIELD", "missing receipt fields: %s" % ", ".join(missing))
+    if value.get("receipt_version") != RECEIPT_VERSION:
+        raise ReceiptValidationError("UNSUPPORTED_RECEIPT_VERSION", "unsupported receipt_version")
+
+    project_id = _text(value.get("project_id"), "project_id")
+    if not project_id.startswith("project:") or project_id == "project:":
+        raise ReceiptValidationError("INVALID_PROJECT", "project_id must be project:<name>")
+    goal_id = _text(value.get("goal_id"), "goal_id", nullable=True)
+    task_id = _text(value.get("task_id"), "task_id", nullable=True)
+    if goal_id is None and task_id is None:
+        raise ReceiptValidationError("TASK_IDENTITY_REQUIRED", "goal_id or task_id is required")
+    actor = _text(value.get("actor"), "actor")
+    actor_role = _text(value.get("actor_role"), "actor_role").upper()
+    if actor_role not in ACTOR_ROLES:
+        raise ReceiptValidationError("INVALID_ACTOR_ROLE", "unsupported actor_role")
+    receipt_type = _text(value.get("receipt_type"), "receipt_type").upper()
+    if not _TOKEN.fullmatch(receipt_type):
+        raise ReceiptValidationError("INVALID_RECEIPT_TYPE", "receipt_type must be an uppercase token")
+
+    normalized = {
+        "receipt_version": RECEIPT_VERSION,
+        "project_id": project_id,
+        "goal_id": goal_id,
+        "task_id": task_id,
+        "actor": actor,
+        "actor_role": actor_role,
+        "receipt_type": receipt_type,
+        "baseline": _state_block(value.get("baseline"), "baseline"),
+        "outcome": _state_block(value.get("outcome"), "outcome"),
+    }
+    for section in CONTENT_SECTIONS:
+        item = value.get(section)
+        if not isinstance(item, list):
+            raise ReceiptValidationError("INVALID_FIELD", "%s must be a list" % section)
+        normalized[section] = _json_value(item, section)
+    normalized["git"] = _git_block(value.get("git"), actor_role)
+    normalized["extensions"] = _json_value(value.get("extensions") or {}, "extensions")
+
+    encoded = canonical_json(normalized).encode("utf-8")
+    if len(encoded) > MAX_RECEIPT_BYTES:
+        raise ReceiptValidationError("INPUT_TOO_LARGE", "receipt exceeds 1 MiB")
+    digest = jcs_sha256_hex(normalized)
+    derived_id = RECEIPT_ID_PREFIX + digest[:32].upper()
+    supplied_id = value.get("receipt_id")
+    if supplied_id is not None:
+        supplied_id = _text(supplied_id, "receipt_id")
+        if not _RECEIPT_ID.fullmatch(supplied_id) or supplied_id != derived_id:
+            raise ReceiptValidationError(
+                "RECEIPT_ID_DIGEST_MISMATCH", "receipt_id must equal the derived content identity")
+    normalized["receipt_id"] = derived_id
+    return normalized, digest

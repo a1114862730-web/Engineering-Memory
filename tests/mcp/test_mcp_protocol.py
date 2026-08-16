@@ -22,6 +22,7 @@ TOOL_NAMES = {
     "emh_recall",
     "emh_explain",
     "emh_memory_work",
+    "emh_submit_engineering_receipt",
     "emh_relation_work",
     "emh_inspect",
     "emh_health",
@@ -43,6 +44,21 @@ READ_ONLY_TOOL_CALLS = {
         "request": {"project_id": "project:sandbox-alpha",
                     "actor": {"actor_id": "SPOOFED"}},
     },
+    "emh_submit_engineering_receipt": {"receipt": {
+        "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+        "project_id": "project:sandbox-alpha",
+        "goal_id": "GOAL-MCP-PROTOCOL",
+        "task_id": "TASK-READINESS",
+        "actor": "CODEX",
+        "actor_role": "CONSTRUCTOR",
+        "receipt_type": "CONSTRUCTION",
+        "baseline": {"revision": None, "starting_state": {}},
+        "outcome": {"result": "PASS", "resulting_state": {}},
+        "facts": [{"fact": "MCP receipt protocol is reachable"}],
+        "decisions": [], "friction": [], "verification": [],
+        "unresolved": [], "next_actions": [], "constraints": [],
+        "evidence": [], "git": {"before": None, "after": None},
+    }},
     "emh_relation_work": {
         "action": "list",
         "request": {"project_id": "project:sandbox-alpha"},
@@ -64,13 +80,13 @@ def _server(gateway_world, port=8790):
     )
 
 
-def test_fastmcp_registers_exactly_seven_tools(gateway_world):
+def test_fastmcp_registers_exactly_eight_tools(gateway_world):
     mcp, _gateway = _server(gateway_world)
 
     async def run():
         tools = await mcp.list_tools()
         assert {tool.name for tool in tools} == TOOL_NAMES
-        assert len(tools) == 7
+        assert len(tools) == 8
 
     anyio.run(run)
 
@@ -98,6 +114,12 @@ def test_real_mcp_client_lists_and_calls_over_streamable_http(gateway_world):
                                 name, READ_ONLY_TOOL_CALLS[name])
                             assert result.isError is False, name
                             body = result.structuredContent
+                            if name == "emh_submit_engineering_receipt":
+                                assert body["transport_status"] == "OK"
+                                assert body["ingestion_status"] == "REVIEW_REQUIRED"
+                                assert body["canonical_effect"] \
+                                    == "NONE_PENDING_HUMAN_REVIEW"
+                                continue
                             assert body["status"] in ("OK", "EVIDENCE_GAP"), name
                             assert {
                                 "status", "actor", "project", "scope",
@@ -185,6 +207,10 @@ def test_loopback_socket_fastmcp_client_lists_and_calls_all_tools(gateway_world)
                         name, READ_ONLY_TOOL_CALLS[name])
                     assert result.isError is False, name
                     body = result.structuredContent
+                    if name == "emh_submit_engineering_receipt":
+                        assert body["transport_status"] == "OK"
+                        assert body["ingestion_status"] == "REVIEW_REQUIRED"
+                        continue
                     assert {
                         "status", "actor", "project", "scope",
                         "canonical_revision", "evidence", "result", "warnings",

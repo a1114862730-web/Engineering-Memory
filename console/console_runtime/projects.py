@@ -27,25 +27,32 @@ PROJECT_QUERY_ALIASES = {
 }
 
 REGISTRY_FILENAME = "project-registry.json"
+PROJECT_REGISTRY_VERSION = "EMH_PROJECT_REGISTRY_V1"
 
 
 class ProjectResolutionError(ValueError):
     """项目无法机械解析 -> PROJECT_CONTEXT_REQUIRED。"""
 
 
-def load_registry():
-    """run/project-registry.json -> {project_id: {directories: [], title}}。"""
-    path = run_dir() / REGISTRY_FILENAME
+def load_registry(run_dir_path=None):
+    """Load PROJECT_REGISTRY_V1, accepting the pre-versioned map read-only."""
+    path = Path(run_dir_path or run_dir()) / REGISTRY_FILENAME
     if not path.exists():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    if data.get("registry_version") == PROJECT_REGISTRY_VERSION:
+        projects = data.get("projects")
+        return projects if isinstance(projects, dict) else {}
+    return data
 
 
-def resolve_project(project_id=None, working_dir=None, canonical=None):
+def resolve_project(project_id=None, working_dir=None, canonical=None,
+                    run_dir_path=None):
     """机械解析 project_id。
 
     canonical: CanonicalSession（可选）——校验 project 存在且为 ACTIVE PROJECT
@@ -63,7 +70,7 @@ def resolve_project(project_id=None, working_dir=None, canonical=None):
         for prefix, pid in PROJECT_DIR_MAP.items():
             if wd == prefix or wd.startswith(prefix + os.sep) or wd.startswith(prefix + "/"):
                 return _verified(pid, "working_directory_map", canonical)
-        registry = load_registry()
+        registry = load_registry(run_dir_path)
         for pid, entry in registry.items():
             for d in entry.get("directories", []):
                 abs_d = str(Path(d).resolve())
@@ -77,14 +84,24 @@ def resolve_project(project_id=None, working_dir=None, canonical=None):
 
 def _verified(project_id, method, canonical):
     verified = False
+    room_count = 0
     if canonical is not None:
-        for room in canonical.rooms():
-            if (room.get("project_id") == project_id
-                    and room.get("room_type") == "PROJECT"
-                    and room.get("status") in ("ACTIVE", "ALWAYS")):
-                verified = True
-                break
-    return {"project_id": project_id, "method": method, "verified": verified}
+        active = canonical.active_project_room(project_id)
+        room_count = 1 if active is not None else 0
+        verified = active is not None
+    return {"project_id": project_id, "method": method, "verified": verified,
+            "canonical_room_count": room_count}
+
+
+def project_directories(project_id, run_dir_path=None):
+    """Return explicit filesystem roots for one project; never infer new roots."""
+    roots = {prefix for prefix, pid in PROJECT_DIR_MAP.items()
+             if pid == project_id}
+    entry = load_registry(run_dir_path).get(project_id) or {}
+    for directory in entry.get("directories") or []:
+        if isinstance(directory, str) and directory:
+            roots.add(directory)
+    return sorted(roots, key=str.casefold)
 
 
 def detect_project_from_query(query):

@@ -1,0 +1,468 @@
+"""Thin Receipt-first gateway over the existing controlled WriteLoop."""
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from ingestion.receipt import load_receipt
+from runtime.jcs import canonical_json
+
+from .canonical import CanonicalSession, ProjectRoomBindingError
+from .handoff_snapshot import HandoffSnapshotStore
+from .projects import (ProjectResolutionError, project_directories,
+                       resolve_project)
+from .receipt_schema import ReceiptValidationError, normalize_receipt
+from .write_loop import WriteLoopError
+
+
+GATEWAY_VERSION = "EMH_RECEIPT_GATEWAY_V1"
+TRANSPORT_OK = "OK"
+TRANSPORT_RETRYABLE = "RETRYABLE_ERROR"
+INGESTION_ACCEPTED = "ACCEPTED"
+INGESTION_REVIEW = "REVIEW_REQUIRED"
+INGESTION_CONFLICT = "CONFLICT"
+INGESTION_REJECTED = "REJECTED"
+MAX_CLAIM_CHARS = 16000
+
+
+class ReceiptGateway:
+    """Validate, bind and prepare an engineering receipt without auto-approval."""
+
+    def __init__(self, *, data_dir, run_dir, readmodel_dir, write_loop,
+                 policy, audit):
+        self.data_dir = str(Path(data_dir).resolve())
+        self.run_dir = Path(run_dir)
+        self.readmodel_dir = str(Path(readmodel_dir).resolve())
+        self.write_loop = write_loop
+        self.policy = policy
+        self.audit = audit
+        self.handoffs = HandoffSnapshotStore(self.run_dir)
+
+    def submit(self, raw_receipt, *, transport="MCP"):
+        try:
+            receipt, digest = normalize_receipt(raw_receipt)
+        except ReceiptValidationError as exc:
+            return self._base(
+                transport_status=TRANSPORT_OK,
+                ingestion_status=INGESTION_REJECTED,
+                reason_code=exc.code,
+                message=str(exc))
+
+        payload = canonical_json(receipt).encode("utf-8")
+        payload_hash = hashlib.sha256(payload).hexdigest()
+        try:
+            project, room, scope, before = self._resolve_binding(receipt["project_id"])
+        except (ProjectResolutionError, ProjectRoomBindingError) as exc:
+            return self._base(
+                receipt=receipt, digest=digest,
+                transport_status=TRANSPORT_OK,
+                ingestion_status=INGESTION_REJECTED,
+                reason_code=type(exc).__name__.upper(),
+                message="project could not be bound to exactly one canonical Room")
+
+        existing, identity_conflict = self._existing_candidate(
+            receipt, payload_hash, room["room_id"])
+        if identity_conflict:
+            return self._audited_no_write(
+                receipt, digest, project, scope, before,
+                INGESTION_CONFLICT, "RECEIPT_ID_REUSE", transport)
+        if existing is not None:
+            return self._replay(receipt, digest, project, room, scope, before,
+                                existing, transport)
+        historical = self._historical_ingestion(payload_hash, room["room_id"])
+        if historical is not None:
+            historical_status = historical.get("status")
+            if historical_status in (
+                    "COMMITTED_CHECKPOINTED", "IDEMPOTENT_REPLAY",
+                    "DUPLICATE_SOURCE"):
+                ingestion_status = INGESTION_ACCEPTED
+                reason_code = "HISTORICAL_INGESTION_REPLAY"
+                effect = "EXISTING_HISTORICAL_INGESTION"
+            elif historical_status in (
+                    "PARTIALLY_COMMITTED", "COMMITTED_UNCHECKPOINTED",
+                    "DOWNSTREAM_PROJECTION_FAILED"):
+                ingestion_status = INGESTION_CONFLICT
+                reason_code = "HISTORICAL_INGESTION_INCOMPLETE"
+                effect = "UNKNOWN_REQUIRES_RECONCILIATION"
+            else:
+                ingestion_status = INGESTION_REJECTED
+                reason_code = "HISTORICAL_INGESTION_REJECTED"
+                effect = "NONE"
+            body = self._base(
+                receipt=receipt, digest=digest, project=project, room=room,
+                canonical_revision=before["revision"],
+                transport_status=TRANSPORT_OK,
+                ingestion_status=ingestion_status,
+                reason_code=reason_code,
+                idempotent_replay=True,
+                canonical_effect=effect)
+            body["existing_ingestion_id"] = historical["ingestion_id"]
+            body["existing_ingestion_status"] = historical_status
+            return body
+
+        baseline = receipt["baseline"].get("revision")
+        if baseline is not None and baseline != before["revision"]:
+            return self._audited_no_write(
+                receipt, digest, project, scope, before,
+                INGESTION_CONFLICT, "BASELINE_REVISION_CONFLICT", transport)
+
+        git_verification = self._verify_git(receipt, project["project_id"])
+        if git_verification["status"] == "CONFLICT":
+            body = self._audited_no_write(
+                receipt, digest, project, scope, before,
+                INGESTION_CONFLICT, "GIT_EVIDENCE_CONFLICT", transport)
+            body["git_verification"] = git_verification
+            return body
+
+        policy = self.policy.evaluate("receipt.submit", scope=scope)
+        if policy["decision"] != "ALLOW":
+            return self._audited_no_write(
+                receipt, digest, project, scope, before,
+                INGESTION_REJECTED, "POLICY_%s" % policy["decision"], transport,
+                policy=policy)
+
+        input_ref = "receipt:%s" % receipt["receipt_id"]
+        attempt = self.audit.begin(
+            action="receipt.submit", project=project, scope=scope,
+            input_reference=input_ref, policy=policy, canonical_before=before)
+        try:
+            candidate = self.write_loop.intake_agent_report(
+                payload,
+                agent_name=receipt["actor"],
+                report_id=receipt["receipt_id"],
+                candidate_type=self._candidate_type(receipt),
+                claim=self._claim(receipt, git_verification),
+                claim_domain="INTERPRETATION",
+                project_id=receipt["project_id"],
+                source_revision=receipt["receipt_id"],
+                source_filename=receipt["receipt_id"] + ".json",
+                note="ENGINEERING_FACT_RECEIPT_V1")
+            if (candidate.get("project_id") != receipt["project_id"]
+                    or candidate.get("room_id") != room["room_id"]
+                    or room.get("project_id") != receipt["project_id"]):
+                raise ProjectRoomBindingError("RECEIPT_PROJECT_ROOM_BINDING_FAILED")
+            prepared = self.write_loop.prepare(candidate["candidate_id"])
+            after = self._snapshot()
+            if prepared.get("status") != "READY_FOR_REVIEW":
+                status = INGESTION_REJECTED
+                reason = "CONTROLLED_PREPARE_REJECTED"
+                canonical_effect = "NONE"
+            else:
+                status = INGESTION_REVIEW
+                reason = "HUMAN_REVIEW_REQUIRED"
+                canonical_effect = "NONE_PENDING_HUMAN_REVIEW"
+            handoff = self.handoffs.save(
+                receipt=receipt, receipt_digest=digest,
+                candidate_id=candidate["candidate_id"],
+                canonical_revision=after["revision"],
+                canonical_effect=canonical_effect)
+            body = self._base(
+                receipt=receipt, digest=digest, project=project, room=room,
+                canonical_revision=after["revision"],
+                transport_status=TRANSPORT_OK, ingestion_status=status,
+                reason_code=reason, candidate=prepared,
+                idempotent_replay=False, canonical_effect=canonical_effect)
+            body["git_verification"] = git_verification
+            body["handoff_snapshot"] = handoff
+            body["policy"] = policy
+            body["audit_receipt"], warning = self._audit_outcome(
+                attempt, project, scope, input_ref, policy, before, after, body)
+            if warning:
+                body["warnings"].append(warning)
+            return body
+        except (OSError, TimeoutError) as exc:
+            after = self._safe_snapshot(before)
+            body = self._base(
+                receipt=receipt, digest=digest, project=project, room=room,
+                canonical_revision=after.get("revision"),
+                transport_status=TRANSPORT_RETRYABLE,
+                ingestion_status=None,
+                reason_code="EMH_TEMPORARILY_UNAVAILABLE",
+                message=type(exc).__name__)
+            body["audit_receipt"], warning = self._audit_outcome(
+                attempt, project, scope, input_ref, policy, before, after, body)
+            if warning:
+                body["warnings"].append(warning)
+            return body
+        except (WriteLoopError, ProjectRoomBindingError, ValueError) as exc:
+            after = self._safe_snapshot(before)
+            reason = "SECRET_BLOCKED" if "SECRET_BLOCKED" in str(exc) \
+                else type(exc).__name__.upper()
+            body = self._base(
+                receipt=receipt, digest=digest, project=project, room=room,
+                canonical_revision=after.get("revision"),
+                transport_status=TRANSPORT_OK,
+                ingestion_status=INGESTION_REJECTED,
+                reason_code=reason,
+                message="receipt failed controlled intake")
+            body["audit_receipt"], warning = self._audit_outcome(
+                attempt, project, scope, input_ref, policy, before, after, body)
+            if warning:
+                body["warnings"].append(warning)
+            return body
+
+    def _resolve_binding(self, project_id):
+        with CanonicalSession(self.data_dir) as canon:
+            resolved = resolve_project(project_id, canonical=canon,
+                                       run_dir_path=self.run_dir)
+            if not resolved["verified"]:
+                raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
+            room = canon.active_project_room(project_id)
+            if room is None or room.get("project_id") != project_id:
+                raise ProjectRoomBindingError("PROJECT_ROOM_BINDING_FAILED")
+            global_room = canon.global_room()
+            room_ids = [room["room_id"]]
+            if global_room is not None:
+                room_ids.append(global_room["room_id"])
+            project = {"project_id": project_id, "method": resolved["method"],
+                       "title": room.get("title")}
+            scope = {"room_ids": sorted(set(room_ids)),
+                     "active_project_room_id": room["room_id"],
+                     "global_room_id": (None if global_room is None else
+                                        global_room["room_id"])}
+            snapshot = {"revision": canon.canonical_revision(),
+                        "sequence": canon.sequence(),
+                        "state_digest": canon.state_digest()}
+            return project, room, scope, snapshot
+
+    def _snapshot(self):
+        with CanonicalSession(self.data_dir) as canon:
+            return {"revision": canon.canonical_revision(),
+                    "sequence": canon.sequence(),
+                    "state_digest": canon.state_digest()}
+
+    def _safe_snapshot(self, fallback):
+        try:
+            return self._snapshot()
+        except Exception:
+            return dict(fallback)
+
+    def _existing_candidate(self, receipt, payload_hash, room_id):
+        same_id = []
+        for candidate in self.write_loop.store.all():
+            if (candidate.get("project_id") != receipt["project_id"]
+                    or candidate.get("room_id") != room_id):
+                continue
+            fetch = (candidate.get("intake_source") or {}).get("fetch") or {}
+            evidence_hash = (candidate.get("evidence") or {}).get("content_hash")
+            if fetch.get("report_id") == receipt["receipt_id"]:
+                same_id.append(candidate)
+                if evidence_hash == payload_hash:
+                    return candidate, False
+            elif evidence_hash == payload_hash:
+                return candidate, False
+        return None, bool(same_id)
+
+    def _historical_ingestion(self, payload_hash, room_id):
+        # Legacy root is data_dir; live WriteLoop root is data_dir/ingestion.
+        # Read both, never migrate/delete either, and prefer the live root.
+        found = None
+        for root in (Path(self.data_dir), Path(self.data_dir) / "ingestion"):
+            receipts = root / "ingestion" / "receipts"
+            if not receipts.is_dir():
+                continue
+            for path in sorted(receipts.glob("*.json")):
+                receipt = load_receipt(str(root), path.stem)
+                envelope = (receipt or {}).get("envelope") or {}
+                attempted_room = ((receipt or {}).get("admission") or {}).get("room_id") \
+                    or envelope.get("requested_room_id")
+                if (envelope.get("source_content_hash") == payload_hash
+                        and attempted_room == room_id):
+                    found = {"ingestion_id": path.stem,
+                             "status": (receipt or {}).get("status")}
+        return found
+
+    def _replay(self, receipt, digest, project, room, scope, snapshot,
+                candidate, transport):
+        if candidate.get("status") == "DETECTED":
+            try:
+                candidate = self.write_loop.prepare(candidate["candidate_id"])
+                snapshot = self._snapshot()
+            except (OSError, TimeoutError):
+                return self._base(
+                    receipt=receipt, digest=digest, project=project, room=room,
+                    canonical_revision=snapshot["revision"],
+                    transport_status=TRANSPORT_RETRYABLE,
+                    ingestion_status=None,
+                    reason_code="EMH_TEMPORARILY_UNAVAILABLE",
+                    idempotent_replay=True)
+            except (WriteLoopError, ValueError):
+                candidate = self.write_loop.store.get(candidate["candidate_id"])
+        status = (INGESTION_ACCEPTED if candidate.get("status") == "APPROVED"
+                  else INGESTION_REVIEW if candidate.get("status") == "READY_FOR_REVIEW"
+                  else INGESTION_REJECTED)
+        effect = ("EXISTING_CANONICAL" if status == INGESTION_ACCEPTED
+                  else "NONE_PENDING_HUMAN_REVIEW" if status == INGESTION_REVIEW
+                  else "NONE")
+        body = self._base(
+            receipt=receipt, digest=digest, project=project, room=room,
+            canonical_revision=snapshot["revision"],
+            transport_status=TRANSPORT_OK, ingestion_status=status,
+            reason_code="IDEMPOTENT_REPLAY", candidate=candidate,
+            idempotent_replay=True, canonical_effect=effect)
+        body["handoff_snapshot"] = self.handoffs.save(
+            receipt=receipt, receipt_digest=digest,
+            candidate_id=candidate["candidate_id"],
+            canonical_revision=snapshot["revision"], canonical_effect=effect)
+        try:
+            body["audit_receipt"] = self.audit.record(
+                action="receipt.submit", project=project, scope=scope,
+                input_reference="receipt:%s" % receipt["receipt_id"],
+                policy=self.policy.evaluate("receipt.submit", scope=scope),
+                canonical_before=snapshot, canonical_after=snapshot,
+                result={"transport_status": TRANSPORT_OK,
+                        "ingestion_status": status,
+                        "reason_code": "IDEMPOTENT_REPLAY",
+                        "candidate_id": candidate.get("candidate_id"),
+                        "canonical_write": False})
+        except Exception as exc:
+            body["warnings"].append(
+                "Replay audit append pending (%s)." % type(exc).__name__)
+        return body
+
+    def _verify_git(self, receipt, project_id):
+        block = receipt.get("git") or {}
+        before, after = block.get("before"), block.get("after")
+        if before is None and after is None:
+            return {"status": "NOT_APPLICABLE", "machine_checked": False}
+        roots = [Path(path) for path in project_directories(
+            project_id, run_dir_path=self.run_dir)
+                 if Path(path).is_dir() and (Path(path) / ".git").exists()]
+        if len(roots) != 1:
+            return {"status": "EVIDENCE_GAP", "machine_checked": False,
+                    "reason_code": "PROJECT_GIT_ROOT_NOT_UNIQUE"}
+        claimed_head = after.get("head") if isinstance(after, dict) else None
+        if not claimed_head:
+            return {"status": "EVIDENCE_GAP", "machine_checked": False,
+                    "reason_code": "GIT_AFTER_HEAD_REQUIRED"}
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(roots[0]), "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return {"status": "EVIDENCE_GAP", "machine_checked": False,
+                    "reason_code": "GIT_PROBE_UNAVAILABLE"}
+        if proc.returncode != 0:
+            return {"status": "EVIDENCE_GAP", "machine_checked": False,
+                    "reason_code": "GIT_PROBE_FAILED"}
+        actual_head = proc.stdout.strip().lower()
+        if str(claimed_head).strip().lower() != actual_head:
+            return {"status": "CONFLICT", "machine_checked": True,
+                    "reason_code": "GIT_HEAD_MISMATCH",
+                    "actual_head": actual_head,
+                    "claimed_head": str(claimed_head).strip().lower()}
+        return {"status": "VERIFIED", "machine_checked": True,
+                "head": actual_head}
+
+    @staticmethod
+    def _candidate_type(receipt):
+        if receipt["outcome"]["result"] in ("FAILED", "BLOCKED", "EVIDENCE_GAP"):
+            return "INCIDENT"
+        if receipt["actor_role"] == "DESIGNER" or receipt.get("decisions"):
+            return "DECISION"
+        return "TASK_CLOSEOUT"
+
+    @staticmethod
+    def _claim(receipt, git_verification):
+        head = [
+            "ENGINEERING_FACT_RECEIPT_V1",
+            "goal_id=%s" % (receipt.get("goal_id") or ""),
+            "task_id=%s" % (receipt.get("task_id") or ""),
+            "receipt_type=%s" % receipt["receipt_type"],
+            "outcome=%s" % receipt["outcome"]["result"],
+            "resulting_state=%s" % canonical_json(
+                receipt["outcome"].get("resulting_state")),
+            "git_verification_status=%s" % git_verification["status"],
+        ]
+        if git_verification.get("reason_code"):
+            head.append("git_verification_reason=%s" %
+                        git_verification["reason_code"])
+        used = sum(len(line) + 1 for line in head)
+        for section in ("facts", "decisions", "friction", "verification",
+                        "unresolved", "next_actions", "constraints"):
+            items = receipt.get(section) or []
+            if not items:
+                continue
+            head.append("%s:" % section)
+            used += len(section) + 2
+            omitted = 0
+            for item in items:
+                line = "- " + canonical_json(item)
+                if used + len(line) + 1 > MAX_CLAIM_CHARS - 64:
+                    omitted += 1
+                    continue
+                head.append(line)
+                used += len(line) + 1
+            if omitted:
+                head.append("[OMITTED %d %s ITEMS; SEE RECEIPT EVIDENCE]" %
+                            (omitted, section.upper()))
+        return "\n".join(head)[:MAX_CLAIM_CHARS]
+
+    def _audited_no_write(self, receipt, digest, project, scope, before,
+                          ingestion_status, reason_code, transport, policy=None):
+        policy = policy or self.policy.evaluate("receipt.submit", scope=scope)
+        audit_receipt = self.audit.record(
+            action="receipt.submit", project=project, scope=scope,
+            input_reference="receipt:%s" % receipt["receipt_id"],
+            policy=policy, canonical_before=before, canonical_after=before,
+            result={"transport_status": TRANSPORT_OK,
+                    "ingestion_status": ingestion_status,
+                    "reason_code": reason_code,
+                    "canonical_write": False})
+        body = self._base(
+            receipt=receipt, digest=digest, project=project,
+            canonical_revision=before["revision"],
+            transport_status=TRANSPORT_OK,
+            ingestion_status=ingestion_status,
+            reason_code=reason_code, canonical_effect="NONE")
+        body["audit_receipt"] = audit_receipt
+        body["policy"] = policy
+        return body
+
+    def _audit_outcome(self, attempt, project, scope, input_ref, policy,
+                       before, after, result):
+        try:
+            return self.audit.outcome(
+                attempt_receipt=attempt, action="receipt.submit",
+                project=project, scope=scope, input_reference=input_ref,
+                policy=policy, canonical_before=before,
+                canonical_after=after,
+                result={"transport_status": result.get("transport_status"),
+                        "ingestion_status": result.get("ingestion_status"),
+                        "reason_code": result.get("reason_code"),
+                        "candidate_id": result.get("candidate_id")}), None
+        except Exception as exc:
+            pending = dict(attempt)
+            pending.update({"audit_pending": True,
+                            "pending_reason": type(exc).__name__})
+            return pending, "Audit outcome append is pending; durable intent exists."
+
+    @staticmethod
+    def _base(*, transport_status, ingestion_status, reason_code,
+              receipt=None, digest=None, project=None, room=None,
+              canonical_revision=None, candidate=None,
+              idempotent_replay=False, canonical_effect="NONE", message=None):
+        candidate = candidate or {}
+        body = {
+            "receipt_gateway_version": GATEWAY_VERSION,
+            "transport_status": transport_status,
+            "ingestion_status": ingestion_status,
+            "reason_code": reason_code,
+            "receipt_id": None if receipt is None else receipt.get("receipt_id"),
+            "receipt_digest": digest,
+            "executor_actor": None if receipt is None else {
+                "actor": receipt.get("actor"), "actor_role": receipt.get("actor_role")},
+            "project_id": (project or {}).get("project_id") or (
+                None if receipt is None else receipt.get("project_id")),
+            "room_resolved": None if room is None else room.get("room_id"),
+            "candidate_id": candidate.get("candidate_id"),
+            "candidate_status": candidate.get("status"),
+            "canonical_revision": canonical_revision,
+            "canonical_effect": canonical_effect,
+            "idempotent_replay": bool(idempotent_replay),
+            "warnings": [],
+        }
+        if message:
+            body["message"] = str(message)[:512]
+        return body

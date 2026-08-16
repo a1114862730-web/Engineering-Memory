@@ -20,6 +20,7 @@ from console_runtime.canonical import CanonicalSession
 from console_runtime.contracts import DEFAULT_RECALL_BUDGET
 from console_runtime.health import build_health
 from console_runtime.material_mainline import MaterialMainline
+from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.paths import canonical_root, run_dir
 from console_runtime.projects import (ProjectResolutionError, known_projects,
                                       resolve_project)
@@ -294,6 +295,25 @@ def cmd_material_batch(args):
     return 0 if result.get("candidate") is not None else 2
 
 
+def cmd_submit_receipt(args):
+    """Submit one JSON Engineering Fact Receipt through the shared Gateway."""
+    try:
+        with open(args.file, "r", encoding="utf-8") as handle:
+            receipt = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(json.dumps({"transport_status": "OK", "ingestion_status": "REJECTED",
+                          "reason_code": "RECEIPT_FILE_INVALID",
+                          "message": type(exc).__name__}, ensure_ascii=False))
+        return 2
+    result = OrchestratorGateway().submit_engineering_receipt(
+        receipt, transport="CLI")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result.get("transport_status") != "OK":
+        return 3
+    return 0 if result.get("ingestion_status") in (
+        "ACCEPTED", "REVIEW_REQUIRED") else 2
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -372,6 +392,12 @@ def build_parser():
     p.add_argument("--prepare", action="store_true",
                    help="生成 Review Packet；仍不 approve/canonical write")
     p.set_defaults(fn=cmd_material_batch)
+
+    p = sub.add_parser(
+        "submit-receipt",
+        help="Submit ENGINEERING_FACT_RECEIPT_V1（共享 MCP/CLI Gateway）")
+    p.add_argument("--file", required=True, help="UTF-8 JSON receipt 文件")
+    p.set_defaults(fn=cmd_submit_receipt)
     return parser
 
 

@@ -17,6 +17,7 @@ from .paths import canonical_root, readmodel_dir, run_dir
 from .policy import PolicyEngine
 from .projects import ProjectResolutionError, resolve_project
 from .recall import RecallEngine, RecallError
+from .receipt_gateway import ReceiptGateway
 from .relation_work import (RelationApprovalStale, RelationWork,
                             RelationWorkError, _room_scope)
 from .write_loop import ApprovalBindingError, WriteLoop, WriteLoopError
@@ -115,6 +116,10 @@ class OrchestratorGateway:
             canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
             readmodel_dir_path=self.readmodel_dir)
         self.audit = GatewayAudit(self.run_dir)
+        self.receipts = ReceiptGateway(
+            data_dir=self.data_dir, run_dir=self.run_dir,
+            readmodel_dir=self.readmodel_dir, write_loop=self.write_loop,
+            policy=self.policy, audit=self.audit)
 
     # ------------------------------------------------------------------
     # Read surface
@@ -260,6 +265,14 @@ class OrchestratorGateway:
             elif kind == "policy":
                 result = {"delegation_mode": self.policy.delegation_mode,
                           "actor": dict(ACTOR)}
+            elif kind == "handoff_snapshots":
+                rows = [row for row in self.receipts.handoffs.all()
+                        if row.get("project_id") == project["project_id"]]
+                if identifier:
+                    result = next((row for row in rows
+                                   if row.get("snapshot_id") == identifier), None)
+                else:
+                    result = rows[-limit:]
             else:
                 raise GatewayError("UNKNOWN_INSPECTION", "unknown inspect kind")
             return response(status="OK", project=project, scope=scope,
@@ -271,6 +284,10 @@ class OrchestratorGateway:
     # ------------------------------------------------------------------
     # Candidate workflow
     # ------------------------------------------------------------------
+    def submit_engineering_receipt(self, receipt, *, transport="MCP"):
+        """One external Receipt entry; never directly appends Journal events."""
+        return self.receipts.submit(receipt, transport=transport)
+
     def memory_work(self, *, action, request):
         request = dict(request or {})
         attempt_receipt = None

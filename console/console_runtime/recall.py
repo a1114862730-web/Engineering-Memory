@@ -138,7 +138,7 @@ class RecallEngine:
             l3 = self._l3_history(
                 canon, scope_rooms, l1, l2, superseded_ids) if deep else None
             pack.update(self._assemble(
-                canon, req, project, l1, l2, l3, superseded_ids))
+                canon, req, project, scope_rooms, l1, l2, l3, superseded_ids))
             if req["intent"] == "PROVENANCE":
                 pack["provenance"] = self._provenance_search(
                     canon, req, scope_rooms, pack)
@@ -358,6 +358,20 @@ class RecallEngine:
             if rel.get("status") != "ACTIVE":
                 continue
             endpoints = {rel.get("from_entity_id"), rel.get("to_entity_id")}
+            endpoint_rooms = set()
+            endpoint_missing = False
+            for endpoint in endpoints:
+                entity = canon.get_entity(endpoint)
+                if entity is None:
+                    endpoint_missing = True
+                    break
+                rooms = self._entity_room_ids(canon, entity, set())
+                if not rooms:
+                    endpoint_missing = True
+                    break
+                endpoint_rooms.update(rooms)
+            if endpoint_missing or not endpoint_rooms.issubset(set(scope_rooms)):
+                continue
             if endpoints & related_ids or any(
                     self._entity_id_of(e) in endpoints for e in superseded + stale):
                 relations.append(rel)
@@ -415,7 +429,8 @@ class RecallEngine:
     # ======================================================================
     # 组装 Context Pack（included / excluded / historical / why_*）
     # ======================================================================
-    def _assemble(self, canon, req, project, l1, l2, l3, superseded_ids):
+    def _assemble(self, canon, req, project, scope_rooms, l1, l2, l3,
+                  superseded_ids):
         budget = req["budget"]
         included = {"memories": [], "decisions": [], "incidents": [],
                     "constraints": []}
@@ -438,6 +453,10 @@ class RecallEngine:
             entity = match["entity"]
             eid = self._entity_id_of(entity)
             bucket = match["bucket"]
+            if entity.get("room_id") not in scope_rooms:
+                self._exclude(excluded, "wrong_project", entity, why_excluded,
+                              "post-FTS canonical Room is outside requested scope")
+                continue
             if eid in superseded_ids:
                 self._exclude(excluded, "superseded", entity, why_excluded,
                               "active SUPERSEDES Relation 指向该实体")
