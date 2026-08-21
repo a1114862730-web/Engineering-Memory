@@ -14,6 +14,7 @@ from console_runtime.candidate_store import CandidateStore
 from console_runtime.projects import ProjectResolutionError
 from console_runtime.recall import RecallEngine
 import emh as emh_cli
+from ingestion.synthesis import MAX_SYNTHESIS_CLAIM_CHARS
 from readmodel.publish_gate_v0_1 import validate_readmodel_tree
 from runtime.jcs import jcs_sha256_hex
 
@@ -186,6 +187,141 @@ def test_same_bytes_different_sources_retain_corroboration(loop, world):
     assert result["batch"]["duplicate_count"] == 1
     assert len(result["candidate"]["synthesis"]["sources"]) == 2
     assert result["candidate"]["claim"].count("Current state: corroborated") == 1
+
+
+def test_real_scale_partial_batch_is_bounded_prepared_and_deterministic(
+        loop, world, tmp_path):
+    source_dir = tmp_path / "real_scale_materials"
+    source_dir.mkdir()
+    handoff = source_dir / "handoff.md"
+    handoff.write_text(
+        "# Current handoff\n"
+        "current_goal:\n"
+        "GOAL-QT-M2-4C-EVIDENCE-BOUNDED-LLM-STRUCTURED-EXTRACTION-1\n"
+        "current_state:\n"
+        "M2_4C_FIELD_REPAIR_2_COMPLETE_SELF_ADVERSARIAL_PASS_"
+        "AWAITING_INDEPENDENT_DELTA_RED_TEAM_3\n"
+        "M2-4C not yet CLOSED.\n"
+        "completed:\n- material intake\n"
+        "## Next Route\n"
+        "Immediate next action:\nINDEPENDENT_DELTA_RED_TEAM_3\n"
+        "Not:\n- M2-4D construction\n- runtime activation\n"
+        "formal_database_migration: NOT_PERFORMED\n"
+        "research_only: true\n"
+        "allow_git_closeout: false\n"
+        "永久不连接券商，不自动下单，不进入实盘。\n",
+        encoding="utf-8")
+    current_route = source_dir / "current-route.md"
+    current_route.write_text(
+        "# 2023-01 Delivery snapshot\nold route context\n"
+        "# 2024-01 Delivery snapshot\n" +
+        "\n".join("historical-state-%05d" % index
+                  for index in range(3000)) +
+        "\n# 永久安全边界\ncanonical write requires human approval\n"
+        "# 当前路线\nprepare candidate for human review\n"
+        "# 当前稳定能力\nmaterial intake\n"
+        "# Current State\nsafe-six-ready\n",
+        encoding="utf-8")
+    north_star = source_dir / "north-star.md"
+    north_star.write_text(
+        "# Constraints\ncanonical write requires human approval\n"
+        "# Product background\n" +
+        "\n".join("north-star-context-%05d" % index
+                  for index in range(3000)), encoding="utf-8")
+    project_map = source_dir / "project-map.md"
+    project_map.write_text(
+        "# Architecture map\n" +
+        "\n".join("low-priority-map-context-%05d" % index
+                  for index in range(3000)), encoding="utf-8")
+    git_head = source_dir / "git-head.json"
+    git_head.write_text(json.dumps({
+        "material_contract_version": "EMH_GIT_MATERIAL_V1",
+        "material_kind": "GIT_COMMIT",
+        "repository_identity": "real-scale-repository",
+        "commit": {"commit_sha": "b" * 40, "changed_files": [
+            {"path": "bounded.py", "status": "M"}]},
+    }), encoding="utf-8")
+    git_history = source_dir / "git-history.json"
+    git_history.write_text(json.dumps({
+        "material_contract_version": "EMH_GIT_MATERIAL_V1",
+        "material_kind": "GIT_HISTORY",
+        "repository_identity": "real-scale-repository",
+        "head_facts": {"head_sha": "b" * 40, "branch": "main"},
+        "commits": [{"commit_sha": "%040d" % index,
+                     "message": "bounded history " + ("h" * 800)}
+                    for index in range(50)],
+    }), encoding="utf-8")
+    rejected = source_dir / "rejected.txt"
+    secret_sentinel = "api_key=" + ("Z" * 24)
+    rejected.write_text(secret_sentinel, encoding="utf-8")
+
+    safe_paths = [handoff, current_route, north_star, project_map,
+                  git_head, git_history]
+    assert sum(path.stat().st_size for path in safe_paths) >= 100 * 1024
+    safe_items = [
+        {"kind": "handoff", "path": str(handoff)},
+        {"kind": "file", "path": str(current_route),
+         "source_type": "DOCUMENT"},
+        {"kind": "file", "path": str(north_star),
+         "source_type": "DOCUMENT"},
+        {"kind": "file", "path": str(project_map),
+         "source_type": "DOCUMENT"},
+        {"kind": "file", "path": str(git_head),
+         "source_type": "GIT_COMMIT"},
+        {"kind": "file", "path": str(git_history),
+         "source_type": "GIT_COMMIT"},
+    ]
+    result = MaterialMainline(loop).intake(
+        safe_items + [{"kind": "file", "path": str(rejected),
+                       "source_type": "DOCUMENT"}],
+        project_id="project:sandbox-alpha", prepare=True)
+
+    assert result["status"] == "READY_FOR_REVIEW"
+    assert result["prepare"]["status"] == "READY_FOR_REVIEW"
+    assert result["batch"]["accepted_count"] == 6
+    assert result["batch"]["failed_count"] == 1
+    rejected_report = next(
+        item for item in result["batch"]["items"]
+        if item.get("reason_code") == "SECRET_BLOCKED")
+    for forbidden in ("source_ref", "source_revision",
+                      "source_content_hash", "source_size"):
+        assert forbidden not in rejected_report
+    rendered = json.dumps(result, ensure_ascii=False)
+    assert secret_sentinel not in rendered
+
+    candidate = result["candidate"]
+    claim = candidate["claim"]
+    assert len(claim) <= MAX_SYNTHESIS_CLAIM_CHARS
+    assert ("Current goal: GOAL-QT-M2-4C-EVIDENCE-BOUNDED-LLM-"
+            "STRUCTURED-EXTRACTION-1") in claim
+    assert claim.count(
+        "Current state: M2_4C_FIELD_REPAIR_2_COMPLETE_SELF_ADVERSARIAL_"
+        "PASS_AWAITING_INDEPENDENT_DELTA_RED_TEAM_3") == 1
+    assert "Independent Delta Red Team 3" in claim
+    assert "M2-4C not yet CLOSED" in claim
+    assert "Next route: INDEPENDENT_DELTA_RED_TEAM_3" in claim
+    assert "prohibited: M2-4D construction" in claim
+    assert "prohibited: runtime activation" in claim
+    assert "formal_database_migration=NOT_PERFORMED" in claim
+    assert "research_only=true" in claim
+    assert "allow_git_closeout=false" in claim
+    assert "永久不连接券商，不自动下单，不进入实盘" in claim
+    assert "Constraints:" in claim
+    assert "canonical write requires human approval" in claim
+    assert "Current Git facts: repository=real-scale-repository" in claim
+    assert len(candidate["synthesis"]["sources"]) == 6
+    assert candidate["synthesis"]["content_bounds"]["applied"] is True
+
+    replay = MaterialMainline(loop).intake(
+        list(reversed(safe_items)), project_id="project:sandbox-alpha")
+    assert replay["status"] == "IDEMPOTENT_REPLAY"
+    assert replay["candidate"]["candidate_id"] == candidate["candidate_id"]
+    assert replay["candidate"]["claim"] == claim
+    durable = b"".join(
+        path.read_bytes()
+        for root in (Path(world["data_dir"]), Path(world["tmp"]) / "run")
+        for path in root.rglob("*") if path.is_file())
+    assert secret_sentinel.encode("utf-8") not in durable
 
 
 def test_duplicate_source_plus_secret_cannot_bypass_gate(loop, world, tmp_path):
