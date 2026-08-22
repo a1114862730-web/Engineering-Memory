@@ -17,7 +17,8 @@ from console_runtime.mcp_server import (
 from console_runtime.canonical import CanonicalSession
 
 
-TOOL_NAMES = {
+EXPECTED_TOOLS = {
+    "emh_bootstrap",
     "emh_project_context",
     "emh_recall",
     "emh_explain",
@@ -28,7 +29,13 @@ TOOL_NAMES = {
     "emh_health",
 }
 
+BOOTSTRAP_STATUSES = {
+    "ENGINEERING_CONTEXT_READY",
+    "ENGINEERING_CONTEXT_NOT_READY",
+}
+
 READ_ONLY_TOOL_CALLS = {
+    "emh_bootstrap": {"project_id": "project:sandbox-alpha"},
     "emh_project_context": {"project_id": "project:sandbox-alpha"},
     "emh_recall": {
         "query": "sandbox alpha",
@@ -70,6 +77,53 @@ READ_ONLY_TOOL_CALLS = {
 }
 
 
+def _assert_bootstrap_contract(body):
+    assert isinstance(body, dict), "emh_bootstrap response must be an object"
+    assert {
+        "status", "project", "current_context", "active_constraints",
+        "latest_decision", "canonical_revision", "evidence_gaps", "warnings",
+    }.issubset(body), "emh_bootstrap response schema is incomplete"
+    assert body["status"] in BOOTSTRAP_STATUSES, \
+        "emh_bootstrap returned an unknown status"
+    assert isinstance(body["project"], dict), \
+        "emh_bootstrap project must be an object"
+    assert body["project"].get("project_id") == "project:sandbox-alpha", \
+        "emh_bootstrap returned the wrong project"
+    assert isinstance(body["current_context"], list), \
+        "emh_bootstrap current_context must be a list"
+    assert isinstance(body["active_constraints"], list), \
+        "emh_bootstrap active_constraints must be a list"
+    assert isinstance(body["evidence_gaps"], list), \
+        "emh_bootstrap evidence_gaps must be a list"
+    assert isinstance(body["warnings"], list), \
+        "emh_bootstrap warnings must be a list"
+
+    if body["status"] == "ENGINEERING_CONTEXT_READY":
+        assert isinstance(body["canonical_revision"], str) \
+            and body["canonical_revision"].startswith("journal:"), \
+            "ready emh_bootstrap response must bind a journal revision"
+        return
+
+    assert {
+        "reason", "project_id", "observed_canonical_revisions",
+        "failed_step", "error",
+    }.issubset(body), "not-ready emh_bootstrap response schema is incomplete"
+    assert body["project_id"] == "project:sandbox-alpha", \
+        "not-ready emh_bootstrap response returned the wrong project_id"
+    assert body["canonical_revision"] is None, \
+        "not-ready emh_bootstrap response must not claim a canonical revision"
+    assert isinstance(body["observed_canonical_revisions"], list), \
+        "not-ready emh_bootstrap observed revisions must be a list"
+    assert isinstance(body["reason"], str) and body["reason"], \
+        "not-ready emh_bootstrap response must explain the reason"
+    assert isinstance(body["failed_step"], str) and body["failed_step"], \
+        "not-ready emh_bootstrap response must identify the failed step"
+    assert isinstance(body["error"], str) and body["error"], \
+        "not-ready emh_bootstrap response must include a sanitized error"
+    assert body["reason"] in body["evidence_gaps"], \
+        "not-ready emh_bootstrap reason must be recorded as an evidence gap"
+
+
 def _server(gateway_world, port=8790):
     return build_mcp_server(
         canonical_root_dir=str(gateway_world["canonical"]),
@@ -80,13 +134,14 @@ def _server(gateway_world, port=8790):
     )
 
 
-def test_fastmcp_registers_exactly_eight_tools(gateway_world):
+def test_fastmcp_registers_exact_tool_contract(gateway_world):
     mcp, _gateway = _server(gateway_world)
 
     async def run():
         tools = await mcp.list_tools()
-        assert {tool.name for tool in tools} == TOOL_NAMES
-        assert len(tools) == 8
+        actual_tools = {tool.name for tool in tools}
+        assert actual_tools == EXPECTED_TOOLS, \
+            "FastMCP registered tool surface differs from the formal contract"
 
     anyio.run(run)
 
@@ -108,12 +163,17 @@ def test_real_mcp_client_lists_and_calls_over_streamable_http(gateway_world):
                         assert initialized.serverInfo.name \
                             == "EMH Engineering Orchestrator Gateway"
                         tools = await session.list_tools()
-                        assert {tool.name for tool in tools.tools} == TOOL_NAMES
-                        for name in sorted(TOOL_NAMES):
+                        actual_tools = {tool.name for tool in tools.tools}
+                        assert actual_tools == EXPECTED_TOOLS, \
+                            "Streamable HTTP tool surface differs from the formal contract"
+                        for name in sorted(EXPECTED_TOOLS):
                             result = await session.call_tool(
                                 name, READ_ONLY_TOOL_CALLS[name])
                             assert result.isError is False, name
                             body = result.structuredContent
+                            if name == "emh_bootstrap":
+                                _assert_bootstrap_contract(body)
+                                continue
                             if name == "emh_submit_engineering_receipt":
                                 assert body["transport_status"] == "OK"
                                 assert body["ingestion_status"] == "REVIEW_REQUIRED"
@@ -201,12 +261,17 @@ def test_loopback_socket_fastmcp_client_lists_and_calls_all_tools(gateway_world)
             async with ClientSession(streams[0], streams[1]) as session:
                 await session.initialize()
                 tools = await session.list_tools()
-                assert {tool.name for tool in tools.tools} == TOOL_NAMES
-                for name in sorted(TOOL_NAMES):
+                actual_tools = {tool.name for tool in tools.tools}
+                assert actual_tools == EXPECTED_TOOLS, \
+                    "Loopback HTTP tool surface differs from the formal contract"
+                for name in sorted(EXPECTED_TOOLS):
                     result = await session.call_tool(
                         name, READ_ONLY_TOOL_CALLS[name])
                     assert result.isError is False, name
                     body = result.structuredContent
+                    if name == "emh_bootstrap":
+                        _assert_bootstrap_contract(body)
+                        continue
                     if name == "emh_submit_engineering_receipt":
                         assert body["transport_status"] == "OK"
                         assert body["ingestion_status"] == "REVIEW_REQUIRED"
