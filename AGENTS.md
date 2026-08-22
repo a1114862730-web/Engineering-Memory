@@ -2,6 +2,7 @@
 
 > 本文件是本地永久入口（pointer-only，不复制整套协议）。
 > 当前正式主线：GOAL-EMH-P2-RECEIPT-FIRST-MEMORY-FACTORY-1。
+> ChatGPT 新窗口读入口：`docs/EMH_BOOTSTRAP_V1.md`。
 > Executor 入口：`docs/EMH_EXECUTOR_FRONTDOOR_V1.md`。
 
 ## 固定规则
@@ -14,6 +15,25 @@
 6. **Machine Fact > Agent Self-report**：机器事实（Git/PowerShell 输出）可信度最高；Agent 自报不自动提升。
 7. 事实类 Canonical write 走既有 IngestionPipeline；RELATION 走既有 RelationWork；禁止第三条 journal writer。
 8. Secret / credential 不得进入 material store / candidate payload / canonical。
+
+## ChatGPT 读启动
+
+- 新窗口恢复工程状态时，先完整执行 `docs/EMH_BOOTSTRAP_V1.md`，再开始工程判断或施工。
+- 只有在 `emh_project_context → emh_recall(CURRENT_CONTEXT) → emh_inspect` 三段读链通过并输出 `ENGINEERING_CONTEXT_READY` 后，才可声称已从 EMH 恢复工程上下文。
+- Bootstrap 只建立读上下文，不授予 Candidate approval、Canonical write、Git closeout 或其他写权限。
+
+## EMH MCP 使用纪律
+
+### 触发规则
+
+- 用户输入“继续 EMH”或“恢复工程状态”时，完整执行 [`docs/EMH_BOOTSTRAP_V1.md`](docs/EMH_BOOTSTRAP_V1.md) 定义的 Bootstrap 读取流程。
+- 用户输入“保存到 EMH”或“按合同保存”时，进入 [`docs/EMH_EXECUTOR_FRONTDOOR_V1.md`](docs/EMH_EXECUTOR_FRONTDOOR_V1.md) 定义的 EMH 提交流程。
+
+### 执行纪律
+
+- 先读取上述入口合同与 [`docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md`](docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md)，再执行 EMH 动作。
+- 禁止凭经验调用 `emh_memory_work`；禁止猜测字段；禁止绕过 Receipt Gateway；禁止直接修改 Canonical。
+- 工具暴露的 action 或字段只是现有闭集合同，不自动授予 Candidate、Relation、Canonical 或其他写权限。
 
 ## Receipt-first 安全契约
 
