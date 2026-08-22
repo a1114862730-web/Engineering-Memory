@@ -19,6 +19,9 @@ from console_runtime.candidate_store import CandidateStore
 from console_runtime.canonical import CanonicalSession
 from console_runtime.contracts import DEFAULT_RECALL_BUDGET
 from console_runtime.health import build_health
+from console_runtime.intake_authorization import (
+    INTAKE_NOT_AUTHORIZED, check_manifest_intake_authorization,
+)
 from console_runtime.material_mainline import MaterialMainline
 from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.paths import canonical_root, run_dir
@@ -260,6 +263,15 @@ def cmd_material_batch(args):
     try:
         items = []
         if args.manifest:
+            authorization = check_manifest_intake_authorization(args.manifest)
+            if authorization["status"] == INTAKE_NOT_AUTHORIZED:
+                print(json.dumps({
+                    "status": "BATCH_FAILED",
+                    "reason_code": INTAKE_NOT_AUTHORIZED,
+                    "machine_reason": authorization["reason_code"],
+                    "message": "migration intake authorization 未通过前置校验",
+                }, ensure_ascii=False))
+                return 2
             items.extend(load_manifest(args.manifest))
         if args.directory:
             items.extend(bounded_directory(
