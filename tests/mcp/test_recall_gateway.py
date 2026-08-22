@@ -279,7 +279,8 @@ def test_scoped_health_filters_candidates_and_real_ingestion_failures(
         claim="alpha scoped health candidate", claim_domain="RUNTIME",
         evidence={"source_type": "AGENT_REPORT",
                   "source_ref": "agent://health/alpha",
-                  "content_hash": "a" * 64})
+                  "content_hash": "a" * 64},
+        created_at="2026-08-01T00:00:00Z")
     beta_candidate = store.create(
         candidate_type="RUNTIME_OBSERVATION",
         project_id="project:sandbox-beta", room_id=ids["closed_room"],
@@ -325,12 +326,19 @@ def test_scoped_health_filters_candidates_and_real_ingestion_failures(
         store=store,
         project_id="project:sandbox-alpha",
         allowed_room_ids={ids["active_room"]},
+        now="2026-08-11T00:00:00Z",
     )
     assert report["candidates"] == {
         "total": 1,
         "by_status": {"DETECTED": 1},
         "needs_review": 0,
         "pending": 1,
+    }
+    assert report["candidate_health"] == {
+        "total_pending": 1,
+        "oldest_pending": alpha_candidate["candidate_id"],
+        "oldest_pending_age": 10 * 24 * 60 * 60,
+        "stale_candidates": 1,
     }
     assert [item["candidate_id"] for item in report["candidate_queue"]["latest"]] \
         == [alpha_candidate["candidate_id"]]

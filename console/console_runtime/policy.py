@@ -56,6 +56,18 @@ class PolicyEngine:
         )
         if action not in ("candidate.approve", "relation.commit"):
             return self._result(base, "DENY", "action is not in the gateway allowlist")
+        # Candidate approval is never delegated.  Every non-human gateway
+        # request must stop at the digest-bound human confirmation boundary,
+        # regardless of routine/high-impact classification or delegation mode.
+        if action == "candidate.approve":
+            if bound_confirmation:
+                return self._result(
+                    base, "ALLOW",
+                    "trusted local confirmation bound to current review digest",
+                    confirmation_used=True)
+            return self._result(
+                base, "REQUIRE_CONFIRMATION",
+                "candidate approval requires trusted human digest confirmation")
         # bound_confirmation is supplied only by the non-MCP local approval
         # store.  Public request fields can never set it, so a valid local
         # receipt may satisfy MANUAL as well as high-impact confirmation.

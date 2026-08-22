@@ -15,17 +15,23 @@ from console_runtime.gateway_contracts import (
 from console_runtime.policy import PolicyEngine
 
 
-def test_fixed_actor_and_policy_modes():
+@pytest.mark.parametrize("mode", [
+    "MANUAL", "DELEGATED", "CONFIRM_ON_HIGH_IMPACT",
+])
+def test_fixed_actor_and_policy_modes(mode):
     assert ACTOR == {
         "actor_id": "WEB_CHATGPT",
         "role": "ENGINEERING_ORCHESTRATOR",
     }
     routine = {"scope": {"authority_scope": "ROOM"},
                "authority_impact": "ROUTINE", "evidence_complete": True}
-    assert PolicyEngine("DELEGATED").evaluate(
-        "candidate.approve", **routine)["decision"] == "ALLOW"
-    assert PolicyEngine("CONFIRM_ON_HIGH_IMPACT").evaluate(
-        "candidate.approve", **routine)["decision"] == "ALLOW"
+    stopped = PolicyEngine(mode).evaluate("candidate.approve", **routine)
+    assert stopped["decision"] == "REQUIRE_CONFIRMATION"
+    assert stopped["confirmation_used"] is False
+    approved = PolicyEngine(mode).evaluate(
+        "candidate.approve", bound_confirmation=True, **routine)
+    assert approved["decision"] == "ALLOW"
+    assert approved["confirmation_used"] is True
     manual = PolicyEngine("MANUAL").evaluate(
         "relation.commit", bound_confirmation=True, **routine)
     assert manual["decision"] == "ALLOW"

@@ -9,6 +9,7 @@
 """
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ingestion.pipeline import REJECTION_STATUSES, STATUS_AUDIT_PERSISTENCE_FAILED
@@ -39,11 +40,12 @@ FAILURE_STATUSES = frozenset(
         STATUS_DOWNSTREAM_PROJECTION_FAILED,
         STATUS_AUDIT_PERSISTENCE_FAILED,
     })
+STALE_CANDIDATE_AGE_SECONDS = 7 * 24 * 60 * 60
 
 
 def build_health(canonical_root_dir=None, run_dir_path=None,
                  readmodel_dir_path=None, store=None, project_id=None,
-                 allowed_room_ids=None):
+                 allowed_room_ids=None, now=None):
     """System Health 报告（全 read-only；可选 project/room 操作层过滤）。"""
     data_dir = str(Path(canonical_root_dir or canonical_root()).resolve())
     run_path = Path(run_dir_path or run_dir())
@@ -74,6 +76,7 @@ def build_health(canonical_root_dir=None, run_dir_path=None,
         candidates = [candidate for candidate in candidates
                       if candidate.get("project_id") == project_id]
     report["candidates"] = candidate_summary(candidates)
+    report["candidate_health"] = candidate_health(candidates, now=now)
     report["candidate_queue"] = {
         "needs_review": len([candidate for candidate in candidates
                              if candidate.get("status") == "READY_FOR_REVIEW"]),
@@ -102,6 +105,44 @@ def candidate_summary(candidates):
         "pending": sum(counts.get(status, 0)
                        for status in _PENDING_CANDIDATE_STATUSES),
     }
+
+
+def candidate_health(candidates, now=None):
+    """Read-only backlog age metrics over project-scoped candidates."""
+    observed_at = _as_utc(now) if now is not None else datetime.now(timezone.utc)
+    pending = [candidate for candidate in candidates
+               if candidate.get("status") in _PENDING_CANDIDATE_STATUSES]
+    dated = []
+    for candidate in pending:
+        created_at = _as_utc(candidate.get("created_at"))
+        if created_at is not None:
+            age = max(0, int((observed_at - created_at).total_seconds()))
+            dated.append((created_at, candidate.get("candidate_id") or "", age))
+    dated.sort(key=lambda item: (item[0], item[1]))
+    oldest = dated[0] if dated else None
+    return {
+        "total_pending": len(pending),
+        "oldest_pending": None if oldest is None else oldest[1],
+        "oldest_pending_age": None if oldest is None else oldest[2],
+        "stale_candidates": sum(
+            age >= STALE_CANDIDATE_AGE_SECONDS
+            for _created_at, _candidate_id, age in dated),
+    }
+
+
+def _as_utc(value):
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def self_entity_count(canon):

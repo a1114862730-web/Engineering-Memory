@@ -1,5 +1,3 @@
-import json
-
 import pytest
 
 from conftest import journal_snapshot
@@ -165,7 +163,7 @@ def test_sensitive_metadata_is_rejected_before_any_durable_work(gateway_world):
     assert local_path.encode() not in durable
 
 
-def test_delegated_existing_verified_candidate_is_reachable_and_audit_recovers(
+def test_delegated_verified_candidate_stops_before_audit_outcome_or_canonical(
         gateway_world, monkeypatch):
     gateway = gateway_world["gateway"]
     gateway.policy = PolicyEngine("DELEGATED")
@@ -187,19 +185,22 @@ def test_delegated_existing_verified_candidate_is_reachable_and_audit_recovers(
             "state_digest": canon.state_digest(),
         }
 
-    def fail_primary_outcome(**_kwargs):
+    outcome_calls = []
+
+    def fail_primary_outcome(**kwargs):
+        outcome_calls.append(kwargs)
         raise OSError("injected primary audit outcome failure")
 
     monkeypatch.setattr(gateway.audit, "outcome", fail_primary_outcome)
     body = gateway.memory_work(
         action="approve",
         request={"candidate_id": created["candidate_id"]})
-    assert body["status"] == "APPROVED"
-    assert body["policy"]["decision"] == "ALLOW"
+    assert body["status"] == "REQUIRE_CONFIRMATION"
+    assert body["policy"]["decision"] == "REQUIRE_CONFIRMATION"
     assert body["policy"]["confirmation_used"] is False
-    assert body["audit_receipt"]["phase"] == "OUTCOME_CONTINUATION"
-    assert body["audit_receipt"]["audit_pending"] is False
-    assert any("continuation recorded" in item for item in body["warnings"])
+    assert outcome_calls == []
+    assert gateway.write_loop.store.get(created["candidate_id"])["status"] \
+        == "READY_FOR_REVIEW"
 
     with CanonicalSession(str(gateway_world["canonical"])) as canon:
         after = {
@@ -207,25 +208,10 @@ def test_delegated_existing_verified_candidate_is_reachable_and_audit_recovers(
             "sequence": canon.sequence(),
             "state_digest": canon.state_digest(),
         }
-    assert after["sequence"] == before["sequence"] + 2
-    rows = [json.loads(line) for line in (
-        gateway_world["run_dir"] / "gateway-audit" / "receipts.jsonl"
-    ).read_text(encoding="utf-8").splitlines()]
-    attempt_id = body["audit_receipt"]["attempt_audit_id"]
-    intent = next(row for row in rows if row["audit_id"] == attempt_id)
-    continuation = next(
-        row for row in rows
-        if (row.get("metadata") or {}).get("attempt_audit_id") == attempt_id)
-    assert intent["metadata"]["audit_phase"] == "INTENT"
-    assert intent["canonical_before"] == before
-    assert continuation["metadata"]["audit_phase"] \
-        == "OUTCOME_CONTINUATION"
-    assert continuation["canonical_before"] == before
-    assert continuation["canonical_after"] == after
-    assert continuation["result"]["status"] == "APPROVED"
+    assert after == before
 
 
-def test_audit_double_failure_returns_durable_intent_and_pending_true(
+def test_confirmation_stop_does_not_enter_outcome_or_continuation_hooks(
         gateway_world, monkeypatch):
     gateway = gateway_world["gateway"]
     gateway.policy = PolicyEngine("DELEGATED")
@@ -240,29 +226,32 @@ def test_audit_double_failure_returns_durable_intent_and_pending_true(
     assert gateway.write_loop.prepare(created["candidate_id"])["status"] \
         == "READY_FOR_REVIEW"
     with CanonicalSession(str(gateway_world["canonical"])) as canon:
-        sequence_before = canon.sequence()
+        before = {
+            "revision": canon.canonical_revision(),
+            "sequence": canon.sequence(),
+            "state_digest": canon.state_digest(),
+        }
 
-    def fail_append(**_kwargs):
+    hook_calls = []
+
+    def fail_append(**kwargs):
+        hook_calls.append(kwargs)
         raise OSError("injected audit persistence outage")
 
     monkeypatch.setattr(gateway.audit, "outcome", fail_append)
     monkeypatch.setattr(gateway.audit, "continuation", fail_append)
     body = gateway.memory_work(
         action="approve", request={"candidate_id": created["candidate_id"]})
-    assert body["status"] == "APPROVED"
-    receipt = body["audit_receipt"]
-    assert receipt["phase"] == "INTENT"
-    assert receipt["audit_pending"] is True
-    assert receipt["outcome_status"] == "APPROVED"
-    assert receipt["canonical_before"]["sequence"] == sequence_before
-    assert receipt["canonical_after"]["sequence"] == sequence_before + 2
-    assert any("Audit outcome append is pending" in warning
-               for warning in body["warnings"])
-    durable_rows = [json.loads(line) for line in (
-        gateway_world["run_dir"] / "gateway-audit" / "receipts.jsonl"
-    ).read_text(encoding="utf-8").splitlines()]
-    durable_intent = next(
-        row for row in durable_rows if row["audit_id"] == receipt["audit_id"])
-    assert durable_intent["metadata"]["audit_phase"] == "INTENT"
+    assert body["status"] == "REQUIRE_CONFIRMATION"
+    assert body["policy"]["decision"] == "REQUIRE_CONFIRMATION"
+    assert body["policy"]["confirmation_used"] is False
+    assert hook_calls == []
+    assert gateway.write_loop.store.get(created["candidate_id"])["status"] \
+        == "READY_FOR_REVIEW"
     with CanonicalSession(str(gateway_world["canonical"])) as canon:
-        assert canon.sequence() == sequence_before + 2
+        after = {
+            "revision": canon.canonical_revision(),
+            "sequence": canon.sequence(),
+            "state_digest": canon.state_digest(),
+        }
+    assert after == before

@@ -59,6 +59,14 @@ def cmd_status(_args):
     print("  candidates     : total=%d needs_review=%d pending=%d"
           % (health["candidates"]["total"], health["candidates"]["needs_review"],
              health["candidates"]["pending"]))
+    candidate_health = health["candidate_health"]
+    print("  candidate_health: total_pending=%d stale_candidates=%d"
+          % (candidate_health["total_pending"],
+             candidate_health["stale_candidates"]))
+    print("  oldest_pending : %s age_seconds=%s"
+          % (candidate_health["oldest_pending"] or "none",
+             candidate_health["oldest_pending_age"]
+             if candidate_health["oldest_pending_age"] is not None else "none"))
     print("  rejected_attempts: %s" % (health["rejected_attempts"] or "{}"))
     if health.get("latest_failure"):
         lf = health["latest_failure"]
