@@ -82,7 +82,20 @@ def inject_index_entry(repo, mode, obj_sha, path):
 
 
 def blob_sha(repo, content_bytes):
-    return _git(repo, "hash-object", "-w", "--stdin").strip()
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+        input=content_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=120,
+        shell=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            "git hash-object 失败: %s"
+            % proc.stderr.decode("utf-8", errors="replace")
+        )
+    return proc.stdout.decode("utf-8", errors="replace").strip()
 
 
 class TestGitFileAdapter(unittest.TestCase):
