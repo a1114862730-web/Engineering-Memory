@@ -10,7 +10,7 @@ Engineering Task → Executor AI → ENGINEERING_FACT_RECEIPT_V1
 
 执行 AI 只负责交账，不负责宣布 Canonical truth。工程仍不依赖 Runtime Event、emitter、daemon 或 resident worker；EMH Core 不增加 mandatory LLM。
 
-Executor 稳定入口：[`docs/EMH_EXECUTOR_FRONTDOOR_V1.md`](docs/EMH_EXECUTOR_FRONTDOOR_V1.md)。Receipt 合同：[`docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md`](docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md)。提交协议：[`docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md`](docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md)。Conversation extraction 的唯一协议来源：[`docs/EMH_CONVERSATION_EXTRACTION_PROTOCOL_V1.md`](docs/EMH_CONVERSATION_EXTRACTION_PROTOCOL_V1.md)。
+Executor 稳定入口：[`docs/EMH_EXECUTOR_FRONTDOOR_V1.md`](docs/EMH_EXECUTOR_FRONTDOOR_V1.md)。Receipt 合同：[`docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md`](docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md)。提交协议：[`docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md`](docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md)。未来项目接入与历史捕获的标准入口：[`docs/EMH_ROUTINE_CAPTURE_PIPELINE_V1.md`](docs/EMH_ROUTINE_CAPTURE_PIPELINE_V1.md)。Conversation extraction 的唯一协议来源：[`docs/EMH_CONVERSATION_EXTRACTION_PROTOCOL_V1.md`](docs/EMH_CONVERSATION_EXTRACTION_PROTOCOL_V1.md)。
 
 ## 当前架构
 

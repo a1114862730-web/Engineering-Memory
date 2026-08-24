@@ -1,0 +1,82 @@
+sanitization_record_version: EMH_EVIDENCE_SANITIZED_REVISION_V1
+goal_id: GOAL-EMH-EXPORT-1-B-MAT011-SANITIZATION-DECISION
+project_id: project:engineering-memory
+created_at: 2026-08-22T12:26:45+08:00
+status: SANITIZED_REVISION_CREATED_AWAITING_READONLY_REVIEW
+
+original:
+  material_id: MAT-011
+  evidence_id: EV-012
+  source_ref: git-object://9508aaccdff11c3bd16936306b10ae809864b9f2/docs/contracts/PROJECT_REGISTRY_V1.md
+  source_type: GIT_OBJECT
+  source_revision: 9508aaccdff11c3bd16936306b10ae809864b9f2
+  immutable_hash: sha256:130b2decc82d910e15e7fd0875c3caa084c45a6447c2a59eaef42f78f9e6a97e
+  hash_basis: GIT_OBJECT_BYTES
+  byte_length: 673
+  sensitivity_gate: SECRET_BLOCKED
+  original_preserved: true
+
+sensitive_pattern:
+  category: WINDOWS_ABSOLUTE_PATH
+  match_count: 1
+  observed_fragment: 'D:\example'
+  fragment_classification: ENGINEERING_ROOT_PLACEHOLDER
+  privacy_classification: NOT_USER_HOME_NOT_CREDENTIAL_NOT_RUNTIME_SECRET
+  retention_decision: REPLACE_WITH_SEMANTIC_PLACEHOLDER
+
+sanitized_revision:
+  material_id: MAT-011-SANITIZED
+  evidence_id: EV-012-SANITIZED
+  source_ref: content-ref:sha256:4e7ce4726056ca372464d6aa7bb60433ec6b94e203943672262c823d98b8c904
+  source_type: WORKTREE_FILE
+  source_revision: sanitized-revision:sha256:4e7ce4726056ca372464d6aa7bb60433ec6b94e203943672262c823d98b8c904
+  immutable_hash: sha256:4e7ce4726056ca372464d6aa7bb60433ec6b94e203943672262c823d98b8c904
+  hash_basis: WORKTREE_BYTES
+  git_fact_declaration: NON_GIT_FACT
+  byte_length: 676
+  locator:
+    path: repo-worktree://docs/migration-pilot/materials/MAT-011-SANITIZED.md
+    start_line: 1
+    end_line: 19
+  evidence_extent: FULL_DOCUMENT
+  evidence_role:
+    - engineering_history
+    - historical_revision_evidence
+
+created_reason: >-
+  The immutable Git source is retained as blocked raw evidence. A derived
+  revision is required because one example Windows absolute path triggers the
+  Evidence Archive sensitivity gate even though the path is only a contract
+  placeholder and is not needed to preserve the registry semantics.
+
+sanitization_scope:
+  operation: EXACT_SINGLE_FRAGMENT_REPLACEMENT
+  replacement_count: 1
+  from: 'D:\example'
+  to: '<PROJECT_ROOT>'
+  line_count_before: 19
+  line_count_after: 19
+  all_other_bytes_semantically_preserved: true
+
+provenance:
+  relation_semantics:
+    - DERIVED_FROM
+    - SANITIZED_REVISION
+  parent_material_id: MAT-011
+  parent_evidence_id: EV-012
+  sanitization_record_ref: docs/migration-pilot/MAT011_SANITIZATION_RECORD.yaml
+  draft_manifest_ref: docs/migration-pilot/MIGRATION_MANIFEST.yaml
+  draft_inventory_ref: docs/migration-pilot/EVIDENCE_INVENTORY.md
+  draft_claim_mapping_ref: docs/migration-pilot/CLAIM_MAPPING_DRAFT.md
+  claim_association: SUPPORTING_EVIDENCE_ONLY_NO_CLAIM_APPROVAL
+
+effects:
+  original_material_modified: false
+  original_hash_overwritten: false
+  evidence_intake: false
+  receipt_submit: false
+  candidate_created: false
+  memory_write: false
+  canonical_write: false
+
+next_step: DEEPSEEK_READONLY_REVIEW

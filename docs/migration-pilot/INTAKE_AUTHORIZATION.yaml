@@ -1,0 +1,182 @@
+authorization_record_version: EMH_HISTORY_MIGRATION_INTAKE_AUTHORIZATION_V1
+design_goal_id: GOAL-EMH-HISTORY-MIGRATION-PILOT-EXPORT-1-A
+preflight_goal_id: GOAL-EMH-HISTORY-MIGRATION-PILOT-PREFLIGHT-1
+workflow_state: AUTHORIZATION_REQUESTED
+state_machine:
+  - DESIGN_COMPLETE
+  - AUTHORIZATION_REQUESTED
+  - AUTHORIZATION_APPROVED
+  - INTAKE_ALLOWED
+  - INTAKE_COMPLETE
+  - REVIEW_COMPLETE
+  - CANONICAL_ELIGIBLE
+state_semantics:
+  PASS: REVIEW_RESULT_ONLY
+  APPROVED: HUMAN_AUTHORITY_ONLY
+  READY: TECHNICAL_CAPABILITY_ONLY
+
+INTAKE_AUTHORIZATION:
+  goal_id: GOAL-EMH-HISTORY-MIGRATION-PILOT-EXPORT-1
+  workflow_state: AUTHORIZATION_REQUESTED
+  project_id: project:engineering-memory
+  history_window:
+    start: 2026-08-11T00:00:00+08:00
+    end: 2026-08-22T23:59:59+08:00
+    timezone: Asia/Shanghai
+  material_scope:
+    manifest_ref: docs/migration-pilot/MIGRATION_MANIFEST.yaml
+    identity_binding: EXACT_MATERIAL_ID_AND_REVISION
+    material_ids:
+      - MAT-002
+      - MAT-003
+      - MAT-004
+      - MAT-005
+      - MAT-006
+      - MAT-007
+      - MAT-008
+      - MAT-009
+      - MAT-010
+      - MAT-011-SANITIZED
+      - MAT-012
+      - MAT-013
+      - MAT-014
+      - MAT-015
+      - MAT-016
+    evidence_ids:
+      - EV-001
+      - EV-002
+      - EV-003
+      - EV-004
+      - EV-005
+      - EV-006
+      - EV-007
+      - EV-008
+      - EV-009
+      - EV-010
+      - EV-011
+      - EV-012-SANITIZED
+      - EV-013
+      - EV-014
+      - EV-015
+    historical_git_evidence_decision:
+      option: A_INCLUDE
+      bindings:
+        - evidence_id: EV-003
+          material_id: MAT-015
+        - evidence_id: EV-004
+          material_id: MAT-016
+      reason: >-
+        Claim-002 depends on the two immutable historical snapshots to preserve
+        the initial Runtime Event route and the expanded Runtime Capture route.
+         Later retirement documents do not replace those historical revisions.
+    sanitized_scope_swap:
+      material_id: MAT-011-SANITIZED
+      evidence:
+        - EV-012-SANITIZED
+      derived_from: MAT-011
+      parent: EV-012
+      sanitization_record: MAT011_SANITIZATION_RECORD.yaml
+      raw_material_status:
+        - SECRET_BLOCKED
+        - PRESERVED
+      sanitized_material_status: SANITIZED_READY
+      intake_candidate: UNIQUE_WITHIN_THIS_SCOPE
+      raw_material_intake: EXCLUDED
+  source_identity:
+    registry_ref: docs/migration-pilot/MIGRATION_MANIFEST.yaml#material_sources
+    evidence_role_registry_ref: docs/migration-pilot/EVIDENCE_INVENTORY.md#mechanical-locator-and-evidence-role-registry
+    required_fields:
+      - source_ref
+      - source_type
+      - locator
+      - evidence_extent
+      - immutable_hash
+      - hash_basis
+      - captured_at
+      - revision
+    revision_compatibility_alias: source_revision
+    accepted_bytes_hash: SHA-256
+    git_object_requirements:
+      - commit_id
+      - path
+      - blob_identity
+      - hash_basis
+    git_object_source_type: GIT_OBJECT
+    git_object_hash_basis: GIT_OBJECT_BYTES
+    historical_evidence_role: historical_revision_evidence
+    forbidden_source_types:
+      - GIT_HISTORICAL_OBJECT
+    validation_rule: >-
+      Every authorized material ID must resolve to exactly one manifest entry;
+      revision and source_revision must be identical, and immutable_hash must
+      match the declared hash_basis exact bytes before any intake may begin.
+      Git identities must hash Git object bytes, not checkout file bytes;
+      worktree identities must declare NON_GIT_FACT; Conversation identities
+      must hash sanitized exact export bytes. Core locators must expose path,
+      start_line and end_line and must declare evidence_extent as FULL_DOCUMENT
+      or WINDOW. WINDOW limits the evidence locator only; immutable_hash still
+      binds the complete source bytes. A Markdown anchor cannot be the only
+      locator. source_type describes origin and evidence_role describes use;
+      historical_revision_evidence must not be encoded as a source type.
+  allowed_sources:
+    - WORKTREE_FILE
+    - GIT_OBJECT
+    - ENGINEERING_DOCUMENT
+    - ENGINEERING_CONTRACT
+    - EVIDENCE_MAPPING
+  excluded_sources:
+    - material_id: MAT-001
+      reason: >-
+        Git range is navigation-only until a separately authorized design binds
+        bounded exact exported bytes and a SHA-256 identity.
+    - evidence_id: EV-016
+      reason: >-
+        The task-card row is an authorization-boundary audit record, not an
+        exact-bytes CHAT_RECORD and not Claim Evidence.
+  stop_at: EVIDENCE_ARCHIVE_ONLY
+  prohibited_effects:
+    - EVIDENCE_INTAKE_BEYOND_SCOPE
+    - RECEIPT_SUBMIT
+    - ROOM_CREATE
+    - CANDIDATE_SUBMIT
+    - CANDIDATE_APPROVAL
+    - MEMORY_WRITE
+    - CANONICAL_WRITE
+  review_owner:
+    actor: DeepSeek
+    role: evidence_review
+  approval_owner:
+    actor: USER
+    role: human_authority
+
+authorization_state:
+  user_authorization: NOT_GRANTED
+  evidence_intake_allowed: false
+  authorization_effective: false
+  reason: >-
+    AUTHORIZATION_REQUESTED records the proposed bounded permit. This design Goal does not
+    grant the permit; DeepSeek read-only review and a later explicit User
+    authorization are both still required.
+  boundary_rule: AUTHORIZED_MATERIAL_SCOPE_DOES_NOT_GRANT_WRITE_PERMISSION
+
+current_execution_permissions:
+  canonical_write: false
+  memory_write: false
+  evidence_intake: false
+  evidence_intake_beyond_scope: false
+  receipt_submit: false
+  room_create: false
+  candidate_submit: false
+
+effects:
+  evidence_archive_exported: false
+  migration_executed: false
+  receipt_submitted: false
+  candidate_created: false
+  candidate_approved: false
+  canonical_write: false
+  memory_write: false
+  git_closeout: false
+
+result: AUTHORIZATION_DESIGN_HARDENED
+execution_status: NOT_AUTHORIZED_TO_INTAKE
