@@ -9,6 +9,7 @@ from ingestion.receipt import load_receipt
 from runtime.jcs import canonical_json
 
 from .canonical import CanonicalSession, ProjectRoomBindingError
+from .goal_ledger import GoalLedgerStore
 from .handoff_snapshot import HandoffSnapshotStore
 from .projects import (ProjectResolutionError, project_directories,
                        resolve_project)
@@ -30,7 +31,7 @@ class ReceiptGateway:
     """Validate, bind and prepare an engineering receipt without auto-approval."""
 
     def __init__(self, *, data_dir, run_dir, readmodel_dir, write_loop,
-                 policy, audit):
+                 policy, audit, goal_ledger=None):
         self.data_dir = str(Path(data_dir).resolve())
         self.run_dir = Path(run_dir)
         self.readmodel_dir = str(Path(readmodel_dir).resolve())
@@ -38,6 +39,8 @@ class ReceiptGateway:
         self.policy = policy
         self.audit = audit
         self.handoffs = HandoffSnapshotStore(self.run_dir)
+        self.goal_ledger = goal_ledger or GoalLedgerStore(
+            self.run_dir, canonical_root_dir=self.data_dir)
 
     def submit(self, raw_receipt, *, transport="MCP"):
         try:
@@ -157,6 +160,12 @@ class ReceiptGateway:
                 candidate_id=candidate["candidate_id"],
                 canonical_revision=after["revision"],
                 canonical_effect=canonical_effect)
+            ledger_candidate = self.write_loop.store.get(candidate["candidate_id"])
+            ledger_warnings = []
+            if prepared.get("status") == "READY_FOR_REVIEW":
+                ledger_warnings = self._emit_goal_ledger(
+                    ledger_candidate, receipt,
+                    ("RECEIPT_ACCEPTED", "CANDIDATE_READY"))
             body = self._base(
                 receipt=receipt, digest=digest, project=project, room=room,
                 canonical_revision=after["revision"],
@@ -166,6 +175,7 @@ class ReceiptGateway:
             body["git_verification"] = git_verification
             body["handoff_snapshot"] = handoff
             body["policy"] = policy
+            body["warnings"].extend(ledger_warnings)
             body["audit_receipt"], warning = self._audit_outcome(
                 attempt, project, scope, input_ref, policy, before, after, body)
             if warning:
@@ -277,7 +287,8 @@ class ReceiptGateway:
                 candidate, transport):
         if candidate.get("status") == "DETECTED":
             try:
-                candidate = self.write_loop.prepare(candidate["candidate_id"])
+                prepared = self.write_loop.prepare(candidate["candidate_id"])
+                candidate = self.write_loop.store.get(prepared["candidate_id"])
                 snapshot = self._snapshot()
             except (OSError, TimeoutError):
                 return self._base(
@@ -305,6 +316,11 @@ class ReceiptGateway:
             receipt=receipt, receipt_digest=digest,
             candidate_id=candidate["candidate_id"],
             canonical_revision=snapshot["revision"], canonical_effect=effect)
+        ledger_events = ["RECEIPT_ACCEPTED"]
+        if candidate.get("prepared_at") and candidate.get("review_packet_digest"):
+            ledger_events.append("CANDIDATE_READY")
+        body["warnings"].extend(self._emit_goal_ledger(
+            candidate, receipt, tuple(ledger_events)))
         try:
             body["audit_receipt"] = self.audit.record(
                 action="receipt.submit", project=project, scope=scope,
@@ -320,6 +336,26 @@ class ReceiptGateway:
             body["warnings"].append(
                 "Replay audit append pending (%s)." % type(exc).__name__)
         return body
+
+    def _emit_goal_ledger(self, candidate, receipt, event_types):
+        """Ledger failure never rolls back receipt/candidate/canonical effects."""
+        try:
+            for event_type in event_types:
+                self.goal_ledger.emit(
+                    event_type, candidate=candidate, receipt=receipt)
+            return []
+        except Exception as append_error:
+            try:
+                self.goal_ledger.rebuild(
+                    canonical_root_dir=self.data_dir)
+                return [
+                    "Goal ledger append failed; atomic rebuild completed (%s)."
+                    % type(append_error).__name__]
+            except Exception as rebuild_error:
+                return [
+                    "Goal ledger append/rebuild pending (%s/%s)."
+                    % (type(append_error).__name__,
+                       type(rebuild_error).__name__)]
 
     def _verify_git(self, receipt, project_id):
         block = receipt.get("git") or {}

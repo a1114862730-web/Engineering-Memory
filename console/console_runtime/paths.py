@@ -16,6 +16,7 @@ DEFAULT_WORKSPACE = Path(os.environ.get(
 CANONICAL_ROOT_NAME = "canonical-main"
 RUN_DIR_NAME = "run"
 CANDIDATES_FILENAME = "candidates.jsonl"
+GOAL_LEDGER_FILENAME = "goal-ledger.jsonl"
 TOKEN_FILENAME = "write_token"
 PID_FILENAME = "console.pid"
 LOG_FILENAME = "console.log"

@@ -6,6 +6,7 @@ from runtime.ids import ulid
 
 from .audit import GatewayAudit
 from .canonical import CanonicalSession
+from .goal_ledger import GoalLedgerStore
 from .contracts import DEFAULT_RECALL_BUDGET
 from .gateway_contracts import (
     ACTOR, GatewayError, MAX_INLINE_EVIDENCE_BYTES, public_candidate,
@@ -116,10 +117,13 @@ class OrchestratorGateway:
             canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
             readmodel_dir_path=self.readmodel_dir)
         self.audit = GatewayAudit(self.run_dir)
+        self.goal_ledger = GoalLedgerStore(
+            self.run_dir, canonical_root_dir=self.data_dir)
         self.receipts = ReceiptGateway(
             data_dir=self.data_dir, run_dir=self.run_dir,
             readmodel_dir=self.readmodel_dir, write_loop=self.write_loop,
-            policy=self.policy, audit=self.audit)
+            policy=self.policy, audit=self.audit,
+            goal_ledger=self.goal_ledger)
 
     # ------------------------------------------------------------------
     # Read surface
@@ -334,6 +338,7 @@ class OrchestratorGateway:
                 canonical_before=before)
             result, input_ref = self._apply_candidate_action(action, request, candidate)
             after = self._snapshot()
+            ledger_warnings = self._emit_candidate_ledger(action, result)
             audit_receipt, audit_warnings = self._audit_outcome(
                 attempt_receipt=attempt_receipt, action=policy_action,
                 project=project, scope=scope, input_reference=input_ref,
@@ -344,7 +349,8 @@ class OrchestratorGateway:
                 status=result.get("status") or "OK", project=project, scope=scope,
                 canonical_revision=after["revision"], result=result,
                 evidence=[result.get("evidence")] if result.get("evidence") else [],
-                warnings=audit_warnings, audit_receipt=audit_receipt, policy=policy)
+                warnings=audit_warnings + ledger_warnings,
+                audit_receipt=audit_receipt, policy=policy)
         except Exception as exc:
             return self._write_error(exc, action="candidate.%s" % action,
                                      request=request,
@@ -417,6 +423,39 @@ class OrchestratorGateway:
             updated = self.write_loop.store.get(candidate_id)
             return public_candidate(updated), "candidate:%s" % candidate_id
         raise GatewayError("UNKNOWN_ACTION", "unknown candidate action")
+
+    def _emit_candidate_ledger(self, action, result):
+        event_type = {
+            "prepare": "CANDIDATE_READY",
+            "approve": "CANDIDATE_APPROVED",
+            "ingest": "CANDIDATE_APPROVED",
+            "reject": "CANDIDATE_REJECTED",
+        }.get(action)
+        expected_status = {
+            "CANDIDATE_READY": "READY_FOR_REVIEW",
+            "CANDIDATE_APPROVED": "APPROVED",
+            "CANDIDATE_REJECTED": "REJECTED",
+        }.get(event_type)
+        if event_type is None or result.get("status") != expected_status:
+            return []
+        candidate = self.write_loop.store.get(result.get("candidate_id"))
+        if candidate is None:
+            return []
+        try:
+            self.goal_ledger.emit(event_type, candidate=candidate)
+            return []
+        except Exception as append_error:
+            try:
+                self.goal_ledger.rebuild(
+                    canonical_root_dir=self.data_dir)
+                return [
+                    "Goal ledger append failed; atomic rebuild completed (%s)."
+                    % type(append_error).__name__]
+            except Exception as rebuild_error:
+                return [
+                    "Goal ledger append/rebuild pending (%s/%s)."
+                    % (type(append_error).__name__,
+                       type(rebuild_error).__name__)]
 
     # ------------------------------------------------------------------
     # Relation workflow
