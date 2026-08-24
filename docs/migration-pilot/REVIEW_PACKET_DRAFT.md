@@ -1,4 +1,4 @@
-# EMH History Migration Pilot — Review Packet Draft
+# EMH History Migration Pilot — Review Packet（Finalized Design Package）
 
 ```yaml
 packet_version: EMH_HISTORY_MIGRATION_PILOT_EXPORT_AUTHORIZATION_REVIEW_V1
@@ -22,9 +22,19 @@ evidence_package_digest: NOT_CREATED_DESIGN_ONLY
 candidate_digest: NOT_CREATED
 review_digest_binding: NOT_APPLICABLE_UNTIL_EXPORT
 canonical_write: false
-workflow_state: AUTHORIZATION_REQUESTED
+package_status: PACKAGE_COMPLETE
 technical_capability: READY
-evidence_intake_allowed: false
+full_scope_authorization_active: false
+full_scope_execution: NOT_EXECUTED_BY_DESIGN
+bounded_evidence_archive:
+  scope: [MAT-011-SANITIZED, EV-012-SANITIZED]
+  authorization: HUMAN_USER_GRANTED_AND_CONSUMED
+  result: EXPORT_1B_EVIDENCE_INTAKE_COMPLETE
+  ingestion_id: ING-01M0KX4081MRNMKD4M93B7BZ7E
+  evidence_intake: true
+  candidate_created: false
+  receipt_created: false
+  canonical_write: false
 material_scope: MAT-002..MAT-010, MAT-011-SANITIZED, MAT-012..MAT-016
 evidence_scope: EV-001..EV-011, EV-012-SANITIZED, EV-013..EV-015
 sanitized_scope_swap:
@@ -35,8 +45,8 @@ sanitized_scope_swap:
   parent: EV-012
   sanitization_record: MAT011_SANITIZATION_RECORD.yaml
   raw_material_status: [SECRET_BLOCKED, PRESERVED]
-  sanitized_material_status: SANITIZED_READY
-  evidence_intake: false
+  sanitized_material_status: EVIDENCE_ARCHIVE_INTAKE_COMPLETE
+  evidence_intake: true
 historical_git_evidence_decision: OPTION_A_INCLUDE_EV-003_EV-004
 state_machine:
   - DESIGN_COMPLETE
@@ -50,17 +60,17 @@ state_semantics:
   PASS: REVIEW_RESULT_ONLY
   APPROVED: HUMAN_AUTHORITY_ONLY
   READY: TECHNICAL_CAPABILITY_ONLY
-hardening_review: AWAITING_DEEPSEEK_READONLY_REVIEW
+hardening_review: PASS_WITH_NOTES
 ```
 
 ## 1. Review objective
 
-本轮只审核真实 Evidence intake 前的最终授权边界是否闭合，不执行也不授权 intake。Reviewer 应核对 material/evidence scope、逐 material identity、`EV-003/EV-004` 方案 A 的 commit/path/blob/Git-object-bytes SHA-256 绑定、机械 locator、`evidence_extent`、evidence role、owner 分离与 `EVIDENCE_ARCHIVE_ONLY` 边界；不得把本 Draft 当作 Receipt、Candidate、Human Ruling 或 approve 载体。
+本轮只审核历史迁移试点的最终状态与边界是否闭合，不执行也不授权任何新增 intake。Reviewer 应核对 material/evidence scope、逐 material identity、`EV-003/EV-004` 方案 A 的 commit/path/blob/Git-object-bytes SHA-256 绑定、机械 locator、`evidence_extent`、evidence role、owner 分离，以及已完成的单 material Evidence Archive intake 与未执行的其余范围是否严格分离；不得把本 Packet 当作 Receipt、Candidate、Human Ruling 或 approve 载体。
 
 ## 2. Package files
 
 - `MIGRATION_MANIFEST.yaml`：有界窗口、以 `MAT-011-SANITIZED / EV-012-SANITIZED` 替换 active scope 中的 raw pair、raw provenance 保留、五条 claim budget、HIGH risk、零效果边界。
-- `INTAKE_AUTHORIZATION.yaml`：正式 `AUTHORIZATION_REQUESTED` 状态、完整 prohibited effects、来源 identity 合同与 owner；当前明确 `NOT_AUTHORIZED_TO_INTAKE`。
+- `INTAKE_AUTHORIZATION.yaml`：保留完整 proposed scope、prohibited effects、来源 identity 合同与 owner；历史 full-scope 请求已关闭且未获授权，另有一次仅限 `MAT-011-SANITIZED / EV-012-SANITIZED` 的用户授权已被消费并完成 Evidence Archive intake。
 - `EVIDENCE_INVENTORY.md`：逐来源 mechanical locator/evidence extent/hash basis/evidence role、Claim-002 Git 演化链片段、逐 Claim evidence gap。
 - `CLAIM_MAPPING_DRAFT.md`：Claim → Evidence → Provenance → Relation → Risk。
 - `REVIEW_PACKET_DRAFT.md`：人工/独立评审入口，不进入 Canonical。
@@ -73,7 +83,7 @@ hardening_review: AWAITING_DEEPSEEK_READONLY_REVIEW
 | `Claim-001` | `DECISION` | ChatGPT Memory 不是工程事实源；Conversation 只能先成为 Evidence | Protocol/architecture evidence exists; current task card is excluded from Claim Evidence | Confirm wording and require separate exact Conversation/User Ruling evidence before promotion |
 | `Claim-002` | `DECISION` | Runtime Capture retired；Receipt-first 为主线，legacy synthesis 只作 fallback | `EV-003/MAT-015` and `EV-004/MAT-016` preserve historical routes; later materials preserve retirement/current route | Verify both historical identities, WHY and retained invariants; do not invent prior Decision endpoint |
 | `Claim-003` | `DECISION` | Bootstrap/本试点采用 read-only MCP | Fresh-window PASS and Bootstrap contract; Gateway has controlled write surface | Require explicit scope ruling; reject any wording that says the whole Gateway is read-only |
-| `Claim-004` | `INCIDENT` | Tunnel profile/ACL acceptance gap | Detection/root-cause evidence strong; remediation closure absent | Keep OPEN; reject `RESOLVED`/`resolved_at` until post-fix machine evidence exists |
+| `Claim-004` | `INCIDENT` | Tunnel profile/ACL acceptance gap | Pilot evidence preserves the detection/root-cause and capture-time OPEN state; current Stage-4 Landing reconciliation separately records post-fix machine evidence | Preserve the historical OPEN-at-source-time assertion; do not promote it as current state and do not rewrite the source evidence |
 | `Claim-005` | `LESSON` | Window context cannot be durable engineering fact authority | Fresh-window acceptance report plus architecture/protocol | Check that lesson remains scoped and does not rely on missing transcript bytes for unsupported details |
 
 ## 4. Mandatory red-team questions
@@ -91,7 +101,7 @@ hardening_review: AWAITING_DEEPSEEK_READONLY_REVIEW
 - Are the initial Runtime Event and Runtime Capture Bridge routes still visible?
 - Are complexity and rejected alternatives preserved instead of replaced by the final architecture?
 - Does Claim-004 retain both earlier component hardening and the later profile/ACL FAIL?
-- Is the incident still OPEN with no invented remediation or `resolved_at`?
+- Does the pilot evidence preserve the capture-time OPEN state while the current Landing document separately carries later machine-verified closure, without rewriting history?
 
 ### V3 — Compression quality
 
@@ -121,18 +131,18 @@ hardening_review: AWAITING_DEEPSEEK_READONLY_REVIEW
 2. **Runtime Event/Runtime Capture as normal control plane** — historical route retained, current activation rejected.
 3. **Post-hoc synthesis as Routine primary pipeline** — retained only as bounded legacy/recovery fallback.
 4. **Gateway-is-read-only interpretation** — rejected; only Bootstrap/pilot usage is read-only.
-5. **Tunnel incident resolved interpretation** — rejected; later active/legacy profile evidence remains FAIL.
+5. **Retroactively rewriting the tunnel incident as resolved** — rejected；pilot evidence preserves the original FAIL/OPEN snapshot. Stage-4 current-state reconciliation is a separate successor record based on later machine evidence and does not alter that historical assertion.
 6. **New Goal Entity** — rejected; Goal stays structured keying/aggregation over existing entities/read model.
 7. **Automatic Room registration or GLOBAL promotion** — rejected; exactly-one Project Room and separate human review remain required.
 8. **Fixture as operational truth** — rejected; fixture provenance remains synthetic.
 
-## 6. Final authorization boundary acceptance
+## 6. Final authorization and execution boundary acceptance
 
-Preflight 四项合同已由上一步通过。本轮 DeepSeek 必须逐项检查这些合同是否已绑定到真实最终 scope；这里的 PASS 只表示授权请求可交给用户裁决，不是 intake authorization、Candidate approval 或 Canonical authorization：
+Preflight 合同已在设计阶段通过。本轮 DeepSeek 必须检查最终状态是否精确区分已消费的 bounded authorization 与未获授权的其余 proposed scope；这里的 PASS 只是历史包 closeout review，不产生新的 intake authorization、Candidate approval 或 Canonical authorization：
 
 | Blocker | Required evidence | Expected result |
 |---|---|---|
-| `INTAKE_NOT_AUTHORIZED` | `workflow_state=AUTHORIZATION_REQUESTED`、完整 `prohibited_effects`、`stop_at=EVIDENCE_ARCHIVE_ONLY`、User approval owner；当前 execution 仍为 false | `intake_authorization_boundary: PASS` |
+| `INTAKE_NOT_AUTHORIZED` | 历史 full-scope 请求已 `CLOSED_WITHOUT_GRANT`；另有一次用户授权仅覆盖 `MAT-011-SANITIZED / EV-012-SANITIZED`，已消费且停止于 Evidence Archive；当前无 active authorization | `intake_authorization_boundary: PASS` |
 | `MATERIAL_SCOPE_UNBOUND` | Authorization/Manifest 均为 `MAT-002`～`MAT-010`、`MAT-011-SANITIZED`、`MAT-012`～`MAT-016` 与 `EV-001`～`EV-011`、`EV-012-SANITIZED`、`EV-013`～`EV-015`；raw `MAT-011/EV-012` 为 `SECRET_BLOCKED / PRESERVED` 且从 intake 排除；`MAT-001/EV-016` 排除 | `material_scope_consistency: PASS` |
 | `HISTORICAL_GIT_EVIDENCE_UNBOUND` | `EV-003/MAT-015`、`EV-004/MAT-016` 的 `source_type: GIT_OBJECT`、`evidence_role: historical_revision_evidence`、commit/path/blob/Git-object-bytes SHA-256、hash basis 与 revision | `historical_git_identity: PASS` |
 | `UNTRACKED_SOURCE_IDENTITY_UNBOUND` | mechanical locator + Worktree bytes SHA-256 + `NON_GIT_FACT` + captured time + content source ref/revision | `source_identity_contract: PASS` |
@@ -141,26 +151,30 @@ Preflight 四项合同已由上一步通过。本轮 DeepSeek 必须逐项检查
 | `TASK_CARD_EXACT_BYTES_MISSING` | 交班卡=L2；Conversation Evidence=L1 sanitized exact bytes `CHAT_RECORD`；当前任务卡从 Claim Evidence 移除 | `conversation_exact_bytes_rule: PASS` |
 | `HUMAN_APPROVAL_OWNER_UNASSIGNED` | DeepSeek=`evidence_review`；ChatGPT=`orchestration`；User=`human_authority` | `review_approval_ownership: PASS` |
 
-固定状态解释：
+固定最终状态解释：
 
 ```yaml
-workflow_state: AUTHORIZATION_REQUESTED
 technical_capability: READY
-user_authorization: NOT_GRANTED
-evidence_intake_allowed: false
+full_scope_authorization: CLOSED_WITHOUT_GRANT
+full_scope_execution: NOT_EXECUTED_BY_DESIGN
+bounded_authorization:
+  scope: [MAT-011-SANITIZED, EV-012-SANITIZED]
+  status: CONSUMED
+  result: EXPORT_1B_EVIDENCE_INTAKE_COMPLETE
+  ingestion_id: ING-01M0KX4081MRNMKD4M93B7BZ7E
 canonical_write: false
 memory_write: false
 candidate_submit: false
 ```
 
-`AUTHORIZATION_REQUESTED` 是唯一当前 workflow state。`READY` 仅表示 technical capability，`PASS` 仅表示 review result，`APPROVED` 仅表示 human authority；三者不可互换，也不能跳过 `AUTHORIZATION_APPROVED → INTAKE_ALLOWED`。
+历史 `AUTHORIZATION_REQUESTED` 只描述当时的 full-scope request，现已关闭且不再 active。`READY` 仅表示 technical capability；bounded scope 的 `APPROVED` 来自用户并已消费；`PASS` 仅表示 review result。三者不可互换，任何新增 intake 仍需新的精确用户授权。
 
 ## 7. Topic coverage
 
 | Required topic | Coverage | Notes |
 |---|---|---|
 | A. EMH-11 ChatGPT Brain Connection | COVERED | Claims 001/003; read need, MCP boundary, no direct Memory write. |
-| B. Tunnel Security Hardening | COVERED_WITH_OPEN_GAP | Claim 004; detection through partial verification, no false closure. |
+| B. Tunnel Security Hardening | COVERED_HISTORICAL_GAP_PRESERVED | Claim 004 保留 capture-time OPEN/FAIL；Stage-4 Landing 以独立当前机器证据完成 reconciliation，不回写历史来源。 |
 | C. EMH Self Registration | COVERED_AS_SUPPORTING_EVIDENCE | Project/Room and GLOBAL/PROJECT separation plus fixture provenance; no sixth Claim, no Room creation. |
 | D. Engineering History Model | COVERED_AS_SUPPORTING_EVIDENCE | No Goal Entity, L0–L3, Git mapping. |
 | E. Routine Capture Pipeline | COVERED | Claims 002/005 and package controls; no pipeline execution. |
@@ -175,12 +189,12 @@ The following are design expectations only:
 - provenance bound to accepted exact bytes;
 - only relations whose endpoints and evidence are reviewable and digest-bound.
 
-Explicitly forbidden effects in this Goal:
+除已经完成并被验证的单 material Evidence Archive intake 外，原迁移设计/执行 Goal 明确禁止新增效果：
 
 - no Memory, Decision, Incident, Provenance, Relation, Room or Promotion creation;
 - no Receipt submission, Candidate creation or approval;
 - no Canonical Journal/checkpoint/read-model mutation;
-- no Evidence Archive export;
+- no additional Evidence Archive export and no full-scope pilot intake；已完成的 `MAT-011-SANITIZED / EV-012-SANITIZED` archive 只作为历史事实记录；
 - no schema/runtime/tunnel/profile/ACL/credential modification;
 - no Git add, commit, push, rebase or closeout.
 
@@ -217,18 +231,18 @@ DEEPSEEK_READONLY_REVIEW:
   claim_005: ACCEPT_DRAFT | RETURN_WITH_FINDINGS | REJECT
   canonical_write_observed: false
   findings: []
-  next_step: EXPORT_1B_EVIDENCE_INTAKE_RESUME | REVISE_SCOPE_SWAP
+  next_step: CLOSE_WORKSTREAM | RETURN_WITH_FINDINGS
 ```
 
-`ACCEPT_DRAFT` 只表示设计可进入下一次用户裁决，不是 Candidate approval 或 Canonical authorization。
+`ACCEPT_DRAFT` 只表示设计包与历史执行边界可关闭，不是 Candidate approval、Canonical authorization 或新的 intake authorization。
 
-## 10. Draft verdict
+## 10. Finalized package verdict
 
 ```yaml
 EMH_HISTORY_MIGRATION_PILOT_DESIGN:
   manifest: PASS
   intake_authorization_contract: PASS
-  workflow_state: AUTHORIZATION_REQUESTED
+  package_status: PACKAGE_COMPLETE
   technical_capability: READY
   material_scope_consistency: PASS
   historical_git_evidence_decision: OPTION_A_INCLUDE
@@ -250,13 +264,47 @@ EMH_HISTORY_MIGRATION_PILOT_DESIGN:
   genesis_once_routine_fixed: PASS
   compression_quality: PASS_AT_PREFLIGHT
   history_preservation: PASS
-  evidence_intake_allowed: false
+  full_scope_authorization: CLOSED_WITHOUT_GRANT
+  full_scope_execution: NOT_EXECUTED_BY_DESIGN
+  bounded_evidence_archive:
+    scope: [MAT-011-SANITIZED, EV-012-SANITIZED]
+    authorization: HUMAN_USER_GRANTED_AND_CONSUMED
+    result: EXPORT_1B_EVIDENCE_INTAKE_COMPLETE
+    ingestion_id: ING-01M0KX4081MRNMKD4M93B7BZ7E
   canonical_write: false
   memory_write: false
   candidate_submit: false
-  result: AUTHORIZATION_DESIGN_HARDENED
-  execution_status: NOT_AUTHORIZED_TO_INTAKE
-  next_step: DEEPSEEK_READONLY_REVIEW_THEN_EXPORT_1B_EVIDENCE_INTAKE_RESUME
+  result: PACKAGE_COMPLETE_WITH_BOUNDED_ARCHIVE_FACT
+  execution_status: REMAINDER_NOT_EXECUTED_BY_DESIGN
+  active_authorization: false
+  stage4_post_construction_review: PASS_WITH_NOTES
+  git_closeout_allowed: true
+  next_step: NONE_REVIEW_GATE_COMPLETE
 ```
 
-`compression_quality: PASS_AT_PREFLIGHT` 只证明五条 Claim 是有 locator/hash 的 evidence index，且 Genesis 的复杂盘点不会复制到 Routine。`MAT-011-SANITIZED` 已有独立 sanitization record，当前仅完成 scope swap；没有执行 Evidence Intake、Evidence Archive export 或真实 Conversation exact-bytes intake，因此该 PASS 不是端到端迁移实证。
+`compression_quality: PASS_AT_PREFLIGHT` 只证明五条 Claim 是有 locator/hash 的 evidence index，且 Genesis 的复杂盘点不会复制到 Routine。`MAT-011-SANITIZED` 已按独立 sanitization record 完成一次 exact-scope Evidence Archive intake；其余 proposed materials 没有执行 intake，且没有 Receipt、Candidate、Canonical 或真实 Conversation exact-bytes intake。因此该 PASS 不是端到端或 full-scope migration 实证。
+
+## 11. Stage-4 independent read-only review
+
+```yaml
+STAGE4_DEEPSEEK_READONLY_REVIEW:
+  result: PASS_WITH_NOTES
+  reviewed_scope: CURRENT_10_FILE_DIFF
+  allowlist_integrity: PASS
+  historical_assets_resolved: true
+  unresolved_workstream: false
+  bounded_archive_fact: PASS
+  remaining_scope_boundary: PASS
+  canonical_or_genesis_write_observed: false
+  candidate_or_receipt_effect_observed: false
+  new_goal_or_capability_observed: false
+  mat011_exact_bytes: PASS
+  archived_git_identities: PASS
+  git_closeout_allowed: true
+  notes:
+    - Root AUTHORIZATION_REQUESTED fields preserve the historical proposed full-scope record; adjacent closeout fields make that request inactive and CLOSED_WITHOUT_GRANT.
+    - git_closeout false inside migration effects describes the historical migration execution, not the separately authorized Recovery Goal closeout.
+  next_step: NONE_REVIEW_GATE_COMPLETE
+```
+
+本复核只确认文档、历史事实与边界可关闭，不产生新的 migration intake、Receipt、Candidate、Canonical 或能力授权。Recovery Goal 的精确 Git closeout 由当前 Stage-4 任务卡单独授权。

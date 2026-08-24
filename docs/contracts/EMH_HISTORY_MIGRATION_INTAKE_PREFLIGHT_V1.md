@@ -1,6 +1,7 @@
 # EMH History Migration Intake Preflight V1
 
 > 状态：正式设计合同；适用 Goal：`GOAL-EMH-HISTORY-MIGRATION-PILOT-PREFLIGHT-1`
+> Stage-4 工作流终态：`CONTRACT_COMPLETE / TECHNICAL_CAPABILITY_READY / BOUNDED_ARCHIVE_COMPLETE / REMAINDER_NOT_EXECUTED_BY_DESIGN`
 
 本合同只定义历史迁移试点第一次真实 Evidence intake 前必须满足的授权、来源身份、Conversation exact bytes 和责任分离规则。它不执行 Evidence Archive export，不提交 Receipt/Candidate，不创建 Memory，也不授权 Canonical 写入。
 
@@ -217,7 +218,7 @@ Routine Capture Pipeline
 3. `conversation_exact_bytes_rule: PASS`；
 4. `review_approval_ownership: PASS`。
 
-即使四项 review result 为 `PASS` 且 technical capability 为 `READY`，没有显式人类授权时 workflow state 仍为 `AUTHORIZATION_REQUESTED`，本 Goal 的效果固定为：
+即使四项 review result 为 `PASS` 且 technical capability 为 `READY`，**在任何尚未取得显式人类授权的请求中**，workflow state 仍为 `AUTHORIZATION_REQUESTED`，该请求的效果固定为：
 
 ```yaml
 evidence_intake_allowed: false
@@ -226,4 +227,22 @@ candidate_created: false
 canonical_write: false
 ```
 
-下一步必须是独立用户授权；DeepSeek 只读复核、ChatGPT 裁决或本合同本身都不能替代该授权。
+本历史试点曾在独立用户授权下完成 `MAT-011-SANITIZED / EV-012-SANITIZED` 的单材料 Evidence Archive intake；该授权已经消费并停止在 Archive，没有 Receipt、Candidate 或 Canonical effect。其余 full-pilot scope 在 Stage-4 关闭为 `NOT_EXECUTED_BY_DESIGN`，因此没有当前待办授权人、没有进行中的 intake，也没有下一执行步骤。若未来重新打开剩余 scope，必须从新的、独立且显式的用户授权开始；DeepSeek 只读复核、ChatGPT 裁决、本合同或本次 closeout 都不能替代该授权。
+
+```yaml
+PREFLIGHT_WORKSTREAM_CLOSEOUT:
+  contract_status: COMPLETE
+  technical_capability: READY
+  authorization_request_active: false
+  authorization_request_disposition: CLOSED_WITHOUT_GRANT
+  bounded_archive_intake:
+    status: COMPLETE
+    scope: MAT-011-SANITIZED / EV-012-SANITIZED ONLY
+    ingestion_id: ING-01M0KX4081MRNMKD4M93B7BZ7E
+  remaining_scope_execution: NOT_EXECUTED_BY_DESIGN
+  evidence_intake_allowed: false
+  evidence_archive_exported: true
+  candidate_created: false
+  canonical_write: false
+  unresolved_workstream: false
+```

@@ -1,5 +1,7 @@
 # EMH Human Confirmation Bridge V1
 
+> 状态：`CONTRACT_COMPLETE / NOT_ENABLED_BY_DESIGN`
+
 ## 1. 文档定位
 
 本文档固化 `GOAL-EMH-HUMAN-CONFIRMATION-BRIDGE-1` 的 Human Confirmation Bridge 合同边界。Bridge 的唯一职责，是把一个已确定、可回显、受 digest 绑定的 `PendingAction` 快照交给本地人类确认，再把该确认交回既有 EMH Approval Gate。
@@ -259,12 +261,36 @@ Readback of actual Gate result and Canonical effect
 | S6 PendingAction 模型 | §3 | 派生自 CandidateStore，不是事实源；兼容 `READY_FOR_REVIEW`/`STALE`/`REJECTED` |
 | S7 多 Pending 安全 | §7 | 0/1/多分支 fail-closed；多对象禁止自动选择 |
 
-## 12. 停止点
+## 12. Stage-4 终态与职责闭环
 
-本文档完成后停止在：
+### 12.1 必须由本地人类完成的动作
 
-```text
-CONSTRUCTION_COMPLETE_AWAITING_DEEPSEEK_REVIEW
+- 在明确的 `project_id` 与本地确认会话中点名唯一 PendingAction/target；
+- 阅读 Confirmation Preview、target、action、`candidate_digest` 与 `review_packet_digest`；
+- 对高影响动作给出明确 `APPROVE`，对普通确认给出合同允许的明确意图；
+- 对歧义、多对象、否定或停止作出选择；AI、聊天上下文和系统默认值不得替代这些动作。
+
+### 12.2 系统可自动完成的机械流程
+
+- 从既有 CandidateStore 状态派生 PendingAction，不另建事实源；
+- 检查 project/session/target 唯一性、Candidate 状态、Authority 与双 digest binding；
+- 展示 Preview，并在取得合格人类输入后把原始绑定交给既有 Approval Gate；
+- 如实回显 Gate 结果，将变化或失效对象标记为 `STALE`/`CANCELLED`，不自动重试或推断 Canonical effect。
+
+### 12.3 当前启用条件与最终状态
+
+合同层 S1–S7 已完整定义，达到 `CONTRACT_COMPLETE`。但当前仓库没有获授权的 Bridge runtime handler、UI、MCP action mapping 或独立 PendingAction 存储；Stage-4 又明确禁止扩展新能力，因此启用条件**未通过实现方式达成，也不在本阶段补实现**。
+
+```yaml
+HUMAN_CONFIRMATION_BRIDGE_V1:
+  contract_status: COMPLETE
+  boundary_review_ready: true
+  runtime_implemented: false
+  runtime_enabled: false
+  execution_status: NOT_EXECUTED_BY_DESIGN
+  candidate_processed: false
+  canonical_effect: NONE
+  unresolved_contract_work: false
 ```
 
-下一步仅为 `STEP_4_BOUNDARY_REVIEW`。本文档不得被解释为 runtime 实现授权、Candidate approval、Canonical write authorization 或 Git closeout authorization。
+`NOT_EXECUTED_BY_DESIGN` 是本历史工作流的明确终态，不是永久 PAUSED，也不是未来 runtime 授权。若未来需要启用，必须重新取得独立设计、评审和施工授权；本文档本身不创建下一 Goal 或路线。

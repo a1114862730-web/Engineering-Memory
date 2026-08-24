@@ -15,6 +15,25 @@ state_semantics:
   APPROVED: HUMAN_AUTHORITY_ONLY
   READY: TECHNICAL_CAPABILITY_ONLY
 
+workstream_closeout:
+  status: COMPLETE
+  technical_capability: READY
+  proposed_full_scope_authorization_state: HISTORICAL_AUTHORIZATION_REQUESTED
+  proposed_full_scope_authorization_active: false
+  proposed_full_scope_disposition: CLOSED_WITHOUT_GRANT
+  bounded_archive_authorization:
+    goal_id: GOAL-EMH-HISTORY-MIGRATION-PILOT-EXPORT-1-B-EVIDENCE-INTAKE
+    authority: HUMAN_USER
+    approved: true
+    consumed: true
+    target_materials:
+      - MAT-011-SANITIZED
+      - EV-012-SANITIZED
+    stop_at: EVIDENCE_ARCHIVE_ONLY
+    result: EXPORT_1B_EVIDENCE_INTAKE_COMPLETE
+    ingestion_id: ING-01M0KX4081MRNMKD4M93B7BZ7E
+  remaining_scope_execution: NOT_EXECUTED_BY_DESIGN
+
 INTAKE_AUTHORIZATION:
   goal_id: GOAL-EMH-HISTORY-MIGRATION-PILOT-EXPORT-1
   workflow_state: AUTHORIZATION_REQUESTED
@@ -79,7 +98,7 @@ INTAKE_AUTHORIZATION:
       raw_material_status:
         - SECRET_BLOCKED
         - PRESERVED
-      sanitized_material_status: SANITIZED_READY
+      sanitized_material_status: EVIDENCE_ARCHIVE_INTAKE_COMPLETE
       intake_candidate: UNIQUE_WITHIN_THIS_SCOPE
       raw_material_intake: EXCLUDED
   source_identity:
@@ -150,13 +169,18 @@ INTAKE_AUTHORIZATION:
     role: human_authority
 
 authorization_state:
+  scope: PROPOSED_FULL_PILOT_SCOPE_EXCLUDING_CONSUMED_BOUNDED_ARCHIVE
   user_authorization: NOT_GRANTED
+  authorization_request_active: false
+  authorization_request_disposition: CLOSED_WITHOUT_GRANT
   evidence_intake_allowed: false
   authorization_effective: false
   reason: >-
-    AUTHORIZATION_REQUESTED records the proposed bounded permit. This design Goal does not
-    grant the permit; DeepSeek read-only review and a later explicit User
-    authorization are both still required.
+    AUTHORIZATION_REQUESTED preserves the historical proposed full-scope permit;
+    that request was not granted and is no longer active. A later independent
+    user authorization covered only MAT-011-SANITIZED / EV-012-SANITIZED and
+    was consumed at EVIDENCE_ARCHIVE_ONLY. It did not authorize the remaining
+    scope, Receipt, Candidate, Memory or Canonical effects.
   boundary_rule: AUTHORIZED_MATERIAL_SCOPE_DOES_NOT_GRANT_WRITE_PERMISSION
 
 current_execution_permissions:
@@ -169,8 +193,13 @@ current_execution_permissions:
   candidate_submit: false
 
 effects:
-  evidence_archive_exported: false
+  evidence_archive_exported: true
+  evidence_archive_export_scope:
+    - MAT-011-SANITIZED
+    - EV-012-SANITIZED
+  evidence_archive_ingestion_id: ING-01M0KX4081MRNMKD4M93B7BZ7E
   migration_executed: false
+  full_pilot_scope_executed: false
   receipt_submitted: false
   candidate_created: false
   candidate_approved: false
@@ -178,5 +207,5 @@ effects:
   memory_write: false
   git_closeout: false
 
-result: AUTHORIZATION_DESIGN_HARDENED
-execution_status: NOT_AUTHORIZED_TO_INTAKE
+result: PACKAGE_COMPLETE_WITH_BOUNDED_ARCHIVE
+execution_status: BOUNDED_ARCHIVE_COMPLETE_REMAINDER_NOT_EXECUTED_BY_DESIGN

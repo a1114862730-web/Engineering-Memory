@@ -1,6 +1,6 @@
-# EMH History Migration Pilot — Claim Mapping Draft
+# EMH History Migration Pilot — Claim Mapping (Finalized Design Package)
 
-状态：`AUTHORIZATION_REQUESTED / DRAFT / SYMBOLIC_RELATIONS_ONLY / NOT_AUTHORIZED_TO_INTAKE / NO_CANONICAL_EFFECT`
+状态：`PACKAGE_COMPLETE / READY / BOUNDED_ARCHIVE_COMPLETE / REMAINDER_NOT_EXECUTED_BY_DESIGN / NO_CANONICAL_EFFECT`
 
 本文件中的 Claim、Provenance 与 Relation 都是 review 结构，不是实体创建请求。不存在真实 `MEM-*`、`DEC-*`、`INC-*`、`PROV-*` 或 `REL-*` ID；任何 endpoint 在后续得到独立授权并经过 review 前都不得补造。
 
@@ -95,7 +95,7 @@ Claim-002 [DECISION, DRAFT]
 
 Initial route preserved: event envelope → emitter → collector → Candidate, later extended with outbox/submitter/bridge. Problems preserved: realtime wiring, activation/process lineage, queue/state handling and cross-repo hooks created operational coupling. Correction preserved: normal engineering produces bounded Receipt/Evidence; Gateway, review and unique Canonical path remain. Retained invariants are listed explicitly rather than lost with the retired product shell.
 
-Authorization decision: `EV-003` and `EV-004` use option A and enter the requested scope only through `MAT-015` and `MAT-016`. Both material identities bind Git object bytes SHA-256 (`hash_basis: GIT_OBJECT_BYTES`) in addition to commit, path and native Git blob identity. `workflow_state: AUTHORIZATION_REQUESTED` and `evidence_intake_allowed: false` remain in force.
+Authorization decision: `EV-003` and `EV-004` use option A and enter the proposed scope only through `MAT-015` and `MAT-016`. Both material identities bind Git object bytes SHA-256 (`hash_basis: GIT_OBJECT_BYTES`) in addition to commit, path and native Git blob identity. The proposed full scope's historical state was `AUTHORIZATION_REQUESTED`; that request is now closed without grant and these two materials were not intaken. The separate bounded authorization covered only `MAT-011-SANITIZED / EV-012-SANITIZED` and is no longer active.
 
 ## Claim-003 — Bootstrap/pilot uses read-only MCP
 
@@ -212,7 +212,7 @@ WHY preserved for review: a fresh task had no prior session context, supplied re
 | Schema impact | NONE | Goal remains aggregation/keying; no new entity or relation type proposed. |
 | Canonical effect | NONE | All entity/relation identifiers remain symbolic. |
 
-## MAT-011 sanitized revision draft binding
+## MAT-011 sanitized revision binding
 
 ```yaml
 scope_binding:
@@ -223,11 +223,27 @@ scope_binding:
   parent: EV-012
   sanitization_record: MAT011_SANITIZATION_RECORD.yaml
   raw_material_status: [SECRET_BLOCKED, PRESERVED]
-  sanitized_material_status: SANITIZED_READY
+  sanitized_material_status: EVIDENCE_ARCHIVE_INTAKE_COMPLETE
 ```
 
 - Raw parent: `MAT-011 / EV-012`, immutable Git object, remains preserved and `SECRET_BLOCKED`.
 - Derived revision: `MAT-011-SANITIZED / EV-012-SANITIZED`, content-addressed worktree bytes with `NON_GIT_FACT`.
 - Symbolic provenance only: `EV-012-SANITIZED DERIVED_FROM EV-012` plus `SANITIZED_REVISION`; no real Relation endpoint or entity ID is created.
 - Claim effect: none. Both records remain supporting evidence for the EMH Self Registration topic outside the five-claim budget; the sanitized revision does not create, approve or rewrite a Claim.
-- Resume boundary: the current scope selects only the sanitized revision; Evidence Intake remains false until DeepSeek readonly review completes, and the raw parent remains preserved.
+- Closeout boundary: the design scope selects only the sanitized revision and preserves the raw parent. A separately authorized bounded Evidence Archive intake completed for `MAT-011-SANITIZED / EV-012-SANITIZED` as `ING-01M0KX4081MRNMKD4M93B7BZ7E`; it created no Receipt, Candidate or Canonical effect. The remaining full-pilot scope was not executed and no authorization remains active. Any future reopening requires a fresh read-only review and a new explicit user authorization; this completed package is not an executable permit.
+
+```yaml
+CLAIM_MAPPING_CLOSEOUT:
+  mapping_status: COMPLETE
+  technical_readiness: READY
+  relation_effect: SYMBOLIC_ONLY
+  authorization_request_active: false
+  bounded_archive_intake:
+    status: COMPLETE
+    scope: MAT-011-SANITIZED / EV-012-SANITIZED ONLY
+    ingestion_id: ING-01M0KX4081MRNMKD4M93B7BZ7E
+  remaining_scope_execution: NOT_EXECUTED_BY_DESIGN
+  candidate_created: false
+  canonical_effect: NONE
+  unresolved_workstream: false
+```

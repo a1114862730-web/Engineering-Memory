@@ -4,7 +4,7 @@
 
 本记录只保存 sanitized 结果、标识符与状态，不保存 tunnel runtime key、Credential Manager blob、profile 值或其他 secret。
 
-## 验收结论
+## 原始验收结论（2026-08-22 历史快照）
 
 ```yaml
 EMH_CHATGPT_BRAIN_CONNECTION:
@@ -19,6 +19,44 @@ EMH_CHATGPT_BRAIN_CONNECTION:
 `tunnel=FAIL` 是安全验收结论，不代表当前 tunnel 不可用；fresh ChatGPT 读链已通过。失败原因是当前运行 profile 的 runtime key 存储与 ACL 不满足本刀安全检查。按任务边界，本轮没有查看 key 内容，也没有修改 profile、ACL 或认证结构。
 
 `memory_migration_ready=FAIL` 表示下一阶段不得在当前安全缺口仍未裁决时宣称无条件 ready；不表示本轮实施了或需要实施 Memory Migration。
+
+## Stage-4 当前状态对齐（2026-08-24）
+
+原始 `tunnel=FAIL` 必须保留为 2026-08-22 的时点事实，不能回写成当时 PASS。其后已完成 secret 引用迁移、inline key 清理、ACL 收紧和既有 tunnel 重启；Stage-4 又执行了只读 live verification。当前状态与历史快照分层如下：
+
+```yaml
+EMH_CHATGPT_BRAIN_CONNECTION_CURRENT:
+  workstream_status: COMPLETE
+  tunnel_runtime:
+    runtime_state: ready
+    process_running: true
+    ready: true
+    healthy: true
+    remote_lookup: PASS
+    remote_error: ""
+    mcp_target: http://127.0.0.1:8790/mcp
+  security_boundary:
+    secret_reference: FILE_BACKED
+    managed_profile_possible_inline_key_count: 0
+    legacy_profile_inline_key_count: 0
+    profile_root_codex_sandbox_ace_count: 0
+    state_root_codex_sandbox_ace_count: 0
+  bootstrap_read:
+    project_id: project:engineering-memory
+    status: ENGINEERING_CONTEXT_READY
+    canonical_revision_visible: PASS
+    sqlite_fts_read_model_consistency: PASS
+    evidence_gap: LATEST_DECISION_MISSING
+  fresh_window_e2e:
+    historical_acceptance: PASS
+    rerun_in_stage_4: NOT_EXECUTED_BY_DESIGN
+  memory_migration:
+    status: NOT_EXECUTED_BY_DESIGN
+    evidence_intake_allowed: false
+  historical_unresolved_status: false
+```
+
+`control_plane_poll_health=unknown` 仅表示本次状态命令没有 live admin UI system snapshot；同一命令同时返回 `issues=[]`、`runtime_state=ready`、`ready=true`、`healthy=true`、remote lookup 成功和空 `remote_error`，因此它不构成本工作流的未决失败。Stage-4 没有重跑云端 fresh-window 任务，也不把该未执行项伪造成新的 E2E 证据；既有 fresh-window PASS 作为历史验收保留。
 
 ## Bootstrap 协议
 
@@ -144,4 +182,17 @@ result: PASS
 - 未修改 Receipt Gateway、Journal、UI 或 EMH 核心；
 - 未提交、暂存或推送 Git 变更。
 
-安全缺口需要新的显式授权任务卡决定是否迁移 secret storage、收紧 ACL 或清理 legacy profile；本记录不预设修复方案。
+上述原始安全缺口已由后续有界修复与 Stage-4 当前机器检查闭环。该闭环只证明当前连接、profile 引用形态与 ACL 边界达到启用条件；不授权新的 tunnel、认证、MCP、Candidate、Canonical 或 migration 能力。
+
+## Landing closeout
+
+```yaml
+GOAL_EMH_CHATGPT_BRAIN_CONNECTION_LANDING_1:
+  status: COMPLETE
+  original_acceptance_preserved: true
+  current_connection_ready: true
+  historical_security_gap_resolved: true
+  migration_executed: false
+  migration_execution_status: NOT_EXECUTED_BY_DESIGN
+  unresolved_workstream: false
+```

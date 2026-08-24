@@ -3,9 +3,11 @@
 > GOAL: `GOAL-EMH-ENGINEERING-HISTORY-MODEL-DESIGN-1`
 > DATE: 2026-08-22
 > TYPE: `DESIGN_DECISION`（纯设计裁决，零代码 / 零 Schema / 零 Canonical 写入）
-> 状态：`AWAITING_CHATGPT_RULING`
+> 状态：`DESIGN_DECISION_COMPLETE / CURRENT_ARCHITECTURE_ALIGNED`
 >
 > 本裁决回答一个问题：**一个工程 Goal 的完整生命周期如何进入 EMH，使 EMH 不仅能回答「当前是什么」，还能回答「为什么变成现在这样」。**
+>
+> Stage-4 最终裁决（2026-08-24）：接受本文的核心架构结论。Goal 是结构化 keying/聚合概念，不是新的 Canonical 实体；L0–L3 继续复用既有 Evidence、Receipt、Handoff、Canonical 与 Relation 合同。Conversation Extraction 已由 `a25d2600f05bdd02a6810c9c162dd67ad5f84acb` 落库，Goal Ledger Phase B 已由 `dde76424b3635ee49bd15439a91dcbfae6068124` 落库；topics goal keying 与 Phase-C Goal Projection/Goal View 未实现，并在本 Recovery Goal 中明确为 `NOT_EXECUTED_BY_DESIGN`。该裁决不授权新 Schema、Runtime 扩展、Candidate、Canonical 或历史迁移执行。
 >
 > 审查基线（逐项读过的真实实现，非猜测）：
 > - `docs/CANONICAL_MEMORY_CONTRACT_V0_1.md`（8 实体契约、Relation-only supersession、authority partial order、current-answer eligibility、Digest Contract）
@@ -22,7 +24,7 @@
 
 ## 0. 总裁决一句话
 
-**「工程历史模型」不需要任何新 Schema 实体。** 它是现有 8 实体的**组合 + 读模型投影**问题。唯一缺的是一个非实体的工程补丁：把 `goal_id` 从「回执里的字符串 + claim 里的文本」升级为**结构化 goal keying（topics 标签 + 派生 Goal View 读模型）**。Goal 是一级**概念**（keying/聚合对象），不是一级**Canonical 实体**。
+**「工程历史模型」不需要任何新 Schema 实体。** 它是现有 8 实体的**组合 + 读模型投影**问题。原始设计时识别出的非实体缺口，是把 `goal_id` 从「回执里的字符串 + claim 里的文本」升级为**结构化 goal keying（派生 Goal Ledger / Goal View）**；其中 Goal Ledger Phase B 已落地，topics keying 与 Goal Projection/Goal View 未执行。Goal 是一级**概念**（keying/聚合对象），不是一级**Canonical 实体**。
 
 ---
 
@@ -51,13 +53,15 @@ goal_entity:
 2. **生命周期已有正式载体。** Goal 的开放→收尾不应新建生命周期机，而应由 receipt 序列（outcome=PASS/PARTIAL/BLOCKED/FAILED/EVIDENCE_GAP）+ Decision（PROPOSED→…→SUPERSEDED）+ Room（ACTIVE→CLOSED）联合表达。新增生命周期 = 新增第二套 truth。
 3. **聚合视图是读模型职责。** 契约第 16 章明确：Read Model 是白名单投影、可重建派生产物。Goal View 正属于这一层（`emh_recall(intent=GOAL)` / `emh_inspect(kind="goal")` 的投影），不进入 Journal 实体表。
 
-**为什么仍要把它升为一级 keying 概念（补缺口）：**
+**为什么仍要把它升为一级 keying 概念（原始设计缺口，现已按非 Canonical 投影路径部分实现）：**
 
 现状缺口是真实的：canonical 层**无法结构性地回答「Goal X 的全部事实」**——只能靠 FTS 撞 claim 文本里的 `goal_id=...`，脆弱且不可契约化。补法（零 Schema 变更）：
 
 1. **摄入期结构化打标**：候选/记忆的 `topics` 增加规范标签 `goal:<goal_id>`（topics 是自由字符串数组，已存在，无需 Schema 变更）。Provenance 侧 `source_ref` 已绑定 receipt（EFR-*），receipt 携带 goal_id——来源链自动成立。
 2. **操作层 Goal Ledger（派生索引，非 canonical）**：在 gateway run 目录派生 `goal:<goal_id> → [receipt_ids, candidate_ids, handoff_snapshot_ids]` 索引，纯投影、可重建。
 3. **未来可选**：`GOAL_REGISTRY_V1`（goal_id → project_id / 标题 / 状态提示），与 `PROJECT_REGISTRY_V1` 同纪律——registry 只做身份映射，**Goal 状态仍由 canonical + receipts 派生**，registry 不得维护第二份 Goal 真相。
+
+Stage-4 实现对齐：上述第 2 项的 Goal Ledger Phase B 已完成；第 1 项 topics 标签与 Goal Projection/Goal View（Phase C）没有实现。由于 Stage-4 禁止扩展新能力，它们以 `NOT_EXECUTED_BY_DESIGN` 结束，不作为本设计裁决的未闭环施工项。
 
 结论：**Goal = Decision + Receipt + Evidence + Relation 的聚合视图，加一个结构化 goal key。不新增实体。**
 
@@ -225,12 +229,22 @@ EMH_ENGINEERING_HISTORY_MODEL:
     why_changed: true                                # rationale + MOTIVATED_BY/TRIGGERED_BY + emh_explain；缺证据 = EVIDENCE_GAP
 
   schema_change_required: NO
-  migration_ready: NO
-  migration_blockers: >-
-    模型层零缺口（无需 Schema 变更）；缺两个流程/读模型件：
-    (1) Conversation→Evidence→Canonical 的 sanitized extraction 协议（Q5 边界）尚未成文落地；
-    (2) goal keying（topics 标签 + Goal Ledger 派生索引 + Goal View 读模型）尚未实现。
-    两者均为协议/投影工作，不触碰 schema/v0.1 与 runtime/ 冻结边界。
+  design_status: COMPLETE
+  current_architecture_alignment: PASS
+  implemented_support:
+    conversation_extraction_protocol: a25d2600f05bdd02a6810c9c162dd67ad5f84acb
+    goal_ledger_phase_b: dde76424b3635ee49bd15439a91dcbfae6068124
+  not_implemented_by_design:
+    topics_goal_keying: true
+    goal_projection_phase_c: true
+    goal_view: true
+  migration_design_package_status: READY
+  bounded_evidence_archive:
+    status: COMPLETE
+    scope: MAT-011-SANITIZED / EV-012-SANITIZED ONLY
+    ingestion_id: ING-01M0KX4081MRNMKD4M93B7BZ7E
+  remaining_full_pilot_execution: NOT_EXECUTED_BY_DESIGN
+  candidate_or_canonical_effect: NONE
 
   recommended_architecture: >-
     L0 对话证据（CHAT_RECORD/AGENT_REPORT，INTERPRETATION/UNVERIFIED）
@@ -240,13 +254,13 @@ EMH_ENGINEERING_HISTORY_MODEL:
     Goal = 聚合视图（goal_id keying + 派生 Goal View 读模型），非实体。
     因果一律显式 Relation；无证据一律 EVIDENCE_GAP；晋升一律人工 approve。
 
-  next_phase: >-
-    PHASE-A 落 CONVERSATION_EXTRACTION_PROTOCOL_V1（Q5 边界成文：sanitize→分槽→receipt，
-    禁止二次压缩 / 自述污染 / 讨论当事实）。
-    PHASE-B 落 goal keying 与 Goal Ledger / Goal View（读模型投影，非 Schema）。
-    PHASE-C 以 bounded 历史窗口试点迁移（小批量 receipt + 人工 approve 全链审计）。
-    PHASE-D 试点通过后再启动全量历史 Memory 迁移。
-    全程不修改 schema/v0.1、runtime/、冻结核心。
+  closeout_disposition: >-
+    本设计工作流已完成。Conversation Extraction 与 Goal Ledger Phase B 已落地；
+    topics goal keying、Goal Projection/Goal View 未实现并以 NOT_EXECUTED_BY_DESIGN 收口；
+    历史迁移试点除设计包外，曾在独立用户授权下完成且仅完成
+    MAT-011-SANITIZED / EV-012-SANITIZED 的 Evidence Archive intake；
+    未创建 Receipt/Candidate，未改变 Canonical。其余 full-pilot scope 在
+    Stage-4 明确为 NOT_EXECUTED_BY_DESIGN。本文不创建下一路线或后续 Goal。
 ```
 
 ---
@@ -269,7 +283,7 @@ EMH_ENGINEERING_HISTORY_MODEL:
 
 - 本 Goal 为设计裁决：零代码变更、零 Schema 变更、零 Canonical 写入、零 Runtime 变更。
 - `schema/v0.1/`、`runtime/`、Journal、冻结核心均未触碰。
-- 裁决属于战略层，最终由用户 / ChatGPT 裁定；本文件是 `DESIGN_DECISION` 形态的候选提案。
+- 用户 / ChatGPT 已在 `GOAL-EMH-HISTORICAL-WORKSTREAM-RECOVERY-CLOSEOUT-1` Stage-4 裁定本文件的核心规则；本文件仍是文档级 `DESIGN_DECISION`，不是 Canonical 写入或迁移授权。
 
 STOP:
-  GOAL_EMH_ENGINEERING_HISTORY_MODEL_DESIGN_1_AWAITING_CHATGPT_RULING
+  GOAL_EMH_ENGINEERING_HISTORY_MODEL_DESIGN_1_COMPLETE
