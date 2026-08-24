@@ -16,6 +16,8 @@ if _WORKSPACE not in sys.path:
     sys.path.insert(0, _WORKSPACE)
 
 from console_runtime.candidate_store import CandidateStore
+from console_runtime.bootstrap import (ENGINEERING_CONTEXT_READY,
+                                       restore_engineering_context)
 from console_runtime.canonical import CanonicalSession
 from console_runtime.contracts import DEFAULT_RECALL_BUDGET
 from console_runtime.health import build_health
@@ -28,6 +30,10 @@ from console_runtime.paths import canonical_root, run_dir
 from console_runtime.projects import (ProjectResolutionError, known_projects,
                                       resolve_project)
 from console_runtime.recall import RecallEngine
+from console_runtime.receipt_producer import (ReceiptProducer,
+                                              ReceiptProducerError,
+                                              write_receipt)
+from console_runtime.receipt_schema import ReceiptValidationError
 from console_runtime.write_loop import WriteLoop, WriteLoopError
 from ingestion.batch import (MaterialBatchError, bounded_directory,
                              load_manifest)
@@ -129,6 +135,48 @@ def cmd_context(args):
         if items:
             print("  excluded.%s: %d" % (bucket, len(items)))
     return 0
+
+
+def cmd_bootstrap(args):
+    """Shared operational Bootstrap entry; always read-only."""
+    result = restore_engineering_context(OrchestratorGateway(), args.project)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("status") == ENGINEERING_CONTEXT_READY else 2
+
+
+def cmd_produce_receipt(args):
+    """Generate a schema-valid Receipt and optionally submit to the Gateway."""
+    producer = ReceiptProducer(args.repo_root)
+    try:
+        raw_result = producer.load_task_result(args.task_result)
+        receipt, digest = producer.generate_receipt_payload(raw_result)
+        output = write_receipt(args.output, receipt, force=args.force)
+        submission = None
+        if args.submit:
+            submission = producer.submit_gateway(receipt, transport="CLI")
+    except (ReceiptProducerError, ReceiptValidationError) as exc:
+        print(json.dumps({
+            "status": "RECEIPT_PRODUCTION_FAILED",
+            "reason_code": getattr(exc, "code", type(exc).__name__),
+            "message": str(exc),
+        }, ensure_ascii=False))
+        return 2
+    result = {
+        "status": "RECEIPT_GENERATED",
+        "path": str(output),
+        "receipt_id": receipt["receipt_id"],
+        "receipt_digest": digest,
+        "submitted": submission is not None,
+    }
+    if submission is not None:
+        result["gateway"] = submission
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if submission is None:
+        return 0
+    if submission.get("transport_status") != "OK":
+        return 3
+    return 0 if submission.get("ingestion_status") in (
+        "ACCEPTED", "REVIEW_REQUIRED") else 2
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +392,26 @@ def build_parser():
     sub.add_parser("status", help="系统健康").set_defaults(fn=cmd_status)
     sub.add_parser("projects", help="已知项目").set_defaults(fn=cmd_projects)
     sub.add_parser("rooms", help="Room 列表").set_defaults(fn=cmd_rooms)
+
+    p = sub.add_parser(
+        "bootstrap", help="只读恢复工程上下文（CLI/MCP 共用合同）")
+    p.add_argument("--project", required=True,
+                   help="显式 project:<name>；禁止猜测或自动注册")
+    p.set_defaults(fn=cmd_bootstrap)
+
+    p = sub.add_parser(
+        "produce-receipt",
+        help="Task Result + machine facts -> ENGINEERING_FACT_RECEIPT_V1")
+    p.add_argument("--task-result", required=True,
+                   help="bounded UTF-8 JSON Task Result")
+    p.add_argument("--output", required=True, help="Receipt JSON output")
+    p.add_argument("--repo-root", default=_WORKSPACE,
+                   help="Git machine fact repository root")
+    p.add_argument("--force", action="store_true",
+                   help="允许覆盖指定 Receipt output")
+    p.add_argument("--submit", action="store_true",
+                   help="提交既有 Gateway；不 approve、不 ingest")
+    p.set_defaults(fn=cmd_produce_receipt)
 
     p = sub.add_parser("search", help="FTS 搜索")
     p.add_argument("query")
