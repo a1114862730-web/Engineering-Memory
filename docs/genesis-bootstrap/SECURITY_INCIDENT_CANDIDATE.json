@@ -1,0 +1,47 @@
+{
+  "candidate_format": "EMH_GENESIS_SECURITY_INCIDENT_CANDIDATE_V1",
+  "candidate_id": "GENESIS-INCIDENT-LANDING-1-TUNNEL-ACL-GAP-V1",
+  "mode": "CANDIDATE_ONLY",
+  "approval_state": "AWAITING_HUMAN_REVIEW",
+  "canonical_effect": "NONE",
+  "incident_proposal": {
+    "title": "Landing-1 Tunnel ACL Gap",
+    "status": "RESOLVED_PENDING_USER_CONFIRMATION",
+    "canonical_incident_status": null,
+    "canonical_status_reason": "The proposed review status is intentionally not converted to Canonical RESOLVED until the remaining rulings and resolution time are confirmed.",
+    "summary": "Landing-1 established that the ChatGPT read path worked, while the active tunnel profile runtime-key storage and ACL did not satisfy the security acceptance boundary.",
+    "evidence": [
+      {
+        "label": "Landing-1 Tunnel Security Acceptance",
+        "result": "FAIL",
+        "evidence_refs": [
+          "docs/GOAL_EMH_CHATGPT_BRAIN_CONNECTION_LANDING_1_ACCEPTANCE.md:10-21",
+          "docs/GOAL_EMH_CHATGPT_BRAIN_CONNECTION_LANDING_1_ACCEPTANCE.md:88-119"
+        ]
+      },
+      {
+        "label": "GOAL-EMH-11 Security Hardening",
+        "result": "PASS_WITH_LATER_PROFILE_GAP_NOT_CLOSED",
+        "evidence_refs": [
+          "docs/GOAL_EMH_11_CHATGPT_ORCHESTRATOR_GATEWAY_REPORT.md:180-200",
+          "docs/GOAL_EMH_11_CHATGPT_ORCHESTRATOR_GATEWAY_REPORT.md:218-246",
+          "docs/GOAL_EMH_11_CHATGPT_ORCHESTRATOR_GATEWAY_REPORT.md:311-316"
+        ]
+      }
+    ],
+    "unresolved": [
+      "resolved_at",
+      "active_profile_acl_remediation_confirmation",
+      "legacy_profile_disposal",
+      "secret_storage_final_policy"
+    ],
+    "evidence_gap": "Component hardening evidence does not prove that the later Landing-1 active and legacy tunnel profiles were remediated or disposed.",
+    "user_confirmation_required": true
+  },
+  "safety_gates": {
+    "tunnel_modified": false,
+    "credential_or_secret_read": false,
+    "incident_committed": false,
+    "canonical_resolved_asserted": false
+  }
+}

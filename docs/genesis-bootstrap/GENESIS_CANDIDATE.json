@@ -1,0 +1,138 @@
+{
+  "candidate_format": "EMH_GENESIS_CANDIDATE_V1",
+  "candidate_id": "GENESIS-ENGINEERING-MEMORY-HUB-V1",
+  "mode": "CANDIDATE_ONLY",
+  "approval_state": "AWAITING_HUMAN_REVIEW",
+  "canonical_effect": "NONE",
+  "scope": "PROJECT_GENESIS_WITH_GLOBAL_IDENTITY_PROPOSAL",
+  "identity": {
+    "claim_id": "EMH-IDENTITY-1",
+    "claim": "Engineering Memory Hub is an external memory system for preserving, validating, and tracing long-lived AI engineering facts.",
+    "fact_status": "DOCUMENTED",
+    "authority": "DOCUMENTED_MEMORY",
+    "evidence_refs": [
+      "README.md:1-13",
+      "docs/CANONICAL_MEMORY_CONTRACT_V0_1.md:3-35"
+    ]
+  },
+  "mission": {
+    "documented_facts": [
+      {
+        "claim_id": "EMH-MISSION-FACT-1",
+        "claim": "EMH uses a structured chain from engineering task and executor receipt through evidence validation, human review, Canonical publication, and future AI readback.",
+        "fact_status": "DOCUMENTED",
+        "authority": "DOCUMENTED_MEMORY",
+        "evidence_refs": [
+          "README.md:3-13",
+          "AGENTS.md:8-17"
+        ]
+      }
+    ],
+    "user_ruling_required": [
+      {
+        "claim_id": "EMH-MISSION-RULING-1",
+        "proposed_claim": "EMH replaces an AI's short-term memory as the primary engineering brain.",
+        "fact_status": "USER_RULING_REQUIRED",
+        "authority": "USER_RULING_REQUIRED",
+        "canonical_eligible": false,
+        "reason": "This is a long-term product vision, not an established fact in the allowed repository evidence."
+      }
+    ]
+  },
+  "core_principles": [
+    {
+      "claim_id": "EMH-PRINCIPLE-1",
+      "principle": "Agent != Canonical Writer",
+      "evidence_refs": [
+        "AGENTS.md:13",
+        "README.md:11"
+      ]
+    },
+    {
+      "claim_id": "EMH-PRINCIPLE-2",
+      "principle": "Receipt != Canonical",
+      "evidence_refs": [
+        "AGENTS.md:14",
+        "docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md:3-5",
+        "docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md:42-47"
+      ]
+    },
+    {
+      "claim_id": "EMH-PRINCIPLE-3",
+      "principle": "Machine Fact > Agent Self-report",
+      "evidence_refs": [
+        "AGENTS.md:15",
+        "docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md:36-40"
+      ]
+    },
+    {
+      "claim_id": "EMH-PRINCIPLE-4",
+      "principle": "Evidence-first",
+      "evidence_refs": [
+        "README.md:28-35",
+        "docs/CANONICAL_MEMORY_CONTRACT_V0_1.md:295-306"
+      ]
+    }
+  ],
+  "evolution_timeline": [
+    {
+      "order": 1,
+      "stage": "Runtime Capture",
+      "status": "RETIRED",
+      "evidence_refs": [
+        "README.md:41-45",
+        "AGENTS.md:46-50"
+      ]
+    },
+    {
+      "order": 2,
+      "stage": "Post-hoc Mainline",
+      "status": "RETAINED_AS_LEGACY_IMPORT_RECOVERY_FALLBACK",
+      "evidence_refs": [
+        "README.md:24-26"
+      ]
+    },
+    {
+      "order": 3,
+      "stage": "Receipt-first",
+      "status": "CURRENT_MAINLINE",
+      "evidence_refs": [
+        "README.md:5-24",
+        "AGENTS.md:3-16",
+        "AGENTS.md:25-34"
+      ]
+    },
+    {
+      "order": 4,
+      "stage": "ChatGPT Read Connection",
+      "status": "LANDED_WITH_SECURITY_GAP",
+      "evidence_refs": [
+        "docs/GOAL_EMH_CHATGPT_BRAIN_CONNECTION_LANDING_1_ACCEPTANCE.md:10-21",
+        "docs/GOAL_EMH_CHATGPT_BRAIN_CONNECTION_LANDING_1_ACCEPTANCE.md:48-84"
+      ]
+    }
+  ],
+  "current_state": {
+    "claim_id": "EMH-CURRENT-STATE-1",
+    "canonical_revision": "journal:9b194e8e763d15f1954ead974f7227dfa42f33479ce34241eaf7db886c49eb00",
+    "sequence": 49,
+    "status": "ChatGPT Read Connected",
+    "memory_migration": "Pending",
+    "verification_scope": "DOCUMENTED_BASELINE_NOT_LIVE_EMH_PROJECT_CONTEXT",
+    "evidence_refs": [
+      "docs/GOAL_EMH_10_REAL_DAILY_USE_TRIAL_REPORT.md:31-39",
+      "docs/GOAL_EMH_CHATGPT_BRAIN_CONNECTION_LANDING_1_ACCEPTANCE.md:10-21",
+      "docs/GOAL_EMH_CHATGPT_BRAIN_CONNECTION_LANDING_1_ACCEPTANCE.md:48-52"
+    ]
+  },
+  "new_genesis_freeze_boundary": {
+    "boundary_id": "NEW_GENESIS_FREEZE_BOUNDARY",
+    "meaning": "Only claims approved from this evidence-bound Genesis package may become the replacement Genesis fact set.",
+    "canonical_effect": "NONE_PENDING_HUMAN_APPROVAL"
+  },
+  "constraints": {
+    "global_memory_modified": false,
+    "canonical_write": false,
+    "approval_required": true
+  }
+}
