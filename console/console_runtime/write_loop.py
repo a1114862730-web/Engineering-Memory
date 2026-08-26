@@ -15,7 +15,6 @@
 - 禁止 auto-approve / 自动 supersession；UI/CLI 永远不直接写 Journal/SQLite/FTS
   （全部 canonical 写入经由 frozen IngestionPipeline 的 dry_run/approve 链）。
 """
-import json
 import os
 from pathlib import Path
 
@@ -29,7 +28,8 @@ from ingestion.pipeline import IngestionPipeline
 from ingestion.receipt import load_envelope, save_envelope
 from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
                                    SEMANTIC_SECRET_BLOCKED,
-                                   inspect_semantic_content)
+                                   classify_source_content,
+                                   classify_structured_source)
 
 from .candidate_store import (CandidateConflictError, CandidateStore,
                               candidate_digest, evidence_from_envelope, now_iso)
@@ -49,17 +49,18 @@ PIPELINE_REJECT_STATUSES = frozenset({
 _UNSET = object()
 
 
-def _preflight_structured_material(raw, context=None):
-    """所有结构化 Engineering Material 落盘前的语义 secret 二次防线。"""
-    values = [context] if context is not None else []
+def _preflight_structured_material(raw, context=None, project_roots=()):
+    """结构化内容扫 semantic leaves；raw text 保留原 scanner。"""
     try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        parsed = None
-    if type(parsed) is dict:
-        values.append(parsed)
-    for value in values:
-        inspection = inspect_semantic_content(value)
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise WriteLoopError("INVALID_SEMANTIC_INPUT:INVALID_UNICODE")
+    reports = [classify_source_content(
+        text, project_roots=project_roots)]
+    if context is not None:
+        reports.append(classify_structured_source(
+            context, project_roots=project_roots))
+    for inspection in reports:
         if inspection["decision"] == SEMANTIC_SECRET_BLOCKED:
             raise WriteLoopError(
                 "SECRET_BLOCKED: structured material 未持久化")
@@ -185,7 +186,8 @@ class WriteLoop:
             raw = bytes(report)
         else:
             raise WriteLoopError("inline AgentReport 必须为 str 或 bytes")
-        _preflight_structured_material(raw)
+        _preflight_structured_material(
+            raw, project_roots=self._known_project_roots())
         claim = claim.strip()
         if not claim:
             raise WriteLoopError("claim 必须为非空字符串")
@@ -257,7 +259,8 @@ class WriteLoop:
             raw = bytes(receipt)
         else:
             raise WriteLoopError("runtime receipt 必须为 str 或 bytes")
-        _preflight_structured_material(raw)
+        _preflight_structured_material(
+            raw, project_roots=self._known_project_roots())
         claim = claim.strip()
         if not claim:
             raise WriteLoopError("claim 必须为非空字符串")

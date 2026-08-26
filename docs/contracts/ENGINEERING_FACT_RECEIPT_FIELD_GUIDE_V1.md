@@ -49,7 +49,9 @@ Receipt producer / actor 本轮实际重新建立该机器事实时才能声明�
 2. 收集实际 facts、friction、verification 和 evidence；缺失证据显式保留为 `EVIDENCE_GAP`。
 3. 生成完整 closed-envelope JSON，不新增顶层字段。
 4. 通过 `.\.venv\Scripts\python.exe .\console\emh.py validate-receipt --file <receipt.json>`
-   做纯本地 normalization / identity 校验。
+   一次完成纯本地 schema normalization、identity 与 structured semantic secret
+   preflight；无需再运行第二条 secret 检查命令。BLOCK 诊断不得包含命中原文、
+   完整命令或 credential 片段。
 5. 通过独立 Human / Review Gate 取得提交授权；Validation PASS 本身不授权提交。
 6. 通过 `.\.venv\Scripts\python.exe .\console\emh.py submit-receipt --file <receipt.json>`
    提交到共享 Receipt Gateway。

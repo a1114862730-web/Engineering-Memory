@@ -38,6 +38,8 @@ from console_runtime.receipt_schema import (ReceiptValidationError,
 from console_runtime.write_loop import WriteLoop, WriteLoopError
 from ingestion.batch import (MaterialBatchError, bounded_directory,
                              load_manifest)
+from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
+                                   classify_structured_source)
 
 
 def _loop():
@@ -181,7 +183,7 @@ def cmd_produce_receipt(args):
 
 
 def cmd_validate_receipt(args):
-    """Validate and normalize one Receipt without Gateway side effects."""
+    """Validate schema, identity and semantic secret safety without writes."""
     try:
         with open(args.file, "r", encoding="utf-8") as handle:
             receipt = json.load(handle)
@@ -208,10 +210,37 @@ def cmd_validate_receipt(args):
             "message": str(exc),
         }, ensure_ascii=False))
         return 2
+    project_roots = set(WriteLoop._known_project_roots())
+    project_roots.add(_WORKSPACE)
+    preflight = classify_structured_source(
+        normalized, project_roots=sorted(project_roots))
+    if (preflight["classification"] == SECRET_BLOCKED
+            or preflight["decision"] == SEMANTIC_INVALID_INPUT):
+        diagnostic = preflight.get("diagnostic") or {
+            "field_path": "$",
+            "rule_id": preflight["reason_code"],
+            "value_type": "structured",
+            "value_length": 0,
+            "redacted_shape": "STRUCTURED_REDACTED",
+        }
+        print(json.dumps({
+            "status": "BLOCK",
+            "classification": ("INVALID_INPUT"
+                               if preflight["decision"] == SEMANTIC_INVALID_INPUT
+                               else SECRET_BLOCKED),
+            "field_path": diagnostic["field_path"],
+            "rule_id": diagnostic["rule_id"],
+            "value_type": diagnostic["value_type"],
+            "value_length": diagnostic["value_length"],
+            "redacted_shape": diagnostic["redacted_shape"],
+        }, ensure_ascii=False, indent=2))
+        return 2
     print(json.dumps({
         "status": "PASS",
         "receipt_id": normalized["receipt_id"],
         "digest": digest,
+        "secret_preflight": "PASS",
+        "classification": preflight["classification"],
     }, ensure_ascii=False, indent=2))
     return 0
 

@@ -1,7 +1,7 @@
 # EMH Engineering Map
 
-> `map_version: 1.0.2`
-> `source_head: bdb2768e9417b723015bc2bab1ed5b003f061705`
+> `map_version: 1.0.3`
+> `source_head: d338ea1414acfea0700367e3b50262141e43184c`
 
 本地图是 Engineering Memory Hub 的长期导航层，不是事实层或状态层。它帮助人和 AI 找到项目入口、合同、实现与测试；它不得承载或推断当前 Goal、当前 Phase、Next Action、约束、队列数量或工作树状态。
 
@@ -21,7 +21,7 @@
 | `console/run/` | Candidate、Gateway audit、registry、token 与运行数据 | 非 Canonical 运行态；导航层不得写入 |
 | `docs/contracts/` | 人类可读协议与边界 | 规则层；修改必须有精确授权 |
 | `tests/` | ingestion、runtime、console、MCP、schema、goal0、goal ledger 验证 | 验证层；不等于 Git 或 Canonical closeout |
-| `tools/run_tests.ps1` | 正式测试入口 | `targeted` 仅定向，`full` 才是正式全量入口 |
+| `tools/run_tests.ps1` | 正式测试入口 | `targeted` 仅定向；`full` 使用 ingestion unittest discover，并显式执行 pytest-style structured secret test |
 | `shadow/`、`e2e/`、`fixtures/`、`sandbox/` | 遗留、回归与考古资产 | 非当前事实源；处置需专项裁决 |
 
 ## Flow Map
@@ -126,6 +126,29 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 | `contracts` | Contract Layer | 人类合同与机器合同入口 |
 | `tests` | Verification | 定向验证与正式 full suite 入口 |
 
+`receipt_chain.secret_gate` 是 `SECRET_BLOCKED` 的固定导航入口，依次定位 Receipt
+submit entry、统一 classifier、structured classifier、冻结规则、audit sanitizer、
+durable audit、聚焦测试与本地 safe diagnostic。该 locator 只用于导航，不表示真实
+Receipt 已提交，也不表示 Fresh Window 已通过。
+
+### Test Import Topology
+
+正式全量入口保持：
+
+```powershell
+.\tools\run_tests.ps1 -Python <python.exe> -Suite full
+```
+
+`ingestion/` 是生产包，正常解析必须指向 `ingestion/__init__.py`。
+`tests/ingestion/` 不设置 package marker；其 unittest 入口是
+`python -m unittest discover -s tests/ingestion -p "test_*.py"`。pytest-style 的
+`tests/ingestion/test_structured_secret_classification.py` 由正式 runner 显式纳入
+pytest 清单，避免 unittest 静默跳过普通测试函数。
+
+若 pytest collection 报告 `ingestion.sensitivity` 不存在，先定位
+`FRICTION-007`：检查 `tests/ingestion/__init__.py` 是否被重新引入，以及正式 runner
+是否仍使用 `discover -t .`；禁止用 `PYTHONPATH` 或全局 pytest 配置绕过。
+
 ## Historical Evidence Index
 
 | 名称 | 路径 | 状态 | Why |
@@ -148,6 +171,8 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 | FRICTION-003 | Contract Discovery Gap | AI_TOOLING_GAP | INDEXED_FOR_FOLLOWUP | `docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md` |
 | FRICTION-004 | Execution Carrier Discovery Gap | EXECUTION_CARRIER_DISCOVERY_GAP | ADDRESSED_BY_CANONICAL_VALIDATION_ENTRY | `console/emh.py validate-receipt` |
 | FRICTION-005 | Receipt Git Evidence Semantic Collision | RECEIPT_GIT_EVIDENCE_SEMANTIC_COLLISION | ADDRESSED_BY_FIELD_SEMANTIC_SEPARATION | `docs/contracts/ENGINEERING_FACT_RECEIPT_FIELD_GUIDE_V1.md` |
+| FRICTION-006 | Secret-blocked Submission Classification Gap | SECRET_BLOCKED_SUBMISSION_CLASSIFICATION_GAP | ADDRESSED_BY_STRUCTURED_SECRET_CLASSIFICATION | `receipt_chain.secret_gate` |
+| FRICTION-007 | Pytest Package Shadowing And Import Entry Gap | PYTEST_PACKAGE_SHADOWING_AND_IMPORT_ENTRY_GAP | ADDRESSED_BY_TEST_IMPORT_TOPOLOGY_ALIGNMENT | `tools/run_tests.ps1`、`tests/ingestion/` |
 
 ## 使用与刷新纪律
 

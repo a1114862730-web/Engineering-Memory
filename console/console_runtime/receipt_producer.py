@@ -8,9 +8,8 @@ import json
 import subprocess
 from pathlib import Path
 
-from ingestion.sensitivity import SECRET_BLOCKED, SensitivityClassifier
-from runtime.jcs import canonical_json
-
+from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
+                                   classify_structured_source)
 from .actor_registry import ENABLED, interpret_actor
 from .receipt_schema import normalize_receipt
 
@@ -163,9 +162,10 @@ class ReceiptProducer:
         for section in _SECTIONS:
             receipt[section] = list(task.get(section) or [])
 
-        sensitivity, _reasons = SensitivityClassifier().classify(
-            canonical_json(receipt), hint=None)
-        if sensitivity == SECRET_BLOCKED:
+        preflight = classify_structured_source(
+            receipt, project_roots=(str(self.repo_root),))
+        if (preflight["classification"] == SECRET_BLOCKED
+                or preflight["decision"] == SEMANTIC_INVALID_INPUT):
             raise ReceiptProducerError(
                 "SECRET_BLOCKED", "task result was not persisted")
         return normalize_receipt(receipt)

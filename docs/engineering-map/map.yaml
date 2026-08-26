@@ -1,6 +1,6 @@
 {
-  "map_version": "1.0.2",
-  "source_head": "bdb2768e9417b723015bc2bab1ed5b003f061705",
+  "map_version": "1.0.3",
+  "source_head": "d338ea1414acfea0700367e3b50262141e43184c",
   "source_scope": "repository paths verified against the source_head provenance anchor and the generation worktree",
   "authority": "NAVIGATION_ONLY",
   "project": {
@@ -70,6 +70,20 @@
       "receipt_validation": {
         "canonical_entry": "console/emh.py",
         "command": "validate-receipt"
+      },
+      "secret_gate": {
+        "submit_entry": "console/console_runtime/receipt_gateway.py::ReceiptGateway.submit_engineering_receipt",
+        "classifier": "ingestion/sensitivity.py::classify_source_content",
+        "structured_classifier": "ingestion/sensitivity.py::classify_structured_source",
+        "rules": "runtime/readmodel_builder.py::HIGH_RISK_SECRET_PATTERNS",
+        "sanitizer": "console/console_runtime/audit.py::_safe",
+        "audit": "console/console_runtime/audit.py::GatewayAudit",
+        "tests": [
+          "tests/ingestion/test_structured_secret_classification.py",
+          "tests/console/test_receipt_secret_scan_cli.py",
+          "tests/console/test_receipt_gateway.py"
+        ],
+        "diagnostic_entry": "console/emh.py::cmd_validate_receipt"
       },
       "entry_files": [
         "console/emh.py",
@@ -148,6 +162,14 @@
       "tests": [
         "tests/console/test_engineering_map.py"
       ],
+      "official_entry": "tools/run_tests.ps1 -Python <python.exe> -Suite full",
+      "import_topology": {
+        "production_package": "ingestion/__init__.py",
+        "tests_ingestion_package_marker": "ABSENT_BY_DESIGN",
+        "ingestion_unittest_entry": "python -m unittest discover -s tests/ingestion -p test_*.py",
+        "structured_secret_pytest_entry": "python -m pytest tests/ingestion/test_structured_secret_classification.py -q -p no:cacheprovider",
+        "collection_failure_locator": "FRICTION-007"
+      },
       "responsibility": "Run targeted evidence where appropriate and the official full suite before product-level acceptance."
     }
   },
@@ -163,12 +185,30 @@
       "type": "RECEIPT_GIT_EVIDENCE_SEMANTIC_COLLISION",
       "status": "ADDRESSED_BY_FIELD_SEMANTIC_SEPARATION",
       "locator": "docs/contracts/ENGINEERING_FACT_RECEIPT_FIELD_GUIDE_V1.md"
+    },
+    "FRICTION-006": {
+      "name": "Secret-blocked Submission Classification Gap",
+      "type": "SECRET_BLOCKED_SUBMISSION_CLASSIFICATION_GAP",
+      "status": "ADDRESSED_BY_STRUCTURED_SECRET_CLASSIFICATION",
+      "locator": "execution_locator.receipt_chain.secret_gate"
+    },
+    "FRICTION-007": {
+      "name": "Pytest Package Shadowing And Import Entry Gap",
+      "type": "PYTEST_PACKAGE_SHADOWING_AND_IMPORT_ENTRY_GAP",
+      "status": "ADDRESSED_BY_TEST_IMPORT_TOPOLOGY_ALIGNMENT",
+      "locator": "tools/run_tests.ps1; tests/ingestion"
     }
   },
   "test_entry": {
     "official_gate": "tools/run_tests.ps1 -Python <python.exe> -Suite full",
     "suite_contract": ["targeted", "full"],
     "targeted_note": "targeted is a bounded regression entry and never substitutes for full",
+    "import_topology": {
+      "production_ingestion": "ingestion/__init__.py",
+      "ingestion_unittest": "python -m unittest discover -s tests/ingestion -p test_*.py",
+      "structured_secret_pytest": "tests/ingestion/test_structured_secret_classification.py",
+      "collection_failure": "FRICTION-007"
+    },
     "domains": {
       "console": "tests/console",
       "mcp": "tests/mcp",

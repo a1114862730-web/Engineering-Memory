@@ -373,6 +373,13 @@ def test_secret_rejection_has_zero_candidate_and_zero_canary_bytes(receipt_world
     result = receipt_world["gateway"].submit_engineering_receipt(receipt)
     assert result["ingestion_status"] == "REJECTED"
     assert result["reason_code"] == "SECRET_BLOCKED"
+    assert result["audit_receipt"]["phase"] == "OUTCOME"
+    assert result["audit_receipt"]["audit_pending"] is False
+    audit_rows = receipt_world["gateway"].audit.recent()
+    assert [row["metadata"]["audit_phase"] for row in audit_rows] == [
+        "INTENT", "OUTCOME",
+    ]
+    assert audit_rows[-1]["result"]["reason_code"] == "SECRET_BLOCKED"
     assert receipt_world["gateway"].write_loop.store.all() == []
     for root in (receipt_world["root"], receipt_world["run"]):
         for path in Path(root).rglob("*"):

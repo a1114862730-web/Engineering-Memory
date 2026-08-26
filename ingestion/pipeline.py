@@ -42,7 +42,8 @@ from .registry import (STATUS_COMMITTED_CHECKPOINTED, STATUS_COMMITTED_UNCHECKPO
                        STATUS_DUPLICATE_SOURCE, STATUS_NOT_COMMITTED,
                        STATUS_PARTIALLY_COMMITTED, IngestionRegistry)
 from .router import DECISION_ADMITTED, admit
-from .sensitivity import SECRET_BLOCKED, SensitivityClassifier, mask_known_project_paths
+from .sensitivity import (SECRET_BLOCKED, SensitivityClassifier,
+                          classify_source_content)
 
 PRODUCER = "INGESTOR"  # journal event producer（ingestion 管道是 journal 生产者）
 ACTOR_PREFIX = "ingestion:"
@@ -145,12 +146,15 @@ class IngestionPipeline:
                 "reason": "source 不是受支持文本编码（UTF-8 strict 验证失败）"
                            "；不得 decode(errors='ignore'/'replace') 后假装原文"
                            "完整: %s" % exc}}
-        # 掩蔽已知项目根路径后再扫描（GOAL-EMH-10 P1 fix）：项目文档自引用自身
-        # 路径不是 secret；其余绝对路径（用户目录/UNC/任意盘符）仍 fail-closed
-        cls, sens_reasons = self._classifier.classify(
-            mask_known_project_paths(source_text, self._project_roots),
+        # JSON source 按 semantic leaves 判定；非 JSON/raw text 保留 frozen raw
+        # scanner。project-root masking 由同一 helper 统一应用，不修改 source bytes。
+        classification = classify_source_content(
+            source_text, classifier=self._classifier,
             hint=envelope.get("sensitivity_hint"),
-            source_type=envelope["source_type"])
+            source_type=envelope["source_type"],
+            project_roots=self._project_roots)
+        cls = classification["classification"]
+        sens_reasons = classification["reasons"]
         sensitivity = {"class": cls, "reasons": sens_reasons,
                        "canonical": (self._classifier.canonical_sensitivity(cls)
                                      if cls != SECRET_BLOCKED else None)}
@@ -182,10 +186,13 @@ class IngestionPipeline:
                 return {"envelope": envelope, "room": room, "admission": admission,
                         "sensitivity": sensitivity,
                         "attachment_error": "attached evidence encoding unsupported"}
-            attached_class, attached_reasons = self._classifier.classify(
-                mask_known_project_paths(attached_text, self._project_roots),
+            attached_classification = classify_source_content(
+                attached_text, classifier=self._classifier,
                 hint=attached.get("sensitivity_hint"),
-                source_type=attached["source_type"])
+                source_type=attached["source_type"],
+                project_roots=self._project_roots)
+            attached_class = attached_classification["classification"]
+            attached_reasons = attached_classification["reasons"]
             if attached_class == SECRET_BLOCKED:
                 return {"envelope": envelope, "room": room, "admission": admission,
                         "sensitivity": sensitivity,

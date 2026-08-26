@@ -16,9 +16,10 @@
 ## 标准执行顺序
 
 ```text
-Produce Receipt
+Produce / edit Receipt
     ↓
 Validate Receipt
+  (schema + identity + secret preflight)
     ↓
 Human / Review Gate
     ↓
@@ -31,10 +32,13 @@ Submit Receipt
 .\.venv\Scripts\python.exe .\console\emh.py validate-receipt --file <receipt.json>
 ```
 
-该命令只读取 UTF-8 JSON、调用既有 `normalize_receipt`、输出 `status`、
-`receipt_id` 与 `digest` 后退出；不解析 Project、不调用 Receipt Gateway、不创建
-Candidate、不写 Audit/Checkpoint/Canonical。使用 `console/emh.py` 的绝对路径时，
-也可从非仓库 cwd 调用；Agent 不需要配置 `PYTHONPATH` 或直接 import 内部模块。
+该命令只读取 UTF-8 JSON，依次完成 schema normalization、Receipt identity 与
+structured semantic secret preflight。PASS 输出包含 `status`、`receipt_id`、`digest`
+与 `secret_preflight`；BLOCK 诊断只包含结构位置、规则编号、类型、长度与 redacted
+shape，不输出命中原文、完整命令或 secret 片段。该命令不解析 Project、不调用
+Receipt Gateway、不创建 Candidate、不写 Audit/Checkpoint/Canonical。使用
+`console/emh.py` 的绝对路径时，也可从非仓库 cwd 调用；Agent 不需要配置
+`PYTHONPATH`、直接 import 内部模块或重复运行第二条 secret 检查命令。
 
 机械规则：Do not copy a historical evidence commit into `git.after.head`.
 不得为了让 Submission 通过而把未经本次提交机器观测的 HEAD 填入该字段。

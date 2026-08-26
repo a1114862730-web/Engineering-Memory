@@ -55,7 +55,7 @@ try {
     if ($Suite -eq "full") {
         Invoke-CheckedPython -Arguments @(
             "-m", "unittest", "discover", "-s", "tests/ingestion",
-            "-t", ".", "-p", "test_*.py"
+            "-p", "test_*.py"
         )
         Invoke-CheckedPython -Arguments @(
             "-m", "unittest", "discover", "-s", "tests/runtime",
@@ -64,6 +64,8 @@ try {
         $pytestFiles = @(
             Get-ChildItem -LiteralPath "tests/console" -Filter "test_*.py" |
                 Sort-Object Name | ForEach-Object FullName
+        ) + @(
+            (Resolve-Path -LiteralPath "tests/ingestion/test_structured_secret_classification.py").Path
         ) + @(
             Get-ChildItem -LiteralPath "tests/mcp" -Filter "test_*.py" |
                 Sort-Object Name | ForEach-Object FullName

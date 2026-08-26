@@ -19,6 +19,7 @@ canonical 映射（Normalizer 调用）：
   zero append；UNKNOWN_REVIEW_REQUIRED 由 approve 阶段显式人工裁定
   （裁定前保守按 INTERNAL）。
 """
+import json
 import re
 
 from runtime.readmodel_builder import HIGH_RISK_SECRET_PATTERNS
@@ -136,48 +137,83 @@ class SensitivityClassifier:
         }[sensitivity_class]
 
 
-def inspect_semantic_content(value, classifier=None, *,
-                             max_depth=SEMANTIC_MAX_DEPTH,
-                             max_nodes=SEMANTIC_MAX_NODES,
-                             max_string_chars=SEMANTIC_MAX_STRING_CHARS):
-    """递归检查 JSON 语义值，返回固定、可持久化且 total 的裁决。
+_SENSITIVITY_RANK = {
+    PUBLIC_SAFE: 0,
+    UNKNOWN_REVIEW_REQUIRED: 1,
+    INTERNAL: 2,
+    CONFIDENTIAL: 3,
+    SECRET_BLOCKED: 4,
+}
 
-    返回 ``{"decision", "reason_code"}``；不返回 path、原值或 classifier
-    reasons，避免攻击者控制文本进入 receipt/quarantine。支持域是 Runtime JCS
-    的跨运行时 JSON 域：dict(string key) / list / string / null / bool /
-    safe integer。float（含 NaN/Infinity）、超范围整数、tuple/set/custom
-    object、非法 Unicode、循环与资源上限外结构均 fail closed。
 
-    实现使用显式栈，避免敌意深度触发 Python recursion traceback。任何普通
-    exception（包括 classifier failure）都降为结构化 INVALID_INPUT。
+def _secret_diagnostic(text, field_path):
+    """返回零原文 secret diagnostic；规则仍唯一来自 frozen pattern list。"""
+    for index, pattern in enumerate(HIGH_RISK_SECRET_PATTERNS):
+        if pattern.search(text):
+            return {
+                "field_path": field_path,
+                "rule_id": "HIGH_RISK_SECRET_PATTERNS[%d]" % index,
+                "value_type": "string",
+                "value_length": len(text),
+                "redacted_shape": "STRING_REDACTED",
+            }
+    return None
+
+
+def classify_structured_source(value, classifier=None, *, hint=None,
+                               source_type=None, project_roots=(),
+                               max_depth=SEMANTIC_MAX_DEPTH,
+                               max_nodes=SEMANTIC_MAX_NODES,
+                               max_string_chars=SEMANTIC_MAX_STRING_CHARS):
+    """按 JSON semantic leaf 分类，绝不扫描序列化后的 transport text。
+
+    返回 classification、safe reasons、decision/reason_code 与可选零原文
+    diagnostic。dict key 也属于攻击者可控语义面；field_path 使用结构位置而非
+    key/value 原文，避免诊断泄漏。非法/超界结构保持 fail-closed。
     """
     classifier = classifier if classifier is not None else SensitivityClassifier()
 
-    def result(decision, reason_code):
-        return {"decision": decision, "reason_code": reason_code}
+    def result(decision, reason_code, classification, reasons=(), diagnostic=None):
+        return {
+            "decision": decision,
+            "reason_code": reason_code,
+            "classification": classification,
+            "reasons": list(reasons),
+            "diagnostic": diagnostic,
+            "structured": True,
+        }
 
     try:
         if not (type(max_depth) is int and max_depth >= 0
                 and type(max_nodes) is int and max_nodes > 0
                 and type(max_string_chars) is int and max_string_chars >= 0):
-            return result(SEMANTIC_INVALID_INPUT, "INVALID_INSPECTION_LIMIT")
+            return result(
+                SEMANTIC_INVALID_INPUT, "INVALID_INSPECTION_LIMIT",
+                SECRET_BLOCKED,
+                ("structured_invalid:INVALID_INSPECTION_LIMIT",))
 
-        stack = [("value", value, 0)]
+        stack = [("value", value, 0, "$")]
         active_containers = set()
         node_count = 0
         string_chars = 0
+        leaf_classes = []
+        leaf_reasons = []
 
         while stack:
-            action, current, depth = stack.pop()
+            action, current, depth, field_path = stack.pop()
             if action == "exit":
                 active_containers.discard(current)
                 continue
 
             node_count += 1
             if node_count > max_nodes:
-                return result(SEMANTIC_INVALID_INPUT, "MAX_NODES_EXCEEDED")
+                return result(
+                    SEMANTIC_INVALID_INPUT, "MAX_NODES_EXCEEDED",
+                    SECRET_BLOCKED, ("structured_invalid:MAX_NODES_EXCEEDED",))
             if depth > max_depth:
-                return result(SEMANTIC_INVALID_INPUT, "MAX_DEPTH_EXCEEDED")
+                return result(
+                    SEMANTIC_INVALID_INPUT, "MAX_DEPTH_EXCEEDED",
+                    SECRET_BLOCKED, ("structured_invalid:MAX_DEPTH_EXCEEDED",))
 
             current_type = type(current)
             if current is None or current_type is bool:
@@ -185,50 +221,174 @@ def inspect_semantic_content(value, classifier=None, *,
             if current_type is int:
                 if not (SAFE_INT_MIN <= current <= SAFE_INT_MAX):
                     return result(
-                        SEMANTIC_INVALID_INPUT, "INTEGER_OUT_OF_RANGE")
+                        SEMANTIC_INVALID_INPUT, "INTEGER_OUT_OF_RANGE",
+                        SECRET_BLOCKED,
+                        ("structured_invalid:INTEGER_OUT_OF_RANGE",))
                 continue
             if current_type is float:
-                return result(SEMANTIC_INVALID_INPUT, "FLOAT_FORBIDDEN")
+                return result(
+                    SEMANTIC_INVALID_INPUT, "FLOAT_FORBIDDEN", SECRET_BLOCKED,
+                    ("structured_invalid:FLOAT_FORBIDDEN",))
             if current_type is str:
                 string_chars += len(current)
                 if string_chars > max_string_chars:
                     return result(
-                        SEMANTIC_INVALID_INPUT, "MAX_STRING_CHARS_EXCEEDED")
+                        SEMANTIC_INVALID_INPUT, "MAX_STRING_CHARS_EXCEEDED",
+                        SECRET_BLOCKED,
+                        ("structured_invalid:MAX_STRING_CHARS_EXCEEDED",))
                 try:
                     current.encode("utf-8")
                 except UnicodeEncodeError:
-                    return result(SEMANTIC_INVALID_INPUT, "INVALID_UNICODE")
-                sensitivity, _reasons = classifier.classify(current, hint=None)
+                    return result(
+                        SEMANTIC_INVALID_INPUT, "INVALID_UNICODE",
+                        SECRET_BLOCKED,
+                        ("structured_invalid:INVALID_UNICODE",))
+                masked = mask_known_project_paths(current, project_roots)
+                diagnostic = _secret_diagnostic(masked, field_path)
+                if diagnostic is not None:
+                    return result(
+                        SEMANTIC_SECRET_BLOCKED, "SECRET_PATTERN_MATCH",
+                        SECRET_BLOCKED,
+                        ("secret_pattern_hit:%s" % diagnostic["rule_id"],),
+                        diagnostic)
+                sensitivity, reasons = classifier.classify(
+                    masked, hint=None, source_type=source_type)
                 if sensitivity == SECRET_BLOCKED:
                     return result(
-                        SEMANTIC_SECRET_BLOCKED, "SECRET_PATTERN_MATCH")
+                        SEMANTIC_SECRET_BLOCKED, "SECRET_PATTERN_MATCH",
+                        SECRET_BLOCKED, ("secret_pattern_hit:CLASSIFIER",), {
+                            "field_path": field_path,
+                            "rule_id": "CLASSIFIER_SECRET",
+                            "value_type": "string",
+                            "value_length": len(current),
+                            "redacted_shape": "STRING_REDACTED",
+                        })
+                leaf_classes.append(sensitivity)
+                leaf_reasons.extend(reasons)
                 continue
             if current_type is list:
                 identity = id(current)
                 if identity in active_containers:
-                    return result(SEMANTIC_INVALID_INPUT, "CYCLIC_STRUCTURE")
+                    return result(
+                        SEMANTIC_INVALID_INPUT, "CYCLIC_STRUCTURE",
+                        SECRET_BLOCKED,
+                        ("structured_invalid:CYCLIC_STRUCTURE",))
                 active_containers.add(identity)
-                stack.append(("exit", identity, depth))
-                for item in reversed(current):
-                    stack.append(("value", item, depth + 1))
+                stack.append(("exit", identity, depth, field_path))
+                for index in range(len(current) - 1, -1, -1):
+                    stack.append((
+                        "value", current[index], depth + 1,
+                        "%s[%d]" % (field_path, index)))
                 continue
             if current_type is dict:
                 identity = id(current)
                 if identity in active_containers:
-                    return result(SEMANTIC_INVALID_INPUT, "CYCLIC_STRUCTURE")
+                    return result(
+                        SEMANTIC_INVALID_INPUT, "CYCLIC_STRUCTURE",
+                        SECRET_BLOCKED,
+                        ("structured_invalid:CYCLIC_STRUCTURE",))
                 active_containers.add(identity)
-                stack.append(("exit", identity, depth))
+                stack.append(("exit", identity, depth, field_path))
                 items = list(current.items())
-                for key, item in reversed(items):
+                for index in range(len(items) - 1, -1, -1):
+                    key, item = items[index]
                     if type(key) is not str:
                         return result(
-                            SEMANTIC_INVALID_INPUT, "NON_STRING_KEY")
+                            SEMANTIC_INVALID_INPUT, "NON_STRING_KEY",
+                            SECRET_BLOCKED,
+                            ("structured_invalid:NON_STRING_KEY",))
                     # key 与 value 都是外部可控语义面；分别以 raw string 检查。
-                    stack.append(("value", item, depth + 1))
-                    stack.append(("value", key, depth + 1))
+                    stack.append((
+                        "value", item, depth + 1,
+                        "%s[%d].value" % (field_path, index)))
+                    stack.append((
+                        "value", key, depth + 1,
+                        "%s[%d].key" % (field_path, index)))
                 continue
-            return result(SEMANTIC_INVALID_INPUT, "UNSUPPORTED_TYPE")
+            return result(
+                SEMANTIC_INVALID_INPUT, "UNSUPPORTED_TYPE", SECRET_BLOCKED,
+                ("structured_invalid:UNSUPPORTED_TYPE",))
     except Exception:
-        return result(SEMANTIC_INVALID_INPUT, "INSPECTION_FAILURE")
+        return result(
+            SEMANTIC_INVALID_INPUT, "INSPECTION_FAILURE", SECRET_BLOCKED,
+            ("structured_invalid:INSPECTION_FAILURE",))
 
-    return result(SEMANTIC_SAFE, "SAFE")
+    if not leaf_classes:
+        classification, reasons = classifier.classify(
+            "", hint=hint, source_type=source_type)
+        return result(SEMANTIC_SAFE, "SAFE", classification, reasons)
+
+    if hint is not None:
+        classification, reasons = classifier.classify(
+            "structured_source", hint=hint, source_type=source_type)
+        if classification == SECRET_BLOCKED:
+            return result(
+                SEMANTIC_SECRET_BLOCKED, "SECRET_HINT",
+                SECRET_BLOCKED, ("hint:SECRET_BLOCKED",), {
+                    "field_path": "$",
+                    "rule_id": "SENSITIVITY_HINT",
+                    "value_type": "structured",
+                    "value_length": 0,
+                    "redacted_shape": "STRUCTURED_REDACTED",
+                })
+        return result(SEMANTIC_SAFE, "SAFE", classification, reasons)
+
+    classification = max(
+        leaf_classes, key=lambda item: _SENSITIVITY_RANK[item])
+    reasons = []
+    for reason in leaf_reasons:
+        if reason not in reasons:
+            reasons.append(reason)
+    return result(SEMANTIC_SAFE, "SAFE", classification, reasons)
+
+
+def classify_source_content(text, classifier=None, *, hint=None,
+                            source_type=None, project_roots=()):
+    """自动区分 structured JSON 与 raw text，并保留 raw scanner 行为。"""
+    classifier = classifier if classifier is not None else SensitivityClassifier()
+    if not isinstance(text, str):
+        return {
+            "decision": SEMANTIC_INVALID_INPUT,
+            "reason_code": "SOURCE_TEXT_REQUIRED",
+            "classification": SECRET_BLOCKED,
+            "reasons": ["structured_invalid:SOURCE_TEXT_REQUIRED"],
+            "diagnostic": None,
+            "structured": False,
+        }
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, RecursionError):
+        parsed = None
+    if type(parsed) in (dict, list):
+        return classify_structured_source(
+            parsed, classifier=classifier, hint=hint,
+            source_type=source_type, project_roots=project_roots)
+
+    masked = mask_known_project_paths(text, project_roots)
+    classification, reasons = classifier.classify(
+        masked, hint=hint, source_type=source_type)
+    diagnostic = (_secret_diagnostic(masked, "$")
+                  if classification == SECRET_BLOCKED else None)
+    return {
+        "decision": (SEMANTIC_SECRET_BLOCKED
+                     if classification == SECRET_BLOCKED else SEMANTIC_SAFE),
+        "reason_code": ("SECRET_PATTERN_MATCH"
+                        if classification == SECRET_BLOCKED else "SAFE"),
+        "classification": classification,
+        "reasons": reasons,
+        "diagnostic": diagnostic,
+        "structured": False,
+    }
+
+
+def inspect_semantic_content(value, classifier=None, *, project_roots=(),
+                             max_depth=SEMANTIC_MAX_DEPTH,
+                             max_nodes=SEMANTIC_MAX_NODES,
+                             max_string_chars=SEMANTIC_MAX_STRING_CHARS):
+    """递归检查 JSON 语义值，返回兼容的固定、零原文裁决。"""
+    report = classify_structured_source(
+        value, classifier=classifier, project_roots=project_roots,
+        max_depth=max_depth, max_nodes=max_nodes,
+        max_string_chars=max_string_chars)
+    return {"decision": report["decision"],
+            "reason_code": report["reason_code"]}
