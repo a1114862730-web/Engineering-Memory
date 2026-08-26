@@ -138,3 +138,19 @@ EMH 对 action 和 request 字段执行闭集校验：
 ## 9. 权限不可推导
 
 工具列表、action 列表、请求字段和状态机的公开只解决可发现性，不更改 policy、confirmation、review、digest binding、Canonical transaction 或任务卡授权边界。
+
+## 10. Write Front Door 发现入口
+
+MCP-only Agent 在任何写调用前必须先调用只读 `emh_write_contract()`。该工具不要求
+project 或聊天上下文，返回 Receipt-first intent route、完整 Receipt request、
+Candidate action/request closed set、真实 lifecycle、正确/错误示例与人工审批边界。
+
+Human-readable 对应合同是
+[`EMH_WRITE_FRONTDOOR_CONTRACT_V1`](EMH_WRITE_FRONTDOOR_CONTRACT_V1.md)。机器可读
+单一事实源是 `console/console_runtime/write_frontdoor_contract.py`；orchestrator 的
+closed-field validator 与 MCP discovery 共用该 registry，禁止复制出另一套 action 或
+request schema。
+
+`tools/list → emh_write_contract → emh_submit_engineering_receipt` 是记录工程结果、失败、
+阻塞或摩擦的默认发现链。`emh_memory_work` 只在任务明示 Candidate 操作且 policy 允许时
+使用；不得把内部 Candidate 状态暴露成 Agent 必须自行编排的正常提交流程。

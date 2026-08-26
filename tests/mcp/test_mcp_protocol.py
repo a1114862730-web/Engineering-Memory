@@ -22,6 +22,7 @@ EXPECTED_TOOLS = {
     "emh_project_context",
     "emh_recall",
     "emh_explain",
+    "emh_write_contract",
     "emh_memory_work",
     "emh_submit_engineering_receipt",
     "emh_relation_work",
@@ -46,6 +47,7 @@ READ_ONLY_TOOL_CALLS = {
         "query": "retry budget",
         "project_id": "project:sandbox-alpha",
     },
+    "emh_write_contract": {},
     "emh_memory_work": {
         "action": "list",
         "request": {"project_id": "project:sandbox-alpha",

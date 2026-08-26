@@ -22,40 +22,12 @@ from .receipt_gateway import ReceiptGateway
 from .relation_work import (RelationApprovalStale, RelationWork,
                             RelationWorkError, _room_scope)
 from .write_loop import ApprovalBindingError, WriteLoop, WriteLoopError
+from .write_frontdoor_contract import (
+    CANDIDATE_REQUEST_FIELDS as _CANDIDATE_REQUEST_FIELDS,
+    WRITE_ACTIONS,
+    build_write_frontdoor_contract,
+)
 
-
-WRITE_ACTIONS = frozenset({
-    "create", "revise", "attach_evidence", "reject", "prepare", "approve", "ingest",
-})
-
-_CANDIDATE_REQUEST_FIELDS = {
-    "list": {"project_id", "actor"},
-    "inspect": {"project_id", "candidate_id", "actor"},
-    "create": {
-        "project_id", "candidate_type", "claim", "claim_domain",
-        "evidence_text", "report_id", "source_revision", "sensitivity_hint",
-        "confidence", "source_filename", "actor",
-    },
-    "revise": {
-        "project_id", "candidate_id", "claim", "claim_domain", "confidence",
-        "sensitivity_hint", "actor",
-    },
-    "attach_evidence": {
-        "project_id", "candidate_id", "evidence_text", "report_id",
-        "source_revision", "sensitivity_hint", "source_filename",
-        "attachment_type", "actor",
-    },
-    "reject": {"project_id", "candidate_id", "reason", "actor"},
-    "prepare": {"project_id", "candidate_id", "actor"},
-    "approve": {
-        "project_id", "candidate_id", "confirm", "candidate_digest_confirm",
-        "review_packet_digest_confirm", "approval_note", "actor",
-    },
-    "ingest": {
-        "project_id", "candidate_id", "confirm", "candidate_digest_confirm",
-        "review_packet_digest_confirm", "approval_note", "actor",
-    },
-}
 
 _RELATION_REQUEST_FIELDS = {
     "list": {"project_id", "actor"},
@@ -128,6 +100,11 @@ class OrchestratorGateway:
     # ------------------------------------------------------------------
     # Read surface
     # ------------------------------------------------------------------
+    def write_contract(self):
+        return response(
+            status="OK", project={}, scope={}, canonical_revision=None,
+            result=build_write_frontdoor_contract())
+
     def project_context(self, project_id=None):
         try:
             project, scope, snapshot, result = self._context(project_id)

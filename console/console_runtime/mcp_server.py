@@ -122,8 +122,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             "an explicit project_id to restore project context. This is guidance, "
             "not forced execution. Use EMH for historical WHY, "
             "evidence verification, decision reconstruction, or controlled memory work. "
-            "Submit completed or blocked engineering work through the versioned "
-            "engineering receipt tool. "
+            "Before any write, call emh_write_contract. Submit completed, blocked, "
+            "failed, or friction-bearing engineering work through the versioned "
+            "engineering receipt tool; direct Candidate work is an authorized exception. "
             "Do not repeat recall when the current conversation already has a current pack. "
             "The server fixes actor identity to WEB_CHATGPT and enforces canonical policy."),
         host=host, port=port, streamable_http_path="/mcp",
@@ -175,9 +176,24 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                closed_room_ids=closed_room_ids)
 
     @mcp.tool(
+        name="emh_write_contract", structured_output=True,
+        description=("Read this first before any EMH write. Returns the machine-readable "
+                     "Receipt-first route, exact memory_work actions and request fields, "
+                     "lifecycle, examples, and human approval boundaries. Read-only; "
+                     "requires no project or chat context."),
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+                                    idempotentHint=True, openWorldHint=False))
+    def emh_write_contract() -> dict[str, Any]:
+        return gateway.write_contract()
+
+    @mcp.tool(
         name="emh_memory_work", structured_output=True,
-        description=("Create, inspect, revise, attach evidence, reject, prepare or approve a "
-                     "memory candidate through the existing controlled WriteLoop."),
+        description=("Controlled Candidate exception, not the normal engineering write "
+                     "entry. Call emh_write_contract first. Exact wire actions: list, "
+                     "inspect, create, revise, attach_evidence, reject, prepare, approve, "
+                     "ingest. Unknown request fields are forbidden; public callers cannot "
+                     "self-approve. Use emh_submit_engineering_receipt for engineering "
+                     "results or friction."),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=False, openWorldHint=False))
     def emh_memory_work(action: str, request: dict) -> dict[str, Any]:
@@ -185,9 +201,11 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
 
     @mcp.tool(
         name="emh_submit_engineering_receipt", structured_output=True,
-        description=("Submit EMH_ENGINEERING_FACT_RECEIPT_V1 through the shared "
-                     "Receipt Gateway. Submission prepares a review-bound Candidate; "
-                     "it never auto-approves or directly writes the Journal."),
+        description=("Primary write entry for completed, blocked, failed, or friction-bearing "
+                     "engineering work. Call emh_write_contract first, then submit "
+                     "EMH_ENGINEERING_FACT_RECEIPT_V1 through the shared Receipt Gateway. "
+                     "Submission prepares a review-bound Candidate; it never auto-approves "
+                     "or directly writes the Journal."),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_submit_engineering_receipt(receipt: dict) -> dict[str, Any]:

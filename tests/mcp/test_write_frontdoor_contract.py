@@ -1,0 +1,172 @@
+import anyio
+import httpx
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from console_runtime.mcp_server import build_mcp_server
+from console_runtime.orchestrator import OrchestratorGateway
+from console_runtime.receipt_schema import normalize_receipt
+from console_runtime.write_frontdoor_contract import (
+    CANDIDATE_REQUEST_FIELDS,
+    WRITE_ACTIONS,
+    WRITE_FRONTDOOR_CONTRACT_VERSION,
+    build_write_frontdoor_contract,
+)
+
+
+def test_registry_is_closed_partitioned_and_receipt_first():
+    contract = build_write_frontdoor_contract()
+    assert contract["contract_version"] == WRITE_FRONTDOOR_CONTRACT_VERSION
+    assert contract["intent_routes"]["record_engineering_result_or_friction"] == {
+        "tool": "emh_submit_engineering_receipt",
+        "priority": "PRIMARY",
+        "reason": "Receipt-first preserves evidence and stops at human review.",
+    }
+    receipt_forbidden = contract["receipt_first"]["forbidden_fields"]
+    assert receipt_forbidden["rule"] \
+        == "ALL_FIELDS_NOT_LISTED_IN_REQUIRED_OR_OPTIONAL_FIELDS"
+    assert set(receipt_forbidden["explicit_examples"]) == {
+        "room_id", "canonical_room_id",
+    }
+    assert set(contract["receipt_first"]["required_fields"]).isdisjoint(
+        contract["receipt_first"]["optional_fields"])
+    assert set(contract["candidate_route"]["wire_actions"]) \
+        == set(CANDIDATE_REQUEST_FIELDS)
+    assert WRITE_ACTIONS == set(CANDIDATE_REQUEST_FIELDS) - {"list", "inspect"}
+
+    for action, fields in CANDIDATE_REQUEST_FIELDS.items():
+        exposed = contract["candidate_route"]["actions"][action]
+        assert set(exposed["allowed_fields"]) == set(fields)
+        assert set(exposed["required_fields"]).isdisjoint(
+            exposed["optional_fields"])
+        assert set(exposed["required_fields"]) | set(exposed["optional_fields"]) \
+            == set(fields)
+        assert exposed["forbidden_fields"]["rule"] \
+            == "ALL_FIELDS_NOT_LISTED_IN_ALLOWED_FIELDS"
+
+
+def test_receipt_example_is_valid_and_candidate_example_uses_allowed_fields():
+    contract = build_write_frontdoor_contract()
+    receipt = contract["receipt_first"]["request_shape"]["receipt"]
+    normalized, digest = normalize_receipt(receipt)
+    assert normalized["receipt_version"] == "EMH_ENGINEERING_FACT_RECEIPT_V1"
+    assert normalized["receipt_id"].startswith("EFR-")
+    assert len(digest) == 64
+
+    example = contract["candidate_route"]["correct_example"]
+    assert example["action"] == "create"
+    assert set(example["request"]) <= CANDIDATE_REQUEST_FIELDS["create"]
+    assert {"project_id", "candidate_type", "claim", "claim_domain",
+            "evidence_text"} <= set(example["request"])
+
+
+def test_lifecycle_and_security_do_not_grant_agent_canonical_authority():
+    contract = build_write_frontdoor_contract()
+    lifecycle = contract["lifecycle"]
+    assert "DRAFT" not in lifecycle["candidate_statuses"]
+    assert "CANONICAL" not in lifecycle["candidate_statuses"]
+    assert lifecycle["not_candidate_statuses"] == ["DRAFT", "CANONICAL"]
+    assert "HUMAN_REVIEW" in lifecycle["receipt_flow"]
+    assert "DIGEST_BOUND_APPROVAL" in lifecycle["receipt_flow"]
+
+    boundaries = contract["security_boundaries"]
+    assert boundaries["agent_is_canonical_writer"] is False
+    assert boundaries["receipt_is_canonical_memory"] is False
+    assert boundaries["auto_approve"] is False
+    assert boundaries["caller_may_select_room"] is False
+    assert boundaries[
+        "caller_confirm_or_public_digests_are_trusted_approval"] is False
+    repair = contract["repair_record"]
+    assert repair["authority"] == "NON_CANONICAL_IMPLEMENTATION_EVIDENCE"
+    assert repair["incident"]["id"] \
+        == "EMH_WRITE_FRONTDOOR_CONTRACT_DISCOVERY_FRICTION"
+    assert repair["decision"]["id"] \
+        == "EMH_EXTERNAL_TOOL_CONTRACT_VISIBILITY_POLICY"
+    assert repair["canonical_effect"] == "NONE"
+
+
+def test_gateway_contract_is_context_free_and_has_zero_runtime_revision():
+    gateway = object.__new__(OrchestratorGateway)
+    body = gateway.write_contract()
+    assert body["status"] == "OK"
+    assert body["project"] == {}
+    assert body["scope"] == {}
+    assert body["canonical_revision"] is None
+    assert body["result"]["tool_identity"]["requires_project_context"] is False
+
+
+def test_tools_list_makes_contract_first_and_receipt_first_discoverable(
+        gateway_world):
+    mcp, _gateway = build_mcp_server(
+        canonical_root_dir=str(gateway_world["canonical"]),
+        run_dir_path=str(gateway_world["run_dir"]),
+        readmodel_dir_path=str(gateway_world["readmodel_dir"]),
+        delegation_mode="CONFIRM_ON_HIGH_IMPACT",
+        host="127.0.0.1", port=8790)
+
+    async def run():
+        tools = {tool.name: tool for tool in await mcp.list_tools()}
+        assert "emh_write_contract" in tools
+        assert "before any EMH write" in tools["emh_write_contract"].description
+        assert "requires no project or chat context" in \
+            tools["emh_write_contract"].description
+        assert "Call emh_write_contract first" in \
+            tools["emh_memory_work"].description
+        assert "not the normal engineering write entry" in \
+            tools["emh_memory_work"].description
+        assert "Primary write entry" in \
+            tools["emh_submit_engineering_receipt"].description
+        assert tools["emh_write_contract"].inputSchema == {
+            "properties": {}, "title": "emh_write_contractArguments",
+            "type": "object",
+        }
+
+    anyio.run(run)
+
+
+def test_fresh_mcp_only_agent_discovers_valid_receipt_without_chat(
+        gateway_world):
+    mcp, _gateway = build_mcp_server(
+        canonical_root_dir=str(gateway_world["canonical"]),
+        run_dir_path=str(gateway_world["run_dir"]),
+        readmodel_dir_path=str(gateway_world["readmodel_dir"]),
+        delegation_mode="CONFIRM_ON_HIGH_IMPACT",
+        host="127.0.0.1", port=8790)
+    app = mcp.streamable_http_app()
+
+    async def run():
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://127.0.0.1:8790") as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp",
+                        http_client=http) as streams:
+                    async with ClientSession(
+                            streams[0], streams[1]) as session:
+                        await session.initialize()
+                        tools = {tool.name: tool
+                                 for tool in (await session.list_tools()).tools}
+                        assert "emh_write_contract" in tools
+                        call = await session.call_tool(
+                            "emh_write_contract", {})
+                        assert call.isError is False
+                        body = call.structuredContent
+                        assert body["status"] == "OK"
+                        contract = body["result"]
+                        route = contract["intent_routes"][
+                            "record_engineering_result_or_friction"]
+                        assert route["tool"] == \
+                            "emh_submit_engineering_receipt"
+                        receipt = contract["receipt_first"][
+                            "request_shape"]["receipt"]
+                        normalized, _digest = normalize_receipt(receipt)
+                        assert normalized["project_id"] == "project:example"
+                        assert contract["lifecycle"]["receipt_flow"][3] \
+                            == "READY_FOR_REVIEW"
+                        assert contract["security_boundaries"][
+                            "auto_approve"] is False
+
+    anyio.run(run)
