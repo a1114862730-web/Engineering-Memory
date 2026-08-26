@@ -93,7 +93,16 @@ def test_docs_publish_contract_frontdoor_and_no_path_c():
                 "EMH_SUBMISSION_PROTOCOL_V1.md").read_text(encoding="utf-8")
     frontdoor = (WORKSPACE / "docs" /
                  "EMH_EXECUTOR_FRONTDOOR_V1.md").read_text(encoding="utf-8")
+    field_guide = (WORKSPACE / "docs" / "contracts" /
+                   "ENGINEERING_FACT_RECEIPT_FIELD_GUIDE_V1.md").read_text(
+                       encoding="utf-8")
     assert RECEIPT_VERSION in contract
     assert "emh_submit_engineering_receipt" in protocol
     assert "禁止路径 C" in protocol
     assert "不得提交或伪造 `room_id`" in frontdoor
+    assert "validate-receipt --file" in frontdoor
+    assert "SUBMISSION_TIME_HEAD_GUARD" in contract
+    assert "HISTORICAL_GIT_EVIDENCE" in contract
+    assert "Do not copy a historical evidence commit into `git.after.head`." \
+        in frontdoor
+    assert "历史事实发生于 commit X" in field_guide

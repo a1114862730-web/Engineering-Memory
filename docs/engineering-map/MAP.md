@@ -1,7 +1,7 @@
 # EMH Engineering Map
 
-> `map_version: 1.0.1`
-> `source_head: 2cde8cb70d8c5a6c0c0a64c3921c5d2576eb098c`
+> `map_version: 1.0.2`
+> `source_head: bdb2768e9417b723015bc2bab1ed5b003f061705`
 
 本地图是 Engineering Memory Hub 的长期导航层，不是事实层或状态层。它帮助人和 AI 找到项目入口、合同、实现与测试；它不得承载或推断当前 Goal、当前 Phase、Next Action、约束、队列数量或工作树状态。
 
@@ -70,12 +70,22 @@ README、地图、handoff snapshot、聊天与 AI 自报均不能替代上述事
 ### Receipt
 
 ```text
-produce -> validate -> submit to Gateway
+produce -> console/emh.py validate-receipt -> Human / Review Gate
+        -> submit to Gateway
         -> REVIEW_REQUIRED | ACCEPTED (idempotent replay)
         -> CONFLICT | REJECTED | RETRYABLE_ERROR
 ```
 
 Receipt 必须显式携带 `project_id`；Room 由 Canonical 唯一解析。冲突保留为 `CONFLICT` 或 `EVIDENCE_GAP`，禁止补写统一叙述。
+
+Receipt 本地 normalization / schema / identity 校验的唯一标准入口：
+
+```powershell
+.\.venv\Scripts\python.exe .\console\emh.py validate-receipt --file <receipt.json>
+```
+
+`receipt_schema.py` 继续是 implementation locator；外部执行者不直接 import，也不配置
+`PYTHONPATH`。验证命令不提交 Receipt、不创建 Candidate、不写 Canonical。
 
 ### Candidate
 
@@ -98,7 +108,7 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 | --- | --- | --- |
 | `docs/EMH_BOOTSTRAP_V1.md` | `bootstrap.py`、`projects.py`、`recall.py` | `ENGINEERING_CONTEXT_READY` / fail-closed 诊断 |
 | `docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md` | `mcp_server.py`、`orchestrator.py` | 受策略与审计约束的 MCP 工具面 |
-| `docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md` | `receipt_schema.py`、`receipt_gateway.py` | Gateway result 与 Candidate |
+| `docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md` | `console/emh.py validate-receipt`、`receipt_schema.py`、`receipt_gateway.py` | 本地 validation、Gateway result 与 Candidate |
 | `docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md` | `receipt_gateway.py`、`write_loop.py` | Receipt-first 提交链 |
 | `docs/CANONICAL_MEMORY_CONTRACT_V0_1.md` | `ingestion/`、`runtime/`、`schema/v0.1/` | Canonical journal 与派生读面 |
 | Write Front Door 机器合同 | `write_frontdoor_contract.py` | 可发现的写入约束；不授予写权限 |
@@ -136,6 +146,8 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 | FRICTION-001 | Fresh Window Project Discovery Block | NAVIGATION_GAP | ADDRESSED_BY_FRONT_DOOR | `AGENTS.md` |
 | FRICTION-002 | Engineering Map Missing | KNOWLEDGE_NAVIGATION_GAP | ADDRESSED_BY_MAP | `docs/engineering-map/` |
 | FRICTION-003 | Contract Discovery Gap | AI_TOOLING_GAP | INDEXED_FOR_FOLLOWUP | `docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md` |
+| FRICTION-004 | Execution Carrier Discovery Gap | EXECUTION_CARRIER_DISCOVERY_GAP | ADDRESSED_BY_CANONICAL_VALIDATION_ENTRY | `console/emh.py validate-receipt` |
+| FRICTION-005 | Receipt Git Evidence Semantic Collision | RECEIPT_GIT_EVIDENCE_SEMANTIC_COLLISION | ADDRESSED_BY_FIELD_SEMANTIC_SEPARATION | `docs/contracts/ENGINEERING_FACT_RECEIPT_FIELD_GUIDE_V1.md` |
 
 ## 使用与刷新纪律
 

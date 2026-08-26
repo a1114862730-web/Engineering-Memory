@@ -8,13 +8,42 @@
 2. 如实区分事实、决策、摩擦、验证、未解决事项与下一步。
 3. 只读复核使用 `actor_role=READ_ONLY_REVIEWER`，Git 必须为空。
 4. 失败任务使用 `outcome.result=FAILED/BLOCKED`；不要声称完成或 CURRENT closure。
-5. 有机器 Git 事实时填 `git.after.head`；EMH 会以 Registry 中的项目根只读核验。
+5. 只有在提交时重新取得当前机器 Git HEAD、并要求 Gateway 精确核验时，才填
+   `git.after.head`。历史工程事实对应的 commit 放入 `evidence[]`，不得混作当前
+   submission guard。
 6. 不确定内容进入 `unresolved` / `EVIDENCE_GAP`，禁止猜测统一事实。
+
+## 标准执行顺序
+
+```text
+Produce Receipt
+    ↓
+Validate Receipt
+    ↓
+Human / Review Gate
+    ↓
+Submit Receipt
+```
+
+从仓库根执行唯一标准本地验证入口：
+
+```powershell
+.\.venv\Scripts\python.exe .\console\emh.py validate-receipt --file <receipt.json>
+```
+
+该命令只读取 UTF-8 JSON、调用既有 `normalize_receipt`、输出 `status`、
+`receipt_id` 与 `digest` 后退出；不解析 Project、不调用 Receipt Gateway、不创建
+Candidate、不写 Audit/Checkpoint/Canonical。使用 `console/emh.py` 的绝对路径时，
+也可从非仓库 cwd 调用；Agent 不需要配置 `PYTHONPATH` 或直接 import 内部模块。
+
+机械规则：Do not copy a historical evidence commit into `git.after.head`.
+不得为了让 Submission 通过而把未经本次提交机器观测的 HEAD 填入该字段。
 
 ## 提交入口
 
 - Primary：MCP `emh_submit_engineering_receipt(receipt)`。
-- Secondary：CLI `emh submit-receipt --file <receipt.json>`。
+- Secondary：CLI
+  `.\.venv\Scripts\python.exe .\console\emh.py submit-receipt --file <receipt.json>`。
 - 本轮无 Receipt REST 写接口。
 
 两个载体共用同一内部 Receipt Gateway。执行 AI 不需要理解 Candidate、prepare、WriteLoop、Journal 或 checkpoint 编排。

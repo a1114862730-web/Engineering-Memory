@@ -277,6 +277,59 @@ def test_git_machine_conflict_is_explicit_and_precedes_candidate_write(
     assert receipt_world["gateway"].write_loop.store.all() == []
 
 
+def test_historical_git_evidence_without_submission_guard_is_reviewable(
+        receipt_world, tmp_path):
+    repo = tmp_path / "historical-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email",
+                    "receipt@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name",
+                    "Receipt Test"], check=True)
+    evidence_path = repo / "evidence.txt"
+    evidence_path.write_text("historical fact", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "evidence.txt"],
+                   check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m",
+                    "historical evidence"], check=True)
+    historical_head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True,
+        capture_output=True, text=True).stdout.strip()
+    evidence_path.write_text("current state", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "evidence.txt"],
+                   check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m",
+                    "current head"], check=True)
+    current_head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True,
+        capture_output=True, text=True).stdout.strip()
+    assert historical_head != current_head
+
+    registry = {
+        "registry_version": "EMH_PROJECT_REGISTRY_V1",
+        "projects": {"project:sandbox-alpha": {
+            "title": "Sandbox Alpha", "directories": [str(repo)]}},
+    }
+    (receipt_world["run"] / "project-registry.json").write_text(
+        json.dumps(registry), encoding="utf-8")
+    receipt = make_receipt(receipt_world["gateway"])
+    receipt["task_id"] = "HISTORICAL-GIT-EVIDENCE"
+    receipt["evidence"] = [{
+        "source_type": "GIT_COMMIT",
+        "commit": historical_head,
+        "source_ref": "evidence.txt",
+    }]
+    receipt["git"] = {"before": None, "after": None}
+
+    result = receipt_world["gateway"].submit_engineering_receipt(receipt)
+
+    assert result["ingestion_status"] == "REVIEW_REQUIRED"
+    assert result["git_verification"]["status"] == "NOT_APPLICABLE"
+    assert result["git_verification"].get("reason_code") \
+        != "GIT_HEAD_MISMATCH"
+    assert result["candidate_status"] == "READY_FOR_REVIEW"
+
+
 def test_git_evidence_gap_is_visible_in_candidate_and_review_packet(receipt_world):
     gateway = receipt_world["gateway"]
     receipt = make_receipt(gateway)

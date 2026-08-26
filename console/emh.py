@@ -33,7 +33,8 @@ from console_runtime.recall import RecallEngine
 from console_runtime.receipt_producer import (ReceiptProducer,
                                               ReceiptProducerError,
                                               write_receipt)
-from console_runtime.receipt_schema import ReceiptValidationError
+from console_runtime.receipt_schema import (ReceiptValidationError,
+                                            normalize_receipt)
 from console_runtime.write_loop import WriteLoop, WriteLoopError
 from ingestion.batch import (MaterialBatchError, bounded_directory,
                              load_manifest)
@@ -177,6 +178,42 @@ def cmd_produce_receipt(args):
         return 3
     return 0 if submission.get("ingestion_status") in (
         "ACCEPTED", "REVIEW_REQUIRED") else 2
+
+
+def cmd_validate_receipt(args):
+    """Validate and normalize one Receipt without Gateway side effects."""
+    try:
+        with open(args.file, "r", encoding="utf-8") as handle:
+            receipt = json.load(handle)
+    except OSError as exc:
+        print(json.dumps({
+            "status": "FAIL",
+            "reason_code": "RECEIPT_FILE_ERROR",
+            "message": type(exc).__name__,
+        }, ensure_ascii=False))
+        return 2
+    except json.JSONDecodeError as exc:
+        print(json.dumps({
+            "status": "FAIL",
+            "reason_code": "RECEIPT_JSON_INVALID",
+            "message": type(exc).__name__,
+        }, ensure_ascii=False))
+        return 2
+    try:
+        normalized, digest = normalize_receipt(receipt)
+    except ReceiptValidationError as exc:
+        print(json.dumps({
+            "status": "FAIL",
+            "reason_code": exc.code,
+            "message": str(exc),
+        }, ensure_ascii=False))
+        return 2
+    print(json.dumps({
+        "status": "PASS",
+        "receipt_id": normalized["receipt_id"],
+        "digest": digest,
+    }, ensure_ascii=False, indent=2))
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +449,12 @@ def build_parser():
     p.add_argument("--submit", action="store_true",
                    help="提交既有 Gateway；不 approve、不 ingest")
     p.set_defaults(fn=cmd_produce_receipt)
+
+    p = sub.add_parser(
+        "validate-receipt",
+        help="纯本地校验并派生 Receipt identity；不提交、不创建 Candidate")
+    p.add_argument("--file", required=True, help="UTF-8 JSON receipt 文件")
+    p.set_defaults(fn=cmd_validate_receipt)
 
     p = sub.add_parser("search", help="FTS 搜索")
     p.add_argument("query")

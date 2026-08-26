@@ -1,6 +1,6 @@
 {
-  "map_version": "1.0.1",
-  "source_head": "2cde8cb70d8c5a6c0c0a64c3921c5d2576eb098c",
+  "map_version": "1.0.2",
+  "source_head": "bdb2768e9417b723015bc2bab1ed5b003f061705",
   "source_scope": "repository paths verified against the source_head provenance anchor and the generation worktree",
   "authority": "NAVIGATION_ONLY",
   "project": {
@@ -67,7 +67,12 @@
     },
     "receipt_chain": {
       "area": "Receipt / Candidate / Canonical Write Chain",
+      "receipt_validation": {
+        "canonical_entry": "console/emh.py",
+        "command": "validate-receipt"
+      },
       "entry_files": [
+        "console/emh.py",
         "console/console_runtime/receipt_gateway.py",
         "console/console_runtime/receipt_schema.py",
         "console/console_runtime/write_loop.py",
@@ -87,6 +92,7 @@
         "docs/CANONICAL_MEMORY_CONTRACT_V0_1.md"
       ],
       "tests": [
+        "tests/console/test_receipt_validate_cli.py",
         "tests/console/test_receipt_gateway.py",
         "tests/console/test_receipt_flow_validation.py",
         "tests/console/test_write_loop.py",
@@ -95,7 +101,7 @@
         "tests/ingestion/test_full_chain.py",
         "tests/contracts/test_receipt_contract.py"
       ],
-      "responsibility": "Validate and bind Receipts, create review Candidates and use only the two existing approval-gated Canonical commit paths."
+      "responsibility": "Expose the side-effect-free Receipt validation command, bind submitted Receipts, create review Candidates and use only the two existing approval-gated Canonical commit paths."
     },
     "contracts": {
       "area": "Contract Layer",
@@ -143,6 +149,20 @@
         "tests/console/test_engineering_map.py"
       ],
       "responsibility": "Run targeted evidence where appropriate and the official full suite before product-level acceptance."
+    }
+  },
+  "friction_registry": {
+    "FRICTION-004": {
+      "name": "Execution Carrier Discovery Gap",
+      "type": "EXECUTION_CARRIER_DISCOVERY_GAP",
+      "status": "ADDRESSED_BY_CANONICAL_VALIDATION_ENTRY",
+      "locator": "console/emh.py validate-receipt"
+    },
+    "FRICTION-005": {
+      "name": "Receipt Git Evidence Semantic Collision",
+      "type": "RECEIPT_GIT_EVIDENCE_SEMANTIC_COLLISION",
+      "status": "ADDRESSED_BY_FIELD_SEMANTIC_SEPARATION",
+      "locator": "docs/contracts/ENGINEERING_FACT_RECEIPT_FIELD_GUIDE_V1.md"
     }
   },
   "test_entry": {
