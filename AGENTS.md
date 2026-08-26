@@ -1,7 +1,15 @@
 # AGENTS.md — Engineering Memory 本地 Front Door
 
+```yaml
+project_identity: Engineering Memory Hub
+project_id: project:engineering-memory
+bootstrap_command: .venv\Scripts\python.exe console\emh.py bootstrap --project project:engineering-memory
+engineering_map_pointer: docs/engineering-map/map.yaml
+```
+
+新 AI 第一跳：先使用上述显式 `project_id` 执行只读 Bootstrap；仅当任务涉及施工或修改时，才按需读取机器地图中的对应 `execution_locator` 区域。地图只负责导航，不代表当前工程状态，也不得覆盖 Canonical 或 Current Context。
+
 > 本文件是本地永久入口（pointer-only，不复制整套协议）。
-> 当前正式主线：GOAL-EMH-P2-RECEIPT-FIRST-MEMORY-FACTORY-1。
 > ChatGPT 新窗口读入口：`docs/EMH_BOOTSTRAP_V1.md`。
 > Executor 入口：`docs/EMH_EXECUTOR_FRONTDOOR_V1.md`。
 

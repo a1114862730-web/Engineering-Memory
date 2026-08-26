@@ -1,0 +1,208 @@
+{
+  "map_version": "1.0.1",
+  "source_head": "2cde8cb70d8c5a6c0c0a64c3921c5d2576eb098c",
+  "source_scope": "repository paths verified against the source_head provenance anchor and the generation worktree",
+  "authority": "NAVIGATION_ONLY",
+  "project": {
+    "project_identity": "Engineering Memory Hub",
+    "project_id": "project:engineering-memory",
+    "front_door": "AGENTS.md",
+    "bootstrap_command": ".venv\\Scripts\\python.exe console\\emh.py bootstrap --project project:engineering-memory",
+    "bootstrap_contract": "docs/EMH_BOOTSTRAP_V1.md",
+    "human_map": "docs/engineering-map/MAP.md"
+  },
+  "areas": {
+    "mcp_front_door": "Read entry, project resolution, policy-aware orchestration and Bootstrap",
+    "context_recovery": "Scoped recall, health inspection and fail-closed current-context projection",
+    "receipt_chain": "Receipt validation, Gateway binding, Candidate lifecycle and existing Canonical write paths",
+    "contracts": "Human and machine contracts that constrain the read and write fronts",
+    "tests": "Official gate plus domain-specific verification entry points"
+  },
+  "execution_locator": {
+    "mcp_front_door": {
+      "area": "MCP / Front Door",
+      "entry_files": [
+        "console/console_runtime/mcp_server.py",
+        "console/console_runtime/bootstrap.py",
+        "console/console_runtime/projects.py",
+        "console/console_runtime/orchestrator.py"
+      ],
+      "related_files": [
+        "console/emh.py",
+        "console/console_runtime/policy.py",
+        "console/console_runtime/audit.py"
+      ],
+      "contracts": [
+        "docs/EMH_BOOTSTRAP_V1.md",
+        "docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md"
+      ],
+      "tests": [
+        "tests/mcp/test_mcp_protocol.py",
+        "tests/mcp/test_recall_gateway.py"
+      ],
+      "responsibility": "Expose read entry points, resolve explicit project identity and orchestrate the read-only Bootstrap chain."
+    },
+    "context_recovery": {
+      "area": "Context Recovery",
+      "entry_files": [
+        "console/console_runtime/recall.py",
+        "console/console_runtime/current_context_projection.py",
+        "console/console_runtime/health.py"
+      ],
+      "related_files": [
+        "console/console_runtime/bootstrap.py",
+        "console/console_runtime/canonical.py",
+        "console/console_runtime/gateway_contracts.py"
+      ],
+      "contracts": [
+        "docs/EMH_BOOTSTRAP_V1.md",
+        "docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md"
+      ],
+      "tests": [
+        "tests/console/test_recall.py",
+        "tests/console/test_current_context_projection.py",
+        "tests/mcp/test_recall_gateway.py"
+      ],
+      "responsibility": "Recover scoped CURRENT_CONTEXT and present projection fields without allowing map data to fill evidence gaps."
+    },
+    "receipt_chain": {
+      "area": "Receipt / Candidate / Canonical Write Chain",
+      "entry_files": [
+        "console/console_runtime/receipt_gateway.py",
+        "console/console_runtime/receipt_schema.py",
+        "console/console_runtime/write_loop.py",
+        "console/console_runtime/candidate_store.py"
+      ],
+      "related_files": [
+        "ingestion/pipeline.py",
+        "ingestion/approval.py",
+        "console/console_runtime/relation_work.py",
+        "console/console_runtime/heal_candidate.py",
+        "console/console_runtime/goal_ledger.py"
+      ],
+      "contracts": [
+        "docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md",
+        "docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md",
+        "docs/contracts/RECEIPT_PRODUCER_V1.md",
+        "docs/CANONICAL_MEMORY_CONTRACT_V0_1.md"
+      ],
+      "tests": [
+        "tests/console/test_receipt_gateway.py",
+        "tests/console/test_receipt_flow_validation.py",
+        "tests/console/test_write_loop.py",
+        "tests/console/test_candidate_healing.py",
+        "tests/ingestion/test_pipeline_commit.py",
+        "tests/ingestion/test_full_chain.py",
+        "tests/contracts/test_receipt_contract.py"
+      ],
+      "responsibility": "Validate and bind Receipts, create review Candidates and use only the two existing approval-gated Canonical commit paths."
+    },
+    "contracts": {
+      "area": "Contract Layer",
+      "entry_files": [
+        "docs/contracts",
+        "console/console_runtime/contracts.py",
+        "console/console_runtime/write_frontdoor_contract.py",
+        "console/console_runtime/gateway_contracts.py"
+      ],
+      "related_files": [
+        "docs/CANONICAL_MEMORY_CONTRACT_V0_1.md",
+        "schema/v0.1"
+      ],
+      "contracts": [
+        "docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md",
+        "docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md",
+        "docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md"
+      ],
+      "tests": [
+        "tests/contracts/test_receipt_contract.py",
+        "tests/mcp/test_write_frontdoor_contract.py",
+        "tests/mcp/test_gateway_contracts_policy.py"
+      ],
+      "responsibility": "Define human-readable and machine-readable rules; tool exposure does not grant mutation authority."
+    },
+    "tests": {
+      "area": "Verification",
+      "entry_files": [
+        "tools/run_tests.ps1",
+        "tests"
+      ],
+      "related_files": [
+        "tests/console",
+        "tests/mcp",
+        "tests/ingestion",
+        "tests/runtime",
+        "tests/schema",
+        "tests/goal0",
+        "tests/goal_ledger"
+      ],
+      "contracts": [
+        "AGENTS.md"
+      ],
+      "tests": [
+        "tests/console/test_engineering_map.py"
+      ],
+      "responsibility": "Run targeted evidence where appropriate and the official full suite before product-level acceptance."
+    }
+  },
+  "test_entry": {
+    "official_gate": "tools/run_tests.ps1 -Python <python.exe> -Suite full",
+    "suite_contract": ["targeted", "full"],
+    "targeted_note": "targeted is a bounded regression entry and never substitutes for full",
+    "domains": {
+      "console": "tests/console",
+      "mcp": "tests/mcp",
+      "ingestion": "tests/ingestion",
+      "runtime": "tests/runtime",
+      "schema": "tests/schema/validate_schema_v0_1.py",
+      "goal0": "tests/goal0",
+      "goal_ledger": "tests/goal_ledger/test_goal_ledger.py"
+    }
+  },
+  "do_not_touch": [
+    {"path": "canonical-main", "reason": "Final append-only fact store; only existing approval-gated writers may mutate it.", "must_exist": true},
+    {"path": "runtime", "reason": "Frozen Canonical core.", "must_exist": true},
+    {"path": "schema/v0.1", "reason": "Frozen Canonical schema.", "must_exist": true},
+    {"path": "console/run", "reason": "Operational data including registry, audits, candidates and tokens; the navigation layer is read-only here.", "must_exist": true},
+    {"path": "console/console_runtime/write_loop.py", "reason": "Candidate lifecycle and approval binding are outside the navigation layer.", "must_exist": true},
+    {"path": "console/console_runtime/receipt_gateway.py", "reason": "Receipt Gateway behavior is outside the navigation layer.", "must_exist": true},
+    {"path": "console/console_runtime/candidate_store.py", "reason": "Candidate persistence is outside the navigation layer.", "must_exist": true},
+    {"path": "ingestion/approval.py", "reason": "Approval policy and digest binding are outside the navigation layer.", "must_exist": true},
+    {"path": "console/console_runtime/mcp_server.py", "reason": "MCP tool surface changes require a separate authorization.", "must_exist": true},
+    {"path": "secrets", "reason": "Secret and credential zero-footprint boundary.", "must_exist": true},
+    {"path": "console/run/write_token", "reason": "Write token is a credential boundary and must never be read into the map.", "must_exist": true},
+    {"path": "shadow", "reason": "Legacy non-Canonical data; disposition requires a separate ruling.", "must_exist": true},
+    {"path": "fixtures/goal0", "reason": "Frozen historical validation evidence.", "must_exist": true},
+    {"path": "docs/genesis-bootstrap", "reason": "Digest-bound genesis evidence.", "must_exist": true},
+    {"path": "e2e", "reason": "Historical E2E evidence; not part of the navigation layer.", "must_exist": true},
+    {"path": "work_mode.json", "reason": "Stale non-authoritative marker; must not be revived as current state.", "must_exist": true},
+    {"path": ".git", "reason": "Git metadata is never edited directly.", "must_exist": true}
+  ],
+  "change_impact": {
+    "bootstrap_or_project_resolution": {
+      "paths": ["console/console_runtime/bootstrap.py", "console/console_runtime/projects.py"],
+      "test_domains": ["tests/console", "tests/mcp"],
+      "note": "Affects CLI and MCP context recovery."
+    },
+    "context_projection_or_recall": {
+      "paths": ["console/console_runtime/current_context_projection.py", "console/console_runtime/recall.py"],
+      "test_domains": ["tests/console", "tests/mcp"],
+      "note": "Affects scoped recall and Bootstrap projection."
+    },
+    "receipt_or_candidate_chain": {
+      "paths": ["console/console_runtime/receipt_gateway.py", "console/console_runtime/write_loop.py", "console/console_runtime/candidate_store.py"],
+      "test_domains": ["tests/console", "tests/ingestion", "tests/runtime"],
+      "note": "High-impact write chain; requires explicit authorization and full regression."
+    },
+    "contracts": {
+      "paths": ["docs/contracts", "console/console_runtime/contracts.py", "console/console_runtime/write_frontdoor_contract.py"],
+      "test_domains": ["tests/contracts", "tests/mcp", "tests/schema"],
+      "note": "Validate the corresponding machine contract and dependent gateway surfaces."
+    },
+    "runtime_or_schema": {
+      "paths": ["runtime", "schema/v0.1"],
+      "test_domains": ["tests/runtime", "tests/schema"],
+      "note": "Frozen and excluded from navigation-layer changes; any required modification is a HARD_STOP and user ruling."
+    }
+  }
+}

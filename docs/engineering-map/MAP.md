@@ -1,0 +1,142 @@
+# EMH Engineering Map
+
+> `map_version: 1.0.1`
+> `source_head: 2cde8cb70d8c5a6c0c0a64c3921c5d2576eb098c`
+
+本地图是 Engineering Memory Hub 的长期导航层，不是事实层或状态层。它帮助人和 AI 找到项目入口、合同、实现与测试；它不得承载或推断当前 Goal、当前 Phase、Next Action、约束、队列数量或工作树状态。
+
+事实优先级保持不变：Canonical > Approved Receipt > Candidate > Engineering Map > 聊天或推测。当前状态必须通过 Bootstrap 与 Current Context Projection 恢复。
+
+## Project Asset Map
+
+| 资产 | 职责 | 生命周期 / 边界 |
+| --- | --- | --- |
+| `AGENTS.md` | 固定项目身份、Bootstrap 第一条命令、地图指针 | 永久 Front Door；只放入口，不放完整协议 |
+| `console/console_runtime/` | MCP、Bootstrap、Recall、Receipt Gateway、Candidate 生命周期与编排 | 活跃交互层；按地图定位后再修改 |
+| `console/emh.py` | CLI 入口 | 活跃操作入口 |
+| `ingestion/` | 受控摄入、归一化、审批绑定与 Canonical commit | 活跃写链；语义受合同约束 |
+| `runtime/` | Journal、Checkpoint、SQLite、FTS、Read Model | 冻结 Canonical 核心；导航层不得修改 |
+| `schema/v0.1/` | Canonical JSON Schema | 冻结合同；导航层不得修改 |
+| `canonical-main/` | Journal、checkpoint、SQLite、FTS 与 evidence | 最终事实存储；只能由批准后的既有写链追加 |
+| `console/run/` | Candidate、Gateway audit、registry、token 与运行数据 | 非 Canonical 运行态；导航层不得写入 |
+| `docs/contracts/` | 人类可读协议与边界 | 规则层；修改必须有精确授权 |
+| `tests/` | ingestion、runtime、console、MCP、schema、goal0、goal ledger 验证 | 验证层；不等于 Git 或 Canonical closeout |
+| `tools/run_tests.ps1` | 正式测试入口 | `targeted` 仅定向，`full` 才是正式全量入口 |
+| `shadow/`、`e2e/`、`fixtures/`、`sandbox/` | 遗留、回归与考古资产 | 非当前事实源；处置需专项裁决 |
+
+## Flow Map
+
+读取链：
+
+```text
+MCP / CLI
+  -> Bootstrap
+  -> Project Context
+  -> Recall(CURRENT_CONTEXT)
+  -> Inspect / Projection
+```
+
+Bootstrap 恢复当前状态；地图只提供 `engineering_map_pointer`，不得把整张地图塞入 Current Context，也不得用地图填补 `EVIDENCE_GAP`。
+
+写入链：
+
+```text
+Engineering Task
+  -> Executor Receipt
+  -> Receipt Gateway
+  -> Candidate
+  -> Human digest-bound Approval
+  -> Canonical
+  -> Projection / Readback
+```
+
+Agent 是 evidence producer，不是 Canonical writer。Receipt 不是 Durable Canonical Memory；Candidate 只有经过人工、digest-bound 的批准后才可能进入既有 Canonical 写链。
+
+## Source Of Truth Map
+
+| 对象 | 事实来源 | 导航说明 |
+| --- | --- | --- |
+| 代码 | Git | 以明确 HEAD 与 worktree 证据为准 |
+| 工程事实 | Receipt | 仍需 Gateway 校验，不自动成为最终事实 |
+| 审核内容 | Candidate | 仅待审核载体 |
+| 最终事实 | Canonical | `canonical-main/` 中的 append-only 事实 |
+| 当前展示 | Projection | Canonical 的派生当前读面，可重建 |
+| 规则 | Contract | `docs/contracts/`、Canonical 合同与机器校验共同约束 |
+
+README、地图、handoff snapshot、聊天与 AI 自报均不能替代上述事实源。
+
+## Lifecycle Map
+
+### Receipt
+
+```text
+produce -> validate -> submit to Gateway
+        -> REVIEW_REQUIRED | ACCEPTED (idempotent replay)
+        -> CONFLICT | REJECTED | RETRYABLE_ERROR
+```
+
+Receipt 必须显式携带 `project_id`；Room 由 Canonical 唯一解析。冲突保留为 `CONFLICT` 或 `EVIDENCE_GAP`，禁止补写统一叙述。
+
+### Candidate
+
+```text
+DETECTED -> PREPARED -> READY_FOR_REVIEW
+                         -> APPROVED -> existing Canonical commit path
+                         -> REJECTED
+             \-> FAILED
+```
+
+`READY_FOR_REVIEW` 不等于批准、摄入或 Canonical mutation。
+
+### Canonical
+
+Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 关系路径写入；二者都受人工批准与 digest binding 约束，禁止建立第三条 journal writer。
+
+## Relationship Map
+
+| 合同 / 入口 | 实现定位 | 输出 |
+| --- | --- | --- |
+| `docs/EMH_BOOTSTRAP_V1.md` | `bootstrap.py`、`projects.py`、`recall.py` | `ENGINEERING_CONTEXT_READY` / fail-closed 诊断 |
+| `docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md` | `mcp_server.py`、`orchestrator.py` | 受策略与审计约束的 MCP 工具面 |
+| `docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md` | `receipt_schema.py`、`receipt_gateway.py` | Gateway result 与 Candidate |
+| `docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md` | `receipt_gateway.py`、`write_loop.py` | Receipt-first 提交链 |
+| `docs/CANONICAL_MEMORY_CONTRACT_V0_1.md` | `ingestion/`、`runtime/`、`schema/v0.1/` | Canonical journal 与派生读面 |
+| Write Front Door 机器合同 | `write_frontdoor_contract.py` | 可发现的写入约束；不授予写权限 |
+| Goal Tracking 合同 | `goal_ledger.py` | append-only、可重建的非 Canonical ledger |
+
+## Execution Locator Index
+
+本表是机器地图 `execution_locator` 的人工索引。详细路径、合同与测试集合以 `map.yaml` 为导航载体；两张地图共享同一版本与 `source_head`，但都不承担当前状态。
+
+| Locator key | Area | 基础职责 |
+| --- | --- | --- |
+| `mcp_front_door` | MCP / Front Door | 项目身份解析、只读 Bootstrap 与 MCP 编排入口 |
+| `context_recovery` | Context Recovery | Scoped Recall、健康检查与 fail-closed Current Context Projection |
+| `receipt_chain` | Receipt / Candidate / Canonical Write Chain | 只定位既有受控写链，不授予 Receipt、Candidate 或 Canonical 权限 |
+| `contracts` | Contract Layer | 人类合同与机器合同入口 |
+| `tests` | Verification | 定向验证与正式 full suite 入口 |
+
+## Historical Evidence Index
+
+| 名称 | 路径 | 状态 | Why |
+| --- | --- | --- | --- |
+| Genesis bootstrap | `docs/genesis-bootstrap/` | FROZEN_EVIDENCE | digest-bound 首 Room 历史证据；禁止修改 |
+| Goal 0 fixtures | `fixtures/goal0/` | FROZEN_EVIDENCE | 历史验证事实 |
+| Runtime Capture protocols | `docs/RUNTIME_EVENT_PROTOCOL_V0_1.md`、`docs/RUNTIME_CAPTURE_BRIDGE_V0_1.md` | RETIRED | 只解释被保留的安全不变量 |
+| Shadow | `shadow/` | LEGACY_NON_CANONICAL | 遗留实验；处置需专项裁决 |
+| E2E / sandbox | `e2e/`、`sandbox/` | HISTORICAL | 回归与考古用途 |
+| Work mode marker | `work_mode.json` | STALE_NON_AUTHORITATIVE | 不得复活为当前状态源 |
+
+## Friction Registry Index
+
+本节只保存索引；不得粘贴聊天原文、临时诊断或单次测试输出。
+
+| ID | 名称 | 类型 | 状态 | 路径 |
+| --- | --- | --- | --- | --- |
+| FRICTION-001 | Fresh Window Project Discovery Block | NAVIGATION_GAP | ADDRESSED_BY_FRONT_DOOR | `AGENTS.md` |
+| FRICTION-002 | Engineering Map Missing | KNOWLEDGE_NAVIGATION_GAP | ADDRESSED_BY_MAP | `docs/engineering-map/` |
+| FRICTION-003 | Contract Discovery Gap | AI_TOOLING_GAP | INDEXED_FOR_FOLLOWUP | `docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md` |
+
+## 使用与刷新纪律
+
+新窗口先从 `AGENTS.md` 获得固定项目身份并执行 Bootstrap；只有施工或修改任务才按需读取 `map.yaml` 的对应 area。架构级变更收口必须核对 locator、test、do-not-touch 与 change-impact 段是否漂移，并更新 `source_head`。日常任务不得把阶段状态随手写入地图。
