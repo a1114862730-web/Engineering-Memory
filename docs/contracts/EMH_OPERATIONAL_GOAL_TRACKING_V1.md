@@ -2,7 +2,7 @@
 
 合同版本：`EMH_OPERATIONAL_GOAL_TRACKING_V1`。
 
-本合同是 `GOAL-EMH-OPERATIONAL-LOOP-CLOSURE-3` 后续 Phase B–F 的唯一设计依据。它只固定 Operational Goal Tracking Layer V1 的边界，不实现 ledger、projection、handoff、closeout 或 onboarding，也不授予任何后续阶段的施工、Candidate approval、Canonical write 或 Git closeout 权限。
+本合同是 Operational Goal Tracking Layer V1 的现行合同。基础 Goal Ledger 与最小 Goal Family 只读 projection 已按独立施工授权实现；Handoff、真实历史 reconciliation、Candidate approval、Canonical write 与 Git closeout 仍不由本文授权。
 
 ## 1. Purpose and Authority Boundary
 
@@ -38,7 +38,7 @@ console/run/goal-ledger.jsonl
 
 Goal Ledger 是 append-only event index。每行是一个完整 JSON event；只追加，不原地更新、不删除旧 event、不通过重写历史表达当前状态。Ledger 仅保存引用与行完整性信息，不保存业务 claim、事实内容或派生状态。
 
-该路径是 Phase B 的未来实现目标；本合同不创建该路径或文件。
+该路径已由 Phase B 实现。Goal Family 继续复用同一路径，不创建第二套 Task Tree Store，也不迁移或重写既有 V1 行。
 
 ### 2.2 Closed field set
 
@@ -62,7 +62,26 @@ canonical_revision:
 
 所有引用必须指向既有系统中的对象身份。引用只提供定位能力，不复制被引用对象的内容，不提高来源 authority，也不使 Ledger 成为对象存在、审批或 Canonical 提交的唯一证据。
 
-### 2.3 Line integrity digest
+### 2.3 Goal Family structure source
+
+Project 是 Goal forest；一个 Root Goal 是一棵 tree；施工、审计、复核、修复、重测、阻断与 closeout package 是 node。节点身份继续使用 `receipt.goal_id`，父子结构只来自可解析 Receipt 的可选字段：
+
+```yaml
+extensions:
+  goal_node:
+    version: EMH_GOAL_NODE_V1
+    root_goal_id: GOAL-...
+    parent_goal_id: GOAL-... | null
+    relation_type: ROOT | AUDIT | CONSTRUCTION | REVIEW | FIX | RETEST | CLOSEOUT | BLOCKER
+```
+
+`relation_type` 只表达节点在树内的角色，不表达因果关系。`TRIGGERED_BY`、`DERIVED_FROM`、`MOTIVATED_BY` 与 `FOLLOWS` 均不是合法 node role。跨 Root 因果不得把 Goal ID 直接放入 Canonical Relation endpoint；未来可在 operational 层保存轻量 locator，Closeout 后再由 Canonical MEMORY/DECISION 使用既有 RelationWork。
+
+ROOT 必须满足 `goal_id == root_goal_id`、`parent_goal_id=null` 与 `relation_type=ROOT`。非 ROOT 必须有 root 与 parent，禁止 self-parent。Projection 还必须拒绝 cycle、缺失 parent 与 cross-root parent。
+
+历史 Receipt 没有 `extensions.goal_node` 时仍然合法，但 parentage 固定为 `NOT_RECORDED`。禁止从 Goal 名称、后缀、时间顺序、聊天或 Agent interpretation 推断 parent/root；历史树必须通过后续受控 reconciliation Receipt 补证。
+
+### 2.4 Line integrity digest
 
 `digest` 固定定义为：
 
@@ -84,7 +103,7 @@ JCS-SHA256(
 
 写入前必须计算并校验 digest；读取时 digest 不匹配的行不得进入 Projection，并应以 fail-closed 的诊断结果暴露。不得用重新计算并覆盖 digest 的方式修复既有行。
 
-### 2.4 Forbidden fields and content
+### 2.5 Forbidden fields and content
 
 Ledger event 禁止出现以下字段或字段族：
 
@@ -136,11 +155,15 @@ Event 只索引其所引用对象中已经成立的状态，不能通过单独�
 
 ### 4.1 Interface and nature
 
-只读查询接口：
+只读查询接口复用既有 `emh_inspect`：
 
 ```text
-goal_status(goal_id)
+kind=goal_current
+kind=goal_history, identifier=<exact root_goal_id>
+kind=goal_evidence, identifier=<exact goal_id>
 ```
+
+`goal_current` 只返回当前 Root、root lifecycle、唯一 active leaf、blocker、next action 与 evidence gaps；`goal_history` 返回指定 Root 的 tree/nodes；`goal_evidence` 只返回 Receipt、Candidate、Canonical、Handoff 与已有 provenance locator，不默认展开完整证据内容。未知精确 ID 返回 `NOT_FOUND`，不得 fuzzy guess。
 
 输出闭集：
 
@@ -154,6 +177,8 @@ CLOSED
 ```
 
 `goal_status(goal_id)` 是 runtime calculation 和 read-only projection。它不是 stored state，不是 lifecycle database，也不得把计算结果回写到 Ledger、Receipt、Candidate 或 Canonical。
+
+节点同时派生 `lifecycle_status` 与 `result_status`。前者使用本节既有 lifecycle 闭集；后者原样保留 Receipt `outcome.result` 的 `UNKNOWN | PASS | PARTIAL | FAILED | BLOCKED | NO_CHANGE | EVIDENCE_GAP`。显示层可以把 `PARTIAL` 呈现为 WARN，但不得反向改写 Receipt。
 
 Projection 必须按引用读取真实 receipt outcome、Candidate 状态与 Canonical effect；Ledger event 只用于定位和排序，不能替代被引用对象。无法解析引用、digest 无效、Goal/Project 身份不一致或证据冲突时，不得猜测状态；实现阶段必须以可诊断的 fail-closed 结果处理，而不是伪造统一事实。
 
@@ -241,6 +266,12 @@ Canonical SUMMARY
 - 直接写 Canonical；
 - 以 Ledger event 充当 approval。
 
+## 5.1 Forest, cross-root, and reconciliation boundary
+
+两棵 Root tree 不因执行时间相邻而形成 parent-child。Goal ID 不是现有 Canonical Relation endpoint；本版本不修改 Relation schema，也不建设复杂 cross-root graph。Goal Tree 只索引 Receipt/Candidate/Canonical evidence locator，不复制事实或证据正文。
+
+Direct AGENT_REPORT Candidate 没有可解析 EFR Receipt 时，可以继续作为独立 evidence locator，但不得产生 structural Goal node。Project ID tree 与 Human Confirmation blocked tree 的历史 parentage 均属于后续 reconciliation，不在 runtime construction 中补写。
+
 ## 6. Handoff Continuation Contract
 
 V1 定义未来快照合同：
@@ -316,10 +347,10 @@ Phase A
   Contract
 
 Phase B
-  Goal Ledger
+  Goal Ledger (implemented)
 
 Phase C
-  Projection
+  Minimum Goal Family projection (implemented by authorized package)
 
 Phase D
   Handoff V2
@@ -337,16 +368,19 @@ Phase F
 - 独立验证；
 - 独立 Receipt。
 
-禁止跨阶段施工。Phase A 完成不授权 Phase B–F，不表示 runtime 已实现，不表示 closeout 已获授权，也不改变任何现有 Schema、Canonical、database、permission system 或 deployment 状态。
+禁止跨阶段施工。已实现的 Ledger/Projection 不授权 Handoff、reconciliation、closeout 执行、Candidate approval、Canonical write 或 Git closeout，也不改变 Canonical Schema、Room、Relation endpoint、permission system 或 deployment 状态。
 
 ## 9. Explicit Non-Authorization
 
-本合同的 Phase A 边界固定为：
+本合同在当前 Goal Family runtime package 后仍固定以下边界：
 
 ```yaml
 CANONICAL_WRITE: false
-SCHEMA_CHANGE: false
-RUNTIME_IMPLEMENTATION: false
+CANONICAL_SCHEMA_CHANGE: false
+GOAL_LEDGER_REUSE: true
+SECOND_GOAL_STORE: false
+GOAL_FAMILY_PROJECTION_IMPLEMENTED: true
+REAL_RECONCILIATION: false
 NEW_DATABASE: false
 NEW_STATE_MACHINE: false
 NEW_PERMISSION_SYSTEM: false
@@ -354,4 +388,4 @@ AUTHORIZE_CLOSEOUT_IMPLEMENTATION: false
 AUTO_CLOSE: false
 ```
 
-本文件只固化设计合同。任何工具暴露、路径存在、既有 Candidate 类型或文档中的未来流程描述，都不构成后续施工或写入授权。
+任何工具暴露、路径存在、既有 Candidate 类型或文档中的未来流程描述，都不构成 Candidate approval、Canonical write、真实 reconciliation 或后续阶段施工授权。

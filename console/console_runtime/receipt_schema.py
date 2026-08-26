@@ -30,8 +30,14 @@ REQUIRED_FIELDS = frozenset({
     *CONTENT_SECTIONS,
 })
 OPTIONAL_FIELDS = frozenset({"receipt_id", "extensions"})
+GOAL_NODE_VERSION = "EMH_GOAL_NODE_V1"
+GOAL_NODE_RELATION_TYPES = frozenset({
+    "ROOT", "AUDIT", "CONSTRUCTION", "REVIEW", "FIX", "RETEST",
+    "CLOSEOUT", "BLOCKER",
+})
 _TOKEN = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _RECEIPT_ID = re.compile(r"^EFR-[A-F0-9]{32}$")
+_GOAL_ID = re.compile(r"^GOAL-[A-Z0-9][A-Z0-9._-]{0,255}$")
 
 
 class ReceiptValidationError(ValueError):
@@ -115,6 +121,86 @@ def _git_block(value, actor_role):
     return {"before": before, "after": after}
 
 
+def _goal_id(value, field, *, nullable=False):
+    value = _text(value, field, nullable=nullable)
+    if value is None:
+        return None
+    if not _GOAL_ID.fullmatch(value):
+        raise ReceiptValidationError(
+            "INVALID_GOAL_NODE", "%s must be a GOAL-* identifier" % field)
+    return value
+
+
+def _goal_node(value, receipt_goal_id):
+    if not isinstance(value, dict):
+        raise ReceiptValidationError(
+            "INVALID_GOAL_NODE", "extensions.goal_node must be an object")
+    required = {
+        "version", "root_goal_id", "parent_goal_id", "relation_type",
+    }
+    unknown = sorted(set(value) - required)
+    missing = sorted(required - set(value))
+    if unknown:
+        raise ReceiptValidationError(
+            "INVALID_GOAL_NODE",
+            "extensions.goal_node has unsupported fields: %s"
+            % ", ".join(unknown))
+    if missing:
+        raise ReceiptValidationError(
+            "INVALID_GOAL_NODE",
+            "extensions.goal_node is missing fields: %s" % ", ".join(missing))
+    if value.get("version") != GOAL_NODE_VERSION:
+        raise ReceiptValidationError(
+            "INVALID_GOAL_NODE", "unsupported extensions.goal_node version")
+    goal_id = _goal_id(receipt_goal_id, "goal_id")
+    root_goal_id = _goal_id(
+        value.get("root_goal_id"), "extensions.goal_node.root_goal_id")
+    parent_goal_id = _goal_id(
+        value.get("parent_goal_id"), "extensions.goal_node.parent_goal_id",
+        nullable=True)
+    relation_type = _text(
+        value.get("relation_type"),
+        "extensions.goal_node.relation_type").upper()
+    if relation_type not in GOAL_NODE_RELATION_TYPES:
+        raise ReceiptValidationError(
+            "INVALID_GOAL_NODE", "unsupported goal node relation_type")
+    if relation_type == "ROOT":
+        if goal_id != root_goal_id or parent_goal_id is not None:
+            raise ReceiptValidationError(
+                "INVALID_GOAL_NODE",
+                "ROOT requires goal_id == root_goal_id and parent_goal_id null")
+    else:
+        if parent_goal_id is None:
+            raise ReceiptValidationError(
+                "INVALID_GOAL_NODE", "non-ROOT goal node requires parent_goal_id")
+        if goal_id == parent_goal_id:
+            raise ReceiptValidationError(
+                "INVALID_GOAL_NODE", "goal node cannot parent itself")
+        if goal_id == root_goal_id:
+            raise ReceiptValidationError(
+                "INVALID_GOAL_NODE", "non-ROOT goal node cannot equal root_goal_id")
+    return {
+        "version": GOAL_NODE_VERSION,
+        "root_goal_id": root_goal_id,
+        "parent_goal_id": parent_goal_id,
+        "relation_type": relation_type,
+    }
+
+
+def _extensions(value, receipt_goal_id):
+    normalized = _json_value(value or {}, "extensions")
+    if not isinstance(normalized, dict):
+        raise ReceiptValidationError(
+            "INVALID_FIELD", "extensions must be an object")
+    if "goal_node" in normalized:
+        if receipt_goal_id is None:
+            raise ReceiptValidationError(
+                "INVALID_GOAL_NODE", "goal_node requires receipt.goal_id")
+        normalized["goal_node"] = _goal_node(
+            normalized["goal_node"], receipt_goal_id)
+    return normalized
+
+
 def normalize_receipt(value):
     """Validate and return a normalized, content-addressed receipt."""
     if not isinstance(value, dict):
@@ -165,7 +251,7 @@ def normalize_receipt(value):
             raise ReceiptValidationError("INVALID_FIELD", "%s must be a list" % section)
         normalized[section] = _json_value(item, section)
     normalized["git"] = _git_block(value.get("git"), actor_role)
-    normalized["extensions"] = _json_value(value.get("extensions") or {}, "extensions")
+    normalized["extensions"] = _extensions(value.get("extensions"), goal_id)
 
     encoded = canonical_json(normalized).encode("utf-8")
     if len(encoded) > MAX_RECEIPT_BYTES:

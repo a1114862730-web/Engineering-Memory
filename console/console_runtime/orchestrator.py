@@ -7,6 +7,7 @@ from runtime.ids import ulid
 from .audit import GatewayAudit
 from .canonical import CanonicalSession
 from .goal_ledger import GoalLedgerStore
+from .goal_projection import GoalTreeProjection
 from .contracts import DEFAULT_RECALL_BUDGET
 from .gateway_contracts import (
     ACTOR, GatewayError, MAX_INLINE_EVIDENCE_BYTES, public_candidate,
@@ -94,6 +95,7 @@ class OrchestratorGateway:
         self.audit = GatewayAudit(self.run_dir)
         self.goal_ledger = GoalLedgerStore(
             self.run_dir, canonical_root_dir=self.data_dir)
+        self.goal_projection = GoalTreeProjection(self.goal_ledger)
         self.receipts = ReceiptGateway(
             data_dir=self.data_dir, run_dir=self.run_dir,
             readmodel_dir=self.readmodel_dir, write_loop=self.write_loop,
@@ -281,6 +283,23 @@ class OrchestratorGateway:
                         provenance,
                         key=lambda item: item["provenance_id"])[-limit:],
                 }
+            elif kind == "goal_current":
+                result = self.goal_projection.goal_current(
+                    project["project_id"])
+            elif kind == "goal_history":
+                if not identifier:
+                    raise GatewayError(
+                        "GOAL_ID_REQUIRED",
+                        "goal_history requires an exact root_goal_id")
+                result = self.goal_projection.goal_history(
+                    project["project_id"], identifier)
+            elif kind == "goal_evidence":
+                if not identifier:
+                    raise GatewayError(
+                        "GOAL_ID_REQUIRED",
+                        "goal_evidence requires an exact goal_id")
+                result = self.goal_projection.goal_evidence(
+                    project["project_id"], identifier)
             elif kind in ("failures", "projection"):
                 report = build_health(
                     canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
@@ -306,7 +325,12 @@ class OrchestratorGateway:
                     result = rows[-limit:]
             else:
                 raise GatewayError("UNKNOWN_INSPECTION", "unknown inspect kind")
-            return response(status="OK", project=project, scope=scope,
+            result_status = (result.get("status")
+                             if kind in (
+                                 "goal_current", "goal_history", "goal_evidence")
+                             and isinstance(result, dict)
+                             else "OK")
+            return response(status=result_status, project=project, scope=scope,
                             canonical_revision=snapshot["revision"],
                             result=sanitize_remote(result))
         except Exception as exc:

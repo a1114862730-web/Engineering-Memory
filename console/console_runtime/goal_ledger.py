@@ -209,6 +209,42 @@ class GoalLedgerStore:
             self._lock.release()
         return iter(rows)
 
+    def projection_inputs(self, project_id=None):
+        """Return detached event/source records for read-only Goal projection.
+
+        Receipt bytes remain the structural authority.  A direct Candidate with
+        no resolvable EFR Receipt is intentionally absent from the structural
+        record set.
+        """
+        candidates = self._load_candidates(self.candidates_path)
+        candidate_refs = {
+            "candidate:%s" % candidate_id: candidate
+            for candidate_id, candidate in candidates.items()
+        }
+        candidate_receipts = {}
+        receipts = {}
+        for candidate_id, candidate in candidates.items():
+            receipt = self._resolve_receipt(candidate)
+            if receipt is None:
+                continue
+            candidate_receipts[candidate_id] = receipt
+            receipts["receipt:%s" % receipt["receipt_id"]] = receipt
+
+        records = []
+        for event in self.iter_events():
+            if project_id is not None and event["project_id"] != project_id:
+                continue
+            candidate = candidate_refs.get(event.get("candidate_ref"))
+            receipt = receipts.get(event.get("receipt_ref"))
+            if receipt is None and candidate is not None:
+                receipt = candidate_receipts.get(candidate.get("candidate_id"))
+            records.append({
+                "event": event,
+                "candidate": candidate,
+                "receipt": receipt,
+            })
+        return json.loads(canonical_json(records))
+
     def rebuild(self, *, candidates_path=None, canonical_root_dir=None):
         """Rebuild from candidates + receipt envelopes + canonical readonly input."""
         source_path = Path(candidates_path or self.candidates_path)

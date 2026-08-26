@@ -21,23 +21,28 @@ from console_runtime.goal_ledger import (  # noqa: E402
     calculate_event_digest,
     validate_event,
 )
-from console_runtime.receipt_schema import normalize_receipt  # noqa: E402
+from console_runtime.goal_projection import GoalTreeProjection  # noqa: E402
+from console_runtime.receipt_schema import (  # noqa: E402
+    ReceiptValidationError,
+    normalize_receipt,
+)
 from console_runtime.orchestrator import OrchestratorGateway  # noqa: E402
 from console_runtime.receipt_gateway import ReceiptGateway  # noqa: E402
 from readmodel_fixture_world import build_world  # noqa: E402
 
 
-def _receipt():
+def _receipt(*, goal_id="GOAL-LEDGER-TEST", goal_node=None,
+             outcome="PASS", receipt_type="ENGINEERING_EXECUTION"):
     value = {
         "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
         "project_id": "project:engineering-memory",
-        "goal_id": "GOAL-LEDGER-TEST",
+        "goal_id": goal_id,
         "task_id": "TASK-LEDGER-TEST",
         "actor": "CODEX",
         "actor_role": "CONSTRUCTOR",
-        "receipt_type": "ENGINEERING_EXECUTION",
+        "receipt_type": receipt_type,
         "baseline": {"revision": None, "starting_state": {}},
-        "outcome": {"result": "PASS", "resulting_state": {}},
+        "outcome": {"result": outcome, "resulting_state": {}},
         "git": {"before": None, "after": None},
         "facts": [],
         "decisions": [],
@@ -48,7 +53,18 @@ def _receipt():
         "constraints": [],
         "evidence": [],
     }
+    if goal_node is not None:
+        value["extensions"] = {"goal_node": goal_node}
     return normalize_receipt(value)[0]
+
+
+def _goal_node(root_goal_id, parent_goal_id, relation_type):
+    return {
+        "version": "EMH_GOAL_NODE_V1",
+        "root_goal_id": root_goal_id,
+        "parent_goal_id": parent_goal_id,
+        "relation_type": relation_type,
+    }
 
 
 def _candidate(receipt, *, status="READY_FOR_REVIEW"):
@@ -270,3 +286,87 @@ def test_ledger_failure_returns_warning_and_requests_atomic_rebuild(tmp_path):
     assert len(warnings) == 1
     assert "atomic rebuild completed (OSError)" in warnings[0]
     assert calls == [{"canonical_root_dir": gateway.data_dir}]
+
+
+def test_goal_node_receipt_validation_and_historical_compatibility():
+    historical = _receipt()
+    assert "goal_node" not in historical["extensions"]
+
+    root = _receipt(
+        goal_id="GOAL-TREE-ROOT",
+        goal_node=_goal_node("GOAL-TREE-ROOT", None, "ROOT"))
+    assert root["extensions"]["goal_node"] == _goal_node(
+        "GOAL-TREE-ROOT", None, "ROOT")
+
+
+@pytest.mark.parametrize("goal_id,goal_node", [
+    ("GOAL-TREE-ROOT", _goal_node("GOAL-OTHER", None, "ROOT")),
+    ("GOAL-TREE-ROOT", _goal_node(
+        "GOAL-TREE-ROOT", "GOAL-PARENT", "ROOT")),
+    ("GOAL-TREE-CHILD", _goal_node(
+        "GOAL-TREE-ROOT", "GOAL-TREE-CHILD", "FIX")),
+    ("not-a-goal", _goal_node("GOAL-TREE-ROOT", "GOAL-PARENT", "FIX")),
+    ("GOAL-TREE-CHILD", _goal_node(
+        "GOAL-TREE-ROOT", "GOAL-PARENT", "TRIGGERED_BY")),
+])
+def test_invalid_goal_node_receipt_is_rejected(goal_id, goal_node):
+    with pytest.raises(ReceiptValidationError) as exc:
+        _receipt(goal_id=goal_id, goal_node=goal_node)
+    assert exc.value.code == "INVALID_GOAL_NODE"
+
+
+def test_goal_node_extra_field_is_rejected():
+    goal_node = _goal_node("GOAL-TREE-ROOT", None, "ROOT")
+    goal_node["unexpected"] = True
+    with pytest.raises(ReceiptValidationError) as exc:
+        _receipt(goal_id="GOAL-TREE-ROOT", goal_node=goal_node)
+    assert exc.value.code == "INVALID_GOAL_NODE"
+
+
+def test_structured_goal_tree_survives_atomic_ledger_rebuild(tmp_path):
+    receipt = _receipt(
+        goal_id="GOAL-TREE-ROOT",
+        goal_node=_goal_node("GOAL-TREE-ROOT", None, "ROOT"))
+    candidate = _candidate(receipt)
+    candidate["candidate_id"] = "CAND-TREE-ROOT"
+    canonical_root = tmp_path / "canonical"
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    _save_receipt_envelope(canonical_root, receipt, candidate)
+    candidates_path = run_root / "candidates.jsonl"
+    candidates_path.write_text(
+        canonical_json(candidate) + "\n", encoding="utf-8", newline="")
+    store = GoalLedgerStore(run_root, canonical_root)
+    store.emit("RECEIPT_ACCEPTED", candidate=candidate, receipt=receipt)
+    store.emit("CANDIDATE_READY", candidate=candidate, receipt=receipt)
+    before = GoalTreeProjection(store).goal_history(
+        receipt["project_id"], receipt["goal_id"])
+
+    store.path.unlink()
+    store.rebuild()
+    after = GoalTreeProjection(store).goal_history(
+        receipt["project_id"], receipt["goal_id"])
+
+    assert after == before
+    assert after["status"] == "OK"
+
+
+def test_direct_candidate_without_receipt_has_no_structural_projection(tmp_path):
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    direct = {
+        "candidate_id": "CAND-DIRECT-REPORT",
+        "project_id": "project:engineering-memory",
+        "status": "READY_FOR_REVIEW",
+        "created_at": "2026-08-26T00:00:00.000Z",
+        "claim": "GOAL-NAME-MUST-NOT-BECOME-STRUCTURE",
+    }
+    (run_root / "candidates.jsonl").write_text(
+        canonical_json(direct) + "\n", encoding="utf-8", newline="")
+    projection = GoalTreeProjection(GoalLedgerStore(
+        run_root, tmp_path / "canonical"))
+
+    result = projection.goal_evidence(
+        "project:engineering-memory", "GOAL-NAME-MUST-NOT-BECOME-STRUCTURE")
+
+    assert result["status"] == "NOT_FOUND"
