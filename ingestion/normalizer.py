@@ -17,7 +17,7 @@ from runtime.jcs import canonical_json
 
 from .ids import deterministic_entity_id
 from .provenance_check import check_provenance_entity
-from .sensitivity import SensitivityClassifier
+from .sensitivity import SECRET_BLOCKED, SensitivityClassifier
 
 SCHEMA_VERSION = "0.1"
 
@@ -179,6 +179,21 @@ class Normalizer:
 
         # ---- MEMORY candidate（引用该 provenance；promotion 本地化）-----------
         verification = decided["verification_status"][0]
+        if sensitivity_class is None:
+            claim_sensitivity, _ = self._classifier.classify(
+                claim_text, hint=env.get("sensitivity_hint"),
+                source_type=env["source_type"])
+            if claim_sensitivity == SECRET_BLOCKED:
+                raise NormalizerError(
+                    "SECRET_BLOCKED: unclassified claim failed sensitivity gate")
+            effective_sensitivity_class = \
+                self._classifier.canonical_sensitivity(claim_sensitivity)
+        else:
+            # An explicit value is the upstream source-security decision.  The
+            # claim may be a synthesized rendering of that already-classified
+            # source and is not raw external material.
+            effective_sensitivity_class = sensitivity_class
+
         mem = {
             "memory_id": memory_candidate_id(env),
             "room_id": room_id,
@@ -201,11 +216,7 @@ class Normalizer:
             "provenance_refs": ([prov["provenance_id"]]
                                 + [item["provenance_id"] for item in additional]),
             "promotion_state": "LOCAL",              # GLOBAL promotion 禁用
-            "sensitivity_class": sensitivity_class
-            or self._classifier.canonical_sensitivity(
-                self._classifier.classify(
-                    claim_text, hint=env.get("sensitivity_hint"),
-                    source_type=env["source_type"])[0]),
+            "sensitivity_class": effective_sensitivity_class,
             "schema_version": SCHEMA_VERSION,
             "extensions": {},
         }

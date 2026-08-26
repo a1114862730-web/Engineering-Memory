@@ -387,6 +387,85 @@ def test_secret_rejection_has_zero_candidate_and_zero_canary_bytes(receipt_world
                 assert canary.encode("utf-8") not in path.read_bytes()
 
 
+def test_derived_windows_cli_representation_reaches_ready_for_review(receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "DERIVED-WINDOWS-CLI"
+    receipt["verification"] = [{
+        "command": (
+            r".\.venv\Scripts\python.exe .\console\emh.py validate-receipt "
+            r"--file .\docs\receipts\draft.json"),
+        "result": "PASS",
+    }]
+    before = journal_bytes(receipt_world["root"])
+
+    result = gateway.submit_engineering_receipt(receipt)
+
+    assert result["ingestion_status"] == "REVIEW_REQUIRED"
+    assert result["candidate_status"] == "READY_FOR_REVIEW"
+    assert result["reason_code"] == "HUMAN_REVIEW_REQUIRED"
+    assert result["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW"
+    assert len(gateway.write_loop.store.all()) == 1
+    assert journal_bytes(receipt_world["root"]) == before
+
+
+def test_unexpected_exception_after_intent_has_outcome_and_reraises(
+        receipt_world, monkeypatch):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "UNEXPECTED-AFTER-INTENT"
+    before = journal_bytes(receipt_world["root"])
+    private_message = "sk-unexpectedexceptioncanary123456"
+
+    def fail_unexpectedly(*args, **kwargs):
+        raise RuntimeError(private_message)
+
+    monkeypatch.setattr(
+        gateway.write_loop, "intake_agent_report", fail_unexpectedly)
+    with pytest.raises(RuntimeError, match=private_message):
+        gateway.submit_engineering_receipt(receipt)
+
+    audit_rows = gateway.audit.recent()
+    assert [row["metadata"]["audit_phase"] for row in audit_rows] == [
+        "INTENT", "OUTCOME",
+    ]
+    outcome = audit_rows[-1]["result"]
+    assert outcome["reason_code"] == "UNEXPECTED_GATEWAY_EXCEPTION"
+    assert outcome["exception_class"] == "RuntimeError"
+    assert outcome["candidate_created"] is False
+    assert outcome["candidate_id"] is None
+    assert outcome["canonical_effect"] == "NONE"
+    assert gateway.write_loop.store.all() == []
+    assert journal_bytes(receipt_world["root"]) == before
+    for root in (receipt_world["root"], receipt_world["run"]):
+        for path in Path(root).rglob("*"):
+            if path.is_file():
+                assert private_message.encode("utf-8") not in path.read_bytes()
+
+
+def test_audit_outcome_failure_does_not_mask_primary_exception(
+        receipt_world, monkeypatch):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "AUDIT-OUTCOME-FAILURE"
+
+    def fail_primary(*args, **kwargs):
+        raise RuntimeError("primary operation failure")
+
+    def fail_audit(*args, **kwargs):
+        raise OSError("audit append failure")
+
+    monkeypatch.setattr(gateway.write_loop, "intake_agent_report", fail_primary)
+    monkeypatch.setattr(gateway.audit, "outcome", fail_audit)
+
+    with pytest.raises(RuntimeError, match="primary operation failure"):
+        gateway.submit_engineering_receipt(receipt)
+
+    assert [row["metadata"]["audit_phase"]
+            for row in gateway.audit.recent()] == ["INTENT"]
+    assert gateway.write_loop.store.all() == []
+
+
 def test_transport_retry_is_separate_and_same_receipt_can_resume(
         receipt_world, monkeypatch):
     gateway = receipt_world["gateway"]

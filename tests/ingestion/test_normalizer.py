@@ -171,6 +171,27 @@ class TestProvenanceMatrix(unittest.TestCase):
         with self.assertRaises(NormalizerError):
             self.normalizer.normalize(env, self.room, claim_text="  ")
 
+    def test_unclassified_claim_secret_is_still_blocked(self):
+        env = make_envelope(self.world, b"safe source bytes")
+        with self.assertRaisesRegex(NormalizerError, "SECRET_BLOCKED"):
+            self.normalizer.normalize(
+                env, self.room, claim_text=r"\\server\share")
+
+    def test_upstream_sensitivity_decision_avoids_derived_raw_rescan(self):
+        env = make_envelope(self.world, b"safe structured source semantics")
+        derived_claim = (
+            'verification:\n- {"command":'
+            '".\\\\.venv\\\\Scripts\\\\python.exe"}')
+
+        with self.assertRaisesRegex(NormalizerError, "SECRET_BLOCKED"):
+            self.normalizer.normalize(
+                env, self.room, claim_text=derived_claim)
+
+        result = self.normalizer.normalize(
+            env, self.room, claim_text=derived_claim,
+            sensitivity_class="INTERNAL")
+        self.assertEqual(result.memory["sensitivity_class"], "INTERNAL")
+
 
 if __name__ == "__main__":
     unittest.main()

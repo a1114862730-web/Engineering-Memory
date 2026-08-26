@@ -203,11 +203,19 @@ class IngestionPipeline:
                 "canonical": self._classifier.canonical_sensitivity(attached_class),
                 "reasons": attached_reasons,
             })
+        # Source content has already passed the semantic/raw classification
+        # appropriate to its source shape.  The claim is an internal derived
+        # representation and must not be reclassified from its serialized
+        # rendering.  Direct Normalizer callers that do not supply a decision
+        # retain the existing claim-level safety gate.
+        effective_sensitivity_class = (
+            sensitivity_class if sensitivity_class is not None
+            else sensitivity["canonical"])
         result = self._normalizer.normalize(
             envelope, room, claim_text=claim_text, memory_type=memory_type,
             confidence=confidence, authority_level=authority_level,
             claim_domain=claim_domain, verification_status=verification_status,
-            sensitivity_class=sensitivity_class,
+            sensitivity_class=effective_sensitivity_class,
             additional_envelopes=ordered_additional)
         return {
             "envelope": envelope, "room": room, "admission": admission,

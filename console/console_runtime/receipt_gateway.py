@@ -129,6 +129,7 @@ class ReceiptGateway:
         attempt = self.audit.begin(
             action="receipt.submit", project=project, scope=scope,
             input_reference=input_ref, policy=policy, canonical_before=before)
+        candidate = None
         try:
             candidate = self.write_loop.intake_agent_report(
                 payload,
@@ -211,6 +212,25 @@ class ReceiptGateway:
             if warning:
                 body["warnings"].append(warning)
             return body
+        except Exception as exc:
+            after = self._safe_snapshot(before)
+            candidate_created = bool(
+                candidate and candidate.get("candidate_id"))
+            body = self._base(
+                receipt=receipt, digest=digest, project=project, room=room,
+                canonical_revision=after.get("revision"),
+                transport_status=TRANSPORT_OK,
+                ingestion_status=INGESTION_REJECTED,
+                reason_code="UNEXPECTED_GATEWAY_EXCEPTION",
+                candidate=candidate,
+                message="receipt failed unexpected intake")
+            body["exception_class"] = type(exc).__name__
+            body["candidate_created"] = candidate_created
+            body["audit_receipt"], warning = self._audit_outcome(
+                attempt, project, scope, input_ref, policy, before, after, body)
+            if warning:
+                body["warnings"].append(warning)
+            raise
 
     def _resolve_binding(self, project_id):
         with CanonicalSession(self.data_dir) as canon:
@@ -467,7 +487,10 @@ class ReceiptGateway:
                 result={"transport_status": result.get("transport_status"),
                         "ingestion_status": result.get("ingestion_status"),
                         "reason_code": result.get("reason_code"),
-                        "candidate_id": result.get("candidate_id")}), None
+                        "candidate_id": result.get("candidate_id"),
+                        "candidate_created": result.get("candidate_created"),
+                        "canonical_effect": result.get("canonical_effect"),
+                        "exception_class": result.get("exception_class")}), None
         except Exception as exc:
             pending = dict(attempt)
             pending.update({"audit_pending": True,
