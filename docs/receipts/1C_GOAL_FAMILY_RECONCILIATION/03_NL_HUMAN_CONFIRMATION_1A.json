@@ -1,0 +1,50 @@
+{
+  "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+  "project_id": "project:engineering-memory",
+  "goal_id": "GOAL-EMH-NATURAL-LANGUAGE-HUMAN-CONFIRMATION-1-A",
+  "task_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1-C",
+  "actor": "DEEPSEEK",
+  "actor_role": "CONSTRUCTOR",
+  "receipt_type": "GOAL_TREE_RECONCILIATION",
+  "baseline": {"revision": null, "starting_state": {}},
+  "outcome": {
+    "result": "PASS",
+    "resulting_state": {
+      "verdict": "AUDIT_PASS",
+      "audit_kind": "READ_ONLY_CONTRACT_AUDIT"
+    }
+  },
+  "git": {"before": null, "after": null},
+  "facts": [
+    {"fact": "STRUCTURAL_RECONCILIATION", "goal_node_role": "AUDIT", "parent": "GOAL-EMH-NATURAL-LANGUAGE-HUMAN-CONFIRMATION-1", "basis": "read-only contract audit candidate", "candidate_ref": "candidate:CAND-01M0Z2BAG0VMAWGPFDBC63GJCR"},
+    {"fact": "Read-only contract audit completed PASS", "detail": "MCP candidate.approve hardcodes bound_confirmation=false and PolicyEngine always returns REQUIRE_CONFIRMATION; this is by design, not a defect", "candidate_ref": "candidate:CAND-01M0Z2BAG0VMAWGPFDBC63GJCR"},
+    {"fact": "Missing runtime capability identified", "detail": "a Candidate-side trusted human confirmation bridge derived from READY_FOR_REVIEW candidates"}
+  ],
+  "decisions": [
+    {"question": "Node role for the natural-language confirmation audit package", "answer": "AUDIT", "basis": "the candidate is a read-only contract audit of the confirmation approval path"}
+  ],
+  "friction": [],
+  "verification": [
+    {"check": "console/emh.py validate-receipt local schema normalization, receipt identity and structured secret preflight", "result": "PASS"}
+  ],
+  "unresolved": [],
+  "next_actions": [
+    {"action": "HUMAN_REVIEW_CANDIDATE", "authority": "HUMAN_REQUIRED"}
+  ],
+  "constraints": [
+    {"constraint": "STRUCTURAL_RECONCILIATION_ONLY"},
+    {"constraint": "NO_HISTORY_REWRITE"},
+    {"constraint": "NO_CANONICAL_EFFECT"}
+  ],
+  "evidence": [
+    {"type": "CANDIDATE", "ref": "candidate:CAND-01M0Z2BAG0VMAWGPFDBC63GJCR"}
+  ],
+  "extensions": {
+    "goal_node": {
+      "version": "EMH_GOAL_NODE_V1",
+      "root_goal_id": "GOAL-EMH-NATURAL-LANGUAGE-HUMAN-CONFIRMATION-1",
+      "parent_goal_id": "GOAL-EMH-NATURAL-LANGUAGE-HUMAN-CONFIRMATION-1",
+      "relation_type": "AUDIT"
+    }
+  }
+}

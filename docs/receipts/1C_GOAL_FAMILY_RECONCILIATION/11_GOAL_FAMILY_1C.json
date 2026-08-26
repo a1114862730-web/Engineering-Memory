@@ -1,0 +1,77 @@
+{
+  "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+  "project_id": "project:engineering-memory",
+  "goal_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1-C",
+  "task_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1-C",
+  "actor": "DEEPSEEK",
+  "actor_role": "CONSTRUCTOR",
+  "receipt_type": "CONSTRUCTION",
+  "baseline": {"revision": null, "starting_state": {}},
+  "outcome": {
+    "result": "PASS",
+    "resulting_state": {
+      "first_batch": "COMPLETE",
+      "trees_reconciled": [
+        "GOAL-EMH-PROJECT-ID-DISCOVERY-1",
+        "GOAL-EMH-NATURAL-LANGUAGE-HUMAN-CONFIRMATION-1",
+        "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1"
+      ],
+      "reconciliation_receipts_submitted": 9,
+      "review_receipt_submitted": 1,
+      "all_awaiting_human_review": true,
+      "history_rewritten": false
+    }
+  },
+  "git": {"before": null, "after": null},
+  "facts": [
+    {"fact": "1-C historical reconciliation first batch completed", "method": "new append-only GOAL_TREE_RECONCILIATION receipts carrying extensions.goal_node; existing receipts, candidates and canonical data untouched"},
+    {"fact": "Nine reconciliation receipts submitted through the shared Receipt Gateway", "detail": "all local validation PASS and gateway ingestion REVIEW_REQUIRED with canonical_effect NONE_PENDING_HUMAN_REVIEW", "receipt_refs": ["receipt:EFR-B0F1C31AAA3B5B11E73D28E2ABED4ED3", "receipt:EFR-EF1F147D4220624E4D74DAB35D54730F", "receipt:EFR-4BEE29F9F266798CD3A2AC4E937F36D3", "receipt:EFR-FB7048D5F64496B1F69D8470138439B1", "receipt:EFR-DA3B101442C4E93E174B15E9F26D8465", "receipt:EFR-2A4CDB15261BB87A1FEEF5B1D22680EE", "receipt:EFR-A0BD1B7A46BC787A104B0CCE432B00ED", "receipt:EFR-77ED87EE46506514BE068F4960A31560", "receipt:EFR-3E77673421B28C7027C890AD11EA83A6"]},
+    {"fact": "Independent 1-B review receipt submitted", "receipt_ref": "receipt:EFR-33ED09A97976513BCC8A6CA7E5483127", "verdict": "PASS"},
+    {"fact": "Project ID Discovery tree reconciled", "detail": "single ROOT node only; intermediate audit/construction/validation edges are not structurally evidenced and were not fabricated", "tree_root": "GOAL-EMH-PROJECT-ID-DISCOVERY-1"},
+    {"fact": "Natural Language Human Confirmation tree reconciled", "detail": "ROOT blocked by BLOCKED_EXTERNAL/HOST_INTEGRATION_REQUIRED; children AUDIT (1-A PASS), CONSTRUCTION (1-B PARTIAL stop TRUST_ORIGIN_GAP), BLOCKER (HOST-ATTESTED-USER-RULING-1-A BLOCKED)", "tree_root": "GOAL-EMH-NATURAL-LANGUAGE-HUMAN-CONFIRMATION-1"},
+    {"fact": "Goal Family Task Chain tree reconciled", "detail": "ROOT with children 1-A AUDIT (PARTIAL PASS_WITH_EVIDENCE_GAP) -> 1-A-EVIDENCE-CLOSEOUT AUDIT (PASS), 1-B CONSTRUCTION (PASS) -> 1-B-REVIEW REVIEW (PASS)", "tree_root": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1"},
+    {"fact": "Read-only projection verification passed for all three trees", "detail": "goal_history status OK with zero structure_errors and zero evidence_gaps; goal_current reports MULTIPLE_CURRENT_ROOTS which is the honest fail-closed state while three live roots coexist"},
+    {"fact": "Historical goals outside the first batch remain NOT_RECORDED", "detail": "GOAL-EMH-FIRST-REAL-USAGE-LOOP-1-A, GOAL-EMH-FIRST-REAL-USAGE-LOOP-2-FACT-RECORD-1, GOAL-EMH-HUMAN-CONFIRMATION-BRIDGE-1, GOAL-EMH-OPERATIONAL-LOOP-CLOSURE-1 remain without inferred parentage and await a later reconciliation batch"},
+    {"fact": "No git commit was produced by 1-C", "detail": "1-B closeout commit 4125f69 was completed before 1-C under separate authorization; 1-C draft artifacts remain untracked worktree files pending git closeout authorization"},
+    {"fact": "Draft artifacts", "path": "docs/receipts/1C_GOAL_FAMILY_RECONCILIATION/", "files": ["01_PROJECT_ID_DISCOVERY_ROOT.json", "02_NL_HUMAN_CONFIRMATION_ROOT.json", "03_NL_HUMAN_CONFIRMATION_1A.json", "04_NL_HUMAN_CONFIRMATION_1B.json", "05_HOST_ATTESTED_USER_RULING_1A.json", "06_GOAL_FAMILY_ROOT.json", "07_GOAL_FAMILY_1A.json", "08_GOAL_FAMILY_1A_EVIDENCE_CLOSEOUT.json", "09_GOAL_FAMILY_1B.json", "10_GOAL_FAMILY_1B_REVIEW.json"]}
+  ],
+  "decisions": [
+    {"question": "Whether reconciliation may rewrite or migrate historical receipts", "answer": "NO", "basis": "contract 2.3/5.1: history is supplemented by new receipts only; parentage NOT_RECORDED until a controlled reconciliation receipt exists"},
+    {"question": "Whether intermediate tree edges may be inferred from names or chronology", "answer": "NO", "basis": "1-A evidence closeout ruling; only structurally evidenced nodes were recorded, which is why the Project ID Discovery tree is root-only"},
+    {"question": "Whether reconciliation candidates may be self-approved", "answer": "NO", "basis": "all 10 submissions remain READY_FOR_REVIEW awaiting human digest-bound approval; canonical_effect stays NONE_PENDING_HUMAN_REVIEW"}
+  ],
+  "friction": [],
+  "verification": [
+    {"check": "console/emh.py validate-receipt for each of the 10 submitted drafts", "result": "10/10 PASS"},
+    {"check": "console/emh.py submit-receipt through shared Receipt Gateway", "result": "10/10 REVIEW_REQUIRED, transport_status OK"},
+    {"check": "read-only GoalTreeProjection.goal_history for the three reconciled roots", "result": "3/3 status OK, structure_errors empty, evidence_gaps empty"},
+    {"check": "read-only GoalTreeProjection.goal_evidence for blocker node GOAL-EMH-HOST-ATTESTED-USER-RULING-1-A", "result": "OK, parentage RECORDED, role BLOCKER"},
+    {"check": "read-only GoalTreeProjection.goal_current", "result": "EVIDENCE_GAP MULTIPLE_CURRENT_ROOTS, honest fail-closed"}
+  ],
+  "unresolved": [
+    {"type": "SECOND_RECONCILIATION_BATCH", "detail": "FIRST-REAL-USAGE tree, HUMAN-CONFIRMATION-BRIDGE-1 tree and OPERATIONAL-LOOP-CLOSURE tree parentage remain NOT_RECORDED and await a later batch"},
+    {"type": "GIT_CLOSEOUT_AUTHORIZATION", "detail": "1-C draft artifacts under docs/receipts/1C_GOAL_FAMILY_RECONCILIATION/ are untracked; git closeout awaits explicit authorization"}
+  ],
+  "next_actions": [
+    {"action": "HUMAN_REVIEW_AND_APPROVE_RECONCILIATION_CANDIDATES", "authority": "HUMAN_REQUIRED"},
+    {"action": "HUMAN_REVIEW_CANDIDATE", "authority": "HUMAN_REQUIRED"}
+  ],
+  "constraints": [
+    {"constraint": "NO_HISTORY_REWRITE"},
+    {"constraint": "NO_CANDIDATE_SELF_APPROVAL"},
+    {"constraint": "NO_CANONICAL_EFFECT"},
+    {"constraint": "NO_GIT_COMMIT_WITHOUT_AUTHORIZATION"}
+  ],
+  "evidence": [
+    {"type": "GIT_COMMIT", "ref": "4125f69", "note": "1-B construction closeout, pre-existing before 1-C"},
+    {"type": "DIRECTORY", "ref": "docs/receipts/1C_GOAL_FAMILY_RECONCILIATION/", "note": "1-C draft artifacts"}
+  ],
+  "extensions": {
+    "goal_node": {
+      "version": "EMH_GOAL_NODE_V1",
+      "root_goal_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1",
+      "parent_goal_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1",
+      "relation_type": "CONSTRUCTION"
+    }
+  }
+}

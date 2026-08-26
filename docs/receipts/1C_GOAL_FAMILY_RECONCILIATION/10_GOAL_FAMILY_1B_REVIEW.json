@@ -1,0 +1,64 @@
+{
+  "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+  "project_id": "project:engineering-memory",
+  "goal_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1-B-REVIEW",
+  "task_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1-B-REVIEW",
+  "actor": "DEEPSEEK",
+  "actor_role": "READ_ONLY_REVIEWER",
+  "receipt_type": "READ_ONLY_REVIEW",
+  "baseline": {"revision": null, "starting_state": {}},
+  "outcome": {
+    "result": "PASS",
+    "resulting_state": {
+      "verdict": "PASS",
+      "scope_clean": "YES",
+      "parentage_only_from_structured_receipt": "YES",
+      "second_store_created": "NO",
+      "canonical_authority_preserved": "YES",
+      "root_closeout_fail_closed": "YES",
+      "full_regression": "PASS",
+      "fix_required": "NO"
+    }
+  },
+  "git": {"before": null, "after": null},
+  "facts": [
+    {"fact": "Independent read-only review of the 1-B Goal Family parent-child task chain implementation", "review_target": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1-B", "executor": "DEEPSEEK"},
+    {"fact": "Scope verified exact", "detail": "task writeset was exactly 5 modified + 3 created files; 9 inherited dirty items demonstrably belong to earlier current-context projection work and receipt/review drafts (mtimes predate the task window, zero goal-family content)"},
+    {"fact": "Goal node contract verified", "detail": "extensions.goal_node EMH_GOAL_NODE_V1, closed relation_type set ROOT/AUDIT/CONSTRUCTION/REVIEW/FIX/RETEST/CLOSEOUT/BLOCKER; TRIGGERED_BY/DERIVED_FROM/MOTIVATED_BY/FOLLOWS rejected"},
+    {"fact": "Parentage authority verified", "detail": "structure comes only from Receipt.extensions.goal_node; no name/time/candidate/chat inference; GOAL-X-1-A does not become child of GOAL-X-1; direct candidates without EFR receipts produce no structural node"},
+    {"fact": "Structural validation verified", "detail": "self-parent, bad ROOT parent, root mismatch, cross-root parent, cycle, missing parent, structure conflict and source identity mismatch all fail closed"},
+    {"fact": "Ledger and Canonical boundary verified", "detail": "single append-only console/run/goal-ledger.jsonl, no second tree store, no canonical write path change, historical receipts readable with parentage NOT_RECORDED"},
+    {"fact": "Root closeout fail-closed verified", "detail": "CLOSED requires CLOSEOUT node + GOAL_CLOSEOUT receipt + approved TASK_CLOSEOUT candidate + canonical revision evidence; READY_FOR_REVIEW candidate does not close the root; BLOCKED_EXTERNAL derives lifecycle BLOCKED, never FAILED/CLOSED"},
+    {"fact": "Independent test results", "focused": "67 passed (goal ledger, receipt schema, tree projection, MCP inspect)", "full_regression": "exit 0 all green: 53+204 unittest OK, 9 targeted pytest, 231 console+mcp pytest, schema v0.1 ALL GREEN, goal0 31/31, readmodel gate pass, CLI help OK"},
+    {"fact": "Separately authorized Git closeout committed the exact 8-file writeset", "commit": "4125f69", "subject": "feat: goal family parent-child task chain projection (1-B)", "note": "closeout was performed after the read-only review concluded, under separate route authorization, not as part of the review"}
+  ],
+  "decisions": [
+    {"question": "Independent review verdict for 1-B", "answer": "PASS", "basis": "all contract points verified against code and independently rerun tests; no P0/P1/P2 findings"}
+  ],
+  "friction": [],
+  "verification": [
+    {"check": "git diff --check", "result": "PASS", "exit_code": 0},
+    {"check": "focused pytest: tests/goal_ledger tests/contracts/test_receipt_contract.py tests/console/test_receipt_gateway.py tests/console/test_receipt_flow_validation.py tests/mcp/test_goal_tree_inspect.py tests/mcp/test_mcp_protocol.py", "result": "67 passed"},
+    {"check": "tools/run_tests.ps1 -Python .venv/Scripts/python.exe -Suite full", "result": "exit 0 all green"},
+    {"check": "console/emh.py validate-receipt local schema normalization, receipt identity and structured secret preflight", "result": "PASS"}
+  ],
+  "unresolved": [],
+  "next_actions": [
+    {"action": "GIT_CLOSEOUT_OF_1B_WRITESET", "status": "COMPLETED_COMMIT_4125f69"},
+    {"action": "PROCEED_TO_1C_HISTORICAL_RECONCILIATION"}
+  ],
+  "constraints": [
+    {"constraint": "READ_ONLY_REVIEW"},
+    {"constraint": "NO_GIT_CLAIM_IN_RECEIPT"},
+    {"constraint": "NO_CANONICAL_EFFECT"}
+  ],
+  "evidence": [],
+  "extensions": {
+    "goal_node": {
+      "version": "EMH_GOAL_NODE_V1",
+      "root_goal_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1",
+      "parent_goal_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1-B",
+      "relation_type": "REVIEW"
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+  "project_id": "project:engineering-memory",
+  "goal_id": "GOAL-EMH-NATURAL-LANGUAGE-HUMAN-CONFIRMATION-1-B",
+  "task_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1-C",
+  "actor": "DEEPSEEK",
+  "actor_role": "CONSTRUCTOR",
+  "receipt_type": "GOAL_TREE_RECONCILIATION",
+  "baseline": {"revision": null, "starting_state": {}},
+  "outcome": {
+    "result": "PARTIAL",
+    "resulting_state": {
+      "stop": "TRUST_ORIGIN_GAP",
+      "writes": 0,
+      "continuation": "GOAL-EMH-HOST-ATTESTED-USER-RULING-1-A"
+    }
+  },
+  "git": {"before": null, "after": null},
+  "facts": [
+    {"fact": "STRUCTURAL_RECONCILIATION", "goal_node_role": "CONSTRUCTION", "parent": "GOAL-EMH-NATURAL-LANGUAGE-HUMAN-CONFIRMATION-1", "basis": "construction task candidate", "candidate_ref": "candidate:CAND-01M0Z2SWFA4WYTB6SQJE1JBJAR"},
+    {"fact": "Construction stopped correctly before any write", "detail": "TRUST_ORIGIN_GAP: MCP calls are authored by WEB_CHATGPT and carry no host-attested user event, so EMH cannot distinguish a real relayed user approval from an AI-fabricated approval payload", "candidate_ref": "candidate:CAND-01M0Z2SWFA4WYTB6SQJE1JBJAR"},
+    {"fact": "No files changed, no Candidate mutated, no Canonical mutation, no Git write", "candidate_ref": "candidate:CAND-01M0Z2SWFA4WYTB6SQJE1JBJAR"}
+  ],
+  "decisions": [
+    {"question": "Outcome mapping for a cleanly stopped construction", "answer": "PARTIAL with stop reason in resulting_state", "basis": "the construction itself was not completed; the stop was a correct fail-safe decision, recorded as friction-free partial result"}
+  ],
+  "friction": [],
+  "verification": [
+    {"check": "console/emh.py validate-receipt local schema normalization, receipt identity and structured secret preflight", "result": "PASS"}
+  ],
+  "unresolved": [
+    {"type": "TRUST_ORIGIN_GAP", "detail": "trusted user-ruling input channel missing; handed to GOAL-EMH-HOST-ATTESTED-USER-RULING-1-A"}
+  ],
+  "next_actions": [
+    {"action": "HUMAN_REVIEW_CANDIDATE", "authority": "HUMAN_REQUIRED"}
+  ],
+  "constraints": [
+    {"constraint": "STRUCTURAL_RECONCILIATION_ONLY"},
+    {"constraint": "NO_HISTORY_REWRITE"},
+    {"constraint": "NO_CANONICAL_EFFECT"}
+  ],
+  "evidence": [
+    {"type": "CANDIDATE", "ref": "candidate:CAND-01M0Z2SWFA4WYTB6SQJE1JBJAR"}
+  ],
+  "extensions": {
+    "goal_node": {
+      "version": "EMH_GOAL_NODE_V1",
+      "root_goal_id": "GOAL-EMH-NATURAL-LANGUAGE-HUMAN-CONFIRMATION-1",
+      "parent_goal_id": "GOAL-EMH-NATURAL-LANGUAGE-HUMAN-CONFIRMATION-1",
+      "relation_type": "CONSTRUCTION"
+    }
+  }
+}
