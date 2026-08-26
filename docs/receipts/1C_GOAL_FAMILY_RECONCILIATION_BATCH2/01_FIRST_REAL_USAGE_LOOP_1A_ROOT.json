@@ -1,0 +1,92 @@
+{
+  "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+  "project_id": "project:engineering-memory",
+  "goal_id": "GOAL-EMH-FIRST-REAL-USAGE-LOOP-1-A",
+  "task_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1-C-BATCH2",
+  "actor": "DEEPSEEK",
+  "actor_role": "CONSTRUCTOR",
+  "receipt_type": "GOAL_TREE_RECONCILIATION",
+  "baseline": {"revision": null, "starting_state": {}},
+  "outcome": {
+    "result": "PARTIAL",
+    "resulting_state": {
+      "status": "SELF_USAGE_READ_CHAIN_PARTIAL",
+      "read_chain_status": "READY",
+      "context_completeness": "PARTIAL",
+      "family_edge_status": "EVIDENCE_GAP"
+    }
+  },
+  "git": {"before": null, "after": null},
+  "facts": [
+    {
+      "fact": "STRUCTURAL_RECONCILIATION",
+      "goal_node_role": "ROOT",
+      "basis": "The exact historical Receipt and approved Candidate bind this self-usage result to this goal_id; no structured parent was recorded.",
+      "receipt_ref": "receipt:EFR-22ECD2E7E059A357971A8EA834D23AE4",
+      "candidate_ref": "candidate:CAND-01M0WKSWCX23NY4RAY2Y2S5NXX"
+    },
+    {
+      "fact": "Historical outcome remains PARTIAL",
+      "detail": "The Current Context read chain was READY, while active_goal, latest_decision, current_phase and next_action were DATA_MISSING in that historical run."
+    },
+    {
+      "fact": "The approved Candidate has a Canonical checkpoint locator",
+      "canonical_revision": "journal:8874c44f5a48ba9a2185e5456bf5665460e770c4c608dd0a94762d1642503f76",
+      "memory_ref": "MEM-0HE6YRSW1ZDX1QNQACRGKRNB2M",
+      "provenance_ref": "PROV-2JJRPJSNPXEPE35ZGZW330P0NJ"
+    }
+  ],
+  "decisions": [
+    {
+      "question": "Whether to make GOAL-EMH-FIRST-REAL-USAGE-LOOP-2-FACT-RECORD-1 a child of this node",
+      "answer": "NO",
+      "basis": "Neither historical Receipt contains structured parentage; name similarity and chronology are not sufficient evidence."
+    }
+  ],
+  "friction": [],
+  "verification": [
+    {"check": "Goal Ledger exact goal_id events", "result": "2 events located"},
+    {"check": "Candidate intake receipt identity", "result": "MATCHED"}
+  ],
+  "unresolved": [
+    {
+      "type": "EVIDENCE_GAP",
+      "detail": "No proven family edge connects this node to GOAL-EMH-FIRST-REAL-USAGE-LOOP-2-FACT-RECORD-1."
+    }
+  ],
+  "next_actions": [
+    {"action": "HUMAN_REVIEW_CANDIDATE", "authority": "HUMAN_REQUIRED"}
+  ],
+  "constraints": [
+    {"constraint": "STRUCTURAL_RECONCILIATION_ONLY"},
+    {"constraint": "NO_HISTORY_REWRITE"},
+    {"constraint": "NO_INFERRED_PARENT_EDGE"},
+    {"constraint": "NO_CANONICAL_EFFECT"}
+  ],
+  "evidence": [
+    {"type": "RECEIPT", "ref": "receipt:EFR-22ECD2E7E059A357971A8EA834D23AE4"},
+    {"type": "CANDIDATE", "ref": "candidate:CAND-01M0WKSWCX23NY4RAY2Y2S5NXX", "status": "APPROVED"},
+    {"type": "GOAL_LEDGER_EVENT", "ref": "GLE-1E8DF217584978811C03FCE1D1C98E19"},
+    {"type": "GOAL_LEDGER_EVENT", "ref": "GLE-1957814C69125C4437EE979909998DC5"},
+    {"type": "HANDOFF", "ref": "handoff:HOF-22ECD2E7E059A357971A8EA834D23AE4"}
+  ],
+  "extensions": {
+    "goal_node": {
+      "version": "EMH_GOAL_NODE_V1",
+      "root_goal_id": "GOAL-EMH-FIRST-REAL-USAGE-LOOP-1-A",
+      "parent_goal_id": null,
+      "relation_type": "ROOT"
+    },
+    "reconciliation": {
+      "historical_parentage_originally_recorded": false,
+      "historical_structure_originally_present": false,
+      "reconciled_structure": true,
+      "reconciliation_basis": "Exact historical Receipt goal_id plus approved Candidate and Goal Ledger locators; no parent edge is asserted.",
+      "evidence_locators": [
+        "receipt:EFR-22ECD2E7E059A357971A8EA834D23AE4",
+        "candidate:CAND-01M0WKSWCX23NY4RAY2Y2S5NXX",
+        "handoff:HOF-22ECD2E7E059A357971A8EA834D23AE4"
+      ]
+    }
+  }
+}

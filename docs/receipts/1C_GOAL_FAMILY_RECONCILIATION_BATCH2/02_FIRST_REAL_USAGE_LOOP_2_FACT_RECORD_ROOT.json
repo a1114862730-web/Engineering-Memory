@@ -1,0 +1,95 @@
+{
+  "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+  "project_id": "project:engineering-memory",
+  "goal_id": "GOAL-EMH-FIRST-REAL-USAGE-LOOP-2-FACT-RECORD-1",
+  "task_id": "GOAL-EMH-GOAL-FAMILY-TASK-CHAIN-1-C-BATCH2",
+  "actor": "DEEPSEEK",
+  "actor_role": "CONSTRUCTOR",
+  "receipt_type": "GOAL_TREE_RECONCILIATION",
+  "baseline": {"revision": null, "starting_state": {}},
+  "outcome": {
+    "result": "PARTIAL",
+    "resulting_state": {
+      "status": "USAGE_FRICTION_RECORDED_PENDING_REVIEW",
+      "frictions_addressed": ["FRICTION-001", "FRICTION-002", "FRICTION-003"],
+      "family_edge_status": "EVIDENCE_GAP"
+    }
+  },
+  "git": {"before": null, "after": null},
+  "facts": [
+    {
+      "fact": "STRUCTURAL_RECONCILIATION",
+      "goal_node_role": "ROOT",
+      "basis": "The exact historical Receipt and pending Candidate bind the usage-friction fact record to this goal_id; no structured parent was recorded.",
+      "receipt_ref": "receipt:EFR-5D60B47F3DCB0265999B044382877024",
+      "candidate_ref": "candidate:CAND-01M0YV6VHZK50XCTXANW0EW99S"
+    },
+    {
+      "fact": "Historical outcome remains PARTIAL",
+      "detail": "FRICTION-001 through FRICTION-003 were recorded as addressed at a bounded observation point, while Fresh Window #2 and receipt submission follow-up were not claimed in the source result."
+    },
+    {
+      "fact": "Historical Git evidence is preserved as evidence only",
+      "commits": [
+        "29357d81e4affe3263354f73611257677590b064",
+        "bdb2768e9417b723015bc2bab1ed5b003f061705",
+        "d338ea1414acfea0700367e3b50262141e43184c",
+        "51a446589eae7d51725000f1ee6cb3fb7eab6195",
+        "358b7ecbc87ca4830ac8da13c25d0951683c1990"
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "question": "Whether to make this node a child of GOAL-EMH-FIRST-REAL-USAGE-LOOP-1-A",
+      "answer": "NO",
+      "basis": "Neither historical Receipt contains structured parentage; naming and execution order are not structural authority."
+    }
+  ],
+  "friction": [],
+  "verification": [
+    {"check": "Goal Ledger exact goal_id events", "result": "2 events located"},
+    {"check": "Candidate intake receipt identity", "result": "MATCHED"}
+  ],
+  "unresolved": [
+    {
+      "type": "EVIDENCE_GAP",
+      "detail": "No proven family edge connects this node to GOAL-EMH-FIRST-REAL-USAGE-LOOP-1-A."
+    }
+  ],
+  "next_actions": [
+    {"action": "HUMAN_REVIEW_CANDIDATE", "authority": "HUMAN_REQUIRED"}
+  ],
+  "constraints": [
+    {"constraint": "STRUCTURAL_RECONCILIATION_ONLY"},
+    {"constraint": "NO_HISTORY_REWRITE"},
+    {"constraint": "NO_INFERRED_PARENT_EDGE"},
+    {"constraint": "NO_CANONICAL_EFFECT"}
+  ],
+  "evidence": [
+    {"type": "RECEIPT", "ref": "receipt:EFR-5D60B47F3DCB0265999B044382877024"},
+    {"type": "CANDIDATE", "ref": "candidate:CAND-01M0YV6VHZK50XCTXANW0EW99S", "status": "READY_FOR_REVIEW"},
+    {"type": "GOAL_LEDGER_EVENT", "ref": "GLE-9C1571AB079B7F082C504C7A2EC4EC96"},
+    {"type": "GOAL_LEDGER_EVENT", "ref": "GLE-65C5468F3A291A6F5343B243E9E923F0"},
+    {"type": "HANDOFF", "ref": "handoff:HOF-5D60B47F3DCB0265999B044382877024"}
+  ],
+  "extensions": {
+    "goal_node": {
+      "version": "EMH_GOAL_NODE_V1",
+      "root_goal_id": "GOAL-EMH-FIRST-REAL-USAGE-LOOP-2-FACT-RECORD-1",
+      "parent_goal_id": null,
+      "relation_type": "ROOT"
+    },
+    "reconciliation": {
+      "historical_parentage_originally_recorded": false,
+      "historical_structure_originally_present": false,
+      "reconciled_structure": true,
+      "reconciliation_basis": "Exact historical Receipt goal_id plus Candidate and Goal Ledger locators; no parent edge is asserted.",
+      "evidence_locators": [
+        "receipt:EFR-5D60B47F3DCB0265999B044382877024",
+        "candidate:CAND-01M0YV6VHZK50XCTXANW0EW99S",
+        "handoff:HOF-5D60B47F3DCB0265999B044382877024"
+      ]
+    }
+  }
+}
