@@ -118,8 +118,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     mcp = FastMCP(
         "EMH Engineering Orchestrator Gateway",
         instructions=(
-            "At the start of an engineering project task, prefer emh_bootstrap with "
-            "an explicit project_id to restore project context. This is guidance, "
+            "At the start of an engineering project task, use emh_project_discover "
+            "when project_id is unknown, then prefer emh_bootstrap with the resolved "
+            "project_id to restore project context. This is guidance, "
             "not forced execution. Use EMH for historical WHY, "
             "evidence verification, decision reconstruction, or controlled memory work. "
             "Before any write, call emh_write_contract. Submit completed, blocked, "
@@ -139,6 +140,16 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=True, openWorldHint=False))
     def emh_bootstrap(project_id: str | None = None) -> dict[str, Any]:
         return restore_engineering_context(gateway, project_id)
+
+    @mcp.tool(
+        name="emh_project_discover", structured_output=True,
+        description=("Mechanically discover a project_id from working_dir or a known "
+                     "query alias. Fails closed when neither uniquely resolves."),
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+                                    idempotentHint=True, openWorldHint=False))
+    def emh_project_discover(query: str | None = None,
+                             working_dir: str | None = None) -> dict[str, Any]:
+        return gateway.project_discover(query=query, working_dir=working_dir)
 
     @mcp.tool(
         name="emh_project_context", structured_output=True,

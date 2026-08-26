@@ -19,6 +19,7 @@ from console_runtime.canonical import CanonicalSession
 
 EXPECTED_TOOLS = {
     "emh_bootstrap",
+    "emh_project_discover",
     "emh_project_context",
     "emh_recall",
     "emh_explain",
@@ -37,6 +38,7 @@ BOOTSTRAP_STATUSES = {
 
 READ_ONLY_TOOL_CALLS = {
     "emh_bootstrap": {"project_id": "project:sandbox-alpha"},
+    "emh_project_discover": {"query": "sandbox alpha"},
     "emh_project_context": {"project_id": "project:sandbox-alpha"},
     "emh_recall": {
         "query": "sandbox alpha",
@@ -144,6 +146,11 @@ def test_fastmcp_registers_exact_tool_contract(gateway_world):
         actual_tools = {tool.name for tool in tools}
         assert actual_tools == EXPECTED_TOOLS, \
             "FastMCP registered tool surface differs from the formal contract"
+        discovery = next(tool for tool in tools
+                         if tool.name == "emh_project_discover")
+        assert discovery.annotations.readOnlyHint is True
+        assert discovery.annotations.idempotentHint is True
+        assert discovery.annotations.openWorldHint is False
 
     anyio.run(run)
 

@@ -22,6 +22,10 @@ PROJECT_DIR_MAP = {
 
 # query -> project 机械别名（Recall 输入中检测项目；子串匹配，禁止语义猜测）
 PROJECT_QUERY_ALIASES = {
+    "project:engineering-memory": (
+        "emh", "engineering memory", "engineering-memory",
+        "本地记忆",
+    ),
     "project:quant-research-workbench": ("quant", "量化"),
     "project:sandbox-alpha": ("sandbox", "alpha"),
 }

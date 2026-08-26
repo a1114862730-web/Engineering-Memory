@@ -16,7 +16,10 @@ from .gateway_contracts import (
 from .health import build_health
 from .paths import canonical_root, readmodel_dir, run_dir
 from .policy import PolicyEngine
-from .projects import ProjectResolutionError, resolve_project
+from .projects import (
+    ProjectResolutionError, detect_project_from_query, known_projects,
+    resolve_project,
+)
 from .recall import RecallEngine, RecallError
 from .receipt_gateway import ReceiptGateway
 from .relation_work import (RelationApprovalStale, RelationWork,
@@ -112,6 +115,53 @@ class OrchestratorGateway:
                             canonical_revision=snapshot["revision"], result=result)
         except Exception as exc:
             return self._error(exc, project_id=project_id)
+
+    def project_discover(self, *, query=None, working_dir=None):
+        """Resolve one project mechanically without selecting a canonical default."""
+        try:
+            validate_payload_shape({"query": query, "working_dir": working_dir})
+            with CanonicalSession(self.data_dir) as canon:
+                candidates = sanitize_remote(known_projects(canon))
+                revision = canon.canonical_revision()
+                if working_dir is not None:
+                    resolved = resolve_project(
+                        working_dir=working_dir, canonical=canon,
+                        run_dir_path=str(self.run_dir))
+                elif query is not None:
+                    project_id = detect_project_from_query(query)
+                    if project_id is None:
+                        return self._project_discovery_required(
+                            candidates, revision)
+                    resolved = resolve_project(project_id, canonical=canon)
+                    resolved["method"] = "query_alias"
+                else:
+                    return self._project_discovery_required(
+                        candidates, revision)
+            project = {
+                "project_id": resolved["project_id"],
+                "method": resolved["method"],
+                "verified": resolved["verified"],
+            }
+            return response(
+                status="OK", project=project, scope={},
+                canonical_revision=revision,
+                result={
+                    "project_id": resolved["project_id"],
+                    "resolved_project_id": resolved["project_id"],
+                    "resolution_method": resolved["method"],
+                    "verified": resolved["verified"],
+                    "known_projects": candidates,
+                })
+        except ProjectResolutionError:
+            try:
+                with CanonicalSession(self.data_dir) as canon:
+                    candidates = sanitize_remote(known_projects(canon))
+                    revision = canon.canonical_revision()
+            except Exception:
+                candidates, revision = [], None
+            return self._project_discovery_required(candidates, revision)
+        except Exception as exc:
+            return self._error(exc)
 
     def recall(self, *, query, project_id=None, intent="CURRENT_CONTEXT",
                budget=DEFAULT_RECALL_BUDGET, include_history=False,
@@ -631,6 +681,18 @@ class OrchestratorGateway:
         finally:
             if owned:
                 canon.close()
+
+    @staticmethod
+    def _project_discovery_required(candidates, canonical_revision):
+        return response(
+            status="PROJECT_CONTEXT_REQUIRED", project={}, scope={},
+            canonical_revision=canonical_revision,
+            result={
+                "project_id": None,
+                "resolved_project_id": None,
+                "resolution_method": None,
+                "known_projects": candidates,
+            })
 
     def _snapshot(self):
         with CanonicalSession(self.data_dir) as canon:
