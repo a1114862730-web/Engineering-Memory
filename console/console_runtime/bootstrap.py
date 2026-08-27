@@ -1,5 +1,7 @@
 """Shared read-only operational Bootstrap for MCP and CLI entries."""
 
+from .current_context_projection import empty_projection, project_from_gateway
+
 
 ENGINEERING_CONTEXT_READY = "ENGINEERING_CONTEXT_READY"
 ENGINEERING_CONTEXT_NOT_READY = "ENGINEERING_CONTEXT_NOT_READY"
@@ -22,7 +24,13 @@ def _not_ready(*, project_id=None, failed_step, reason, error=None,
         "reason": reason,
         "project_id": project_id,
         "project": ({"project_id": project_id} if project_id else {}),
-        "current_context": [],
+        "current_context": {
+            "memories": [],
+            "decisions": [],
+            "incidents": [],
+            "constraints": [],
+            "projection": empty_projection(reason),
+        },
         "active_constraints": [],
         "latest_decision": None,
         "canonical_revision": None,
@@ -65,33 +73,24 @@ def _latest_decision(decisions, evidence_gaps):
     return latest[0]
 
 
-def _ready_response(project_context, recall, projection):
+def _ready_response(gateway, project_context, recall, projection):
     included = recall["result"]["included"]
-    current_context = []
-    seen = set()
-    for bucket in _INCLUDED_BUCKETS:
-        for item in included[bucket]:
-            entity_id = item.get("entity_id")
-            identity = entity_id or (bucket, len(current_context))
-            if identity in seen:
-                continue
-            seen.add(identity)
-            current_context.append(item)
-
     active_constraints = list(included["constraints"])
     evidence_gaps = []
     warnings = []
-    if not current_context:
+    if not any(included[bucket] for bucket in _INCLUDED_BUCKETS):
         evidence_gaps.append("CURRENT_CONTEXT_EMPTY")
     if not active_constraints:
         evidence_gaps.append("ACTIVE_CONSTRAINTS_EMPTY")
     latest_decision = _latest_decision(
         list(included["decisions"]), evidence_gaps)
-    for item in current_context:
-        if (item.get("entity_type") == "MEMORY"
-                and item.get("freshness_status") is None):
-            evidence_gaps.append(
-                "FRESHNESS_UNKNOWN:%s" % (item.get("entity_id") or "UNKNOWN"))
+    for bucket in _INCLUDED_BUCKETS:
+        for item in included[bucket]:
+            if (item.get("entity_type") == "MEMORY"
+                    and item.get("freshness_status") is None):
+                evidence_gaps.append(
+                    "FRESHNESS_UNKNOWN:%s" % (
+                        item.get("entity_id") or "UNKNOWN"))
 
     excluded = recall["result"].get("excluded") or {}
     for key in sorted(excluded):
@@ -105,6 +104,18 @@ def _ready_response(project_context, recall, projection):
     project = dict(project_context["project"])
     project["active_project_room_id"] = project_context["scope"].get(
         "active_project_room_id")
+    projected = project_from_gateway(
+        gateway, recall=recall, project_id=project["project_id"],
+        canonical_revision=project_context["canonical_revision"],
+        canonical_decision=latest_decision)
+    evidence_gaps.extend(projected["evidence_gaps"])
+    current_context = {
+        "memories": list(included["memories"]),
+        "decisions": list(included["decisions"]),
+        "incidents": list(included["incidents"]),
+        "constraints": list(included["constraints"]),
+        "projection": projected["projection"],
+    }
     return {
         "status": ENGINEERING_CONTEXT_READY,
         "project": project,
@@ -219,4 +230,4 @@ def restore_engineering_context(gateway, project_id):
             project_id=project_id, failed_step="emh_recall",
             reason="RECALL_RESULT_UNUSABLE", responses=responses)
 
-    return _ready_response(project_context, recall, projection)
+    return _ready_response(gateway, project_context, recall, projection)

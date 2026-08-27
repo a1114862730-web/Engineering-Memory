@@ -50,7 +50,23 @@ emh_recall(
 )
 ```
 
-- `current_context` 只能总结 `result.included` 中的事实，并保留实体 ID、status/freshness 与必要 provenance。
+- `current_context.memories/decisions/incidents/constraints` 只能总结
+  `result.included` 中的事实，并保留实体 ID、status/freshness 与必要 provenance。
+- `current_context.projection` 是只读派生层，固定包含 `active_goal`、
+  `current_phase`、`latest_decision`、`next_action`、`blockers`。每个字段必须
+  返回 `value/status/source/reason`；无可信来源时必须返回
+  `status=EVIDENCE_GAP` 与 `value=null`，禁止猜值。
+- Projection 来源优先级固定为：Canonical Decision > checkpoint-bound
+  Approved Receipt > explicit Structured Goal State > Receipt-derived state。
+  只接受 exact Receipt/Canonical 字段与 digest/checkpoint locator；不得读取聊天
+  推断当前状态，也不得把 `NAVIGATION_ONLY` Handoff Snapshot 当事实。
+- Receipt 字段先作为历史事实保留，再对 `next_action` 与 `blockers` 判断当前性：
+  `DETECTED/PREPARED/READY_FOR_REVIEW` 为 `AVAILABLE`；`APPROVED` 且存在
+  checkpoint binding 仍为 `AVAILABLE`，因为 Canonical commit 只验证该记录，
+  不会自动废止记录自身的动作或阻塞；`REJECTED` 为 `INVALID`；其余返回
+  `EVIDENCE_GAP`。后续只有包含该字段的更新显式事实才能替换旧值。选择时先按
+  固定来源优先级，再在同一优先级内比较时间；同一时点存在不同值时必须返回
+  `EVIDENCE_GAP`，不得写成“最新时间永远赢”。
 - `active_constraints` 取自 `result.included.constraints`；为空时输出空列表并标记 `EVIDENCE_GAP`，禁止从仓库背景或旧会话补造 Canonical 约束。
 - `latest_decision` 取自 `result.included.decisions` 中具有可比较 Canonical 时间字段的最新项；为空或无法确定唯一最新项时输出 `null` 并标记 `EVIDENCE_GAP`。
 - `excluded`、`warnings` 与 freshness 不得静默丢弃；它们必须影响输出中的 gaps/warnings。
@@ -84,10 +100,35 @@ ENGINEERING_CONTEXT_READY:
     title: ...
     active_project_room_id: ROOM-...
   current_context:
-    - entity_id: ...
-      status: ...
-      freshness_status: ...
-      claim: ...
+    memories: []
+    decisions: []
+    incidents: []
+    constraints: []
+    projection:
+      projection_version: EMH_CURRENT_CONTEXT_PROJECTION_V1
+      active_goal:
+        value: GOAL-...
+        status: AVAILABLE
+        source:
+          type: APPROVED_RECEIPT_CHECKPOINT
+          locator: receipt:EFR-...#/goal_id
+        reason: null
+      current_phase:
+        value: null
+        status: EVIDENCE_GAP
+        source: null
+        reason: DATA_MISSING
+      latest_decision: {value: null, status: EVIDENCE_GAP, source: null, reason: DATA_MISSING}
+      next_action:
+        value: {action: HUMAN_REVIEW_DRAFT_AND_DECIDE_GATEWAY_SUBMISSION}
+        status: AVAILABLE
+        source: {type: APPROVED_RECEIPT_CHECKPOINT, locator: receipt:EFR-...#/next_actions/0}
+        reason: null
+      blockers:
+        value: [{type: DATA_MISSING}]
+        status: AVAILABLE
+        source: {type: APPROVED_RECEIPT_CHECKPOINT, locator: receipt:EFR-...#/unresolved}
+        reason: null
   active_constraints: []
   latest_decision: null
   evidence_gaps:
@@ -95,7 +136,13 @@ ENGINEERING_CONTEXT_READY:
   warnings: []
 ```
 
-`current_context` 可以为空，但只能在原样输出 `EVIDENCE_GAP` 后仍视具体任务决定是否继续；不得用旧窗口内容填充。`active_constraints` 或 `latest_decision` 为空不单独阻止读链 ready，但必须显式记录 gap。
+`current_context` 的事实桶可以为空，但只能在原样输出 `EVIDENCE_GAP` 后仍视
+具体任务决定是否继续；不得用旧窗口内容填充。Projection 中缺失字段不单独
+阻止读链 ready，但必须逐字段标记 `EVIDENCE_GAP`。`active_constraints` 或
+`latest_decision` 为空也不单独阻止读链 ready，但必须显式记录 gap。
+历史 `value` 只有在字段 `status=AVAILABLE` 时才表示当前可执行状态；
+`INVALID` 与 `EVIDENCE_GAP` 仅用于追溯或提示人工裁决，不得重新进入旧路线。
+旧值被更新显式事实替换后仍保留在历史证据中，但不再作为 Projection 当前值。
 
 失败时必须输出：
 
