@@ -63,6 +63,81 @@ def test_receipt_example_is_valid_and_candidate_example_uses_allowed_fields():
             "evidence_text"} <= set(example["request"])
 
 
+def test_git_contract_exposes_shape_guard_states_and_machine_gate():
+    contract = build_write_frontdoor_contract()
+    git_contract = contract["git_contract"]
+
+    shape = git_contract["shape"]
+    assert shape["git"] == {
+        "required": True,
+        "type": "object",
+        "allowed_fields": ["before", "after"],
+        "closed": True,
+    }
+    assert shape["before"]["type"] == "object_or_null"
+    assert shape["before"]["gateway_machine_checked_fields"] == []
+    assert shape["after"]["type"] == "object_or_null"
+    assert shape["after"]["gateway_machine_checked_fields"] == ["head"]
+    assert set(shape["after"]["receipt_producer_fields"]) == {
+        "head", "status_porcelain",
+    }
+
+    nullability = git_contract["nullability"]
+    null_git = {"before": None, "after": None}
+    assert nullability["read_only_reviewer"]["required_value"] == null_git
+    assert nullability["read_only_reviewer"]["non_null_result"] \
+        == "ROLE_GIT_CONFLICT"
+    assert nullability["not_applicable"]["required_value"] == null_git
+    assert nullability["not_applicable"]["git_verification"]["status"] \
+        == "NOT_APPLICABLE"
+    assert nullability["non_null_git_claim"]["missing_after_head"] == {
+        "status": "EVIDENCE_GAP",
+        "reason_code": "GIT_AFTER_HEAD_REQUIRED",
+    }
+
+    required = git_contract["required_when"]
+    assert required["receipt_schema_by_receipt_type"] \
+        == "NO_NON_NULL_CONDITIONAL_REQUIREMENT"
+    assert required["receipt_producer_non_read_only"]["after_fields"] \
+        == ["head", "status_porcelain"]
+    assert required["construction_with_git_change_or_git_closeout"][
+        "machine_checkable_guard"] == "git.after.head"
+    assert required["no_git_change_or_no_authorized_current_guard"] \
+        == {"value": null_git, "result": "NOT_APPLICABLE"}
+
+    guard = git_contract["guards"]["head_consistency"]
+    assert guard["receipt_field"] == "git.after.head"
+    assert guard["stage"] == "BEFORE_POLICY_EVALUATION_AND_CANDIDATE_INTAKE"
+    assert guard["mismatch"] == {
+        "git_verification_status": "CONFLICT",
+        "git_verification_reason_code": "GIT_HEAD_MISMATCH",
+        "gateway_ingestion_status": "CONFLICT",
+        "gateway_reason_code": "GIT_EVIDENCE_CONFLICT",
+        "candidate_created": False,
+        "machine_contract_promotion_continues": False,
+    }
+
+    states = git_contract["states"]
+    assert states["dirty"]["after"]["status_porcelain"] \
+        == ["<non-empty porcelain-v1 line>"]
+    assert states["clean"]["after"]["status_porcelain"] == []
+    assert states["no_commit"]["dedicated_field"] is False
+    assert states["committed"]["dedicated_field"] is False
+    assert states["branch"]["machine_checked_by_gateway"] is False
+
+    machine = git_contract["routine_machine_contract"]
+    assert machine["git_gate_required"] is True
+    assert machine["satisfying_git_verification_statuses"] \
+        == ["VERIFIED", "NOT_APPLICABLE"]
+    assert machine["evidence_gap_behavior"] == {
+        "candidate_status": "READY_FOR_REVIEW",
+        "ingestion_status": "REVIEW_REQUIRED",
+        "machine_contract_promotion": False,
+    }
+    assert machine["routine_per_record_human_confirmation_required"] is False
+    assert machine["all_machine_contract_gates_must_pass"] is True
+
+
 def test_lifecycle_and_security_do_not_grant_agent_canonical_authority():
     contract = build_write_frontdoor_contract()
     lifecycle = contract["lifecycle"]
@@ -197,6 +272,13 @@ def test_fresh_mcp_only_agent_discovers_valid_receipt_without_chat(
                             == "READY_FOR_REVIEW"
                         assert contract["security_boundaries"][
                             "routine_receipt_machine_promotion"] is True
+                        assert contract["git_contract"][
+                            "guards"]["head_consistency"][
+                                "mismatch"]["git_verification_reason_code"] \
+                            == "GIT_HEAD_MISMATCH"
+                        assert contract["git_contract"][
+                            "routine_machine_contract"][
+                                "git_gate_required"] is True
                         relation = contract["relation_confirmation_route"]
                         assert relation["public_confirm_fields_issue_confirmation"] \
                             is False

@@ -112,6 +112,146 @@ def _receipt_example():
     }
 
 
+def _git_contract():
+    return {
+        "shape": {
+            "git": {
+                "required": True,
+                "type": "object",
+                "allowed_fields": ["before", "after"],
+                "closed": True,
+            },
+            "before": {
+                "type": "object_or_null",
+                "object_schema": "BOUNDED_JSON_OBJECT_OPEN_FIELDS",
+                "gateway_machine_checked_fields": [],
+                "semantics": (
+                    "Optional pre-work or historical worktree evidence; it is not "
+                    "the submission-time HEAD guard."
+                ),
+            },
+            "after": {
+                "type": "object_or_null",
+                "object_schema": "BOUNDED_JSON_OBJECT_OPEN_FIELDS",
+                "receipt_producer_fields": {
+                    "head": "git rev-parse HEAD",
+                    "status_porcelain": (
+                        "git status --porcelain=v1 --untracked-files=all as a list"
+                    ),
+                },
+                "gateway_machine_checked_fields": ["head"],
+                "head_semantics": "SUBMISSION_TIME_HEAD_GUARD",
+            },
+        },
+        "nullability": {
+            "read_only_reviewer": {
+                "actor_role": "READ_ONLY_REVIEWER",
+                "required_value": {"before": None, "after": None},
+                "non_null_result": "ROLE_GIT_CONFLICT",
+            },
+            "not_applicable": {
+                "required_value": {"before": None, "after": None},
+                "git_verification": {
+                    "status": "NOT_APPLICABLE",
+                    "machine_checked": False,
+                },
+                "examples": ["DESIGN_WITH_NO_GIT_GUARD", "NO_GIT_CHANGE_OR_CLAIM"],
+            },
+            "non_null_git_claim": {
+                "rule": "git.after.head is required for a machine-checkable Git claim",
+                "missing_after_head": {
+                    "status": "EVIDENCE_GAP",
+                    "reason_code": "GIT_AFTER_HEAD_REQUIRED",
+                },
+            },
+        },
+        "required_when": {
+            "receipt_schema_by_receipt_type": "NO_NON_NULL_CONDITIONAL_REQUIREMENT",
+            "receipt_producer_non_read_only": {
+                "before": None,
+                "after_required": True,
+                "after_fields": ["head", "status_porcelain"],
+            },
+            "construction_with_git_change_or_git_closeout": {
+                "machine_checkable_guard": "git.after.head",
+                "current_head_required": True,
+                "before_object_required_by_schema": False,
+                "branch_required": False,
+                "clean_or_dirty_field_required": False,
+            },
+            "no_git_change_or_no_authorized_current_guard": {
+                "value": {"before": None, "after": None},
+                "result": "NOT_APPLICABLE",
+            },
+        },
+        "guards": {
+            "head_consistency": {
+                "receipt_field": "git.after.head",
+                "runtime_fact": (
+                    "git rev-parse HEAD from the exactly one registered project Git root"
+                ),
+                "stage": "BEFORE_POLICY_EVALUATION_AND_CANDIDATE_INTAKE",
+                "comparison": "TRIMMED_CASE_INSENSITIVE_EQUALITY",
+                "match_status": "VERIFIED",
+                "mismatch": {
+                    "git_verification_status": "CONFLICT",
+                    "git_verification_reason_code": "GIT_HEAD_MISMATCH",
+                    "gateway_ingestion_status": "CONFLICT",
+                    "gateway_reason_code": "GIT_EVIDENCE_CONFLICT",
+                    "candidate_created": False,
+                    "machine_contract_promotion_continues": False,
+                },
+            },
+        },
+        "states": {
+            "dirty": {
+                "after": {
+                    "head": "<current HEAD>",
+                    "status_porcelain": ["<non-empty porcelain-v1 line>"],
+                },
+                "status_porcelain_machine_checked_by_gateway": False,
+            },
+            "clean": {
+                "after": {"head": "<current HEAD>", "status_porcelain": []},
+                "status_porcelain_machine_checked_by_gateway": False,
+            },
+            "no_commit": {
+                "dedicated_field": False,
+                "encoding": (
+                    "Use the current HEAD guard and status_porcelain; do not claim a "
+                    "commit that did not occur."
+                ),
+            },
+            "committed": {
+                "dedicated_field": False,
+                "encoding": (
+                    "git.after.head is the current submission-time commit; place "
+                    "historical commit provenance in evidence[]."
+                ),
+            },
+            "branch": {
+                "dedicated_field": False,
+                "required": False,
+                "machine_checked_by_gateway": False,
+            },
+        },
+        "routine_machine_contract": {
+            "machine_approver": "EMH_MACHINE_CONTRACT",
+            "git_gate_required": True,
+            "satisfying_git_verification_statuses": [
+                "VERIFIED", "NOT_APPLICABLE",
+            ],
+            "evidence_gap_behavior": {
+                "candidate_status": "READY_FOR_REVIEW",
+                "ingestion_status": "REVIEW_REQUIRED",
+                "machine_contract_promotion": False,
+            },
+            "routine_per_record_human_confirmation_required": False,
+            "all_machine_contract_gates_must_pass": True,
+        },
+    }
+
+
 def _candidate_action_contract(action):
     requirements = _ACTION_REQUIREMENTS[action]
     allowed = CANDIDATE_REQUEST_FIELDS[action]
@@ -214,6 +354,7 @@ def build_write_frontdoor_contract():
                 "RETRYABLE_ERROR": "Transport friction; no ingestion terminal state formed.",
             },
         },
+        "git_contract": _git_contract(),
         "global_governance_route": {
             "availability": "LOCAL_CLI_ONLY",
             "command_option": "--submission-scope GLOBAL_GOVERNANCE",
