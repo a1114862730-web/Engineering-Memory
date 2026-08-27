@@ -339,9 +339,11 @@ class OrchestratorGateway:
     # ------------------------------------------------------------------
     # Candidate workflow
     # ------------------------------------------------------------------
-    def submit_engineering_receipt(self, receipt, *, transport="MCP"):
+    def submit_engineering_receipt(self, receipt, *, transport="MCP",
+                                   submission_scope="PROJECT"):
         """One external Receipt entry; never directly appends Journal events."""
-        return self.receipts.submit(receipt, transport=transport)
+        return self.receipts.submit(
+            receipt, transport=transport, submission_scope=submission_scope)
 
     def memory_work(self, *, action, request):
         request = dict(request or {})

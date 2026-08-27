@@ -11,8 +11,10 @@ from runtime.jcs import canonical_json
 from .canonical import CanonicalSession, ProjectRoomBindingError
 from .goal_ledger import GoalLedgerStore
 from .handoff_snapshot import HandoffSnapshotStore
-from .projects import (ProjectResolutionError, project_directories,
-                       resolve_project)
+from .projects import (SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
+                       SUBMISSION_SCOPE_PROJECT, SUBMISSION_SCOPES,
+                       ProjectResolutionError, project_directories,
+                       resolve_global_governance_binding, resolve_project)
 from .receipt_schema import ReceiptValidationError, normalize_receipt
 from .write_loop import WriteLoopError
 
@@ -43,7 +45,19 @@ class ReceiptGateway:
         self.goal_ledger = goal_ledger or GoalLedgerStore(
             self.run_dir, canonical_root_dir=self.data_dir)
 
-    def submit(self, raw_receipt, *, transport="MCP"):
+    def submit(self, raw_receipt, *, transport="MCP",
+               submission_scope=SUBMISSION_SCOPE_PROJECT):
+        if submission_scope not in SUBMISSION_SCOPES:
+            return self._base(
+                transport_status=TRANSPORT_OK,
+                ingestion_status=INGESTION_REJECTED,
+                reason_code="SUBMISSION_SCOPE_INVALID")
+        if (submission_scope == SUBMISSION_SCOPE_GLOBAL_GOVERNANCE
+                and transport != "CLI"):
+            return self._base(
+                transport_status=TRANSPORT_OK,
+                ingestion_status=INGESTION_REJECTED,
+                reason_code="GLOBAL_GOVERNANCE_LOCAL_CLI_REQUIRED")
         try:
             receipt, digest = normalize_receipt(raw_receipt)
         except ReceiptValidationError as exc:
@@ -56,7 +70,8 @@ class ReceiptGateway:
         payload = canonical_json(receipt).encode("utf-8")
         payload_hash = hashlib.sha256(payload).hexdigest()
         try:
-            project, room, scope, before = self._resolve_binding(receipt["project_id"])
+            project, room, scope, before, resolved_binding = \
+                self._resolve_binding(receipt["project_id"], submission_scope)
         except (ProjectResolutionError, ProjectRoomBindingError) as exc:
             return self._base(
                 receipt=receipt, digest=digest,
@@ -142,11 +157,20 @@ class ReceiptGateway:
                 project_id=receipt["project_id"],
                 source_revision=receipt["receipt_id"],
                 source_filename=receipt["receipt_id"] + ".json",
-                note="ENGINEERING_FACT_RECEIPT_V1")
+                note="ENGINEERING_FACT_RECEIPT_V1",
+                _resolved_room_binding=resolved_binding)
             if (candidate.get("project_id") != receipt["project_id"]
-                    or candidate.get("room_id") != room["room_id"]
-                    or room.get("project_id") != receipt["project_id"]):
+                    or candidate.get("room_id") != room["room_id"]):
                 raise ProjectRoomBindingError("RECEIPT_PROJECT_ROOM_BINDING_FAILED")
+            if submission_scope == SUBMISSION_SCOPE_PROJECT:
+                if room.get("project_id") != receipt["project_id"]:
+                    raise ProjectRoomBindingError(
+                        "RECEIPT_PROJECT_ROOM_BINDING_FAILED")
+            elif (room.get("room_type") != "GLOBAL"
+                  or room.get("project_id") is not None
+                  or room.get("authority_scope") != "GLOBAL"):
+                raise ProjectRoomBindingError(
+                    "RECEIPT_GLOBAL_ROOM_BINDING_FAILED")
             prepared = self.write_loop.prepare(candidate["candidate_id"])
             approval_policy = None
             approved_by = None
@@ -162,7 +186,7 @@ class ReceiptGateway:
                 # the append an authority-changing mutation.
                 approval_policy = self.policy.evaluate(
                     "candidate.approve",
-                    scope={"authority_scope": "ROOM"},
+                    scope={"authority_scope": scope["authority_scope"]},
                     authority_impact="ROUTINE",
                     evidence_complete=git_verification.get("status") in (
                         "VERIFIED", "NOT_APPLICABLE"))
@@ -271,29 +295,43 @@ class ReceiptGateway:
                 body["warnings"].append(warning)
             raise
 
-    def _resolve_binding(self, project_id):
+    def _resolve_binding(self, project_id, submission_scope):
         with CanonicalSession(self.data_dir) as canon:
-            resolved = resolve_project(project_id, canonical=canon,
-                                       run_dir_path=self.run_dir)
-            if not resolved["verified"]:
-                raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
-            room = canon.active_project_room(project_id)
-            if room is None or room.get("project_id") != project_id:
+            resolved_binding = None
+            if submission_scope == SUBMISSION_SCOPE_GLOBAL_GOVERNANCE:
+                resolved, room, resolved_binding = \
+                    resolve_global_governance_binding(
+                        project_id, canonical=canon,
+                        run_dir_path=self.run_dir)
+            else:
+                resolved = resolve_project(project_id, canonical=canon,
+                                           run_dir_path=self.run_dir)
+                if not resolved["verified"]:
+                    raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
+                room = canon.active_project_room(project_id)
+                if room is None or room.get("project_id") != project_id:
+                    raise ProjectRoomBindingError("PROJECT_ROOM_BINDING_FAILED")
+            active_project_room = canon.active_project_room(project_id)
+            if active_project_room is None:
                 raise ProjectRoomBindingError("PROJECT_ROOM_BINDING_FAILED")
             global_room = canon.global_room()
-            room_ids = [room["room_id"]]
+            room_ids = [active_project_room["room_id"], room["room_id"]]
             if global_room is not None:
                 room_ids.append(global_room["room_id"])
             project = {"project_id": project_id, "method": resolved["method"],
-                       "title": room.get("title")}
+                       "title": active_project_room.get("title")}
             scope = {"room_ids": sorted(set(room_ids)),
-                     "active_project_room_id": room["room_id"],
+                     "active_project_room_id": active_project_room["room_id"],
                      "global_room_id": (None if global_room is None else
-                                        global_room["room_id"])}
+                                        global_room["room_id"]),
+                     "authority_scope": (
+                         "GLOBAL" if submission_scope ==
+                         SUBMISSION_SCOPE_GLOBAL_GOVERNANCE else "ROOM"),
+                     "submission_scope": submission_scope}
             snapshot = {"revision": canon.canonical_revision(),
                         "sequence": canon.sequence(),
                         "state_digest": canon.state_digest()}
-            return project, room, scope, snapshot
+            return project, room, scope, snapshot, resolved_binding
 
     def _snapshot(self):
         with CanonicalSession(self.data_dir) as canon:
@@ -310,16 +348,17 @@ class ReceiptGateway:
     def _existing_candidate(self, receipt, payload_hash, room_id):
         same_id = []
         for candidate in self.write_loop.store.all():
-            if (candidate.get("project_id") != receipt["project_id"]
-                    or candidate.get("room_id") != room_id):
+            if candidate.get("project_id") != receipt["project_id"]:
                 continue
             fetch = (candidate.get("intake_source") or {}).get("fetch") or {}
             evidence_hash = (candidate.get("evidence") or {}).get("content_hash")
             if fetch.get("report_id") == receipt["receipt_id"]:
                 same_id.append(candidate)
-                if evidence_hash == payload_hash:
+                if (candidate.get("room_id") == room_id
+                        and evidence_hash == payload_hash):
                     return candidate, False
-            elif evidence_hash == payload_hash:
+            elif (candidate.get("room_id") == room_id
+                  and evidence_hash == payload_hash):
                 return candidate, False
         return None, bool(same_id)
 

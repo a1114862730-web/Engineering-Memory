@@ -17,6 +17,7 @@ from runtime.fts5_discovery import Fts5DiscoveryIndex
 from console_runtime.canonical import CanonicalSession, ProjectRoomBindingError
 from console_runtime.health import ingestion_audit
 from console_runtime.orchestrator import OrchestratorGateway
+from console_runtime.projects import SUBMISSION_SCOPE_GLOBAL_GOVERNANCE
 from console_runtime.recall import RecallEngine
 from console_runtime.receipt_schema import RECEIPT_VERSION
 
@@ -100,6 +101,51 @@ def test_submit_binds_project_and_machine_contract_commits_once(receipt_world):
     assert len(gateway.write_loop.store.all()) == 1
     assert second["ingestion_status"] == "ACCEPTED"
     assert journal_bytes(receipt_world["root"]) == after
+
+
+def test_global_governance_cli_binds_global_room_and_requires_review(
+        receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "GLOBAL-GOVERNANCE-CLI"
+    before = journal_bytes(receipt_world["root"])
+
+    result = gateway.submit_engineering_receipt(
+        receipt, transport="CLI",
+        submission_scope=SUBMISSION_SCOPE_GLOBAL_GOVERNANCE)
+
+    assert result["transport_status"] == "OK"
+    assert result["ingestion_status"] == "REVIEW_REQUIRED"
+    assert result["reason_code"] == "HUMAN_REVIEW_REQUIRED"
+    assert result["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW"
+    assert result["room_resolved"] == receipt_world["world"]["ids"]["global_room"]
+    assert result["candidate_status"] == "READY_FOR_REVIEW"
+    assert result["approved_by"] is None
+    assert result["approval_policy"]["decision"] == "REQUIRE_CONFIRMATION"
+    candidate = gateway.write_loop.store.get(result["candidate_id"])
+    assert candidate["room_id"] == receipt_world["world"]["ids"]["global_room"]
+    assert journal_bytes(receipt_world["root"]) == before
+
+
+def test_global_governance_scope_is_not_exposed_through_mcp(receipt_world):
+    gateway = receipt_world["gateway"]
+    before_candidates = len(gateway.write_loop.store.all())
+    result = gateway.submit_engineering_receipt(
+        make_receipt(gateway), transport="MCP",
+        submission_scope=SUBMISSION_SCOPE_GLOBAL_GOVERNANCE)
+    assert result["ingestion_status"] == "REJECTED"
+    assert result["reason_code"] == "GLOBAL_GOVERNANCE_LOCAL_CLI_REQUIRED"
+    assert len(gateway.write_loop.store.all()) == before_candidates
+
+
+def test_unknown_submission_scope_fails_closed(receipt_world):
+    gateway = receipt_world["gateway"]
+    before_candidates = len(gateway.write_loop.store.all())
+    result = gateway.submit_engineering_receipt(
+        make_receipt(gateway), transport="CLI", submission_scope="ROOM-ARBITRARY")
+    assert result["ingestion_status"] == "REJECTED"
+    assert result["reason_code"] == "SUBMISSION_SCOPE_INVALID"
+    assert len(gateway.write_loop.store.all()) == before_candidates
 
 
 def test_receipt_machine_digest_approval_then_recall_uses_existing_path_a(
@@ -612,6 +658,28 @@ def test_cli_uses_the_same_internal_receipt_gateway(
     body = json.loads(capsys.readouterr().out)
     assert body["transport_status"] == "OK"
     assert body["ingestion_status"] == "ACCEPTED"
+
+
+def test_cli_global_governance_option_stops_at_human_review(
+        receipt_world, tmp_path, monkeypatch, capsys):
+    from console.emh import main
+
+    receipt = make_receipt(receipt_world["gateway"])
+    receipt["task_id"] = "CLI-GLOBAL-SUBMIT"
+    path = tmp_path / "global-receipt.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    monkeypatch.setenv("EMH_CANONICAL_ROOT", str(receipt_world["root"]))
+    monkeypatch.setenv("EMH_RUN_DIR", str(receipt_world["run"]))
+    monkeypatch.setenv("EMH_READMODEL_DIR", str(receipt_world["readmodel"]))
+
+    assert main([
+        "submit-receipt", "--file", str(path),
+        "--submission-scope", "GLOBAL_GOVERNANCE",
+    ]) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["ingestion_status"] == "REVIEW_REQUIRED"
+    assert body["room_resolved"] == receipt_world["world"]["ids"]["global_room"]
+    assert body["approved_by"] is None
 
 
 def test_health_aggregates_legacy_and_live_ingestion_roots(tmp_path):

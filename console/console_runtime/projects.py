@@ -10,6 +10,7 @@
 """
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 from .contracts import PROJECT_CONTEXT_REQUIRED
@@ -33,9 +34,50 @@ PROJECT_QUERY_ALIASES = {
 REGISTRY_FILENAME = "project-registry.json"
 PROJECT_REGISTRY_VERSION = "EMH_PROJECT_REGISTRY_V1"
 
+SUBMISSION_SCOPE_PROJECT = "PROJECT"
+SUBMISSION_SCOPE_GLOBAL_GOVERNANCE = "GLOBAL_GOVERNANCE"
+SUBMISSION_SCOPES = frozenset({
+    SUBMISSION_SCOPE_PROJECT,
+    SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
+})
+GLOBAL_GOVERNANCE_RESOLUTION_METHOD = "CANONICAL_GLOBAL_ROOM"
+
 
 class ProjectResolutionError(ValueError):
     """项目无法机械解析 -> PROJECT_CONTEXT_REQUIRED。"""
+
+
+@dataclass(frozen=True)
+class ResolvedRoomBinding:
+    """System-resolved target Room capability; never accepts caller Room IDs."""
+
+    project_id: str
+    room_id: str
+    authority_scope: str
+    resolution_method: str
+
+
+def resolve_global_governance_binding(project_id, *, canonical,
+                                      run_dir_path=None):
+    """Bind a verified project Receipt to the one Canonical GLOBAL Room."""
+    project = resolve_project(
+        project_id, canonical=canonical, run_dir_path=run_dir_path)
+    if not project["verified"]:
+        raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
+    room = canonical.global_room()
+    if (room is None
+            or room.get("room_type") != "GLOBAL"
+            or room.get("status") != "ALWAYS"
+            or room.get("project_id") is not None
+            or room.get("authority_scope") != "GLOBAL"):
+        raise ProjectResolutionError("GLOBAL_ROOM_BINDING_FAILED")
+    binding = ResolvedRoomBinding(
+        project_id=project["project_id"],
+        room_id=room["room_id"],
+        authority_scope="GLOBAL",
+        resolution_method=GLOBAL_GOVERNANCE_RESOLUTION_METHOD,
+    )
+    return project, room, binding
 
 
 def load_registry(run_dir_path=None):

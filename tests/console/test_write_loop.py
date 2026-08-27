@@ -19,6 +19,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
 
 from console_runtime.contracts import CANDIDATE_TYPES, CANDIDATE_STATUSES  # noqa: E402
+from console_runtime.canonical import CanonicalSession  # noqa: E402
+from console_runtime.projects import (  # noqa: E402
+    GLOBAL_GOVERNANCE_RESOLUTION_METHOD, ResolvedRoomBinding,
+    resolve_global_governance_binding)
 from console_runtime.write_loop import (  # noqa: E402
     ApprovalBindingError, WriteLoopError)
 
@@ -168,6 +172,42 @@ def test_C2_inline_agent_report_reuses_controlled_envelope_store(loop):
     assert loop.prepare(cand["candidate_id"])["status"] == "READY_FOR_REVIEW"
 
 
+def test_C2_system_resolved_global_binding_prepares_without_canonical_write(
+        loop, world):
+    before = journal_snapshot(world["data_dir"])
+    with CanonicalSession(world["data_dir"]) as canonical:
+        _project, global_room, binding = resolve_global_governance_binding(
+            "project:sandbox-alpha", canonical=canonical,
+            run_dir_path=loop.run_dir)
+
+    candidate = loop.intake_agent_report(
+        "Controlled GLOBAL governance evidence.",
+        agent_name="Codex", report_id="global-binding-success",
+        candidate_type="DECISION", claim="GLOBAL governance candidate",
+        claim_domain="POLICY", project_id="project:sandbox-alpha",
+        sensitivity_hint="INTERNAL", _resolved_room_binding=binding)
+    assert candidate["room_id"] == global_room["room_id"]
+    assert candidate["status"] == "DETECTED"
+    prepared = loop.prepare(candidate["candidate_id"])
+    assert prepared["status"] == "READY_FOR_REVIEW", prepared
+    assert journal_snapshot(world["data_dir"]) == before
+
+
+def test_C2_global_binding_rejects_forged_non_global_room(loop, world):
+    forged = ResolvedRoomBinding(
+        project_id="project:sandbox-alpha",
+        room_id=world["ids"]["active_room"],
+        authority_scope="GLOBAL",
+        resolution_method=GLOBAL_GOVERNANCE_RESOLUTION_METHOD)
+    with pytest.raises(WriteLoopError, match="CONTROLLED_ROOM_BINDING_INVALID"):
+        loop.intake_agent_report(
+            "Forged Room binding must fail closed.",
+            agent_name="Codex", report_id="global-binding-forged",
+            candidate_type="DECISION", claim="Forged binding",
+            claim_domain="POLICY", project_id="project:sandbox-alpha",
+            sensitivity_hint="INTERNAL", _resolved_room_binding=forged)
+
+
 def test_C2_revise_and_attach_evidence_invalidate_old_binding(loop):
     cand = loop.intake_agent_report(
         "Primary AgentReport evidence for candidate revision.",
@@ -313,6 +353,33 @@ def test_C5_approve_commits_full_chain(loop, world):
             "FTS 应发现新提交 memory"
     # candidate 状态机终态
     assert loop.store.get(cand["candidate_id"])["status"] == "APPROVED"
+
+
+def test_C5_controlled_global_binding_uses_existing_commit_chain(loop, world):
+    with CanonicalSession(world["data_dir"]) as canonical:
+        _project, global_room, binding = resolve_global_governance_binding(
+            "project:sandbox-alpha", canonical=canonical,
+            run_dir_path=loop.run_dir)
+    candidate = loop.intake_agent_report(
+        "Human-approved GLOBAL governance evidence.",
+        agent_name="Codex", report_id="global-binding-approved",
+        candidate_type="DECISION", claim="Approved GLOBAL governance fact",
+        claim_domain="POLICY", project_id="project:sandbox-alpha",
+        sensitivity_hint="INTERNAL", _resolved_room_binding=binding)
+    loop.prepare(candidate["candidate_id"])
+    prepared = loop.store.get(candidate["candidate_id"])
+
+    result = loop.approve(
+        candidate["candidate_id"],
+        candidate_digest_confirm=prepared["candidate_digest"],
+        review_packet_digest_confirm=prepared["review_packet_digest"],
+        approved_by="pytest-human")
+
+    assert result["status"] == "APPROVED"
+    with CanonicalSession(world["data_dir"]) as canonical:
+        memory = canonical.get_entity(result["canonical_refs"]["memory_id"])
+    assert memory["room_id"] == global_room["room_id"]
+    assert memory["authority_scope"] == "GLOBAL"
 
 
 def test_C5_approve_recorded_in_candidate(loop, world):

@@ -214,6 +214,17 @@ def build_write_frontdoor_contract():
                 "RETRYABLE_ERROR": "Transport friction; no ingestion terminal state formed.",
             },
         },
+        "global_governance_route": {
+            "availability": "LOCAL_CLI_ONLY",
+            "command_option": "--submission-scope GLOBAL_GOVERNANCE",
+            "mcp_available": False,
+            "room_resolution": "CANONICAL_GLOBAL_ROOM",
+            "caller_may_select_room": False,
+            "authority_scope": "GLOBAL",
+            "requires_human_confirmation": True,
+            "machine_auto_promotion": False,
+            "canonical_effect_before_approval": "NONE",
+        },
         "candidate_route": {
             "tool": "emh_memory_work",
             "wire_request_shape": {"action": "create", "request": {}},

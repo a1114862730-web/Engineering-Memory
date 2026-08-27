@@ -36,7 +36,9 @@ from .candidate_store import (CandidateConflictError, CandidateStore,
 from .canonical import CanonicalSession
 from .contracts import (MEMORY_TYPE_BY_CANDIDATE_TYPE, PROJECT_CONTEXT_REQUIRED)
 from .paths import canonical_root, readmodel_dir, run_dir
-from .projects import ProjectResolutionError, resolve_project
+from .projects import (GLOBAL_GOVERNANCE_RESOLUTION_METHOD,
+                       ProjectResolutionError, ResolvedRoomBinding,
+                       resolve_project)
 
 # candidate 状态机合法推进（REJECTED/APPROVED terminal；STALE/FAILED 可重试）
 _PREPARE_ALLOWED_FROM = ("DETECTED", "FAILED", "STALE")
@@ -79,6 +81,56 @@ class ApprovalBindingError(WriteLoopError):
     def __init__(self, message, stale_report=None):
         super().__init__(message)
         self.stale_report = stale_report
+
+
+class _ControlledGlobalAdmissionState:
+    """Read-only admission view for one system-resolved GLOBAL Room."""
+
+    def __init__(self, state, binding):
+        self._state = state
+        self._binding = binding
+
+    def get(self, entity_id):
+        entry = self._state.get(entity_id)
+        if entity_id != self._binding.room_id or entry is None:
+            return entry
+        entity_type, room = entry
+        if (entity_type != "ROOM"
+                or room.get("room_type") != "GLOBAL"
+                or room.get("status") != "ALWAYS"
+                or room.get("project_id") is not None
+                or room.get("authority_scope") != "GLOBAL"):
+            return entry
+        # Reuse the frozen Pipeline unchanged.  Only this instance-local,
+        # read-only admission view maps the already verified GLOBAL target to
+        # the router's ACTIVE PROJECT shape; the normalized entity retains the
+        # canonical Room id and GLOBAL authority_scope.
+        room["room_type"] = "PROJECT"
+        room["status"] = "ACTIVE"
+        room["project_id"] = self._binding.project_id
+        return entity_type, room
+
+
+class _ControlledGlobalAdmissionEngine:
+    def __init__(self, engine, binding):
+        self._engine = engine
+        self.state = _ControlledGlobalAdmissionState(engine.state, binding)
+
+    def close(self):
+        self._engine.close()
+
+
+class _ControlledGlobalIngestionPipeline(IngestionPipeline):
+    """Existing Pipeline with a bounded, instance-local GLOBAL admission view."""
+
+    def __init__(self, *args, resolved_binding, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._resolved_binding = resolved_binding
+
+    def _readonly_engine(self):
+        engine = super()._readonly_engine()
+        return _ControlledGlobalAdmissionEngine(
+            engine, self._resolved_binding)
 
 
 def build_normalize_params(candidate_type, claim, claim_domain, *,
@@ -172,7 +224,7 @@ class WriteLoop:
                             source_revision=None, sensitivity_hint=None,
                             confidence="MEDIUM", authority_level=None,
                             verification_status=None, source_filename=None,
-                            note=None):
+                            note=None, _resolved_room_binding=None):
         """Inline AgentReport -> Candidate（硬上限 1 MiB，先 gate 后存原文）。
 
         report 只接受 inline str/bytes；Adapter 的 1 MiB / UTF-8 strict 守卫在
@@ -191,7 +243,9 @@ class WriteLoop:
         claim = claim.strip()
         if not claim:
             raise WriteLoopError("claim 必须为非空字符串")
-        project, room = self._resolve_project_room(project_id, working_dir)
+        project, room = self._resolve_project_room(
+            project_id, working_dir,
+            resolved_binding=_resolved_room_binding)
         result = AgentReportAdapter().read_source(
             raw, agent_name=agent_name, report_id=report_id,
             source_revision=source_revision,
@@ -206,10 +260,12 @@ class WriteLoop:
             candidate_type, claim, claim_domain, confidence=confidence,
             authority_level=authority_level,
             verification_status=verification_status)
-        self._preflight_envelope(envelope, normalize_params)
+        pipeline = self._pipeline_for_binding(_resolved_room_binding)
+        self._preflight_envelope(
+            envelope, normalize_params, pipeline=pipeline)
         # 仅在 sensitivity 已通过后复用现有受控 envelope store；不另造
         # Candidate payload store，也不把原文写进 candidates.jsonl。
-        save_envelope(self.pipeline.root, envelope)
+        save_envelope(pipeline.root, envelope)
         intake_source = {
             "adapter_id": AgentReportAdapter.adapter_id,
             "adapter_version": AgentReportAdapter.adapter_version,
@@ -226,17 +282,25 @@ class WriteLoop:
             "source_content_hash": envelope["source_content_hash"],
             "sensitivity_hint": sensitivity_hint,
         }
+        if _resolved_room_binding is not None:
+            intake_source["controlled_room_binding"] = {
+                "project_id": _resolved_room_binding.project_id,
+                "room_id": _resolved_room_binding.room_id,
+                "authority_scope": _resolved_room_binding.authority_scope,
+                "resolution_method": _resolved_room_binding.resolution_method,
+            }
         evidence = evidence_from_envelope(
             envelope, source_filename=result.source_filename)
+        extra = {"intake_method": "inline_agent_report", "note": note,
+                 "project_resolution": {k: project[k]
+                                        for k in ("project_id", "method")}}
         return self.store.create(
             candidate_type=candidate_type,
             project_id=project["project_id"], room_id=room["room_id"],
             claim=claim, claim_domain=claim_domain, evidence=evidence,
             normalize_params=normalize_params,
             sensitivity_hint=sensitivity_hint, intake_source=intake_source,
-            extra={"intake_method": "inline_agent_report", "note": note,
-                   "project_resolution": {k: project[k]
-                                          for k in ("project_id", "method")}})
+            extra=extra)
 
     def intake_runtime_receipt(self, receipt, *, receipt_kind, candidate_type,
                                claim, claim_domain, project_id=None,
@@ -440,18 +504,35 @@ class WriteLoop:
                    "project_resolution": {k: project[k]
                                           for k in ("project_id", "method")}})
 
-    def _resolve_project_room(self, project_id, working_dir):
+    def _resolve_project_room(self, project_id, working_dir,
+                              resolved_binding=None):
         with CanonicalSession(self.data_dir) as canon:
             project = resolve_project(project_id, working_dir, canonical=canon)
             if not project["verified"]:
                 raise WriteLoopError(
                     "%s: canonical 中无 ACTIVE PROJECT Room（%s）"
                     % (PROJECT_CONTEXT_REQUIRED, project["project_id"]))
-            room = canon.active_project_room(project["project_id"])
-            if room is None:
-                raise WriteLoopError(
-                    "%s: project 无 ACTIVE Room 可接收候选（%s）"
-                    % (PROJECT_CONTEXT_REQUIRED, project["project_id"]))
+            if resolved_binding is None:
+                room = canon.active_project_room(project["project_id"])
+                if room is None:
+                    raise WriteLoopError(
+                        "%s: project 无 ACTIVE Room 可接收候选（%s）"
+                        % (PROJECT_CONTEXT_REQUIRED, project["project_id"]))
+            else:
+                if not isinstance(resolved_binding, ResolvedRoomBinding):
+                    raise WriteLoopError("CONTROLLED_ROOM_BINDING_REQUIRED")
+                room = canon.global_room()
+                if (resolved_binding.project_id != project["project_id"]
+                        or resolved_binding.authority_scope != "GLOBAL"
+                        or resolved_binding.resolution_method
+                        != GLOBAL_GOVERNANCE_RESOLUTION_METHOD
+                        or room is None
+                        or resolved_binding.room_id != room.get("room_id")
+                        or room.get("room_type") != "GLOBAL"
+                        or room.get("status") != "ALWAYS"
+                        or room.get("project_id") is not None
+                        or room.get("authority_scope") != "GLOBAL"):
+                    raise WriteLoopError("CONTROLLED_ROOM_BINDING_INVALID")
         return project, room
 
     # ======================================================================
@@ -487,6 +568,7 @@ class WriteLoop:
         np = dict(candidate.get("normalize_params") or {})
         np["claim_text"] = candidate["claim"]
         np["claim_domain"] = candidate["claim_domain"]
+        pipeline = self._pipeline_for_candidate(candidate)
         attachment_envelopes = []
         try:
             for attachment in candidate.get("evidence_attachments") or []:
@@ -500,14 +582,15 @@ class WriteLoop:
                 if expected_hash != attached_envelope["source_content_hash"]:
                     raise WriteLoopError(
                         "attached evidence content_hash 不匹配")
-                self._preflight_envelope(attached_envelope, np)
+                self._preflight_envelope(
+                    attached_envelope, np, pipeline=pipeline)
                 attachment_envelopes.append(attached_envelope)
         except Exception as exc:
             return self._prepare_failed(
                 candidate_id,
                 errors=["attached evidence 校验失败: %r" % (exc,)],
                 expected_candidate_digest=candidate["candidate_digest"])
-        report = self.pipeline.dry_run(
+        report = pipeline.dry_run(
             envelope,
             claim_text=np["claim_text"],
             memory_type=np.get("memory_type") or "FACT",
@@ -594,6 +677,7 @@ class WriteLoop:
             raise WriteLoopError("candidate %s 无 envelope（请先 prepare）"
                                  % candidate_id)
         np = candidate.get("normalize_params") or {}
+        pipeline = self._pipeline_for_candidate(candidate)
         attachment_envelopes = []
         try:
             for attachment in candidate.get("evidence_attachments") or []:
@@ -626,7 +710,7 @@ class WriteLoop:
         except CandidateConflictError as exc:
             raise WriteLoopError(str(exc)) from exc
         try:
-            report = self.pipeline.approve(
+            report = pipeline.approve(
                 envelope,
                 claim_text=np.get("claim_text") or candidate["claim"],
                 memory_type=np.get("memory_type") or "FACT",
@@ -855,10 +939,11 @@ class WriteLoop:
         raise WriteLoopError("未知 adapter: %r"
                              % intake_source.get("adapter_id"))
 
-    def _preflight_envelope(self, envelope, normalize_params):
+    def _preflight_envelope(self, envelope, normalize_params, pipeline=None):
         """零 durable write 的完整 gate；供 inline 原文落 source store 前调用。"""
         np = dict(normalize_params or {})
-        prep = self.pipeline._prepare(
+        active_pipeline = pipeline or self.pipeline
+        prep = active_pipeline._prepare(
             envelope,
             claim_text=np.get("claim_text") or "AgentReport evidence",
             memory_type=np.get("memory_type") or "FACT",
@@ -881,6 +966,34 @@ class WriteLoop:
         if not sensitivity.get("class"):
             raise WriteLoopError("SENSITIVITY_NOT_EVALUATED")
         return {"admission": admission, "sensitivity": sensitivity}
+
+    def _pipeline_for_candidate(self, candidate):
+        raw = (candidate.get("intake_source") or {}).get(
+            "controlled_room_binding")
+        if raw is None:
+            return self.pipeline
+        expected = {
+            "project_id", "room_id", "authority_scope", "resolution_method"}
+        if not isinstance(raw, dict) or set(raw) != expected:
+            raise WriteLoopError("CONTROLLED_ROOM_BINDING_INVALID")
+        binding = ResolvedRoomBinding(**raw)
+        self._resolve_project_room(
+            candidate.get("project_id"), None, resolved_binding=binding)
+        if candidate.get("room_id") != binding.room_id:
+            raise WriteLoopError("CONTROLLED_ROOM_BINDING_INVALID")
+        return self._pipeline_for_binding(binding)
+
+    def _pipeline_for_binding(self, binding):
+        if binding is None:
+            return self.pipeline
+        if not isinstance(binding, ResolvedRoomBinding):
+            raise WriteLoopError("CONTROLLED_ROOM_BINDING_REQUIRED")
+        return _ControlledGlobalIngestionPipeline(
+            data_dir=self.data_dir,
+            root=os.path.join(self.data_dir, "ingestion"),
+            readmodel_dir=self.readmodel_dir,
+            project_roots=self._known_project_roots(),
+            resolved_binding=binding)
 
     @property
     def pipeline(self):

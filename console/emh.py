@@ -30,7 +30,9 @@ from console_runtime.material_mainline import MaterialMainline
 from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.paths import canonical_root, run_dir
 from console_runtime.projects import (ProjectResolutionError, known_projects,
-                                      resolve_project)
+                                      resolve_project,
+                                      SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
+                                      SUBMISSION_SCOPE_PROJECT)
 from console_runtime.recall import RecallEngine
 from console_runtime.relation_work import RelationWork, RelationWorkError
 from console_runtime.receipt_producer import (ReceiptProducer,
@@ -486,7 +488,7 @@ def cmd_submit_receipt(args):
                           "message": type(exc).__name__}, ensure_ascii=False))
         return 2
     result = OrchestratorGateway().submit_engineering_receipt(
-        receipt, transport="CLI")
+        receipt, transport="CLI", submission_scope=args.submission_scope)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result.get("transport_status") != "OK":
         return 3
@@ -617,6 +619,12 @@ def build_parser():
         "submit-receipt",
         help="Submit ENGINEERING_FACT_RECEIPT_V1（共享 MCP/CLI Gateway）")
     p.add_argument("--file", required=True, help="UTF-8 JSON receipt 文件")
+    p.add_argument(
+        "--submission-scope",
+        choices=(SUBMISSION_SCOPE_PROJECT,
+                 SUBMISSION_SCOPE_GLOBAL_GOVERNANCE),
+        default=SUBMISSION_SCOPE_PROJECT,
+        help="System-resolved target scope; GLOBAL_GOVERNANCE is local CLI only")
     p.set_defaults(fn=cmd_submit_receipt)
     return parser
 

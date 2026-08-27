@@ -97,6 +97,19 @@ def test_lifecycle_and_security_do_not_grant_agent_canonical_authority():
         == "EMH_EXTERNAL_TOOL_CONTRACT_VISIBILITY_POLICY"
     assert repair["canonical_effect"] == "NONE"
 
+    global_route = contract["global_governance_route"]
+    assert global_route == {
+        "availability": "LOCAL_CLI_ONLY",
+        "command_option": "--submission-scope GLOBAL_GOVERNANCE",
+        "mcp_available": False,
+        "room_resolution": "CANONICAL_GLOBAL_ROOM",
+        "caller_may_select_room": False,
+        "authority_scope": "GLOBAL",
+        "requires_human_confirmation": True,
+        "machine_auto_promotion": False,
+        "canonical_effect_before_approval": "NONE",
+    }
+
 
 def test_gateway_contract_is_context_free_and_has_zero_runtime_revision():
     gateway = object.__new__(OrchestratorGateway)
@@ -133,6 +146,10 @@ def test_tools_list_makes_contract_first_and_receipt_first_discoverable(
             "properties": {}, "title": "emh_write_contractArguments",
             "type": "object",
         }
+        receipt_schema = tools["emh_submit_engineering_receipt"].inputSchema
+        assert set(receipt_schema["properties"]) == {"receipt"}
+        assert "submission_scope" not in receipt_schema["properties"]
+        assert "room_id" not in receipt_schema["properties"]
 
     anyio.run(run)
 
