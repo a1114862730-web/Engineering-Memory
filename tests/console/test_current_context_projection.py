@@ -12,6 +12,7 @@ def _receipt(**overrides):
         "receipt_id": "EFR-" + "A" * 32,
         "project_id": PROJECT,
         "goal_id": "GOAL-APPROVED",
+        "receipt_type": "CONSTRUCTION",
         "outcome": {"result": "PARTIAL", "resulting_state": {}},
         "decisions": [{"decision": "Repair projection"}],
         "next_actions": [{"action": "RUN_REVIEW"}],
@@ -226,3 +227,74 @@ def test_same_priority_conflict_fails_closed_instead_of_using_candidate_id():
         "reason": "SOURCE_CONFLICT",
     }
     assert "ACTIVE_GOAL_SOURCE_CONFLICT" in result["evidence_gaps"]
+
+
+def test_retrospective_receipts_are_never_current_context_sources():
+    for index, receipt_type in enumerate((
+            "INCIDENT_HISTORY", "RUNTIME_ACCEPTANCE", "READ_ONLY_REVIEW",
+            "GOAL_CLOSEOUT", "UNMAPPED_FUTURE_TYPE"), 1):
+        candidate = _candidate(candidate_id="CAND-HISTORY-%d" % index)
+        receipt = _receipt(
+            receipt_id="EFR-" + str(index) * 32,
+            receipt_type=receipt_type,
+            goal_id="GOAL-HISTORICAL",
+            outcome={"result": "PASS", "resulting_state": {
+                "status": "HISTORICAL_RECORD_COMPLETED",
+            }},
+            next_actions=[{"action": "DIAGNOSE_OLD_INCIDENT"}],
+            unresolved=[{"type": "OLD_BLOCKER"}],
+        )
+        result = _build([candidate], {candidate["candidate_id"]: receipt})
+        for field in ("active_goal", "current_phase", "latest_decision",
+                      "next_action", "blockers"):
+            assert result["projection"][field]["status"] == "EVIDENCE_GAP"
+
+
+def test_fix_receipt_keeps_existing_projection_compatibility():
+    candidate = _candidate(candidate_id="CAND-FIX")
+    receipt = _receipt(
+        receipt_id="EFR-" + "9" * 32,
+        receipt_type="FIX",
+        goal_id="GOAL-FIX-A",
+        outcome={"result": "PASS", "resulting_state": {
+            "current_phase": "FIX_VERIFIED",
+        }},
+        next_actions=[{"action": "INDEPENDENT_REVIEW"}],
+        unresolved=[],
+    )
+
+    projection = _build(
+        [candidate], {candidate["candidate_id"]: receipt})["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-FIX-A"
+    assert projection["current_phase"]["value"] == "FIX_VERIFIED"
+    assert projection["next_action"]["value"] == {
+        "action": "INDEPENDENT_REVIEW"}
+
+
+def test_retrospective_explicit_current_blocker_remains_conditionally_eligible():
+    candidate = _candidate(candidate_id="CAND-CURRENT-BLOCKER")
+    receipt = _receipt(
+        receipt_id="EFR-" + "8" * 32,
+        receipt_type="INCIDENT_HISTORY",
+        goal_id="GOAL-OLD-INCIDENT",
+        outcome={"result": "PARTIAL", "resulting_state": {
+            "current_context": {
+                "blockers": [{
+                    "type": "UNRESOLVED_PROTOCOL_GAP",
+                    "status": "CURRENT",
+                }],
+            },
+        }},
+        next_actions=[{"action": "HISTORICAL_ACTION_MUST_NOT_LEAK"}],
+    )
+
+    projection = _build(
+        [candidate], {candidate["candidate_id"]: receipt})["projection"]
+
+    assert projection["blockers"]["status"] == "AVAILABLE"
+    assert projection["blockers"]["value"] == [{
+        "type": "UNRESOLVED_PROTOCOL_GAP", "status": "CURRENT"}]
+    assert projection["blockers"]["source"]["priority"] == 2
+    assert projection["active_goal"]["value"] is None
+    assert projection["next_action"]["value"] is None

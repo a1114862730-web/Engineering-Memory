@@ -11,6 +11,7 @@ EMH_CONTEXT_PACK_V1（Interaction Runtime 与 UI/CLI/API 的共享语义）。
 - Context Pack 必须 deterministic：相同 canonical_revision + query + scope +
   budget 重复运行得到相同结果（全排序 + JCS）。
 """
+from collections import namedtuple
 
 # ---------------------------------------------------------------------------
 # Candidate 契约
@@ -47,6 +48,156 @@ MEMORY_TYPE_BY_CANDIDATE_TYPE = {
     "TASK_CLOSEOUT": "SUMMARY",
     "EXPLICIT_REMEMBER": "FACT",
 }
+
+# ---------------------------------------------------------------------------
+# Receipt semantic spine
+# ---------------------------------------------------------------------------
+# This is the single receipt_type -> Candidate/Canonical/Recall mapping used by
+# the Receipt Gateway, read-time compatibility bridges and public write
+# contract.  Receipt types remain open at the receipt schema boundary, so an
+# unknown token has an explicit fail-closed semantic profile instead of being
+# silently promoted to TASK_CLOSEOUT.
+RECEIPT_SEMANTIC_PROFILE_VERSION = "EMH_RECEIPT_SEMANTIC_PROFILE_V1"
+
+ReceiptSemanticProfile = namedtuple(
+    "ReceiptSemanticProfile",
+    (
+        "candidate_type", "claim_domain", "canonical_entity_type",
+        "canonical_memory_type", "recall_intents",
+        "current_context_eligibility", "retrospective",
+        "true_goal_closeout",
+    ),
+)
+
+
+def _receipt_profile(candidate_type, claim_domain, recall_intents, *,
+                     current_context_eligibility, retrospective,
+                     true_goal_closeout=False):
+    return ReceiptSemanticProfile(
+        candidate_type=candidate_type,
+        claim_domain=claim_domain,
+        canonical_entity_type="MEMORY",
+        canonical_memory_type=MEMORY_TYPE_BY_CANDIDATE_TYPE[candidate_type],
+        recall_intents=tuple(recall_intents),
+        current_context_eligibility=current_context_eligibility,
+        retrospective=bool(retrospective),
+        true_goal_closeout=bool(true_goal_closeout),
+    )
+
+
+_CURRENT_ENGINEERING = _receipt_profile(
+    "EXPLICIT_REMEMBER", "INTERPRETATION", ("CURRENT_CONTEXT", "HISTORY"),
+    current_context_eligibility="DIRECT", retrospective=False)
+_HISTORICAL_ENGINEERING = _receipt_profile(
+    "EXPLICIT_REMEMBER", "INTERPRETATION", ("HISTORY", "EVIDENCE"),
+    current_context_eligibility="CONDITIONAL", retrospective=True)
+_DECISION = _receipt_profile(
+    "DECISION", "INTERPRETATION", ("DECISION", "HISTORY", "WHY"),
+    current_context_eligibility="DIRECT", retrospective=False)
+_POLICY_DECISION = _receipt_profile(
+    "DECISION", "POLICY", ("DECISION", "HISTORY", "WHY"),
+    current_context_eligibility="DIRECT", retrospective=False)
+_INCIDENT_HISTORY = _receipt_profile(
+    "INCIDENT", "RUNTIME", ("INCIDENT", "HISTORY", "WHY", "TIMELINE"),
+    current_context_eligibility="CONDITIONAL", retrospective=True)
+_RUNTIME_OBSERVATION = _receipt_profile(
+    "RUNTIME_OBSERVATION", "RUNTIME", ("EVIDENCE", "HISTORY", "TIMELINE"),
+    current_context_eligibility="CONDITIONAL", retrospective=True)
+_TRUE_GOAL_CLOSEOUT = _receipt_profile(
+    "TASK_CLOSEOUT", "INTERPRETATION", ("HISTORY", "TIMELINE"),
+    current_context_eligibility="INELIGIBLE", retrospective=True,
+    true_goal_closeout=True)
+
+RECEIPT_SEMANTIC_PROFILES = {
+    # Active construction records may supply explicit current goal state.
+    "CONSTRUCTION": _CURRENT_ENGINEERING,
+    "FIX": _CURRENT_ENGINEERING,
+    "TASK_ADMISSION": _CURRENT_ENGINEERING,
+
+    # Review/completion records remain recallable history but are not current
+    # engineering-state authority merely because their Candidate is approved.
+    "TASK_COMPLETED": _HISTORICAL_ENGINEERING,
+    "TASK_EXECUTION_RECEIPT": _HISTORICAL_ENGINEERING,
+    "READ_ONLY_INVESTIGATION": _HISTORICAL_ENGINEERING,
+    "READ_ONLY_REVIEW": _HISTORICAL_ENGINEERING,
+    "ARCHITECTURE_RED_TEAM": _HISTORICAL_ENGINEERING,
+
+    # Decision-bearing receipt types use the existing DECISION Candidate; only
+    # the explicit policy reconciliation route has POLICY claim-domain status.
+    "ARCHITECTURE_DESIGN": _DECISION,
+    "GOAL_TREE_RECONCILIATION": _DECISION,
+    "POLICY_RECONCILIATION": _POLICY_DECISION,
+
+    # Incident/runtime records have distinct Canonical memory semantics.
+    "INCIDENT_HISTORY": _INCIDENT_HISTORY,
+    "ENGINEERING_USAGE_FRICTION": _INCIDENT_HISTORY,
+    "RUNTIME_ACCEPTANCE": _RUNTIME_OBSERVATION,
+    "SELF_USAGE_TEST": _RUNTIME_OBSERVATION,
+    "VERIFICATION": _RUNTIME_OBSERVATION,
+
+    # This is the only receipt_type with true TASK_CLOSEOUT semantics.
+    "GOAL_CLOSEOUT": _TRUE_GOAL_CLOSEOUT,
+}
+
+UNKNOWN_RECEIPT_SEMANTIC_PROFILE = _receipt_profile(
+    "EXPLICIT_REMEMBER", "INTERPRETATION", ("HISTORY", "EVIDENCE"),
+    current_context_eligibility="CONDITIONAL", retrospective=True)
+
+# Stage 1 compatibility is read-time only: no Canonical rewrite, deletion or
+# duplicate Receipt.  The exact entity was historically ingested as
+# MEMORY/SUMMARY because the old Gateway fell through to TASK_CLOSEOUT.
+LEGACY_RECEIPT_SEMANTIC_OVERRIDES = {
+    "MEM-3Q9ENDCTCSMXPEYCS3PM1XEZMS": "INCIDENT_HISTORY",
+}
+
+
+def receipt_semantic_profile(receipt_type):
+    """Return (profile, known) for an exact normalized receipt_type token."""
+    normalized = str(receipt_type or "").strip().upper()
+    profile = RECEIPT_SEMANTIC_PROFILES.get(normalized)
+    if profile is None:
+        return UNKNOWN_RECEIPT_SEMANTIC_PROFILE, False
+    return profile, True
+
+
+def receipt_candidate_type(receipt):
+    """Resolve Candidate semantics without open-ended role/content inference."""
+    profile, known = receipt_semantic_profile(receipt.get("receipt_type"))
+    # Preserve the established failed/blocked/evidence-gap incident behavior,
+    # while GOAL_CLOSEOUT remains the sole true TASK_CLOSEOUT route.
+    result = ((receipt.get("outcome") or {}).get("result") or "").upper()
+    if known and not profile.true_goal_closeout and result in (
+            "FAILED", "BLOCKED", "EVIDENCE_GAP"):
+        return "INCIDENT"
+    return profile.candidate_type
+
+
+def receipt_type_from_claim(claim):
+    """Read the exact Gateway claim header; never infer from free text."""
+    if not isinstance(claim, str):
+        return None
+    for line in claim.splitlines():
+        if line.startswith("receipt_type="):
+            value = line.partition("=")[2].strip()
+            return value if value else None
+    return None
+
+
+def receipt_semantic_contract(profile):
+    """Return a JSON-safe public view of a semantic profile."""
+    return {
+        "candidate_type": profile.candidate_type,
+        "claim_domain": profile.claim_domain,
+        "canonical_semantic": {
+            "entity_type": profile.canonical_entity_type,
+            "memory_type": profile.canonical_memory_type,
+        },
+        "recall_semantic": list(profile.recall_intents),
+        "current_context_eligibility": profile.current_context_eligibility,
+        "current_context_force_include": False,
+        "history_or_retrospective": profile.retrospective,
+        "true_goal_closeout": profile.true_goal_closeout,
+    }
 
 # Candidate 必填字段（EMH_MEMORY_CANDIDATE_V1 最小契约；缺省值由 store 填充）
 CANDIDATE_REQUIRED_FIELDS = (

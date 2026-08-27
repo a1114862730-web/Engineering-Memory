@@ -6,7 +6,15 @@ The candidate request-field registry is shared with the orchestrator so the
 public discovery surface and closed-field validation cannot drift.
 """
 
-from .contracts import CANDIDATE_STATUSES, CANDIDATE_TYPES
+from .contracts import (
+    CANDIDATE_STATUSES,
+    CANDIDATE_TYPES,
+    LEGACY_RECEIPT_SEMANTIC_OVERRIDES,
+    RECEIPT_SEMANTIC_PROFILES,
+    RECEIPT_SEMANTIC_PROFILE_VERSION,
+    UNKNOWN_RECEIPT_SEMANTIC_PROFILE,
+    receipt_semantic_contract,
+)
 from .receipt_schema import (
     ACTOR_ROLES,
     CONTENT_SECTIONS,
@@ -109,6 +117,58 @@ def _receipt_example():
         "constraints": [{"constraint": "NO_DIRECT_CANONICAL_WRITE"}],
         "evidence": [],
         "git": {"before": None, "after": None},
+    }
+
+
+def _receipt_semantics_contract():
+    return {
+        "profile_version": RECEIPT_SEMANTIC_PROFILE_VERSION,
+        "classification_rule": "EXACT_RECEIPT_TYPE_PROFILE",
+        "mapping": {
+            receipt_type: receipt_semantic_contract(profile)
+            for receipt_type, profile in sorted(
+                RECEIPT_SEMANTIC_PROFILES.items())
+        },
+        "unknown_fallback": {
+            "receipt_type": "UNKNOWN_OR_UNMAPPED",
+            **receipt_semantic_contract(UNKNOWN_RECEIPT_SEMANTIC_PROFILE),
+            "rule": "EXPLICIT_HISTORY_FALLBACK_NEVER_TASK_CLOSEOUT",
+            "recording_allowed": True,
+            "authority_escalation": False,
+            "task_closeout_semantics": False,
+            "incident_semantics": False,
+            "policy_semantics": False,
+        },
+        "rules": {
+            "responsibility": "IDENTITY_BOUNDARY_AND_ELIGIBILITY_ONLY",
+            "downstream_autonomy": [
+                "RECALL_RANKING", "BUDGET_COMPARTMENTS",
+                "CURRENT_CONTEXT_CURRENTNESS", "GOAL_LIFECYCLE_PROJECTION",
+            ],
+            "true_closeout": "ONLY_GOAL_CLOSEOUT",
+            "incident": (
+                "INCIDENT_HISTORY and ENGINEERING_USAGE_FRICTION map to "
+                "INCIDENT -> MEMORY/EVENT -> INCIDENT/HISTORY recall."),
+            "runtime_observation": (
+                "RUNTIME_ACCEPTANCE, SELF_USAGE_TEST and VERIFICATION map to "
+                "RUNTIME_OBSERVATION -> MEMORY/FACT."),
+            "historical_current_context": (
+                "Retrospective records are not current merely because they are "
+                "latest. CONDITIONAL profiles require explicit structured "
+                "current-state evidence and downstream lifecycle judgment."),
+            "failure_compatibility": (
+                "For known mapped non-closeout receipt types, FAILED, BLOCKED "
+                "and EVIDENCE_GAP outcomes map to INCIDENT. Unknown types stay "
+                "on the neutral fallback."),
+        },
+        "read_time_compatibility": {
+            entity_id: {
+                "reinterpret_as_receipt_type": receipt_type,
+                "mutation": "NONE",
+            }
+            for entity_id, receipt_type in sorted(
+                LEGACY_RECEIPT_SEMANTIC_OVERRIDES.items())
+        },
     }
 
 
@@ -353,6 +413,7 @@ def build_write_frontdoor_contract():
                 "REJECTED": "Contract, project, sensitivity, policy, or prepare gate rejected.",
                 "RETRYABLE_ERROR": "Transport friction; no ingestion terminal state formed.",
             },
+            "receipt_semantics": _receipt_semantics_contract(),
         },
         "git_contract": _git_contract(),
         "global_governance_route": {

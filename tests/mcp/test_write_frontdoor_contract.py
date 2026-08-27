@@ -63,6 +63,48 @@ def test_receipt_example_is_valid_and_candidate_example_uses_allowed_fields():
             "evidence_text"} <= set(example["request"])
 
 
+def test_fresh_agent_can_mechanically_discover_receipt_semantics():
+    semantics = build_write_frontdoor_contract()["receipt_first"][
+        "receipt_semantics"]
+    mapping = semantics["mapping"]
+
+    assert semantics["classification_rule"] == "EXACT_RECEIPT_TYPE_PROFILE"
+    assert mapping["GOAL_CLOSEOUT"]["candidate_type"] == "TASK_CLOSEOUT"
+    assert mapping["GOAL_CLOSEOUT"]["true_goal_closeout"] is True
+    assert all(
+        receipt_type == "GOAL_CLOSEOUT"
+        for receipt_type, profile in mapping.items()
+        if profile["candidate_type"] == "TASK_CLOSEOUT")
+
+    incident = mapping["INCIDENT_HISTORY"]
+    assert incident["canonical_semantic"] == {
+        "entity_type": "MEMORY", "memory_type": "EVENT"}
+    assert "INCIDENT" in incident["recall_semantic"]
+    assert incident["history_or_retrospective"] is True
+    assert incident["current_context_eligibility"] == "CONDITIONAL"
+    assert incident["current_context_force_include"] is False
+
+    runtime = mapping["RUNTIME_ACCEPTANCE"]
+    assert runtime["candidate_type"] == "RUNTIME_OBSERVATION"
+    assert runtime["canonical_semantic"]["memory_type"] == "FACT"
+    assert runtime["current_context_eligibility"] == "CONDITIONAL"
+
+    unknown = semantics["unknown_fallback"]
+    assert unknown["candidate_type"] == "EXPLICIT_REMEMBER"
+    assert unknown["candidate_type"] != "TASK_CLOSEOUT"
+    assert unknown["current_context_eligibility"] == "CONDITIONAL"
+    assert unknown["current_context_force_include"] is False
+    assert unknown["recording_allowed"] is True
+    assert unknown["authority_escalation"] is False
+    assert unknown["incident_semantics"] is False
+    assert unknown["policy_semantics"] is False
+    assert semantics["rules"]["true_closeout"] == "ONLY_GOAL_CLOSEOUT"
+    assert semantics["rules"]["responsibility"] == \
+        "IDENTITY_BOUNDARY_AND_ELIGIBILITY_ONLY"
+    assert semantics["read_time_compatibility"][
+        "MEM-3Q9ENDCTCSMXPEYCS3PM1XEZMS"]["mutation"] == "NONE"
+
+
 def test_git_contract_exposes_shape_guard_states_and_machine_gate():
     contract = build_write_frontdoor_contract()
     git_contract = contract["git_contract"]

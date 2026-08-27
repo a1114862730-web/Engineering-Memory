@@ -25,6 +25,9 @@ from .contracts import (
     MAX_RECALL_QUERY_CHARS,
     RECALL_CONTRACT_VERSION,
     RECALL_INTENTS,
+    LEGACY_RECEIPT_SEMANTIC_OVERRIDES,
+    receipt_semantic_profile,
+    receipt_type_from_claim,
 )
 from .candidate_store import now_iso
 from .canonical import CanonicalSession
@@ -52,6 +55,9 @@ _RELATION_FIELDS_BY_TYPE = {
 _WHY_CAUSAL_RELATION_TYPES = frozenset({
     "TRIGGERED_BY", "MOTIVATED_BY", "RESOLVES",
 })
+
+_WHY_MIN_RESERVED_CHARS = 512
+_WHY_MAX_RESERVED_CHARS = 2048
 
 
 class RecallError(ValueError):
@@ -137,8 +143,12 @@ class RecallEngine:
             l2 = self._l2_relevant(canon, req, scope_rooms)
             l3 = self._l3_history(
                 canon, scope_rooms, l1, l2, superseded_ids) if deep else None
+            why_reserved = self._why_reserved_chars(req)
+            content_budget = req["budget"] - why_reserved
             pack.update(self._assemble(
-                canon, req, project, scope_rooms, l1, l2, l3, superseded_ids))
+                canon, req, project, scope_rooms, l1, l2, l3,
+                superseded_ids, content_budget=content_budget,
+                why_reserved=why_reserved))
             if req["intent"] == "PROVENANCE":
                 pack["provenance"] = self._provenance_search(
                     canon, req, scope_rooms, pack)
@@ -146,10 +156,13 @@ class RecallEngine:
                 pack["timeline"] = self._timeline(canon, scope_rooms, req["budget"])
             if req["intent"] == "WHY":
                 explanation_budget = max(
-                    0, req["budget"] - self._context_chars(pack))
+                    why_reserved, req["budget"] - self._context_chars(pack))
                 pack["explanation"] = self._why_evidence_chain(
                     canon, scope_rooms, pack, budget=explanation_budget)
             pack["context_chars"] = self._context_chars(pack)
+            pack["budget_report"]["context_chars"] = pack["context_chars"]
+            pack["budget_report"]["overflow"] = bool(
+                pack["budget_report"]["overflow_count"])
             pack["generated_at"] = now_iso()  # 唯一时间戳字段（deterministic 验证排除）
             return pack
 
@@ -232,6 +245,7 @@ class RecallEngine:
         """Project identity + Current decisions + Critical constraints。"""
         decisions = []
         constraints = []
+        hard_invariants = []
         for entity_type in ("DECISION", "MEMORY"):
             for entity in canon.entities_by_type(entity_type):
                 if entity.get("room_id") not in scope_rooms:
@@ -243,12 +257,17 @@ class RecallEngine:
                         decisions.append(entity)
                 else:
                     if (entity.get("memory_type") == "POLICY"
+                            and self._policy_domain_constraint(canon, entity)
                             and entity.get("status") not in _MEMORY_SUPERSEDED_STATUSES
                             and entity.get("freshness_status") != "STALE"):
                         constraints.append(entity)
+                        if self._hard_invariant(canon, entity):
+                            hard_invariants.append(entity)
         decisions.sort(key=lambda e: e["decision_id"])
         constraints.sort(key=lambda e: e["memory_id"])
-        return {"decisions": decisions, "constraints": constraints}
+        hard_invariants.sort(key=lambda e: e["memory_id"])
+        return {"decisions": decisions, "constraints": constraints,
+                "hard_invariants": hard_invariants}
 
     # ======================================================================
     # L2 Relevant（FTS discovery -> 独立资格裁决）
@@ -316,9 +335,13 @@ class RecallEngine:
     @staticmethod
     def _l2_entity_types(intent):
         if intent == "DECISION":
-            return ("DECISION",)
+            # Receipt Pipeline decisions are Canonical MEMORY/POLICY records;
+            # native DECISION entities remain supported alongside them.
+            return ("DECISION", "MEMORY")
         if intent == "INCIDENT":
-            return ("INCIDENT",)
+            # Receipt Pipeline incidents are Canonical MEMORY/EVENT records;
+            # the native INCIDENT entity remains supported in the same query.
+            return ("INCIDENT", "MEMORY")
         return ("MEMORY", "DECISION", "INCIDENT")
 
     # ======================================================================
@@ -430,8 +453,8 @@ class RecallEngine:
     # 组装 Context Pack（included / excluded / historical / why_*）
     # ======================================================================
     def _assemble(self, canon, req, project, scope_rooms, l1, l2, l3,
-                  superseded_ids):
-        budget = req["budget"]
+                  superseded_ids, *, content_budget=None, why_reserved=0):
+        budget = req["budget"] if content_budget is None else content_budget
         included = {"memories": [], "decisions": [], "incidents": [],
                     "constraints": []}
         excluded = {"stale": [], "superseded": [], "closed_room": [],
@@ -440,19 +463,89 @@ class RecallEngine:
         why_excluded = {}
         chars = 0
 
-        # L1 恒含（decisions / constraints）
-        l1_items = ([("decisions", d) for d in l1["decisions"]]
-                    + [("constraints", c) for c in l1["constraints"]])
-        chars += self._apply_included(
-            canon, l1_items, included, why_recalled, chars, budget, required=True)
-        # L2 按 FTS (score, entity_id) 排序 -> 资格裁决
+        # Reserve a deterministic lane for query-relevant L2.  L1 remains
+        # important, but is no longer allowed to bypass the total budget or
+        # starve an exact query match.
         matches = sorted(
             (l2.get("candidates") or {}).values(),
-            key=lambda m: (m["candidate"]["score"], m["candidate"]["entity_id"]))
+            key=lambda m: (
+                m["candidate"].get("query_source") != "user_query",
+                m["candidate"]["score"], m["candidate"]["entity_id"]))
+        relevant_sizes = []
+        for match in matches:
+            entity = match["entity"]
+            if (req["intent"] == "INCIDENT"
+                    and self._entity_type_of(entity) == "MEMORY"
+                    and not self._incident_memory(entity)):
+                continue
+            if (req["intent"] == "DECISION"
+                    and self._entity_type_of(entity) == "MEMORY"
+                    and not self._decision_memory(entity)):
+                continue
+            relevant_sizes.append(self._item_chars(
+                self._render_included(canon, entity, match["candidate"])))
+        l2_reserve = 0
+        if relevant_sizes and budget > 0:
+            l2_reserve = min(
+                budget,
+                max(budget // 3, min(relevant_sizes)))
+        l1_budget = max(0, budget - l2_reserve)
+
+        hard_entities = list(l1.get("hard_invariants") or [])
+        hard_ids = {self._entity_id_of(entity) for entity in hard_entities}
+        hard_sizes = [self._item_chars(
+            self._render_included(canon, entity, None))
+            for entity in hard_entities]
+        hard_reserve = 0
+        if hard_sizes and l1_budget > 0:
+            hard_reserve = min(
+                l1_budget,
+                max(budget // 3, min(hard_sizes)))
+
+        # Four logical compartments remain locally controlled by Recall:
+        # hard invariants, active constraints, query evidence and background
+        # decisions.  The central receipt profile supplies identity/eligibility
+        # only; it does not choose these lane sizes or ranking rules.
+        for entity in hard_entities:
+            item = self._render_included(canon, entity, None)
+            if not self._within_budget(chars, item, hard_reserve):
+                self._exclude(
+                    excluded, "budget", entity, why_excluded,
+                    "hard invariant lane full; total budget=%d"
+                    % req["budget"])
+                continue
+            included["constraints"].append(item)
+            eid = self._entity_id_of(entity)
+            why_recalled[eid] = self._why_recalled(entity, None)
+            chars += self._item_chars(item)
+
+        active_constraints = [
+            entity for entity in l1["constraints"]
+            if self._entity_id_of(entity) not in hard_ids]
+        l1_items = ([('constraints', entity) for entity in active_constraints]
+                    + [('decisions', entity) for entity in l1["decisions"]])
+        for bucket, entity in l1_items:
+            item = self._render_included(canon, entity, None)
+            if not self._within_budget(chars, item, l1_budget):
+                self._exclude(
+                    excluded, "budget", entity, why_excluded,
+                    "%s lane full; total budget=%d, query reserve=%d"
+                    % ("active constraint" if bucket == "constraints"
+                       else "background", req["budget"], l2_reserve))
+                continue
+            included[bucket].append(item)
+            eid = self._entity_id_of(entity)
+            why_recalled[eid] = self._why_recalled(entity, None)
+            chars += self._item_chars(item)
+
+        # L2 按 FTS (score, entity_id) 排序 -> 资格裁决
         for match in matches:
             entity = match["entity"]
             eid = self._entity_id_of(entity)
             bucket = match["bucket"]
+            if any(eid == item["entity_id"]
+                   for items in included.values() for item in items):
+                continue
             if entity.get("room_id") not in scope_rooms:
                 self._exclude(excluded, "wrong_project", entity, why_excluded,
                               "post-FTS canonical Room is outside requested scope")
@@ -476,6 +569,14 @@ class RecallEngine:
                 self._exclude(excluded, "stale", entity, why_excluded,
                               "freshness_status=STALE（默认不消费历史事实）")
                 continue
+            if (req["intent"] == "INCIDENT"
+                    and self._entity_type_of(entity) == "MEMORY"
+                    and not self._incident_memory(entity)):
+                continue
+            if (req["intent"] == "DECISION"
+                    and self._entity_type_of(entity) == "MEMORY"
+                    and not self._decision_memory(entity)):
+                continue
             item = self._render_included(canon, entity, match["candidate"])
             if not self._within_budget(chars, item, budget):
                 self._exclude(excluded, "budget", entity, why_excluded,
@@ -487,7 +588,20 @@ class RecallEngine:
 
         historical = None
         if l3 is not None:
-            historical = self._render_historical(canon, l3)
+            rendered_history = self._render_historical(canon, l3)
+            historical = {key: [] for key in rendered_history}
+            for key in ("stale", "superseded", "relations", "incidents",
+                        "provenance"):
+                for item in rendered_history[key]:
+                    size = len(str(item))
+                    if chars + size > budget:
+                        self._exclude(
+                            excluded, "budget", item, why_excluded,
+                            "historical context lane full; total budget=%d"
+                            % req["budget"])
+                        continue
+                    historical[key].append(item)
+                    chars += size
             for entity in l3["stale"]:
                 self._exclude(excluded, "stale", entity, why_excluded,
                               "historical (deep intent)")
@@ -497,7 +611,18 @@ class RecallEngine:
 
         provenance = []
         if req["include_provenance"]:
-            provenance = self._render_provenance(canon, included, historical)
+            available = self._render_provenance(canon, included, historical)
+            remaining = max(0, budget - chars)
+            for item in available:
+                trial = provenance + [item]
+                if len(str(trial)) > remaining:
+                    self._exclude(
+                        excluded, "budget", item, why_excluded,
+                        "provenance context lane full; total budget=%d"
+                        % req["budget"])
+                    continue
+                provenance = trial
+            chars += len(str(provenance)) if provenance else 0
 
         for key in excluded:
             excluded[key].sort(key=lambda e: self._entity_id_of(e))
@@ -508,6 +633,22 @@ class RecallEngine:
             "provenance": provenance,
             "why_recalled": why_recalled,
             "why_excluded": why_excluded,
+            "budget_report": {
+                "limit": req["budget"],
+                "content_limit": budget,
+                "l2_reserved_chars": l2_reserve,
+                "hard_invariant_reserved_chars": hard_reserve,
+                "compartments": [
+                    "HARD_INVARIANTS", "ACTIVE_CONSTRAINTS",
+                    "QUERY_RELEVANT_EVIDENCE", "BACKGROUND_CONTEXT",
+                ],
+                "why_reserved_chars": why_reserved,
+                "overflow_count": len(excluded["budget"]),
+                "overflow_entity_ids": [
+                    self._entity_id_of(entity)
+                    for entity in excluded["budget"]
+                ],
+            },
         }
 
     def _apply_included(self, canon, items, included, why_recalled,
@@ -564,6 +705,20 @@ class RecallEngine:
                              "stale_since": entity.get("stale_since")},
                 "topics": sorted(entity.get("topics") or []),
             })
+            receipt_type = self._memory_receipt_type(entity)
+            profile, known = receipt_semantic_profile(receipt_type)
+            if entity.get("memory_type") == "EVENT" \
+                    or "INCIDENT" in profile.recall_intents:
+                item["recall_semantic"] = "INCIDENT"
+            elif "DECISION" in profile.recall_intents:
+                item["recall_semantic"] = "DECISION"
+            if self._entity_id_of(entity) in LEGACY_RECEIPT_SEMANTIC_OVERRIDES:
+                item["compatibility_reinterpretation"] = {
+                    "receipt_type": receipt_type,
+                    "canonical_mutation": "NONE",
+                }
+            elif receipt_type is not None:
+                item["receipt_semantic_known"] = known
         elif etype == "DECISION":
             item.update({
                 "title": entity.get("title"), "decision": entity.get("decision"),
@@ -581,6 +736,7 @@ class RecallEngine:
                              "detected_at": entity.get("detected_at"),
                              "resolved_at": entity.get("resolved_at")},
             })
+            item["recall_semantic"] = "INCIDENT"
         if candidate is not None:
             item["fts"] = {"score": candidate["score"], "rank": candidate["rank"],
                            "excerpt": candidate["excerpt"],
@@ -1051,3 +1207,50 @@ class RecallEngine:
             if value:
                 total += len(str(value))
         return total
+
+    @staticmethod
+    def _why_reserved_chars(req):
+        if req["intent"] != "WHY" or req["budget"] < _WHY_MIN_RESERVED_CHARS * 2:
+            return 0
+        return min(
+            _WHY_MAX_RESERVED_CHARS,
+            max(_WHY_MIN_RESERVED_CHARS, req["budget"] // 4))
+
+    def _policy_domain_constraint(self, canon, entity):
+        if entity.get("claim_domain") == "POLICY":
+            return True
+        for provenance_id in entity.get("provenance_refs") or []:
+            provenance = canon.get_entity(provenance_id)
+            if provenance is not None and provenance.get("claim_domain") == "POLICY":
+                return True
+        return False
+
+    def _hard_invariant(self, canon, entity):
+        if entity.get("authority_scope") != "GLOBAL":
+            return False
+        for provenance_id in entity.get("provenance_refs") or []:
+            provenance = canon.get_entity(provenance_id)
+            if provenance is None or provenance.get("claim_domain") != "POLICY":
+                continue
+            if provenance.get("authority_level") == "AUTHORITATIVE_RULING" \
+                    and provenance.get("verification_status") == "VERIFIED":
+                return True
+        return False
+
+    def _memory_receipt_type(self, entity):
+        entity_id = self._entity_id_of(entity)
+        if entity_id in LEGACY_RECEIPT_SEMANTIC_OVERRIDES:
+            return LEGACY_RECEIPT_SEMANTIC_OVERRIDES[entity_id]
+        return receipt_type_from_claim(entity.get("claim"))
+
+    def _incident_memory(self, entity):
+        if entity.get("memory_type") == "EVENT":
+            return True
+        receipt_type = self._memory_receipt_type(entity)
+        profile, _known = receipt_semantic_profile(receipt_type)
+        return "INCIDENT" in profile.recall_intents
+
+    def _decision_memory(self, entity):
+        receipt_type = self._memory_receipt_type(entity)
+        profile, _known = receipt_semantic_profile(receipt_type)
+        return "DECISION" in profile.recall_intents

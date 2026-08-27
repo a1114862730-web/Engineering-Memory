@@ -12,6 +12,7 @@ from ingestion.envelope import payload_to_bytes, validate_envelope
 from ingestion.receipt import load_envelope
 from runtime.jcs import canonical_json
 
+from .contracts import receipt_semantic_profile
 from .receipt_schema import normalize_receipt
 
 
@@ -219,6 +220,15 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
                     candidate.get("candidate_id") or "UNKNOWN"))
             continue
 
+        semantic_profile, _known_semantic = receipt_semantic_profile(
+            receipt.get("receipt_type"))
+        eligibility = semantic_profile.current_context_eligibility
+        if eligibility == "INELIGIBLE":
+            # Receipt/Candidate bytes remain historical evidence; the profile
+            # only denies direct use as live working-state fields.
+            continue
+        conditional = eligibility == "CONDITIONAL"
+
         if status == "APPROVED":
             if not _checkpoint_bound(candidate):
                 evidence_gaps.append(
@@ -230,13 +240,15 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
                 "source_type": "APPROVED_RECEIPT_CHECKPOINT",
                 "candidate": candidate,
                 "receipt": receipt,
-                "values": _field_values(receipt),
+                "values": _field_values(
+                    receipt, structured_only=conditional),
                 "timestamp": _candidate_timestamp(candidate),
             })
             continue
 
         if status == "REJECTED":
-            historical = _field_values(receipt)
+            historical = _field_values(
+                receipt, structured_only=conditional)
             historical = {
                 field: historical[field]
                 for field in _CURRENTNESS_FIELDS if field in historical
@@ -262,14 +274,15 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
                 "values": structured,
                 "timestamp": _candidate_timestamp(candidate),
             })
-        sources.append({
-            "priority": 4,
-            "source_type": "RECEIPT_DERIVED_STATE",
-            "candidate": candidate,
-            "receipt": receipt,
-            "values": _field_values(receipt),
-            "timestamp": _candidate_timestamp(candidate),
-        })
+        if not conditional:
+            sources.append({
+                "priority": 4,
+                "source_type": "RECEIPT_DERIVED_STATE",
+                "candidate": candidate,
+                "receipt": receipt,
+                "values": _field_values(receipt),
+                "timestamp": _candidate_timestamp(candidate),
+            })
     return sources
 
 

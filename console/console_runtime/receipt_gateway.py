@@ -9,6 +9,7 @@ from ingestion.receipt import load_receipt
 from runtime.jcs import canonical_json
 
 from .canonical import CanonicalSession, ProjectRoomBindingError
+from .contracts import receipt_candidate_type, receipt_semantic_profile
 from .goal_ledger import GoalLedgerStore
 from .handoff_snapshot import HandoffSnapshotStore
 from .projects import (SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
@@ -147,13 +148,15 @@ class ReceiptGateway:
             input_reference=input_ref, policy=policy, canonical_before=before)
         candidate = None
         try:
+            semantic_profile, _known_semantic = receipt_semantic_profile(
+                receipt["receipt_type"])
             candidate = self.write_loop.intake_agent_report(
                 payload,
                 agent_name=receipt["actor"],
                 report_id=receipt["receipt_id"],
                 candidate_type=self._candidate_type(receipt),
                 claim=self._claim(receipt, git_verification),
-                claim_domain="INTERPRETATION",
+                claim_domain=semantic_profile.claim_domain,
                 project_id=receipt["project_id"],
                 source_revision=receipt["receipt_id"],
                 source_filename=receipt["receipt_id"] + ".json",
@@ -491,13 +494,7 @@ class ReceiptGateway:
 
     @staticmethod
     def _candidate_type(receipt):
-        if receipt["outcome"]["result"] in ("FAILED", "BLOCKED", "EVIDENCE_GAP"):
-            return "INCIDENT"
-        if receipt.get("receipt_type") == "GOAL_CLOSEOUT":
-            return "TASK_CLOSEOUT"
-        if receipt["actor_role"] == "DESIGNER" or receipt.get("decisions"):
-            return "DECISION"
-        return "TASK_CLOSEOUT"
+        return receipt_candidate_type(receipt)
 
     @staticmethod
     def _claim(receipt, git_verification):

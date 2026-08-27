@@ -211,3 +211,170 @@ def test_contract_budget_bound(recall_engine):
     with pytest.raises(RecallError):
         recall_engine.recall({"query": QUERY, "project_id": "project:sandbox-alpha",
                               "intent": "FREE_TEXT"})
+
+
+def _fts_match(entity, bucket, rank):
+    entity_id = (entity.get("memory_id") or entity.get("incident_id")
+                 or entity.get("decision_id"))
+    return {
+        "candidate": {
+            "entity_id": entity_id,
+            "entity_type": (
+                "MEMORY" if "memory_id" in entity else
+                "INCIDENT" if "incident_id" in entity else "DECISION"),
+            "score": float(rank),
+            "rank": rank,
+            "excerpt": entity.get("claim") or entity.get("title") or "",
+            "query_source": "user_query",
+        },
+        "entity": entity,
+        "bucket": bucket,
+    }
+
+
+def test_incident_intent_bridges_native_event_and_legacy_stage1(
+        recall_engine, world, monkeypatch):
+    room_id = world["ids"]["active_room"]
+    native = {
+        "incident_id": "INC-NATIVE-COMPAT",
+        "room_id": room_id,
+        "status": "RESOLVED",
+        "title": "legacy canonical incident",
+        "description": "native INCIDENT remains recallable",
+        "severity": "MEDIUM",
+        "provenance_refs": [],
+    }
+    event = {
+        "memory_id": "MEM-RECEIPT-EVENT",
+        "room_id": room_id,
+        "status": "ACTIVE",
+        "memory_type": "EVENT",
+        "claim": "Receipt Pipeline MEMORY EVENT connector incident",
+        "freshness_status": "FRESH",
+        "provenance_refs": [],
+    }
+    legacy = {
+        "memory_id": "MEM-3Q9ENDCTCSMXPEYCS3PM1XEZMS",
+        "room_id": room_id,
+        "status": "ACTIVE",
+        "memory_type": "SUMMARY",
+        "claim": (
+            "ENGINEERING_FACT_RECEIPT_V1\n"
+            "receipt_type=INCIDENT_HISTORY\n"
+            "A fresh chat exposed only 7 tools of 11."),
+        "freshness_status": "UNKNOWN",
+        "provenance_refs": [],
+    }
+    matches = {
+        entity_id: _fts_match(entity, bucket, rank)
+        for rank, (entity_id, entity, bucket) in enumerate((
+            (native["incident_id"], native, "incidents"),
+            (event["memory_id"], event, "memories"),
+            (legacy["memory_id"], legacy, "memories"),
+        ), 1)
+    }
+    monkeypatch.setattr(
+        recall_engine, "_l2_relevant",
+        lambda _canon, _req, _rooms: {
+            "candidates": matches, "index_state": "CURRENT"})
+
+    pack = recall_engine.recall({
+        "query": "connector incident",
+        "project_id": "project:sandbox-alpha",
+        "intent": "INCIDENT",
+        "budget": 16000,
+    })
+
+    assert _ids(pack["included"]["incidents"]) == {native["incident_id"]}
+    memories = {item["entity_id"]: item
+                for item in pack["included"]["memories"]}
+    assert set(memories) == {event["memory_id"], legacy["memory_id"]}
+    assert memories[event["memory_id"]]["recall_semantic"] == "INCIDENT"
+    assert memories[legacy["memory_id"]]["compatibility_reinterpretation"] == {
+        "receipt_type": "INCIDENT_HISTORY",
+        "canonical_mutation": "NONE",
+    }
+
+
+def test_only_policy_domain_memory_is_an_active_constraint(recall_engine):
+    class FakeCanonical:
+        def __init__(self, claim_domain):
+            self.claim_domain = claim_domain
+
+        def get_entity(self, entity_id):
+            assert entity_id == "PROV-CONSTRAINT"
+            return {"provenance_id": entity_id,
+                    "claim_domain": self.claim_domain}
+
+    entity = {
+        "memory_id": "MEM-CONSTRAINT",
+        "memory_type": "POLICY",
+        "provenance_refs": ["PROV-CONSTRAINT"],
+    }
+    assert recall_engine._policy_domain_constraint(
+        FakeCanonical("POLICY"), entity) is True
+    assert recall_engine._policy_domain_constraint(
+        FakeCanonical("INTERPRETATION"), entity) is False
+
+
+def test_exact_query_survives_l1_policy_pressure_and_overflow_is_reported(
+        recall_engine, world, monkeypatch):
+    room_id = world["ids"]["active_room"]
+    constraints = [{
+        "memory_id": "MEM-POLICY-%02d" % index,
+        "room_id": room_id,
+        "status": "ACTIVE",
+        "memory_type": "POLICY",
+        "claim": "GLOBAL POLICY pressure %02d %s" % (index, "x" * 100),
+        "freshness_status": "FRESH",
+        "provenance_refs": [],
+    } for index in range(20)]
+    exact = {
+        "memory_id": "MEM-EXACT-QUERY",
+        "room_id": room_id,
+        "status": "ACTIVE",
+        "memory_type": "FACT",
+        "claim": "exact connector recovery answer survives policy pressure",
+        "freshness_status": "FRESH",
+        "provenance_refs": [],
+    }
+    monkeypatch.setattr(
+        recall_engine, "_l1_bootstrap",
+        lambda _canon, _project, _rooms, _superseded: {
+            "decisions": [], "constraints": constraints,
+            "hard_invariants": [constraints[0]]})
+    monkeypatch.setattr(
+        recall_engine, "_l2_relevant",
+        lambda _canon, _req, _rooms: {
+            "candidates": {exact["memory_id"]: _fts_match(
+                exact, "memories", 1)},
+            "index_state": "CURRENT",
+        })
+
+    pack = recall_engine.recall({
+        "query": "exact connector recovery answer",
+        "project_id": "project:sandbox-alpha",
+        "budget": 900,
+    })
+
+    assert exact["memory_id"] in _ids(pack["included"]["memories"])
+    assert constraints[0]["memory_id"] in _ids(
+        pack["included"]["constraints"])
+    assert pack["budget_report"]["compartments"] == [
+        "HARD_INVARIANTS", "ACTIVE_CONSTRAINTS",
+        "QUERY_RELEVANT_EVIDENCE", "BACKGROUND_CONTEXT",
+    ]
+    assert pack["budget_report"]["overflow"] is True
+    assert pack["budget_report"]["overflow_count"] > 0
+    assert pack["excluded"]["budget"]
+    assert pack["context_chars"] <= 900
+
+    why = recall_engine.recall({
+        "query": "exact connector recovery answer",
+        "project_id": "project:sandbox-alpha",
+        "intent": "WHY",
+        "budget": 2000,
+    })
+    assert why["budget_report"]["why_reserved_chars"] > 0
+    assert why["explanation"]
+    assert why["context_chars"] <= 2000

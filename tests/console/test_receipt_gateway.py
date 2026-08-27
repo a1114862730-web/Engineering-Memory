@@ -15,6 +15,10 @@ from ingestion.receipt import write_receipt
 from runtime.fts5_discovery import Fts5DiscoveryIndex
 
 from console_runtime.canonical import CanonicalSession, ProjectRoomBindingError
+from console_runtime.bootstrap import restore_engineering_context
+from console_runtime.contracts import (
+    RECEIPT_SEMANTIC_PROFILES, receipt_candidate_type,
+)
 from console_runtime.health import ingestion_audit
 from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.projects import SUBMISSION_SCOPE_GLOBAL_GOVERNANCE
@@ -264,6 +268,220 @@ def test_failed_and_design_receipts_preserve_semantics_and_auto_commit(receipt_w
     assert design_candidate["status"] == "APPROVED"
     assert design_candidate["candidate_type"] == "DECISION"
     assert design["git"] == {"before": None, "after": None}
+
+
+@pytest.mark.parametrize(("receipt_type", "candidate_type"), [
+    (receipt_type, profile.candidate_type)
+    for receipt_type, profile in sorted(RECEIPT_SEMANTIC_PROFILES.items())
+])
+def test_receipt_type_semantic_matrix(receipt_type, candidate_type):
+    receipt = {
+        "receipt_type": receipt_type,
+        "actor_role": "ORCHESTRATOR",
+        "outcome": {"result": "PASS"},
+        "decisions": [{"decision": "content must not override type"}],
+    }
+    assert receipt_candidate_type(receipt) == candidate_type
+
+
+def test_unknown_receipt_type_is_explicit_history_not_task_closeout():
+    for outcome in ("PASS", "FAILED", "BLOCKED", "EVIDENCE_GAP"):
+        receipt = {
+            "receipt_type": "FUTURE_UNMAPPED_TYPE",
+            "actor_role": "DESIGNER",
+            "outcome": {"result": outcome},
+            "decisions": [{"decision": "must not trigger open inference"}],
+        }
+        assert receipt_candidate_type(receipt) == "EXPLICIT_REMEMBER"
+
+
+def test_unknown_receipt_type_remains_recordable_without_semantic_escalation(
+        receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt.update({
+        "task_id": "UNKNOWN-NEUTRAL-FALLBACK",
+        "receipt_type": "NEW_BUSINESS_VOCABULARY",
+        "decisions": [{"decision": "content must not escalate semantics"}],
+    })
+
+    result = gateway.submit_engineering_receipt(receipt)
+    candidate = gateway.write_loop.store.get(result["candidate_id"])
+
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert candidate["candidate_type"] == "EXPLICIT_REMEMBER"
+    assert candidate["candidate_type"] not in {
+        "TASK_CLOSEOUT", "DECISION", "INCIDENT"}
+
+
+def test_engineering_decision_is_recallable_but_not_an_active_constraint(
+        receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt.update({
+        "task_id": "DECISION-RECALL-BRIDGE",
+        "actor_role": "DESIGNER",
+        "receipt_type": "ARCHITECTURE_DESIGN",
+        "decisions": [{
+            "decision": "Keep Connector policy local to the consumer."}],
+        "facts": [{"fact": "decision preservation marker"}],
+    })
+    result = gateway.submit_engineering_receipt(receipt)
+    candidate = gateway.write_loop.store.get(result["candidate_id"])
+
+    recalled = gateway.recall(
+        query="decision preservation marker",
+        project_id="project:sandbox-alpha", intent="DECISION",
+        budget=16000)["result"]
+    claims = [item.get("claim") or ""
+              for item in recalled["included"]["memories"]]
+    context = restore_engineering_context(gateway, "project:sandbox-alpha")
+
+    assert candidate["candidate_type"] == "DECISION"
+    assert any("decision preservation marker" in claim for claim in claims)
+    assert all("decision preservation marker" not in (item.get("claim") or "")
+               for item in context["active_constraints"])
+
+
+def test_incident_history_pass_does_not_close_goal(receipt_world):
+    gateway = receipt_world["gateway"]
+    root_goal = "GOAL-INCIDENT-HISTORY-NOT-CLOSEOUT"
+    incident = make_receipt(gateway)
+    incident.update({
+        "goal_id": root_goal,
+        "task_id": "HISTORICAL-PASS",
+        "receipt_type": "INCIDENT_HISTORY",
+        "outcome": {"result": "PASS", "resulting_state": {
+            "status": "HISTORICAL_STAGE_RECORDED"}},
+        "extensions": {"goal_node": {
+            "version": "EMH_GOAL_NODE_V1",
+            "root_goal_id": root_goal,
+            "parent_goal_id": None,
+            "relation_type": "ROOT",
+        }},
+    })
+
+    committed = gateway.submit_engineering_receipt(incident)
+    candidate = gateway.write_loop.store.get(committed["candidate_id"])
+    history = gateway.inspect(
+        kind="goal_history", project_id="project:sandbox-alpha",
+        identifier=root_goal)
+
+    assert candidate["candidate_type"] == "INCIDENT"
+    assert history["result"]["root_lifecycle"] != "CLOSED"
+
+
+def test_five_stage_connector_dry_run_supports_six_recovery_questions(
+        receipt_world):
+    gateway = receipt_world["gateway"]
+    acceptance_scope = {
+        "scope": "GOAL_SPECIFIC_ACCEPTANCE",
+        "global_mandatory_gate": False,
+    }
+    assert acceptance_scope["global_mandatory_gate"] is False
+    root_goal = "GOAL-CONNECTOR-FIVE-STAGE-FIXTURE"
+    stages = [
+        ("INCIDENT_HISTORY", "STAGE-1-7-OF-11",
+         "Fresh chat exposed only 7 tools of the intended 11 tools; the cause "
+         "was unknown, so Runtime was not modified without evidence."),
+        ("INCIDENT_HISTORY", "STAGE-2-SERVER-DISCOVER-400",
+         "server discover returned 400; this endpoint evidence did not prove "
+         "an adapter was required, so no server discover adapter was added."),
+        ("INCIDENT_HISTORY", "STAGE-3-PKTMON-GAP",
+         "PktMon produced a protocol evidence gap and did not justify a "
+         "Runtime Host expansion."),
+        ("INCIDENT_HISTORY", "STAGE-4-RECOVERY",
+         "Connector capability refresh restored the surface from 7 to 11 "
+         "tools without changing Runtime."),
+        ("RUNTIME_ACCEPTANCE", "STAGE-5-FRESH-CHAT-PASS",
+         "A new fresh chat independently listed 11 tools and passed contract "
+         "readback, proving the recovery was real."),
+    ]
+    submitted = []
+    for index, (receipt_type, task_id, fact) in enumerate(stages, 1):
+        receipt = make_receipt(gateway)
+        receipt.update({
+            "goal_id": root_goal,
+            "task_id": task_id,
+            "receipt_type": receipt_type,
+            "facts": [{"stage": index, "fact": fact}],
+            "next_actions": [],
+            "unresolved": [],
+        })
+        if index == 1:
+            receipt["extensions"] = {"goal_node": {
+                "version": "EMH_GOAL_NODE_V1",
+                "root_goal_id": root_goal,
+                "parent_goal_id": None,
+                "relation_type": "ROOT",
+            }}
+        body = gateway.submit_engineering_receipt(receipt)
+        submitted.append(gateway.write_loop.store.get(body["candidate_id"]))
+
+    assert [candidate["candidate_type"] for candidate in submitted] == [
+        "INCIDENT", "INCIDENT", "INCIDENT", "INCIDENT",
+        "RUNTIME_OBSERVATION",
+    ]
+
+    context = restore_engineering_context(
+        gateway, "project:sandbox-alpha")
+    assert context["status"] == "ENGINEERING_CONTEXT_READY"
+    assert context["current_context"]["projection"]["active_goal"][
+        "value"] != root_goal
+    assert context["current_context"]["projection"]["next_action"][
+        "value"] is None
+
+    closeout = make_receipt(gateway)
+    closeout.update({
+        "goal_id": root_goal + "-CLOSEOUT",
+        "task_id": "FIVE-STAGE-CLOSEOUT",
+        "receipt_type": "GOAL_CLOSEOUT",
+        "facts": [{"fact": "Five fixture stages are causally ordered and recallable."}],
+        "next_actions": [],
+        "unresolved": [],
+        "extensions": {"goal_node": {
+            "version": "EMH_GOAL_NODE_V1",
+            "root_goal_id": root_goal,
+            "parent_goal_id": root_goal,
+            "relation_type": "CLOSEOUT",
+        }},
+    })
+    closed = gateway.submit_engineering_receipt(closeout)
+    assert gateway.write_loop.store.get(closed["candidate_id"])[
+        "candidate_type"] == "TASK_CLOSEOUT"
+    history = gateway.inspect(
+        kind="goal_history", project_id="project:sandbox-alpha",
+        identifier=root_goal)
+    assert history["result"]["root_lifecycle"] == "CLOSED"
+
+    questions = {
+        "only 7 tools": "only 7 tools",
+        "Runtime was not modified": "Runtime was not modified",
+        "server discover returned 400": "no server discover adapter",
+        "restored the surface": "restored the surface from 7 to 11",
+        "proving the recovery": "proving the recovery was real",
+    }
+    for query, expected in questions.items():
+        recalled = gateway.recall(
+            query=query, project_id="project:sandbox-alpha",
+            intent="HISTORY", budget=16000)["result"]
+        claims = "\n".join(
+            item.get("claim") or ""
+            for item in recalled["included"]["memories"])
+        assert expected in claims
+
+    timeline = gateway.recall(
+        query="Connector", project_id="project:sandbox-alpha",
+        intent="TIMELINE", budget=32000)["result"]
+    sequence_by_entity = {
+        item["entity_id"]: item["sequence_number"]
+        for item in timeline["timeline"]
+    }
+    stage_sequences = [
+        sequence_by_entity[candidate["canonical_refs"]["memory_id"]]
+        for candidate in submitted
+    ]
+    assert stage_sequences == sorted(stage_sequences)
 
 
 @pytest.mark.parametrize(("record_label", "outcome_result"), [
