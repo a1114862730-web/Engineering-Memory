@@ -21,7 +21,9 @@ def test_registry_is_closed_partitioned_and_receipt_first():
     assert contract["intent_routes"]["record_engineering_result_or_friction"] == {
         "tool": "emh_submit_engineering_receipt",
         "priority": "PRIMARY",
-        "reason": "Receipt-first preserves evidence and stops at human review.",
+        "reason": (
+            "Receipt-first preserves evidence and promotes routine records "
+            "only after the machine contract passes."),
     }
     receipt_forbidden = contract["receipt_first"]["forbidden_fields"]
     assert receipt_forbidden["rule"] \
@@ -67,16 +69,26 @@ def test_lifecycle_and_security_do_not_grant_agent_canonical_authority():
     assert "DRAFT" not in lifecycle["candidate_statuses"]
     assert "CANONICAL" not in lifecycle["candidate_statuses"]
     assert lifecycle["not_candidate_statuses"] == ["DRAFT", "CANONICAL"]
-    assert "HUMAN_REVIEW" in lifecycle["receipt_flow"]
-    assert "DIGEST_BOUND_APPROVAL" in lifecycle["receipt_flow"]
+    assert "MACHINE_CONTRACT_APPROVAL" in lifecycle["receipt_flow"]
+    assert contract["discovery_sequence"][3]["boundary"] \
+        == "HUMAN_REVIEW_AND_DIGEST_BOUND_APPROVAL"
 
     boundaries = contract["security_boundaries"]
     assert boundaries["agent_is_canonical_writer"] is False
     assert boundaries["receipt_is_canonical_memory"] is False
-    assert boundaries["auto_approve"] is False
+    assert boundaries["unconditional_auto_approve"] is False
+    assert boundaries["routine_receipt_machine_promotion"] is True
+    assert boundaries["machine_approver"] == "EMH_MACHINE_CONTRACT"
     assert boundaries["caller_may_select_room"] is False
     assert boundaries[
         "caller_confirm_or_public_digests_are_trusted_approval"] is False
+    invariant = contract["architecture_invariants"]
+    assert "MUST NOT make per-record human approval" in invariant[
+        "ROUTINE_RECORD_PIPELINE_NON_BLOCKING"]
+    assert invariant["future_approval_systems_inside_routine_record_path"] \
+        is False
+    assert set(invariant["security_scope"]) == {
+        "DESTRUCTIVE_MUTATION", "AUTHORITY_CHANGE", "HIGH_IMPACT_RELATION"}
     repair = contract["repair_record"]
     assert repair["authority"] == "NON_CANONICAL_IMPLEMENTATION_EVIDENCE"
     assert repair["incident"]["id"] \
@@ -167,6 +179,11 @@ def test_fresh_mcp_only_agent_discovers_valid_receipt_without_chat(
                         assert contract["lifecycle"]["receipt_flow"][3] \
                             == "READY_FOR_REVIEW"
                         assert contract["security_boundaries"][
-                            "auto_approve"] is False
+                            "routine_receipt_machine_promotion"] is True
+                        relation = contract["relation_confirmation_route"]
+                        assert relation["public_confirm_fields_issue_confirmation"] \
+                            is False
+                        assert set(relation["confirmation_properties"]) == {
+                            "OPERATION_BOUND", "ONE_SHOT", "TTL_BOUND", "AUDITABLE"}
 
     anyio.run(run)

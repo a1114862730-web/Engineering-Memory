@@ -2,7 +2,7 @@
 
 稳定版本：`EMH_ENGINEERING_FACT_RECEIPT_V1`。
 
-本合同固定工程交账信封，不固定项目业务词汇。执行 AI 是 evidence producer，不能指定 Canonical Room、不能自行提升 authority、不能宣布 Canonical CURRENT。Receipt Gateway 只把合法回执送入既有 Candidate/Review 流程；Canonical 仍需人工 digest-bound approve。
+本合同固定工程交账信封，不固定项目业务词汇。执行 AI 是 evidence producer，不能指定 Canonical Room、不能自行提升 authority、不能宣布 Canonical CURRENT。Receipt Gateway 把合法回执送入既有 Candidate/Review/WriteLoop 流程；普通工程记录在机器合同完整通过后可由 `EMH_MACHINE_CONTRACT` digest-bound 晋升，真正 authority-changing/destructive mutation 与 `MANUAL` 模式仍需人工确认。
 
 ```json
 {
@@ -39,7 +39,7 @@
 
 Receipt digest 是去掉 `receipt_id` 后的规范 JCS-SHA256；`receipt_id` 由 digest 派生。JSON 对象键顺序不改变身份。同一内容重放必须返回同一 Candidate/结果，不能重复产生 canonical event 或 CURRENT effect。
 
-Agent 自报、`outcome.result=PASS` 和 Git 字段都只是待核证证据。`AGENT_REPORT` 保持 `OPERATIONAL_SECONDARY / INTERPRETATION / UNVERIFIED` 默认权威，人工 approve 也不把来源伪装为机器事实。
+Agent 自报、`outcome.result=PASS` 和 Git 字段都只是待核证证据。`AGENT_REPORT` 保持 `OPERATIONAL_SECONDARY / INTERPRETATION / UNVERIFIED` 默认权威；`EMH_MACHINE_CONTRACT` 表示机器合同晋升身份，不把 Agent 来源伪装为机器事实或 Human Ruling。
 
 ## Git Evidence 语义
 
@@ -60,7 +60,8 @@ commit 或随手填写当前 HEAD。
 
 ## Current 与失败语义
 
-- Receipt 接收不等于 CURRENT 更新；正常首次提交返回 `REVIEW_REQUIRED`。
-- `FAILED/BLOCKED/EVIDENCE_GAP` 映射为 incident-style Candidate，不能伪造成任务完成。
+- Receipt 接收本身不等于 CURRENT 更新；普通首次提交只有在完整机器合同通过并完成既有 Pipeline commit 后才返回 `ACCEPTED + CANONICAL_COMMITTED`。`MANUAL` 或机器证据不完整返回 `REVIEW_REQUIRED`。
+- `FAILED/BLOCKED/EVIDENCE_GAP` 映射为 incident-style Candidate，不能伪造成任务完成，但失败或阻塞事实本身允许作为普通工程历史晋升。产品口径中的 `WARN/FAIL` 分别使用稳定枚举 `PARTIAL/FAILED`。
+- `DECISION` 与 `GOAL_CLOSEOUT` 是记录内容/类型，不因重要性自动成为 high-impact；`CONTENT_IMPORTANCE != WRITE_ACTION_RISK`。
 - baseline revision 或可核验 Git `after.head` 冲突时，返回 `CONFLICT`，且在 Candidate/Canonical 写入前停止。
 - 全文仍经过现有 envelope、sensitivity、admission、normalize 与 review-packet gates。

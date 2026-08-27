@@ -1,8 +1,10 @@
-"""EMH CLI（GOAL-EMH-9 §24）：emh status/projects/rooms/search/context/candidate。
+"""EMH CLI（GOAL-EMH-9 §24）：read, Receipt, Candidate and Relation commands.
 
 - 薄 CLI：直接调用 console_runtime（与 API 同层，同一数据事实源）；
 - candidate approve 必须显式确认 candidate_digest + review_packet_digest
   （交互式；禁止 auto-approve）；
+- routine Receipt machine promotion 由共享 Gateway/Policy 决定；
+- relation confirm-local 是 high-impact Relation 的本地信任边界；
 - 读命令（status/projects/rooms/search/context/candidate show）零副作用。
 """
 import argparse
@@ -30,6 +32,7 @@ from console_runtime.paths import canonical_root, run_dir
 from console_runtime.projects import (ProjectResolutionError, known_projects,
                                       resolve_project)
 from console_runtime.recall import RecallEngine
+from console_runtime.relation_work import RelationWork, RelationWorkError
 from console_runtime.receipt_producer import (ReceiptProducer,
                                               ReceiptProducerError,
                                               write_receipt)
@@ -48,6 +51,10 @@ def _loop():
 
 def _store():
     return CandidateStore(run_dir() / "candidates.jsonl")
+
+
+def _relations():
+    return RelationWork()
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +357,41 @@ def _candidate_reject(args):
     return 0
 
 
+# ---------------------------------------------------------------------------
+# relation 子命令（本地确认边界）
+# ---------------------------------------------------------------------------
+def cmd_relation(args):
+    return RELATION_SUBCOMMANDS[args.relation_action](args)
+
+
+def _relation_confirm_local(args):
+    """Issue the existing operation-bound local confirmation for MCP commit."""
+    try:
+        confirmation = _relations().confirm_local(
+            args.operation_id,
+            review_packet_digest_confirm=args.review_packet_digest_confirm,
+            approved_by=args.approved_by,
+            approval_note=args.approval_note,
+            ttl_seconds=args.ttl_seconds)
+    except RelationWorkError as exc:
+        print(json.dumps({
+            "status": "ERROR",
+            "reason_code": type(exc).__name__.upper(),
+            "message": str(exc),
+        }, ensure_ascii=False), file=sys.stderr)
+        return 2
+    print(json.dumps({
+        "status": "CONFIRMATION_ISSUED",
+        "confirmation": confirmation,
+        "next_action": {
+            "tool": "emh_relation_work",
+            "action": "commit",
+            "request": {"operation_id": args.operation_id},
+        },
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_remember(args):
     """explicit remember：`emh remember <claim> --source <path> --project <pid>`。"""
     if not args.source:
@@ -377,6 +419,10 @@ CANDIDATE_SUBCOMMANDS = {
     "prepare": _candidate_prepare,
     "approve": _candidate_approve,
     "reject": _candidate_reject,
+}
+
+RELATION_SUBCOMMANDS = {
+    "confirm-local": _relation_confirm_local,
 }
 
 
@@ -476,7 +522,7 @@ def build_parser():
     p.add_argument("--force", action="store_true",
                    help="允许覆盖指定 Receipt output")
     p.add_argument("--submit", action="store_true",
-                   help="提交既有 Gateway；不 approve、不 ingest")
+                   help="提交既有 Gateway；routine 完整机器合同可自动晋升")
     p.set_defaults(fn=cmd_produce_receipt)
 
     p = sub.add_parser(
@@ -531,6 +577,20 @@ def build_parser():
     cr = csub.add_parser("reject", help="拒绝 candidate")
     cr.add_argument("candidate_id")
     cr.set_defaults(fn=cmd_candidate)
+
+    p = sub.add_parser(
+        "relation", help="Relation 本地确认入口；prepare/commit 继续走 MCP Gateway")
+    rsub = p.add_subparsers(dest="relation_action", required=True)
+    rc = rsub.add_parser(
+        "confirm-local",
+        help="为 READY_FOR_REVIEW Relation 签发一次性本地确认")
+    rc.add_argument("operation_id")
+    rc.add_argument("--review-packet-digest-confirm", required=True)
+    rc.add_argument("--approved-by", required=True,
+                    help="真实本地复核者身份；WEB_CHATGPT 被拒绝")
+    rc.add_argument("--approval-note", default=None)
+    rc.add_argument("--ttl-seconds", type=int, default=900)
+    rc.set_defaults(fn=cmd_relation)
 
     p = sub.add_parser(
         "material-batch",

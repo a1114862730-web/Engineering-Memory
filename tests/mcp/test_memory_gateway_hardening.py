@@ -163,7 +163,7 @@ def test_sensitive_metadata_is_rejected_before_any_durable_work(gateway_world):
     assert local_path.encode() not in durable
 
 
-def test_delegated_verified_candidate_stops_before_audit_outcome_or_canonical(
+def test_delegated_verified_candidate_machine_commits_with_audit_continuation(
         gateway_world, monkeypatch):
     gateway = gateway_world["gateway"]
     gateway.policy = PolicyEngine("DELEGATED")
@@ -195,12 +195,15 @@ def test_delegated_verified_candidate_stops_before_audit_outcome_or_canonical(
     body = gateway.memory_work(
         action="approve",
         request={"candidate_id": created["candidate_id"]})
-    assert body["status"] == "REQUIRE_CONFIRMATION"
-    assert body["policy"]["decision"] == "REQUIRE_CONFIRMATION"
+    assert body["status"] == "APPROVED"
+    assert body["policy"]["decision"] == "ALLOW"
     assert body["policy"]["confirmation_used"] is False
-    assert outcome_calls == []
-    assert gateway.write_loop.store.get(created["candidate_id"])["status"] \
-        == "READY_FOR_REVIEW"
+    assert len(outcome_calls) == 1
+    stored = gateway.write_loop.store.get(created["candidate_id"])
+    assert stored["status"] == "APPROVED"
+    assert stored["commit_report"]["approval"]["approved_by"] \
+        == "EMH_MACHINE_CONTRACT"
+    assert body["audit_receipt"]["phase"] == "OUTCOME_CONTINUATION"
 
     with CanonicalSession(str(gateway_world["canonical"])) as canon:
         after = {
@@ -208,10 +211,10 @@ def test_delegated_verified_candidate_stops_before_audit_outcome_or_canonical(
             "sequence": canon.sequence(),
             "state_digest": canon.state_digest(),
         }
-    assert after == before
+    assert after != before
 
 
-def test_confirmation_stop_does_not_enter_outcome_or_continuation_hooks(
+def test_machine_commit_survives_pending_audit_outcome_and_continuation(
         gateway_world, monkeypatch):
     gateway = gateway_world["gateway"]
     gateway.policy = PolicyEngine("DELEGATED")
@@ -242,16 +245,18 @@ def test_confirmation_stop_does_not_enter_outcome_or_continuation_hooks(
     monkeypatch.setattr(gateway.audit, "continuation", fail_append)
     body = gateway.memory_work(
         action="approve", request={"candidate_id": created["candidate_id"]})
-    assert body["status"] == "REQUIRE_CONFIRMATION"
-    assert body["policy"]["decision"] == "REQUIRE_CONFIRMATION"
+    assert body["status"] == "APPROVED"
+    assert body["policy"]["decision"] == "ALLOW"
     assert body["policy"]["confirmation_used"] is False
-    assert hook_calls == []
+    assert len(hook_calls) == 2
     assert gateway.write_loop.store.get(created["candidate_id"])["status"] \
-        == "READY_FOR_REVIEW"
+        == "APPROVED"
+    assert body["audit_receipt"]["audit_pending"] is True
+    assert body["audit_receipt"]["outcome_status"] == "APPROVED"
     with CanonicalSession(str(gateway_world["canonical"])) as canon:
         after = {
             "revision": canon.canonical_revision(),
             "sequence": canon.sequence(),
             "state_digest": canon.state_digest(),
         }
-    assert after == before
+    assert after != before

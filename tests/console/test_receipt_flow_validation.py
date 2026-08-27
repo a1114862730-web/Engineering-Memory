@@ -1,4 +1,4 @@
-"""Isolated ENGINEERING_FACT_RECEIPT_V1 canonical-safety validation.
+"""Isolated ENGINEERING_FACT_RECEIPT_V1 machine-commit validation.
 
 The worker measures only canonical journal content and SQLite logical state.
 The parent process owns cleanup so Windows file handles are released before the
@@ -202,29 +202,32 @@ def _worker(temp_root):
             - EXPECTED_SUBMIT_ROOT_ADDITIONS)
 
         assert result["transport_status"] == "OK", "transport_status != OK"
-        assert result["ingestion_status"] == "REVIEW_REQUIRED", (
-            "ingestion_status != REVIEW_REQUIRED")
-        assert result["candidate_status"] == "READY_FOR_REVIEW", (
-            "candidate_status != READY_FOR_REVIEW")
-        assert result["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW", (
-            "canonical_effect was not review-bound")
-        assert result["canonical_revision"] == initial_revision, (
-            "canonical revision changed across submit")
+        assert result["ingestion_status"] == "ACCEPTED", (
+            "ingestion_status != ACCEPTED")
+        assert result["candidate_status"] == "APPROVED", (
+            "candidate_status != APPROVED")
+        assert result["canonical_effect"] == "CANONICAL_COMMITTED", (
+            "canonical_effect was not committed")
+        assert result["canonical_revision"] != initial_revision, (
+            "canonical revision did not change across submit")
+        assert result["approved_by"] == "EMH_MACHINE_CONTRACT"
         assert result["git_verification"]["status"] == "NOT_APPLICABLE", (
             "synthetic Git state was not NOT_APPLICABLE")
-        assert candidate["status"] == "READY_FOR_REVIEW", (
-            "stored Candidate was not READY_FOR_REVIEW")
+        assert candidate["status"] == "APPROVED", (
+            "stored Candidate was not APPROVED")
+        assert candidate["commit_report"]["approval"]["approved_by"] \
+            == "EMH_MACHINE_CONTRACT"
         assert len(candidates) == 1, "isolated world did not contain exactly one Candidate"
-        assert not any(row["status"] == "APPROVED" for row in candidates), (
-            "Receipt submission auto-approved a Candidate")
-        assert journal_after == journal_before, (
-            "journal_hashes changed across ReceiptGateway.submit")
-        assert checkpoint_after == checkpoint_before, (
-            "checkpoint hashes changed across ReceiptGateway.submit")
-        assert projection_after == projection_before, (
-            "projection_state changed across ReceiptGateway.submit")
-        assert sqlite_after == sqlite_before, (
-            "SQLite logical state changed across ReceiptGateway.submit")
+        assert any(row["status"] == "APPROVED" for row in candidates), (
+            "Receipt submission did not machine-approve the Candidate")
+        assert journal_after != journal_before, (
+            "journal_hashes did not change across ReceiptGateway.submit")
+        assert checkpoint_after != checkpoint_before, (
+            "checkpoint hashes did not change across ReceiptGateway.submit")
+        assert projection_after != projection_before, (
+            "projection_state did not change across ReceiptGateway.submit")
+        assert sqlite_after != sqlite_before, (
+            "SQLite logical state did not change across ReceiptGateway.submit")
         assert not unexpected_after, (
             "unexpected canonical root entries after submit: %s"
             % unexpected_after)
@@ -246,17 +249,17 @@ def _worker(temp_root):
             "canonical_effect": result["canonical_effect"],
             "journal_before": journal_before,
             "journal_after": journal_after,
-            "journal_unchanged": journal_after == journal_before,
-            "checkpoint_unchanged": checkpoint_after == checkpoint_before,
-            "projection_unchanged": projection_after == projection_before,
+            "journal_changed": journal_after != journal_before,
+            "checkpoint_changed": checkpoint_after != checkpoint_before,
+            "projection_changed": projection_after != projection_before,
             "root_entries_before": sorted(root_entries_before),
             "root_entries_after": sorted(root_entries_after),
             "unexpected_root_entries": unexpected_after,
             "unexpected_root_additions": unexpected_additions,
             "sqlite_before": sqlite_before,
             "sqlite_after": sqlite_after,
-            "sqlite_logic_state_unchanged": sqlite_after == sqlite_before,
-            "auto_approve": any(row["status"] == "APPROVED" for row in candidates),
+            "sqlite_logic_state_changed": sqlite_after != sqlite_before,
+            "machine_approve": any(row["status"] == "APPROVED" for row in candidates),
             "canonical_mutation": not (
                 journal_after == journal_before and projection_after == projection_before),
         }
@@ -361,13 +364,13 @@ def _timeout_worker(temp_root):
 
 def test_receipt_flow_isolated_canonical_safety():
     report = run_isolated_validation()
-    assert report["journal_unchanged"] is True, "Journal changed during validation"
-    assert report["checkpoint_unchanged"] is True, (
-        "Checkpoint changed during validation")
-    assert report["projection_unchanged"] is True, (
-        "Projection changed during validation")
-    assert report["sqlite_logic_state_unchanged"] is True, (
-        "SQLite logical state changed during validation")
+    assert report["journal_changed"] is True, "Journal did not record the receipt"
+    assert report["checkpoint_changed"] is True, (
+        "Checkpoint did not advance")
+    assert report["projection_changed"] is True, (
+        "Projection did not advance")
+    assert report["sqlite_logic_state_changed"] is True, (
+        "SQLite logical state did not advance")
     assert report["unexpected_root_entries"] == [], (
         "Unexpected canonical root entries were detected")
     assert report["unexpected_root_additions"] == [], (
@@ -376,10 +379,10 @@ def test_receipt_flow_isolated_canonical_safety():
         "An isolated path escaped the temporary root")
     assert report["real_emh_touched"] is False, (
         "Validation reported contact with real EMH")
-    assert report["auto_approve"] is False, (
-        "Receipt submission auto-approved a Candidate")
-    assert report["canonical_mutation"] is False, (
-        "Receipt submission mutated Canonical state")
+    assert report["machine_approve"] is True, (
+        "Receipt submission did not machine-approve the Candidate")
+    assert report["canonical_mutation"] is True, (
+        "Receipt submission did not mutate the isolated Canonical state")
     assert report["temporary_world_disposed"] is True, (
         "Temporary validation world was not disposed")
     assert report["timeout_guard"]["worker_released"] is True, (

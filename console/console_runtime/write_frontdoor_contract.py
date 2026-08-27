@@ -98,15 +98,15 @@ def _receipt_example():
         "baseline": {"revision": None, "starting_state": {}},
         "outcome": {
             "result": "PASS",
-            "resulting_state": {"status": "AWAITING_HUMAN_REVIEW"},
+            "resulting_state": {"status": "CONSTRUCTION_RECORDED"},
         },
         "facts": [{"fact": "Bounded engineering work completed."}],
         "decisions": [],
         "friction": [{"incident": "EXAMPLE_ENGINEERING_FRICTION"}],
         "verification": [],
         "unresolved": [],
-        "next_actions": [{"action": "HUMAN_REVIEW"}],
-        "constraints": [{"constraint": "NO_AUTO_APPROVE"}],
+        "next_actions": [{"action": "INDEPENDENT_REVIEW"}],
+        "constraints": [{"constraint": "NO_DIRECT_CANONICAL_WRITE"}],
         "evidence": [],
         "git": {"before": None, "after": None},
     }
@@ -157,7 +157,9 @@ def build_write_frontdoor_contract():
             "record_engineering_result_or_friction": {
                 "tool": "emh_submit_engineering_receipt",
                 "priority": "PRIMARY",
-                "reason": "Receipt-first preserves evidence and stops at human review.",
+                "reason": (
+                    "Receipt-first preserves evidence and promotes routine records "
+                    "only after the machine contract passes."),
             },
             "inspect_existing_candidate": {
                 "tool": "emh_memory_work",
@@ -178,7 +180,16 @@ def build_write_frontdoor_contract():
                 "tool": "emh_submit_engineering_receipt",
                 "when": "record completed, blocked, failed, or friction-bearing engineering work",
             },
-            {"step": 3, "boundary": "HUMAN_REVIEW_AND_DIGEST_BOUND_APPROVAL"},
+            {
+                "step": 3,
+                "route": "MACHINE_CONTRACT_DIGEST_BOUND_APPROVAL",
+                "when": "routine record and delegation_mode is not MANUAL",
+            },
+            {
+                "step": 4,
+                "boundary": "HUMAN_REVIEW_AND_DIGEST_BOUND_APPROVAL",
+                "when": "delegation_mode is MANUAL or write action is high impact",
+            },
         ],
         "receipt_first": {
             "tool": "emh_submit_engineering_receipt",
@@ -194,8 +205,10 @@ def build_write_frontdoor_contract():
                 "explicit_examples": ["room_id", "canonical_room_id"],
             },
             "result_meaning": {
-                "REVIEW_REQUIRED": "Candidate prepared; no CURRENT or Canonical effect.",
-                "ACCEPTED": "Idempotent existing approved fact may already exist.",
+                "REVIEW_REQUIRED": "MANUAL or high-impact boundary; no Canonical effect.",
+                "ACCEPTED": (
+                    "Routine record committed by EMH_MACHINE_CONTRACT, or an "
+                    "idempotent approved fact already exists."),
                 "CONFLICT": "Stop; do not overwrite baseline, Git, or identity conflict.",
                 "REJECTED": "Contract, project, sensitivity, policy, or prepare gate rejected.",
                 "RETRYABLE_ERROR": "Transport friction; no ingestion terminal state formed.",
@@ -233,17 +246,33 @@ def build_write_frontdoor_contract():
                 },
             ],
         },
+        "relation_confirmation_route": {
+            "prepare_and_commit_tool": "emh_relation_work",
+            "local_confirmation_command": (
+                "emh relation confirm-local <operation_id> "
+                "--review-packet-digest-confirm <digest> --approved-by <local_actor>"),
+            "high_impact_relations": [
+                "SUPERSEDES", "CONTRADICTS", "RESOLVES", "TRIGGERED_BY",
+                "INVALIDATES",
+            ],
+            "confirmation_properties": [
+                "OPERATION_BOUND", "ONE_SHOT", "TTL_BOUND", "AUDITABLE",
+            ],
+            "public_confirm_fields_issue_confirmation": False,
+        },
         "lifecycle": {
             "receipt_flow": [
                 "ENGINEERING_FACT_RECEIPT_V1", "RECEIPT_GATEWAY", "CANDIDATE",
-                "READY_FOR_REVIEW", "HUMAN_REVIEW", "DIGEST_BOUND_APPROVAL",
+                "READY_FOR_REVIEW", "MACHINE_CONTRACT_APPROVAL",
                 "CANONICAL_COMMIT", "READBACK",
             ],
             "candidate_statuses": list(CANDIDATE_STATUSES),
             "status_notes": {
                 "DETECTED": "Candidate exists; no Canonical effect.",
                 "PREPARED": "Internal controlled transition; not an Agent success claim.",
-                "READY_FOR_REVIEW": "Stop for human review; not approved or Canonical.",
+                "READY_FOR_REVIEW": (
+                    "Machine contract passed; routine Receipt flow may immediately "
+                    "promote it, while MANUAL/high-impact routes stop here."),
                 "APPROVED": "Trusted approval completed and canonical_refs record the effect.",
                 "REJECTED": "Terminal rejection with no Canonical write.",
                 "STALE": "Old review binding is invalid and cannot be reused.",
@@ -254,12 +283,26 @@ def build_write_frontdoor_contract():
         "security_boundaries": {
             "agent_is_canonical_writer": False,
             "receipt_is_canonical_memory": False,
-            "auto_approve": False,
+            "unconditional_auto_approve": False,
+            "routine_receipt_machine_promotion": True,
+            "machine_approver": "EMH_MACHINE_CONTRACT",
             "caller_may_select_room": False,
             "caller_confirm_or_public_digests_are_trusted_approval": False,
             "tool_visibility_grants_write_authority": False,
             "server_actor_identity_is_fixed": True,
             "secrets_allowed_in_receipt_or_candidate": False,
+        },
+        "architecture_invariants": {
+            "ROUTINE_RECORD_PIPELINE_NON_BLOCKING": (
+                "Routine append-only engineering recording is a default authorized "
+                "capability of EMH. Future authorization, confirmation, security, "
+                "policy or governance mechanisms MUST NOT make per-record human "
+                "approval a prerequisite for routine engineering memory ingestion."),
+            "security_scope": [
+                "DESTRUCTIVE_MUTATION", "AUTHORITY_CHANGE",
+                "HIGH_IMPACT_RELATION",
+            ],
+            "future_approval_systems_inside_routine_record_path": False,
         },
         "repair_record": {
             "authority": "NON_CANONICAL_IMPLEMENTATION_EVIDENCE",

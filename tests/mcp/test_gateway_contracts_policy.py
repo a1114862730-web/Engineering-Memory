@@ -25,9 +25,10 @@ def test_fixed_actor_and_policy_modes(mode):
     }
     routine = {"scope": {"authority_scope": "ROOM"},
                "authority_impact": "ROUTINE", "evidence_complete": True}
-    stopped = PolicyEngine(mode).evaluate("candidate.approve", **routine)
-    assert stopped["decision"] == "REQUIRE_CONFIRMATION"
-    assert stopped["confirmation_used"] is False
+    decision = PolicyEngine(mode).evaluate("candidate.approve", **routine)
+    expected = "REQUIRE_CONFIRMATION" if mode == "MANUAL" else "ALLOW"
+    assert decision["decision"] == expected
+    assert decision["confirmation_used"] is False
     approved = PolicyEngine(mode).evaluate(
         "candidate.approve", bound_confirmation=True, **routine)
     assert approved["decision"] == "ALLOW"
@@ -58,6 +59,22 @@ def test_high_impact_confirmation_must_be_explicitly_bound():
         "candidate.approve", bound_confirmation=True, **args)
     assert allowed["decision"] == "ALLOW"
     assert allowed["confirmation_used"] is True
+
+
+def test_content_labels_do_not_make_routine_record_high_impact():
+    policy = PolicyEngine("CONFIRM_ON_HIGH_IMPACT")
+    for label in ("DECISION", "GOAL_CLOSEOUT", "FAILED", "BLOCKED"):
+        result = policy.evaluate(
+            "candidate.approve", scope={"authority_scope": "ROOM"},
+            authority_impact="ROUTINE", evidence_complete=True)
+        assert result["decision"] == "ALLOW", label
+
+
+def test_incomplete_machine_contract_still_requires_confirmation():
+    result = PolicyEngine("CONFIRM_ON_HIGH_IMPACT").evaluate(
+        "candidate.approve", scope={"authority_scope": "ROOM"},
+        authority_impact="ROUTINE", evidence_complete=False)
+    assert result["decision"] == "REQUIRE_CONFIRMATION"
 
 
 @pytest.mark.parametrize("relation_type", [

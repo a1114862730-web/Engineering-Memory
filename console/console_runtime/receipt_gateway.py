@@ -18,6 +18,7 @@ from .write_loop import WriteLoopError
 
 
 GATEWAY_VERSION = "EMH_RECEIPT_GATEWAY_V1"
+MACHINE_CONTRACT_APPROVER = "EMH_MACHINE_CONTRACT"
 TRANSPORT_OK = "OK"
 TRANSPORT_RETRYABLE = "RETRYABLE_ERROR"
 INGESTION_ACCEPTED = "ACCEPTED"
@@ -28,7 +29,7 @@ MAX_CLAIM_CHARS = 16000
 
 
 class ReceiptGateway:
-    """Validate, bind and prepare an engineering receipt without auto-approval."""
+    """Validate, bind and commit routine engineering receipts through WriteLoop."""
 
     def __init__(self, *, data_dir, run_dir, readmodel_dir, write_loop,
                  policy, audit, goal_ledger=None):
@@ -147,15 +148,49 @@ class ReceiptGateway:
                     or room.get("project_id") != receipt["project_id"]):
                 raise ProjectRoomBindingError("RECEIPT_PROJECT_ROOM_BINDING_FAILED")
             prepared = self.write_loop.prepare(candidate["candidate_id"])
-            after = self._snapshot()
+            approval_policy = None
+            approved_by = None
             if prepared.get("status") != "READY_FOR_REVIEW":
                 status = INGESTION_REJECTED
                 reason = "CONTROLLED_PREPARE_REJECTED"
                 canonical_effect = "NONE"
             else:
-                status = INGESTION_REVIEW
-                reason = "HUMAN_REVIEW_REQUIRED"
-                canonical_effect = "NONE_PENDING_HUMAN_REVIEW"
+                prepared_candidate = self.write_loop.store.get(
+                    candidate["candidate_id"])
+                # A Receipt records engineering history.  Its content label
+                # (including DECISION or GOAL_CLOSEOUT) does not itself make
+                # the append an authority-changing mutation.
+                approval_policy = self.policy.evaluate(
+                    "candidate.approve",
+                    scope={"authority_scope": "ROOM"},
+                    authority_impact="ROUTINE",
+                    evidence_complete=git_verification.get("status") in (
+                        "VERIFIED", "NOT_APPLICABLE"))
+                if approval_policy["decision"] == "ALLOW":
+                    promoted = self.write_loop.approve(
+                        candidate["candidate_id"],
+                        candidate_digest_confirm=prepared_candidate[
+                            "candidate_digest"],
+                        review_packet_digest_confirm=prepared_candidate[
+                            "review_packet_digest"],
+                        approved_by=MACHINE_CONTRACT_APPROVER,
+                        approval_note=(
+                            "Routine engineering record promoted after "
+                            "machine contract validation."))
+                    if promoted.get("status") == "APPROVED":
+                        status = INGESTION_ACCEPTED
+                        reason = "MACHINE_CONTRACT_COMMITTED"
+                        canonical_effect = "CANONICAL_COMMITTED"
+                        approved_by = MACHINE_CONTRACT_APPROVER
+                    else:
+                        status = INGESTION_REJECTED
+                        reason = "CONTROLLED_APPROVE_REJECTED"
+                        canonical_effect = "NONE"
+                else:
+                    status = INGESTION_REVIEW
+                    reason = "HUMAN_REVIEW_REQUIRED"
+                    canonical_effect = "NONE_PENDING_HUMAN_REVIEW"
+            after = self._snapshot()
             handoff = self.handoffs.save(
                 receipt=receipt, receipt_digest=digest,
                 candidate_id=candidate["candidate_id"],
@@ -164,18 +199,22 @@ class ReceiptGateway:
             ledger_candidate = self.write_loop.store.get(candidate["candidate_id"])
             ledger_warnings = []
             if prepared.get("status") == "READY_FOR_REVIEW":
+                ledger_events = ["RECEIPT_ACCEPTED", "CANDIDATE_READY"]
+                if ledger_candidate.get("status") == "APPROVED":
+                    ledger_events.append("CANDIDATE_APPROVED")
                 ledger_warnings = self._emit_goal_ledger(
-                    ledger_candidate, receipt,
-                    ("RECEIPT_ACCEPTED", "CANDIDATE_READY"))
+                    ledger_candidate, receipt, tuple(ledger_events))
             body = self._base(
                 receipt=receipt, digest=digest, project=project, room=room,
                 canonical_revision=after["revision"],
                 transport_status=TRANSPORT_OK, ingestion_status=status,
-                reason_code=reason, candidate=prepared,
+                reason_code=reason, candidate=ledger_candidate,
                 idempotent_replay=False, canonical_effect=canonical_effect)
             body["git_verification"] = git_verification
             body["handoff_snapshot"] = handoff
             body["policy"] = policy
+            body["approval_policy"] = approval_policy
+            body["approved_by"] = approved_by
             body["warnings"].extend(ledger_warnings)
             body["audit_receipt"], warning = self._audit_outcome(
                 attempt, project, scope, input_ref, policy, before, after, body)
@@ -490,6 +529,7 @@ class ReceiptGateway:
                         "candidate_id": result.get("candidate_id"),
                         "candidate_created": result.get("candidate_created"),
                         "canonical_effect": result.get("canonical_effect"),
+                        "approved_by": result.get("approved_by"),
                         "exception_class": result.get("exception_class")}), None
         except Exception as exc:
             pending = dict(attempt)

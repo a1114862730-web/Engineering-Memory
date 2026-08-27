@@ -1,0 +1,228 @@
+from console.console_runtime.current_context_projection import (
+    PROJECTION_VERSION, build_current_context_projection, empty_projection,
+)
+
+
+PROJECT = "project:engineering-memory"
+REVISION = "journal:" + "a" * 64
+
+
+def _receipt(**overrides):
+    receipt = {
+        "receipt_id": "EFR-" + "A" * 32,
+        "project_id": PROJECT,
+        "goal_id": "GOAL-APPROVED",
+        "outcome": {"result": "PARTIAL", "resulting_state": {}},
+        "decisions": [{"decision": "Repair projection"}],
+        "next_actions": [{"action": "RUN_REVIEW"}],
+        "unresolved": [{"type": "DATA_MISSING", "field": "current_phase"}],
+    }
+    receipt.update(overrides)
+    return receipt
+
+
+def _candidate(status="APPROVED", **overrides):
+    candidate = {
+        "candidate_id": "CAND-APPROVED",
+        "candidate_type": "DECISION",
+        "project_id": PROJECT,
+        "status": status,
+        "created_at": "2026-08-25T00:00:00Z",
+        "prepared_at": "2026-08-25T00:01:00Z",
+        "approved_at": "2026-08-25T00:02:00Z" if status == "APPROVED" else None,
+        "rejected_at": "2026-08-25T00:02:00Z" if status == "REJECTED" else None,
+        "intake_source": {"fetch": {
+            "report_id": "EFR-" + "A" * 32,
+            "ingestion_id": "ING-TEST",
+        }},
+        "canonical_refs": ({
+            "checkpoint_id": "CHK-APPROVED",
+            "canonical_revision": REVISION,
+        } if status == "APPROVED" else {}),
+    }
+    candidate.update(overrides)
+    return candidate
+
+
+def _build(candidates, receipts, canonical_decision=None):
+    return build_current_context_projection(
+        recall={}, project_id=PROJECT, canonical_revision=REVISION,
+        candidates=candidates, canonical_decision=canonical_decision,
+        receipt_loader=lambda _data_dir, candidate: receipts[
+            candidate["candidate_id"]],
+    )
+
+
+def test_empty_projection_is_complete_and_fail_closed():
+    projection = empty_projection("READ_CHAIN_NOT_READY")
+    assert projection["projection_version"] == PROJECTION_VERSION
+    for field in ("active_goal", "current_phase", "latest_decision",
+                  "next_action", "blockers"):
+        assert projection[field] == {
+            "value": None,
+            "status": "EVIDENCE_GAP",
+            "source": None,
+            "reason": "READ_CHAIN_NOT_READY",
+        }
+
+
+def test_approved_checkpoint_receipt_preserves_current_action_and_blockers():
+    candidate = _candidate()
+    result = _build([candidate], {candidate["candidate_id"]: _receipt()})
+    projection = result["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-APPROVED"
+    assert projection["active_goal"]["source"]["priority"] == 2
+    assert projection["active_goal"]["source"]["checkpoint_id"] == \
+        "CHK-APPROVED"
+    assert projection["latest_decision"]["value"] == {
+        "decision": "Repair projection"}
+    assert projection["next_action"]["value"] == {"action": "RUN_REVIEW"}
+    assert projection["next_action"]["status"] == "AVAILABLE"
+    assert projection["next_action"]["reason"] is None
+    assert projection["blockers"]["value"] == [
+        {"type": "DATA_MISSING", "field": "current_phase"}]
+    assert projection["blockers"]["status"] == "AVAILABLE"
+    assert projection["blockers"]["reason"] is None
+    assert projection["current_phase"]["status"] == "EVIDENCE_GAP"
+    assert projection["current_phase"]["reason"] == "DATA_MISSING"
+    assert "CURRENT_PHASE_DATA_MISSING" in result["evidence_gaps"]
+
+
+def test_canonical_decision_has_priority_over_receipt_decision():
+    candidate = _candidate()
+    canonical = {
+        "entity_id": "DEC-CANONICAL",
+        "entity_type": "DECISION",
+        "decision": "Canonical ruling",
+    }
+    result = _build(
+        [candidate], {candidate["candidate_id"]: _receipt()},
+        canonical_decision=canonical)
+    selected = result["projection"]["latest_decision"]
+    assert selected["value"] == canonical
+    assert selected["source"] == {
+        "priority": 1,
+        "type": "CANONICAL_DECISION",
+        "locator": "canonical:DEC-CANONICAL",
+        "entity_id": "DEC-CANONICAL",
+        "canonical_revision": REVISION,
+    }
+
+
+def test_newer_committed_successor_replaces_older_current_action():
+    older = _candidate(
+        candidate_id="CAND-OLDER",
+        approved_at="2026-08-25T00:02:00Z",
+        intake_source={"fetch": {
+            "report_id": "EFR-" + "1" * 32,
+            "ingestion_id": "ING-OLDER",
+        }})
+    newer = _candidate(
+        candidate_id="CAND-NEWER",
+        approved_at="2026-08-25T00:03:00Z",
+        intake_source={"fetch": {
+            "report_id": "EFR-" + "2" * 32,
+            "ingestion_id": "ING-NEWER",
+        }})
+    receipts = {
+        "CAND-OLDER": _receipt(
+            receipt_id="EFR-" + "1" * 32,
+            next_actions=[{"action": "OLD_ACTION"}]),
+        "CAND-NEWER": _receipt(
+            receipt_id="EFR-" + "2" * 32,
+            next_actions=[{"action": "NEW_ACTION"}], unresolved=[]),
+    }
+
+    projection = _build([older, newer], receipts)["projection"]
+
+    assert projection["next_action"]["value"] == {"action": "NEW_ACTION"}
+    assert projection["next_action"]["status"] == "AVAILABLE"
+    assert projection["next_action"]["source"]["candidate_id"] == "CAND-NEWER"
+
+
+def test_pending_structured_goal_state_precedes_receipt_derived_state():
+    candidate = _candidate(
+        status="READY_FOR_REVIEW", candidate_id="CAND-PENDING")
+    receipt = _receipt(
+        receipt_id="EFR-" + "B" * 32,
+        goal_id="GOAL-RECEIPT",
+        outcome={"result": "PARTIAL", "resulting_state": {
+            "active_goal": "GOAL-STRUCTURED",
+            "current_phase": "CONTROLLED_IMPLEMENTATION",
+            "next_action": {"action": "RUN_TESTS"},
+            "blockers": [],
+        }})
+    result = _build([candidate], {candidate["candidate_id"]: receipt})
+    projection = result["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-STRUCTURED"
+    assert projection["active_goal"]["source"]["priority"] == 3
+    assert projection["current_phase"]["value"] == "CONTROLLED_IMPLEMENTATION"
+    assert projection["next_action"]["value"] == {"action": "RUN_TESTS"}
+    assert projection["next_action"]["status"] == "AVAILABLE"
+    assert projection["blockers"]["value"] == []
+    assert projection["blockers"]["status"] == "AVAILABLE"
+
+
+def test_receipt_derived_state_is_used_without_structured_goal_state():
+    candidate = _candidate(
+        status="READY_FOR_REVIEW", candidate_id="CAND-PENDING")
+    receipt = _receipt(receipt_id="EFR-" + "C" * 32)
+    result = _build([candidate], {candidate["candidate_id"]: receipt})
+    projection = result["projection"]
+
+    assert projection["active_goal"]["source"]["priority"] == 4
+    assert projection["next_action"]["source"]["priority"] == 4
+    assert projection["next_action"]["status"] == "AVAILABLE"
+    assert projection["current_phase"]["status"] == "EVIDENCE_GAP"
+
+
+def test_rejected_receipt_action_is_invalid_but_historical_value_is_preserved():
+    candidate = _candidate(status="REJECTED", candidate_id="CAND-REJECTED")
+    receipt = _receipt(receipt_id="EFR-" + "F" * 32)
+    result = _build([candidate], {candidate["candidate_id"]: receipt})
+    projection = result["projection"]
+
+    assert projection["next_action"]["value"] == {"action": "RUN_REVIEW"}
+    assert projection["next_action"]["status"] == "INVALID"
+    assert projection["next_action"]["reason"] == {
+        "candidate_status": "REJECTED",
+        "checkpoint_exists": False,
+    }
+    assert projection["blockers"]["status"] == "INVALID"
+    assert projection["active_goal"]["status"] == "EVIDENCE_GAP"
+    assert projection["latest_decision"]["status"] == "EVIDENCE_GAP"
+
+
+def test_no_state_source_fails_closed_without_guessing():
+    result = _build([], {})
+
+    for field in ("active_goal", "current_phase", "latest_decision",
+                  "next_action", "blockers"):
+        assert result["projection"][field] == {
+            "value": None,
+            "status": "EVIDENCE_GAP",
+            "source": None,
+            "reason": "DATA_MISSING",
+        }
+
+
+def test_same_priority_conflict_fails_closed_instead_of_using_candidate_id():
+    first = _candidate(candidate_id="CAND-A")
+    second = _candidate(candidate_id="CAND-B")
+    receipts = {
+        "CAND-A": _receipt(receipt_id="EFR-" + "D" * 32,
+                           goal_id="GOAL-A"),
+        "CAND-B": _receipt(receipt_id="EFR-" + "E" * 32,
+                           goal_id="GOAL-B"),
+    }
+    result = _build([first, second], receipts)
+
+    assert result["projection"]["active_goal"] == {
+        "value": None,
+        "status": "EVIDENCE_GAP",
+        "source": None,
+        "reason": "SOURCE_CONFLICT",
+    }
+    assert "ACTIVE_GOAL_SOURCE_CONFLICT" in result["evidence_gaps"]

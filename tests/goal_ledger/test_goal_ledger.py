@@ -221,7 +221,7 @@ def test_ledger_write_has_no_candidate_canonical_or_approval_effect(tmp_path):
     assert "approved_at" not in stored_candidate
 
 
-def test_receipt_and_orchestrator_projection_points_emit_without_canonical_write(
+def test_manual_receipt_projection_points_emit_without_canonical_write(
         tmp_path):
     canonical_root = tmp_path / "canonical"
     world = build_world(canonical_root)
@@ -237,7 +237,7 @@ def test_receipt_and_orchestrator_projection_points_emit_without_canonical_write
     gateway = OrchestratorGateway(
         canonical_root_dir=str(canonical_root), run_dir_path=str(run_root),
         readmodel_dir_path=str(readmodel_root),
-        delegation_mode="CONFIRM_ON_HIGH_IMPACT")
+        delegation_mode="MANUAL")
     revision = gateway.project_context("project:sandbox-alpha")[
         "canonical_revision"]
     receipt = dict(_receipt())

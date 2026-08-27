@@ -93,8 +93,21 @@ def _assert_bootstrap_contract(body):
         "emh_bootstrap project must be an object"
     assert body["project"].get("project_id") == "project:sandbox-alpha", \
         "emh_bootstrap returned the wrong project"
-    assert isinstance(body["current_context"], list), \
-        "emh_bootstrap current_context must be a list"
+    assert isinstance(body["current_context"], dict), \
+        "emh_bootstrap current_context must be an object"
+    assert {
+        "memories", "decisions", "incidents", "constraints", "projection",
+    } == set(body["current_context"]), \
+        "emh_bootstrap current_context buckets are incomplete"
+    projection = body["current_context"]["projection"]
+    assert projection["projection_version"] == \
+        "EMH_CURRENT_CONTEXT_PROJECTION_V1"
+    for field in ("active_goal", "current_phase", "latest_decision",
+                  "next_action", "blockers"):
+        assert {"value", "status", "source", "reason"} == \
+            set(projection[field]), field
+        assert projection[field]["status"] in (
+            "AVAILABLE", "SUPERSEDED", "INVALID", "EVIDENCE_GAP")
     assert isinstance(body["active_constraints"], list), \
         "emh_bootstrap active_constraints must be a list"
     assert isinstance(body["evidence_gaps"], list), \
@@ -185,9 +198,11 @@ def test_real_mcp_client_lists_and_calls_over_streamable_http(gateway_world):
                                 continue
                             if name == "emh_submit_engineering_receipt":
                                 assert body["transport_status"] == "OK"
-                                assert body["ingestion_status"] == "REVIEW_REQUIRED"
+                                assert body["ingestion_status"] == "ACCEPTED"
                                 assert body["canonical_effect"] \
-                                    == "NONE_PENDING_HUMAN_REVIEW"
+                                    == "CANONICAL_COMMITTED"
+                                assert body["approved_by"] \
+                                    == "EMH_MACHINE_CONTRACT"
                                 continue
                             assert body["status"] in ("OK", "EVIDENCE_GAP"), name
                             assert {
@@ -283,7 +298,7 @@ def test_loopback_socket_fastmcp_client_lists_and_calls_all_tools(gateway_world)
                         continue
                     if name == "emh_submit_engineering_receipt":
                         assert body["transport_status"] == "OK"
-                        assert body["ingestion_status"] == "REVIEW_REQUIRED"
+                        assert body["ingestion_status"] == "ACCEPTED"
                         continue
                     assert {
                         "status", "actor", "project", "scope",

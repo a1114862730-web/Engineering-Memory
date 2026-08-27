@@ -1,11 +1,13 @@
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from conftest import journal_snapshot
 from runtime.engine import JournalEngine
 from runtime.journal import JournalStore
 from runtime.jcs import jcs_sha256_hex
 from console_runtime.canonical import CanonicalSession
+from console import emh as emh_cli
+from console_runtime import relation_work as relation_work_module
 
 
 def _prepare(gateway_world, relation_type="SUPERSEDES"):
@@ -157,6 +159,71 @@ def test_routine_relation_auto_commit_still_binds_prepared_digest(gateway_world)
     approval = committed["result"]["approval"]
     assert approval["review_packet_digest"] \
         == prepared["result"]["review_packet_digest"]
+
+
+def test_local_cli_is_the_production_confirmation_entry(
+        gateway_world, monkeypatch, capsys):
+    gateway = gateway_world["gateway"]
+    operation = _prepare(gateway_world)["result"]
+    monkeypatch.setattr(emh_cli, "_relations", lambda: gateway.relations)
+
+    exit_code = emh_cli.main([
+        "relation", "confirm-local", operation["operation_id"],
+        "--review-packet-digest-confirm", operation["review_packet_digest"],
+        "--approved-by", "LOCAL_CLI_REVIEWER",
+        "--approval-note", "reviewed through local production entry",
+    ])
+
+    assert exit_code == 0
+    issued = json.loads(capsys.readouterr().out)
+    assert issued["status"] == "CONFIRMATION_ISSUED"
+    assert issued["confirmation"]["operation_id"] == operation["operation_id"]
+    assert issued["next_action"] == {
+        "tool": "emh_relation_work",
+        "action": "commit",
+        "request": {"operation_id": operation["operation_id"]},
+    }
+    committed = gateway.relation_work(
+        action="commit", request={"operation_id": operation["operation_id"]})
+    assert committed["status"] == "COMMITTED_CHECKPOINTED"
+    assert committed["result"]["approval"]["approved_by"] \
+        == "LOCAL_CLI_REVIEWER"
+
+
+def test_expired_local_confirmation_cannot_commit(gateway_world, monkeypatch):
+    gateway = gateway_world["gateway"]
+    operation = _prepare(gateway_world)["result"]
+    confirmation = _confirm_local(gateway, operation)
+    expired_now = _parse_utc(confirmation["expires_at"]) + timedelta(seconds=1)
+    monkeypatch.setattr(relation_work_module, "_utc_now", lambda: expired_now)
+
+    assert gateway.relations.trusted_confirmation(operation["operation_id"]) is None
+    stopped = gateway.relation_work(
+        action="commit", request={"operation_id": operation["operation_id"]})
+    assert stopped["status"] == "REQUIRE_CONFIRMATION"
+
+
+def test_operation_mismatched_confirmation_is_not_trusted(gateway_world):
+    gateway = gateway_world["gateway"]
+    first = _prepare(gateway_world)["result"]
+    second = _prepare(gateway_world)["result"]
+    confirmation = _confirm_local(gateway, first)
+    operations = json.loads(gateway.relations.store_path.read_text(encoding="utf-8"))
+    operations[second["operation_id"]]["local_confirmation"] = confirmation
+    gateway.relations.store_path.write_text(
+        json.dumps(operations, sort_keys=True), encoding="utf-8")
+
+    assert gateway.relations.trusted_confirmation(second["operation_id"]) is None
+    stopped = gateway.relation_work(
+        action="commit", request={"operation_id": second["operation_id"]})
+    assert stopped["status"] == "REQUIRE_CONFIRMATION"
+
+
+def test_contradicts_relation_requires_confirmation(gateway_world):
+    operation = _prepare(gateway_world, relation_type="CONTRADICTS")["result"]
+    stopped = gateway_world["gateway"].relation_work(
+        action="commit", request={"operation_id": operation["operation_id"]})
+    assert stopped["status"] == "REQUIRE_CONFIRMATION"
 
 
 def test_routine_relation_with_incomplete_evidence_requires_confirmation(

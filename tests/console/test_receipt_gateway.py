@@ -75,42 +75,43 @@ def journal_bytes(root):
     }
 
 
-def test_submit_binds_project_prepares_once_and_never_writes_canonical(receipt_world):
+def test_submit_binds_project_and_machine_contract_commits_once(receipt_world):
     gateway = receipt_world["gateway"]
     receipt = make_receipt(gateway)
     before = journal_bytes(receipt_world["root"])
 
     first = gateway.submit_engineering_receipt(receipt)
     assert first["transport_status"] == "OK"
-    assert first["ingestion_status"] == "REVIEW_REQUIRED"
-    assert first["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW"
+    assert first["ingestion_status"] == "ACCEPTED"
+    assert first["canonical_effect"] == "CANONICAL_COMMITTED"
     assert first["project_id"] == "project:sandbox-alpha"
     assert first["room_resolved"] == receipt_world["world"]["ids"]["active_room"]
-    assert first["candidate_status"] == "READY_FOR_REVIEW"
-    assert journal_bytes(receipt_world["root"]) == before
+    assert first["candidate_status"] == "APPROVED"
+    assert first["approved_by"] == "EMH_MACHINE_CONTRACT"
+    candidate = gateway.write_loop.store.get(first["candidate_id"])
+    assert candidate["commit_report"]["approval"]["approved_by"] \
+        == "EMH_MACHINE_CONTRACT"
+    after = journal_bytes(receipt_world["root"])
+    assert after != before
 
     second = gateway.submit_engineering_receipt(receipt)
     assert second["idempotent_replay"] is True
     assert second["candidate_id"] == first["candidate_id"]
     assert len(gateway.write_loop.store.all()) == 1
-    assert journal_bytes(receipt_world["root"]) == before
+    assert second["ingestion_status"] == "ACCEPTED"
+    assert journal_bytes(receipt_world["root"]) == after
 
 
-def test_receipt_human_digest_approval_then_recall_uses_existing_path_a(receipt_world):
+def test_receipt_machine_digest_approval_then_recall_uses_existing_path_a(
+        receipt_world):
     gateway = receipt_world["gateway"]
     receipt = make_receipt(gateway)
     receipt["task_id"] = "APPROVE-READBACK"
     submitted = gateway.submit_engineering_receipt(receipt)
     candidate = gateway.write_loop.store.get(submitted["candidate_id"])
-    assert submitted["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW"
-
-    approved = gateway.write_loop.approve(
-        candidate["candidate_id"],
-        candidate_digest_confirm=candidate["candidate_digest"],
-        review_packet_digest_confirm=candidate["review_packet_digest"],
-        approved_by="test-human")
-    assert approved["status"] == "APPROVED"
-    assert approved["commit_report"]["status"] == "COMMITTED_CHECKPOINTED"
+    assert submitted["canonical_effect"] == "CANONICAL_COMMITTED"
+    assert candidate["status"] == "APPROVED"
+    assert candidate["commit_report"]["status"] == "COMMITTED_CHECKPOINTED"
     recalled = gateway.recall(
         query="bounded receipt fact",
         project_id="project:sandbox-alpha",
@@ -128,12 +129,6 @@ def test_approved_receipt_replay_reuses_first_handoff_without_writes(receipt_wor
     candidate = gateway.write_loop.store.get(submitted["candidate_id"])
     snapshot = submitted["handoff_snapshot"]
 
-    approved = gateway.write_loop.approve(
-        candidate["candidate_id"],
-        candidate_digest_confirm=candidate["candidate_digest"],
-        review_packet_digest_confirm=candidate["review_packet_digest"],
-        approved_by="test-human")
-    assert approved["status"] == "APPROVED"
     after_approval = gateway.project_context("project:sandbox-alpha")
     assert after_approval["canonical_revision"] != receipt["baseline"]["revision"]
     journal_after_approval = journal_bytes(receipt_world["root"])
@@ -159,12 +154,6 @@ def test_unrelated_revision_change_replay_reuses_first_handoff(receipt_world):
     unrelated = make_receipt(gateway)
     unrelated["task_id"] = "UNRELATED-RECEIPT"
     other = gateway.submit_engineering_receipt(unrelated)
-    other_candidate = gateway.write_loop.store.get(other["candidate_id"])
-    gateway.write_loop.approve(
-        other_candidate["candidate_id"],
-        candidate_digest_confirm=other_candidate["candidate_digest"],
-        review_packet_digest_confirm=other_candidate["review_packet_digest"],
-        approved_by="test-human")
     journal_after_unrelated = journal_bytes(receipt_world["root"])
 
     replayed = gateway.submit_engineering_receipt(original)
@@ -205,7 +194,7 @@ def test_same_receipt_id_with_different_content_is_rejected(receipt_world):
     assert len(gateway.write_loop.store.all()) == 1
 
 
-def test_failed_and_design_receipts_preserve_semantics_without_auto_current(receipt_world):
+def test_failed_and_design_receipts_preserve_semantics_and_auto_commit(receipt_world):
     gateway = receipt_world["gateway"]
     failed = make_receipt(gateway)
     failed["outcome"] = {"result": "FAILED",
@@ -213,7 +202,8 @@ def test_failed_and_design_receipts_preserve_semantics_without_auto_current(rece
     failed["task_id"] = "FAILED-TASK"
     body = gateway.submit_engineering_receipt(failed)
     candidate = gateway.write_loop.store.get(body["candidate_id"])
-    assert body["ingestion_status"] == "REVIEW_REQUIRED"
+    assert body["ingestion_status"] == "ACCEPTED"
+    assert candidate["status"] == "APPROVED"
     assert candidate["candidate_type"] == "INCIDENT"
     assert "outcome=FAILED" in candidate["claim"]
 
@@ -224,9 +214,86 @@ def test_failed_and_design_receipts_preserve_semantics_without_auto_current(rece
     design["decisions"] = [{"decision": "MCP and CLI share one gateway"}]
     design_body = gateway.submit_engineering_receipt(design)
     design_candidate = gateway.write_loop.store.get(design_body["candidate_id"])
-    assert design_body["ingestion_status"] == "REVIEW_REQUIRED"
+    assert design_body["ingestion_status"] == "ACCEPTED"
+    assert design_candidate["status"] == "APPROVED"
     assert design_candidate["candidate_type"] == "DECISION"
     assert design["git"] == {"before": None, "after": None}
+
+
+@pytest.mark.parametrize(("record_label", "outcome_result"), [
+    ("PASS", "PASS"),
+    ("WARN", "PARTIAL"),
+    ("FAIL", "FAILED"),
+    ("BLOCKED", "BLOCKED"),
+])
+def test_result_labels_are_recordable_history(
+        receipt_world, record_label, outcome_result):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "RESULT-" + record_label
+    receipt["outcome"] = {
+        "result": outcome_result,
+        "resulting_state": {"record_label": record_label},
+    }
+    receipt["facts"] = [{"result_label": record_label}]
+
+    result = gateway.submit_engineering_receipt(receipt)
+
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert result["candidate_status"] == "APPROVED"
+    assert result["approved_by"] == "EMH_MACHINE_CONTRACT"
+
+
+def test_goal_closeout_machine_commit_closes_goal_tree(receipt_world):
+    gateway = receipt_world["gateway"]
+    root_goal = "GOAL-AUTO-CLOSE-ROOT"
+    root = make_receipt(gateway)
+    root["goal_id"] = root_goal
+    root["task_id"] = "ROOT-RECORD"
+    root["extensions"] = {"goal_node": {
+        "version": "EMH_GOAL_NODE_V1",
+        "root_goal_id": root_goal,
+        "parent_goal_id": None,
+        "relation_type": "ROOT",
+    }}
+    assert gateway.submit_engineering_receipt(root)["candidate_status"] \
+        == "APPROVED"
+
+    closeout = make_receipt(gateway)
+    closeout["goal_id"] = "GOAL-AUTO-CLOSE-NODE"
+    closeout["task_id"] = "CLOSEOUT-RECORD"
+    closeout["receipt_type"] = "GOAL_CLOSEOUT"
+    closeout["extensions"] = {"goal_node": {
+        "version": "EMH_GOAL_NODE_V1",
+        "root_goal_id": root_goal,
+        "parent_goal_id": root_goal,
+        "relation_type": "CLOSEOUT",
+    }}
+    committed = gateway.submit_engineering_receipt(closeout)
+
+    assert committed["candidate_status"] == "APPROVED"
+    history = gateway.inspect(
+        kind="goal_history", project_id="project:sandbox-alpha",
+        identifier=root_goal)
+    assert history["result"]["root_lifecycle"] == "CLOSED"
+
+
+def test_manual_mode_retains_routine_receipt_confirmation_boundary(receipt_world):
+    gateway = OrchestratorGateway(
+        canonical_root_dir=str(receipt_world["root"]),
+        run_dir_path=str(receipt_world["run"]),
+        readmodel_dir_path=str(receipt_world["readmodel"]),
+        delegation_mode="MANUAL")
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "MANUAL-ROLLBACK"
+    before = journal_bytes(receipt_world["root"])
+
+    result = gateway.submit_engineering_receipt(receipt)
+
+    assert result["ingestion_status"] == "REVIEW_REQUIRED"
+    assert result["candidate_status"] == "READY_FOR_REVIEW"
+    assert result["approval_policy"]["decision"] == "REQUIRE_CONFIRMATION"
+    assert journal_bytes(receipt_world["root"]) == before
 
 
 def test_read_only_blocker_is_saved_as_incident_without_git_or_closure(receipt_world):
@@ -242,8 +309,9 @@ def test_read_only_blocker_is_saved_as_incident_without_git_or_closure(receipt_w
     value["unresolved"] = [{"blocker": "independent evidence gap"}]
     result = gateway.submit_engineering_receipt(value)
     candidate = gateway.write_loop.store.get(result["candidate_id"])
-    assert result["ingestion_status"] == "REVIEW_REQUIRED"
-    assert result["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW"
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert result["canonical_effect"] == "CANONICAL_COMMITTED"
+    assert candidate["status"] == "APPROVED"
     assert candidate["candidate_type"] == "INCIDENT"
     assert value["git"] == {"before": None, "after": None}
 
@@ -277,7 +345,7 @@ def test_git_machine_conflict_is_explicit_and_precedes_candidate_write(
     assert receipt_world["gateway"].write_loop.store.all() == []
 
 
-def test_historical_git_evidence_without_submission_guard_is_reviewable(
+def test_historical_git_evidence_without_submission_guard_is_recorded(
         receipt_world, tmp_path):
     repo = tmp_path / "historical-repo"
     repo.mkdir()
@@ -323,11 +391,11 @@ def test_historical_git_evidence_without_submission_guard_is_reviewable(
 
     result = receipt_world["gateway"].submit_engineering_receipt(receipt)
 
-    assert result["ingestion_status"] == "REVIEW_REQUIRED"
+    assert result["ingestion_status"] == "ACCEPTED"
     assert result["git_verification"]["status"] == "NOT_APPLICABLE"
     assert result["git_verification"].get("reason_code") \
         != "GIT_HEAD_MISMATCH"
-    assert result["candidate_status"] == "READY_FOR_REVIEW"
+    assert result["candidate_status"] == "APPROVED"
 
 
 def test_git_evidence_gap_is_visible_in_candidate_and_review_packet(receipt_world):
@@ -349,9 +417,12 @@ def test_git_evidence_gap_is_visible_in_candidate_and_review_packet(receipt_worl
     assert "git_verification_reason=PROJECT_GIT_ROOT_NOT_UNIQUE" in candidate["claim"]
     assert "git_verification_status=EVIDENCE_GAP" in review
     assert "git_verification_reason=PROJECT_GIT_ROOT_NOT_UNIQUE" in review
+    assert candidate["status"] == "READY_FOR_REVIEW"
+    assert result["approval_policy"]["evidence_complete"] is False
+    assert result["approval_policy"]["decision"] == "REQUIRE_CONFIRMATION"
 
 
-def test_git_not_applicable_remains_reviewable_and_explicit(receipt_world):
+def test_git_not_applicable_remains_explicit_and_can_be_recorded(receipt_world):
     gateway = receipt_world["gateway"]
     receipt = make_receipt(gateway)
     receipt["task_id"] = "NO-GIT-DESIGN"
@@ -361,7 +432,7 @@ def test_git_not_applicable_remains_reviewable_and_explicit(receipt_world):
 
     result = gateway.submit_engineering_receipt(receipt)
     candidate = gateway.write_loop.store.get(result["candidate_id"])
-    assert result["ingestion_status"] == "REVIEW_REQUIRED"
+    assert result["ingestion_status"] == "ACCEPTED"
     assert result["git_verification"]["status"] == "NOT_APPLICABLE"
     assert "git_verification_status=NOT_APPLICABLE" in candidate["claim"]
 
@@ -387,7 +458,7 @@ def test_secret_rejection_has_zero_candidate_and_zero_canary_bytes(receipt_world
                 assert canary.encode("utf-8") not in path.read_bytes()
 
 
-def test_derived_windows_cli_representation_reaches_ready_for_review(receipt_world):
+def test_derived_windows_cli_representation_reaches_machine_commit(receipt_world):
     gateway = receipt_world["gateway"]
     receipt = make_receipt(gateway)
     receipt["task_id"] = "DERIVED-WINDOWS-CLI"
@@ -401,12 +472,12 @@ def test_derived_windows_cli_representation_reaches_ready_for_review(receipt_wor
 
     result = gateway.submit_engineering_receipt(receipt)
 
-    assert result["ingestion_status"] == "REVIEW_REQUIRED"
-    assert result["candidate_status"] == "READY_FOR_REVIEW"
-    assert result["reason_code"] == "HUMAN_REVIEW_REQUIRED"
-    assert result["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW"
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert result["candidate_status"] == "APPROVED"
+    assert result["reason_code"] == "MACHINE_CONTRACT_COMMITTED"
+    assert result["canonical_effect"] == "CANONICAL_COMMITTED"
     assert len(gateway.write_loop.store.all()) == 1
-    assert journal_bytes(receipt_world["root"]) == before
+    assert journal_bytes(receipt_world["root"]) != before
 
 
 def test_unexpected_exception_after_intent_has_outcome_and_reraises(
@@ -485,7 +556,7 @@ def test_transport_retry_is_separate_and_same_receipt_can_resume(
     assert first["transport_status"] == "RETRYABLE_ERROR"
     assert first["ingestion_status"] is None
     assert second["transport_status"] == "OK"
-    assert second["ingestion_status"] == "REVIEW_REQUIRED"
+    assert second["ingestion_status"] == "ACCEPTED"
 
 
 def test_handoff_is_pointer_only_and_not_a_current_source(receipt_world):
@@ -497,9 +568,11 @@ def test_handoff_is_pointer_only_and_not_a_current_source(receipt_world):
     assert snapshot["canonical_source"] is False
     assert snapshot["current_projection_source"] is False
     assert "bounded receipt fact" not in json.dumps(snapshot)
-    after = gateway.recall(query="sandbox alpha", project_id="project:sandbox-alpha")
-    assert before["canonical_revision"] == after["canonical_revision"]
-    assert before["result"]["included"] == after["result"]["included"]
+    after = gateway.recall(
+        query="bounded receipt fact", project_id="project:sandbox-alpha")
+    assert before["canonical_revision"] != after["canonical_revision"]
+    assert any("bounded receipt fact" in (item.get("claim") or "")
+               for item in after["result"]["included"]["memories"])
     inspected = gateway.inspect(
         kind="handoff_snapshots", project_id="project:sandbox-alpha")
     assert inspected["result"][0]["snapshot_id"] == snapshot["snapshot_id"]
@@ -538,7 +611,7 @@ def test_cli_uses_the_same_internal_receipt_gateway(
     assert main(["submit-receipt", "--file", str(path)]) == 0
     body = json.loads(capsys.readouterr().out)
     assert body["transport_status"] == "OK"
-    assert body["ingestion_status"] == "REVIEW_REQUIRED"
+    assert body["ingestion_status"] == "ACCEPTED"
 
 
 def test_health_aggregates_legacy_and_live_ingestion_roots(tmp_path):

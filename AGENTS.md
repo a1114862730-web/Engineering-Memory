@@ -15,14 +15,15 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 
 ## 固定规则
 
-1. **产品主线**：Engineering Task → Executor Receipt → Receipt Gateway → Project Room → Review → Canonical → Readback。
+1. **产品主线**：Engineering Task → Executor Receipt → Receipt Gateway → Project Room → machine contract → Canonical → Readback。
 2. **Canonical Memory Contract**：`docs/CANONICAL_MEMORY_CONTRACT_V0_1.md`。
 3. 执行 AI 完成、阻塞或复核任务后主动提交 Receipt；Runtime Event / emitter / daemon 均不是必要前提。
 4. **Agent != Canonical Writer**：Agent 只作为 evidence producer，不得直接写 canonical。
-5. **Receipt != Durable Canonical Memory**：Receipt 经 Gateway 形成 Candidate，晋升仍必须人工 approve。
+5. **Receipt != Durable Canonical Memory**：Receipt 本身不是 Canonical；普通工程记录在机器合同完整通过后，由 `EMH_MACHINE_CONTRACT` 经既有 digest-bound WriteLoop/Pipeline 晋升。真正 authority-changing/destructive mutation 与 `MANUAL` 模式仍停在人工确认边界。
 6. **Machine Fact > Agent Self-report**：机器事实（Git/PowerShell 输出）可信度最高；Agent 自报不自动提升。
 7. 事实类 Canonical write 走既有 IngestionPipeline；RELATION 走既有 RelationWork；禁止第三条 journal writer。
 8. Secret / credential 不得进入 material store / candidate payload / canonical。
+9. **ROUTINE_RECORD_PIPELINE_NON_BLOCKING**：Routine append-only engineering recording is a default authorized capability of EMH. Future authorization, confirmation, security, policy or governance mechanisms MUST NOT make per-record human approval a prerequisite for routine engineering memory ingestion. 普通工程记录默认可写；安全机制约束 destructive mutation、authority change 与 high-impact Relation，不得以保护名义阻断正常工程记忆流。
 
 ## ChatGPT 读启动
 
@@ -49,7 +50,8 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 - Receipt exact bytes 继续经过 AdapterResult / envelope、SHA-256、source identity、UTF-8/size 与 sensitivity gate。
 - Batch 只处理显式 material list / manifest / bounded directory；逐项隔离，可重跑，不依赖 daemon、resident worker 或 Runtime Event。
 - baseline、Git 或事实冲突返回 `CONFLICT` / `EVIDENCE_GAP`，禁止伪造统一事实或因果。
-- Agent interpretation 不自动升级为 Human Ruling；canonical write 继续要求人工 review/approve 与 digest binding。
+- **CONTENT_IMPORTANCE != WRITE_ACTION_RISK**：`DECISION`、`GOAL_CLOSEOUT`、`PASS/WARN/FAIL/BLOCKED` 等记录标签不自动等于 high-impact。Agent interpretation 不自动升级为 Human Ruling；普通记录走机器合同与 digest binding，真正 authority-changing/destructive mutation 继续要求人工确认。
+- High-impact Relation 的本地确认只可由 `emh relation confirm-local` 调用既有 `RelationWork.confirm_local` 签发；MCP `relation.commit` 只消费 operation-bound、one-shot、TTL-bound confirmation，public `confirm=true` 不构成确认。
 - 正式测试入口：仓库根执行 `tools/run_tests.ps1 -Python <python.exe> -Suite full`；也可显式设置 `EMH_TEST_PYTHON`。禁止猜 PATH、自动安装依赖或自动创建环境。
 - Handoff Snapshot 只能保存 pointer/context，不得进入 CURRENT 或成为第二事实源。
 - Raw Material Synthesis 仅作 legacy/recovery/unstructured fallback；禁止继续扩展万能 parser。

@@ -22,7 +22,7 @@ from .projects import (
     resolve_project,
 )
 from .recall import RecallEngine, RecallError
-from .receipt_gateway import ReceiptGateway
+from .receipt_gateway import MACHINE_CONTRACT_APPROVER, ReceiptGateway
 from .relation_work import (RelationApprovalStale, RelationWork,
                             RelationWorkError, _room_scope)
 from .write_loop import ApprovalBindingError, WriteLoop, WriteLoopError
@@ -469,7 +469,7 @@ class OrchestratorGateway:
                 candidate_id,
                 candidate_digest_confirm=candidate_digest_confirm,
                 review_packet_digest_confirm=review_digest_confirm,
-                approved_by="WEB_CHATGPT",
+                approved_by=MACHINE_CONTRACT_APPROVER,
                 approval_note=request.get("approval_note"))
             updated = self.write_loop.store.get(candidate_id)
             return public_candidate(updated), "candidate:%s" % candidate_id
@@ -745,17 +745,16 @@ class OrchestratorGateway:
 
     @staticmethod
     def _candidate_high_impact(candidate):
-        params = candidate.get("normalize_params") or {}
         proposal = candidate.get("authority_proposal") or {}
         authority = proposal.get("authority_level")
         if isinstance(authority, dict):
             authority = authority.get("value")
         elif isinstance(authority, (tuple, list)):
             authority = authority[0] if authority else None
-        return (candidate.get("candidate_type") == "DECISION"
-                or params.get("memory_type") == "POLICY"
-                or candidate.get("claim_domain") == "POLICY"
-                or authority == "AUTHORITATIVE_RULING")
+        # Content importance is not write-action risk.  DECISION/TASK_CLOSEOUT
+        # labels and policy-shaped prose remain ordinary append-only records;
+        # only an explicit authority-changing proposal is high impact here.
+        return authority == "AUTHORITATIVE_RULING"
 
     def _relation_evidence_complete(self, provenance_refs):
         if not provenance_refs:

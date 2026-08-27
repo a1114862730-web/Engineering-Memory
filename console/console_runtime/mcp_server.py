@@ -213,10 +213,11 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     @mcp.tool(
         name="emh_submit_engineering_receipt", structured_output=True,
         description=("Primary write entry for completed, blocked, failed, or friction-bearing "
-                     "engineering work. Call emh_write_contract first, then submit "
-                     "EMH_ENGINEERING_FACT_RECEIPT_V1 through the shared Receipt Gateway. "
-                     "Submission prepares a review-bound Candidate; it never auto-approves "
-                     "or directly writes the Journal."),
+                      "engineering work. Call emh_write_contract first, then submit "
+                      "EMH_ENGINEERING_FACT_RECEIPT_V1 through the shared Receipt Gateway. "
+                      "A routine machine-contract-complete record is promoted through the "
+                      "existing digest-bound WriteLoop/Pipeline as EMH_MACHINE_CONTRACT; "
+                      "MANUAL mode retains the review boundary."),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_submit_engineering_receipt(receipt: dict) -> dict[str, Any]:
@@ -225,7 +226,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     @mcp.tool(
         name="emh_relation_work", structured_output=True,
         description=("Prepare, inspect, reject or commit an explicit canonical Relation. "
-                     "SUPERSEDES direction is new-to-old and high impact requires confirmation."),
+                     "SUPERSEDES direction is new-to-old. High-impact commit requires the "
+                     "operation-bound one-shot confirmation issued locally by `emh relation "
+                     "confirm-local`; public confirm fields cannot issue it."),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=False, openWorldHint=False))
     def emh_relation_work(action: str, request: dict) -> dict[str, Any]:

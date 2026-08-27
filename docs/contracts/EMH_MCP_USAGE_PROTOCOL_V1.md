@@ -35,8 +35,8 @@ Agent 不得从聊天意图直接推导工具参数。在调用 EMH 之前，必
 | `emh_health` | 读取 Canonical、projection、FTS、read model 与受控工作流健康状态 | 只读 |
 | `emh_explain` | 执行有界 WHY 遍历，如实报告证据链 gap | 只读；不推断缺失因果 |
 | `emh_memory_work` | 通过现有受控 WriteLoop 处理 Memory Candidate | 含写 action；必须受 policy、review 与本文闭集约束 |
-| `emh_submit_engineering_receipt` | 通过共享 Receipt Gateway 提交 `EMH_ENGINEERING_FACT_RECEIPT_V1`，并准备 review-bound Candidate | 非只读、幂等；不自动 approve，不直接写 Journal |
-| `emh_relation_work` | 对显式 Canonical Relation 执行现有受控工作流 | 含写 action；不得由 Agent 自行推导关系或授权 |
+| `emh_submit_engineering_receipt` | 通过共享 Receipt Gateway 提交 `EMH_ENGINEERING_FACT_RECEIPT_V1` | 非只读、幂等；普通机器合同完整记录经既有 WriteLoop/Pipeline 晋升，MANUAL/不完整证据停审 |
+| `emh_relation_work` | 对显式 Canonical Relation 执行现有受控 prepare/commit 工作流 | high-impact commit 只消费本地 CLI 签发的现有 operation-bound confirmation；Agent 自报无效 |
 
 ## 4. Read Flow
 
@@ -53,6 +53,24 @@ emh_inspect(kind=projection)
 ```
 
 只有 Bootstrap 规定的项目标识、status、`canonical_revision` 与 read model 检查全部通过后，才能输出 `ENGINEERING_CONTEXT_READY`。该结果不授予写权限。
+
+Bootstrap 的 `current_context` 保留 Recall 的 `memories`、`decisions`、
+`incidents`、`constraints` 分桶，并增加
+`projection: EMH_CURRENT_CONTEXT_PROJECTION_V1`。Projection 仅作 read-time
+派生，不是 Canonical、Candidate、Goal Ledger 或新 Memory 类型。其来源优先级
+固定为：Canonical Decision > checkpoint-bound Approved Receipt > explicit
+Structured Goal State > Receipt-derived state。每个字段必须携带 source locator；
+缺失或冲突时返回 `EVIDENCE_GAP`，禁止从当前/历史聊天补全。Handoff Snapshot
+保持 `NAVIGATION_ONLY`，不得作为 Projection 事实源。
+
+Receipt 是历史事实，不天然代表当前状态。Projection 对 `next_action` 与
+`blockers` 使用 Candidate lifecycle 与 checkpoint binding 做最小当前性判定：
+pending Candidate 为 `AVAILABLE`；checkpoint-bound `APPROVED` Candidate 为
+`AVAILABLE`；`REJECTED` Candidate 为 `INVALID`；无充分状态证据时为
+`EVIDENCE_GAP`。较新的显式后继值按既有优先级/时间选择替代旧值；commit 本身不
+supersede 自己携带的动作或 blockers。`INVALID` 保留 exact `value/source` 供追溯，
+调用方只能把 `AVAILABLE` 解释为当前动作或当前阻塞。该判定不读取动作文本、聊天、
+文件时间或 Handoff Snapshot，也不修改 Receipt/Candidate/Canonical。
 
 ## 5. Write Boundary
 
@@ -77,14 +95,18 @@ Controlled Workflow
   ↓
 Candidate
   ↓
-Review
+machine contract / policy
+  ↓
+Canonical（routine）或 human boundary（MANUAL/high-impact）
 ```
 
-Candidate 不等于 Durable Canonical Memory；Canonical 晋升继续受人工 approve 与 digest binding 约束。Agent 只产生 evidence，不是 Canonical Writer。
+Candidate 不等于 Durable Canonical Memory；普通记录由 `EMH_MACHINE_CONTRACT` 经 digest-bound WriteLoop/Pipeline 晋升，真正 authority-changing/destructive mutation 与 MANUAL 模式继续受人工确认约束。Agent 只产生 evidence，不是 Canonical Writer。
 
 ## 6. Receipt-first 原则
 
-`ENGINEERING_FACT_RECEIPT_V1` 优先于裸 Candidate 操作。正常工程任务应通过 Executor Front Door 将 Receipt 提交到 MCP 与 CLI 共用的 Receipt Gateway；Receipt 只提交 `project_id`，Room 由 Canonical 唯一解析。Receipt 通过预检后仅形成待 Review 的 Candidate，不自动 approve，不直接写 Journal。
+`ENGINEERING_FACT_RECEIPT_V1` 优先于裸 Candidate 操作。正常工程任务应通过 Executor Front Door 将 Receipt 提交到 MCP 与 CLI 共用的 Receipt Gateway；Receipt 只提交 `project_id`，Room 由 Canonical 唯一解析。Receipt 先形成并 prepare Candidate；机器合同完整的 routine record 随后以 `EMH_MACHINE_CONTRACT` 调用既有 digest-bound approve。`DECISION`、`GOAL_CLOSEOUT` 或结果好坏不单独构成 high-impact。
+
+High-impact Relation 的 confirmation 生产入口是本地 CLI：`emh relation confirm-local <operation_id> --review-packet-digest-confirm <digest> --approved-by <local_actor>`。它直接复用 `RelationWork.confirm_local` 的 operation binding、one-shot、默认 15 分钟 TTL 与 append-only confirmation audit；MCP `relation.commit` 只消费它，不能由 `confirm=true` 或 AI 自报签发。
 
 `emh_memory_work(action="create", ...)` 的存在不构成绕过 Receipt-first 主链的授权。只有明示合同、任务授权与 policy 同时允许时，才可进入对应 Candidate action。
 
@@ -143,7 +165,7 @@ EMH 对 action 和 request 字段执行闭集校验：
 
 MCP-only Agent 在任何写调用前必须先调用只读 `emh_write_contract()`。该工具不要求
 project 或聊天上下文，返回 Receipt-first intent route、完整 Receipt request、
-Candidate action/request closed set、真实 lifecycle、正确/错误示例与人工审批边界。
+Candidate action/request closed set、真实 lifecycle、Relation 本地确认入口、routine machine-promotion 与人工确认边界。
 
 Human-readable 对应合同是
 [`EMH_WRITE_FRONTDOOR_CONTRACT_V1`](EMH_WRITE_FRONTDOOR_CONTRACT_V1.md)。机器可读
