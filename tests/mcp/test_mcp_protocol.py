@@ -60,8 +60,8 @@ READ_ONLY_TOOL_CALLS = {
         "project_id": "project:sandbox-alpha",
         "goal_id": "GOAL-MCP-PROTOCOL",
         "task_id": "TASK-READINESS",
-        "actor": "CODEX",
-        "actor_role": "CONSTRUCTOR",
+        "actor": "WEB_CHATGPT",
+        "actor_role": "ORCHESTRATOR",
         "receipt_type": "CONSTRUCTION",
         "baseline": {"revision": None, "starting_state": {}},
         "outcome": {"result": "PASS", "resulting_state": {}},
@@ -215,6 +215,75 @@ def test_real_mcp_client_lists_and_calls_over_streamable_http(gateway_world):
                             }
 
     anyio.run(run)
+
+
+def test_mcp_receipt_actor_spoof_and_mixed_role_fail_closed(gateway_world):
+    mcp, gateway = _server(gateway_world)
+    base_app = mcp.streamable_http_app()
+    app = RequestSizeLimitMiddleware(base_app)
+    before_journal = {
+        name: (gateway_world["canonical"] / name).read_bytes()
+        for name in ("events.jsonl", "journal_head.json", "checkpoint_head.json")
+    }
+    before_candidates = len(gateway.write_loop.store.all())
+
+    def receipt(actor, actor_role, task_id):
+        return {
+            "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+            "project_id": "project:sandbox-alpha",
+            "goal_id": "GOAL-MCP-ACTOR-BINDING",
+            "task_id": task_id,
+            "actor": actor,
+            "actor_role": actor_role,
+            "receipt_type": "CONSTRUCTION",
+            "baseline": {"revision": None, "starting_state": {}},
+            "outcome": {"result": "PASS", "resulting_state": {}},
+            "facts": [{"fact": "must not pass MCP actor binding"}],
+            "decisions": [], "friction": [], "verification": [],
+            "unresolved": [], "next_actions": [], "constraints": [],
+            "evidence": [], "git": {"before": None, "after": None},
+        }
+
+    async def run():
+        bodies = []
+        async with base_app.router.lifespan_context(base_app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://127.0.0.1:8790") as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp",
+                        http_client=http) as streams:
+                    async with ClientSession(
+                            streams[0], streams[1]) as session:
+                        await session.initialize()
+                        for actor, role, task_id in (
+                                ("CODEX", "CONSTRUCTOR", "SPOOFED-CODEX"),
+                                ("WEB_CHATGPT", "CONSTRUCTOR", "MIXED-ROLE")):
+                            result = await session.call_tool(
+                                "emh_submit_engineering_receipt",
+                                {"receipt": receipt(actor, role, task_id)})
+                            assert result.isError is False
+                            bodies.append(result.structuredContent)
+        return bodies
+
+    bodies = anyio.run(run)
+    assert [body["reason_code"] for body in bodies] == [
+        "ACTOR_IDENTITY_CONFLICT", "ACTOR_IDENTITY_CONFLICT"]
+    for body in bodies:
+        assert body["ingestion_status"] == "REJECTED"
+        assert body["candidate_created"] is False
+        assert body["candidate_id"] is None
+        assert body["canonical_effect"] == "NONE"
+    assert bodies[0]["executor_actor"] == {
+        "actor": "CODEX", "actor_role": "CONSTRUCTOR"}
+    assert bodies[1]["executor_actor"] == {
+        "actor": "WEB_CHATGPT", "actor_role": "CONSTRUCTOR"}
+    assert len(gateway.write_loop.store.all()) == before_candidates
+    assert {
+        name: (gateway_world["canonical"] / name).read_bytes()
+        for name in ("events.jsonl", "journal_head.json", "checkpoint_head.json")
+    } == before_journal
 
 
 def test_http_body_host_origin_and_loopback_boundaries(gateway_world):

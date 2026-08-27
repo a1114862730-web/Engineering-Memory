@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ for entry in (WORKSPACE, WORKSPACE / "console", WORKSPACE / "tests" / "runtime")
         sys.path.insert(0, str(entry))
 
 from ingestion.receipt import write_receipt
+from ingestion.pipeline import IngestionPipeline
 from runtime.fts5_discovery import Fts5DiscoveryIndex
 
 from console_runtime.canonical import CanonicalSession, ProjectRoomBindingError
@@ -57,8 +59,8 @@ def make_receipt(gateway, **changes):
         "project_id": "project:sandbox-alpha",
         "goal_id": "GOAL-RECEIPT-TEST",
         "task_id": "TASK-1",
-        "actor": "CODEX",
-        "actor_role": "CONSTRUCTOR",
+        "actor": "WEB_CHATGPT",
+        "actor_role": "ORCHESTRATOR",
         "receipt_type": "CONSTRUCTION",
         "baseline": {"revision": revision, "starting_state": {"status": "OPEN"}},
         "outcome": {"result": "PASS", "resulting_state": {"status": "DONE"}},
@@ -71,6 +73,19 @@ def make_receipt(gateway, **changes):
     }
     value.update(changes)
     return value
+
+
+def observation(observed_at, target_revision, *, target="runtime:emh-mcp-gateway"):
+    return {
+        "observed_at": observed_at,
+        "target": target,
+        "target_revision": target_revision,
+    }
+
+
+def parse_timestamp(value):
+    return datetime.fromisoformat(
+        value[:-1] + "+00:00" if value.endswith("Z") else value)
 
 
 def journal_bytes(root):
@@ -259,10 +274,11 @@ def test_failed_and_design_receipts_preserve_semantics_and_auto_commit(receipt_w
 
     design = make_receipt(gateway)
     design["task_id"] = "DESIGN-TASK"
+    design["actor"] = "CODEX"
     design["actor_role"] = "DESIGNER"
     design["receipt_type"] = "ARCHITECTURE_DESIGN"
     design["decisions"] = [{"decision": "MCP and CLI share one gateway"}]
-    design_body = gateway.submit_engineering_receipt(design)
+    design_body = gateway.submit_engineering_receipt(design, transport="CLI")
     design_candidate = gateway.write_loop.store.get(design_body["candidate_id"])
     assert design_body["ingestion_status"] == "ACCEPTED"
     assert design_candidate["status"] == "APPROVED"
@@ -314,19 +330,224 @@ def test_unknown_receipt_type_remains_recordable_without_semantic_escalation(
         "TASK_CLOSEOUT", "DECISION", "INCIDENT"}
 
 
+@pytest.mark.parametrize("receipt_type", ["CONSTRUCTION", "FIX"])
+def test_ordinary_receipts_remain_recordable_without_observation(
+        receipt_world, receipt_type):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "NO-OBSERVATION-" + receipt_type
+    receipt["receipt_type"] = receipt_type
+
+    result = gateway.submit_engineering_receipt(receipt)
+
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert result["candidate_status"] == "APPROVED"
+    assert "observation" not in receipt.get("extensions", {})
+
+
+@pytest.mark.parametrize("receipt_type", [
+    "RUNTIME_ACCEPTANCE",
+    "INCIDENT_HISTORY",
+    "ENGINEERING_USAGE_FRICTION",
+    "VERIFICATION",
+    "SELF_USAGE_TEST",
+])
+def test_observation_style_receipts_require_observation_before_candidate(
+        receipt_world, receipt_type):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "MISSING-OBSERVATION-" + receipt_type
+    receipt["receipt_type"] = receipt_type
+    before = journal_bytes(receipt_world["root"])
+
+    result = gateway.submit_engineering_receipt(receipt)
+
+    assert result["ingestion_status"] == "REJECTED"
+    assert result["reason_code"] == "OBSERVATION_REQUIRED"
+    assert result["candidate_created"] is False
+    assert gateway.write_loop.store.all() == []
+    assert journal_bytes(receipt_world["root"]) == before
+
+
+@pytest.mark.parametrize("invalid_observation", [
+    {"observed_at": "2026-08-27", "target": "runtime:gateway",
+     "target_revision": "pid:1"},
+    {"observed_at": "2026-08-27T12:30:00Z", "target": "",
+     "target_revision": "pid:1"},
+    {"observed_at": "2026-08-27T12:30:00Z", "target": "runtime:gateway",
+     "target_revision": 1},
+])
+def test_invalid_observation_is_rejected_before_candidate(
+        receipt_world, invalid_observation):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt.update({
+        "task_id": "INVALID-OBSERVATION",
+        "receipt_type": "VERIFICATION",
+        "extensions": {"observation": invalid_observation},
+    })
+
+    result = gateway.submit_engineering_receipt(receipt)
+
+    assert result["ingestion_status"] == "REJECTED"
+    assert result["reason_code"] == "INVALID_OBSERVATION"
+    assert result["candidate_created"] is False
+    assert gateway.write_loop.store.all() == []
+
+
+@pytest.mark.parametrize("target_revision", [
+    None,
+    "pid:27120",
+    "commit:26950c9",
+    "journal:916892",
+    "sha256:abcdef",
+    "receipt:EFR-EXAMPLE",
+    "activation:gateway-refresh",
+    "future-instance:opaque-value",
+])
+def test_observation_target_revision_vocabulary_is_open(
+        receipt_world, target_revision):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt.update({
+        "task_id": "OPEN-TARGET-REVISION",
+        "receipt_type": "VERIFICATION",
+        "extensions": {"observation": observation(
+            "2026-08-27T12:30:00Z", target_revision)},
+    })
+
+    result = gateway.submit_engineering_receipt(receipt)
+
+    assert result["ingestion_status"] == "ACCEPTED"
+    candidate = gateway.write_loop.store.get(result["candidate_id"])
+    expected = target_revision if target_revision is not None else "null"
+    assert "observation_target_revision=%s" % expected in candidate["claim"]
+
+
+def test_observation_ab_preserves_occurrence_target_and_machine_capture(
+        receipt_world):
+    gateway = receipt_world["gateway"]
+    old = make_receipt(gateway)
+    old.update({
+        "task_id": "OBSERVATION-A",
+        "actor": "CODEX",
+        "actor_role": "CONSTRUCTOR",
+        "receipt_type": "VERIFICATION",
+        "facts": [{"receipt_semantics_visible": False}],
+        "extensions": {
+            "captured_at": "2026-08-27T12:30:00Z",
+            "observation": observation(
+                "2026-08-27T12:30:00Z", "pid:29208"),
+        },
+    })
+    old_before = datetime.now(timezone.utc)
+    old_result = gateway.submit_engineering_receipt(old, transport="CLI")
+    old_after = datetime.now(timezone.utc)
+
+    new = make_receipt(gateway)
+    new.update({
+        "task_id": "OBSERVATION-B",
+        "receipt_type": "VERIFICATION",
+        "facts": [{"receipt_semantics_visible": True}],
+        "extensions": {
+            "captured_at": "2026-08-27T20:30:00Z",
+            "observation": observation(
+                "2026-08-27T20:30:00Z", "pid:27120"),
+        },
+    })
+    new_before = datetime.now(timezone.utc)
+    new_result = gateway.submit_engineering_receipt(new)
+    new_after = datetime.now(timezone.utc)
+
+    assert old_result["ingestion_status"] == "ACCEPTED"
+    assert new_result["ingestion_status"] == "ACCEPTED"
+    old_refs = gateway.write_loop.store.get(
+        old_result["candidate_id"])["canonical_refs"]
+    new_refs = gateway.write_loop.store.get(
+        new_result["candidate_id"])["canonical_refs"]
+    with CanonicalSession(str(receipt_world["root"])) as canonical:
+        old_memory = canonical.get_entity(old_refs["memory_id"])
+        new_memory = canonical.get_entity(new_refs["memory_id"])
+        old_provenance = canonical.get_entity(old_refs["provenance_id"])
+        new_provenance = canonical.get_entity(new_refs["provenance_id"])
+
+    assert old_memory["observed_at"] == "2026-08-27T12:30:00Z"
+    assert new_memory["observed_at"] == "2026-08-27T20:30:00Z"
+    assert old_memory["observed_at"] != new_memory["observed_at"]
+    assert "observation_target_revision=pid:29208" in old_memory["claim"]
+    assert "observation_target_revision=pid:27120" in new_memory["claim"]
+    assert "observation_target=runtime:emh-mcp-gateway" in old_memory["claim"]
+    assert "observation_target=runtime:emh-mcp-gateway" in new_memory["claim"]
+    old_captured = parse_timestamp(old_provenance["captured_at"])
+    new_captured = parse_timestamp(new_provenance["captured_at"])
+    assert old_before <= old_captured <= old_after
+    assert new_before <= new_captured <= new_after
+    assert old_provenance["captured_at"] != old["extensions"]["captured_at"]
+    assert new_provenance["captured_at"] != new["extensions"]["captured_at"]
+    assert old_provenance["authority_level"] == "OPERATIONAL_SECONDARY"
+    assert new_provenance["authority_level"] == "OPERATIONAL_SECONDARY"
+
+
+def test_cli_transport_preserves_non_mcp_actor_identity(receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt.update({
+        "task_id": "LOCAL-CODEX-ACTOR",
+        "actor": "CODEX",
+        "actor_role": "CONSTRUCTOR",
+    })
+
+    result = gateway.submit_engineering_receipt(receipt, transport="CLI")
+
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert result["executor_actor"] == {
+        "actor": "CODEX", "actor_role": "CONSTRUCTOR"}
+
+
+def test_observation_retry_rebinds_observed_at_without_nameerror(
+        receipt_world, monkeypatch):
+    pipeline = receipt_world["gateway"].write_loop.pipeline
+    ingestion_id = "ING-OBSERVATION-RETRY"
+    observed_at = "2026-08-27T12:30:00Z"
+    write_receipt(pipeline.root, ingestion_id, {
+        "ingestion_id": ingestion_id,
+        "normalize_params": {"observed_at": observed_at},
+    })
+    reached = {}
+
+    def fake_pipeline_retry(self, actual_ingestion_id, approval_note=None):
+        reached["ingestion_id"] = actual_ingestion_id
+        reached["approval_note"] = approval_note
+        reached["observed_at"] = self._bound_observed_at
+        return {"status": "RETRY_BRANCH_REACHED"}
+
+    monkeypatch.setattr(IngestionPipeline, "retry", fake_pipeline_retry)
+
+    result = pipeline.retry(
+        ingestion_id, approval_note="preserve observation binding")
+
+    assert result == {"status": "RETRY_BRANCH_REACHED"}
+    assert reached == {
+        "ingestion_id": ingestion_id,
+        "approval_note": "preserve observation binding",
+        "observed_at": observed_at,
+    }
+
+
 def test_engineering_decision_is_recallable_but_not_an_active_constraint(
         receipt_world):
     gateway = receipt_world["gateway"]
     receipt = make_receipt(gateway)
     receipt.update({
         "task_id": "DECISION-RECALL-BRIDGE",
+        "actor": "CODEX",
         "actor_role": "DESIGNER",
         "receipt_type": "ARCHITECTURE_DESIGN",
         "decisions": [{
             "decision": "Keep Connector policy local to the consumer."}],
         "facts": [{"fact": "decision preservation marker"}],
     })
-    result = gateway.submit_engineering_receipt(receipt)
+    result = gateway.submit_engineering_receipt(receipt, transport="CLI")
     candidate = gateway.write_loop.store.get(result["candidate_id"])
 
     recalled = gateway.recall(
@@ -353,12 +574,16 @@ def test_incident_history_pass_does_not_close_goal(receipt_world):
         "receipt_type": "INCIDENT_HISTORY",
         "outcome": {"result": "PASS", "resulting_state": {
             "status": "HISTORICAL_STAGE_RECORDED"}},
-        "extensions": {"goal_node": {
-            "version": "EMH_GOAL_NODE_V1",
-            "root_goal_id": root_goal,
-            "parent_goal_id": None,
-            "relation_type": "ROOT",
-        }},
+        "extensions": {
+            "goal_node": {
+                "version": "EMH_GOAL_NODE_V1",
+                "root_goal_id": root_goal,
+                "parent_goal_id": None,
+                "relation_type": "ROOT",
+            },
+            "observation": observation(
+                "2026-08-27T10:00:00Z", "receipt:incident-history"),
+        },
     })
 
     committed = gateway.submit_engineering_receipt(incident)
@@ -407,14 +632,17 @@ def test_five_stage_connector_dry_run_supports_six_recovery_questions(
             "facts": [{"stage": index, "fact": fact}],
             "next_actions": [],
             "unresolved": [],
+            "extensions": {"observation": observation(
+                "2026-08-27T%02d:00:00Z" % (10 + index),
+                "activation:stage-%d" % index)},
         })
         if index == 1:
-            receipt["extensions"] = {"goal_node": {
+            receipt["extensions"]["goal_node"] = {
                 "version": "EMH_GOAL_NODE_V1",
                 "root_goal_id": root_goal,
                 "parent_goal_id": None,
                 "relation_type": "ROOT",
-            }}
+            }
         body = gateway.submit_engineering_receipt(receipt)
         submitted.append(gateway.write_loop.store.get(body["candidate_id"]))
 
@@ -539,6 +767,7 @@ def test_goal_closeout_machine_commit_closes_goal_tree(receipt_world):
     committed = gateway.submit_engineering_receipt(closeout)
 
     assert committed["candidate_status"] == "APPROVED"
+    assert "observation" not in closeout["extensions"]
     candidate = gateway.write_loop.store.get(committed["candidate_id"])
     assert candidate["candidate_type"] == "TASK_CLOSEOUT"
     history = gateway.inspect(
@@ -576,7 +805,7 @@ def test_read_only_blocker_is_saved_as_incident_without_git_or_closure(receipt_w
                         "resulting_state": {"status": "BLOCKED"}}
     value["facts"] = []
     value["unresolved"] = [{"blocker": "independent evidence gap"}]
-    result = gateway.submit_engineering_receipt(value)
+    result = gateway.submit_engineering_receipt(value, transport="CLI")
     candidate = gateway.write_loop.store.get(result["candidate_id"])
     assert result["ingestion_status"] == "ACCEPTED"
     assert result["canonical_effect"] == "CANONICAL_COMMITTED"
@@ -695,11 +924,12 @@ def test_git_not_applicable_remains_explicit_and_can_be_recorded(receipt_world):
     gateway = receipt_world["gateway"]
     receipt = make_receipt(gateway)
     receipt["task_id"] = "NO-GIT-DESIGN"
+    receipt["actor"] = "CODEX"
     receipt["actor_role"] = "DESIGNER"
     receipt["receipt_type"] = "ARCHITECTURE_DESIGN"
     receipt["decisions"] = [{"decision": "No Git evidence is applicable"}]
 
-    result = gateway.submit_engineering_receipt(receipt)
+    result = gateway.submit_engineering_receipt(receipt, transport="CLI")
     candidate = gateway.write_loop.store.get(result["candidate_id"])
     assert result["ingestion_status"] == "ACCEPTED"
     assert result["git_verification"]["status"] == "NOT_APPLICABLE"

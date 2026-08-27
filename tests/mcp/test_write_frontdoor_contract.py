@@ -54,6 +54,8 @@ def test_receipt_example_is_valid_and_candidate_example_uses_allowed_fields():
     normalized, digest = normalize_receipt(receipt)
     assert normalized["receipt_version"] == "EMH_ENGINEERING_FACT_RECEIPT_V1"
     assert normalized["receipt_id"].startswith("EFR-")
+    assert normalized["actor"] == "WEB_CHATGPT"
+    assert normalized["actor_role"] == "ORCHESTRATOR"
     assert len(digest) == 64
 
     example = contract["candidate_route"]["correct_example"]
@@ -103,6 +105,38 @@ def test_fresh_agent_can_mechanically_discover_receipt_semantics():
         "IDENTITY_BOUNDARY_AND_ELIGIBILITY_ONLY"
     assert semantics["read_time_compatibility"][
         "MEM-3Q9ENDCTCSMXPEYCS3PM1XEZMS"]["mutation"] == "NONE"
+
+
+def test_observation_binding_contract_is_minimal_open_and_transport_bound():
+    binding = build_write_frontdoor_contract()["observation_binding"]
+
+    assert binding["source_of_truth"] == "receipt.extensions.observation"
+    assert binding["derived_recall_view"] == \
+        "claim header derived one-way by ReceiptGateway"
+    assert binding["existing_identity"] == {
+        "observer": "receipt.actor + provenance",
+        "captured_at": "provenance.captured_at",
+    }
+    assert binding["extension"]["observed_at"]["type"] == \
+        "RFC3339 timestamp"
+    assert binding["extension"]["target_revision"] == {
+        "type": "string_or_null", "vocabulary": "OPEN"}
+    assert set(binding["required_for"]) == {
+        "RUNTIME_ACCEPTANCE", "INCIDENT_HISTORY",
+        "ENGINEERING_USAGE_FRICTION", "VERIFICATION", "SELF_USAGE_TEST"}
+    assert {"CONSTRUCTION", "FIX", "GOAL_CLOSEOUT", "UNKNOWN_OR_UNMAPPED"} \
+        <= set(binding["not_required_for"])
+    assert binding["mcp_transport_identity"] == {
+        "actor": "WEB_CHATGPT",
+        "actor_role": "ORCHESTRATOR",
+        "mismatch": "ACTOR_IDENTITY_CONFLICT",
+        "rewrite": False,
+        "scope": "MCP_ONLY",
+    }
+    rules = "\n".join(binding["rules"])
+    assert "machine generated" in rules
+    assert "does not elevate authority" in rules
+    assert "unknown receipt types remain recordable" in rules
 
 
 def test_git_contract_exposes_shape_guard_states_and_machine_gate():

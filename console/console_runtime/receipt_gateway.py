@@ -2,7 +2,9 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 from ingestion.receipt import load_receipt
@@ -29,6 +31,21 @@ INGESTION_REVIEW = "REVIEW_REQUIRED"
 INGESTION_CONFLICT = "CONFLICT"
 INGESTION_REJECTED = "REJECTED"
 MAX_CLAIM_CHARS = 16000
+MCP_ACTOR = "WEB_CHATGPT"
+MCP_ACTOR_ROLE = "ORCHESTRATOR"
+OBSERVATION_REQUIRED_RECEIPT_TYPES = frozenset({
+    "RUNTIME_ACCEPTANCE",
+    "INCIDENT_HISTORY",
+    "ENGINEERING_USAGE_FRICTION",
+    "VERIFICATION",
+    "SELF_USAGE_TEST",
+})
+_OBSERVATION_FIELDS = frozenset({
+    "observed_at", "target", "target_revision",
+})
+_RFC3339_TIMESTAMP = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+_MAX_OBSERVATION_TARGET_CHARS = 1024
 
 
 class ReceiptGateway:
@@ -59,14 +76,22 @@ class ReceiptGateway:
                 transport_status=TRANSPORT_OK,
                 ingestion_status=INGESTION_REJECTED,
                 reason_code="GLOBAL_GOVERNANCE_LOCAL_CLI_REQUIRED")
+        receipt = None
+        digest = None
+        observation = None
         try:
             receipt, digest = normalize_receipt(raw_receipt)
+            self._validate_transport_actor(receipt, transport)
+            observation = self._validate_observation(receipt)
         except ReceiptValidationError as exc:
-            return self._base(
+            body = self._base(
+                receipt=receipt, digest=digest,
                 transport_status=TRANSPORT_OK,
                 ingestion_status=INGESTION_REJECTED,
                 reason_code=exc.code,
                 message=str(exc))
+            body["candidate_created"] = False
+            return body
 
         payload = canonical_json(receipt).encode("utf-8")
         payload_hash = hashlib.sha256(payload).hexdigest()
@@ -161,6 +186,8 @@ class ReceiptGateway:
                 source_revision=receipt["receipt_id"],
                 source_filename=receipt["receipt_id"] + ".json",
                 note="ENGINEERING_FACT_RECEIPT_V1",
+                observed_at=(None if observation is None else
+                             observation["observed_at"]),
                 _resolved_room_binding=resolved_binding)
             if (candidate.get("project_id") != receipt["project_id"]
                     or candidate.get("room_id") != room["room_id"]):
@@ -497,6 +524,79 @@ class ReceiptGateway:
         return receipt_candidate_type(receipt)
 
     @staticmethod
+    def _validate_transport_actor(receipt, transport):
+        if str(transport).upper() != "MCP":
+            return
+        if (receipt.get("actor") != MCP_ACTOR
+                or receipt.get("actor_role") != MCP_ACTOR_ROLE):
+            raise ReceiptValidationError(
+                "ACTOR_IDENTITY_CONFLICT",
+                "MCP receipts require actor WEB_CHATGPT and actor_role ORCHESTRATOR")
+
+    @staticmethod
+    def _bounded_observation_text(value, field, *, nullable=False):
+        if value is None and nullable:
+            return None
+        if not isinstance(value, str) or not value or value != value.strip():
+            raise ReceiptValidationError(
+                "INVALID_OBSERVATION", "%s must be non-empty bounded text" % field)
+        if len(value) > _MAX_OBSERVATION_TARGET_CHARS:
+            raise ReceiptValidationError(
+                "INVALID_OBSERVATION", "%s exceeds observation text limit" % field)
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ReceiptValidationError(
+                "INVALID_OBSERVATION", "%s must not contain control characters" % field)
+        return value
+
+    @classmethod
+    def _validate_observation(cls, receipt):
+        extensions = receipt.get("extensions") or {}
+        if "observation" not in extensions:
+            if receipt["receipt_type"] in OBSERVATION_REQUIRED_RECEIPT_TYPES:
+                raise ReceiptValidationError(
+                    "OBSERVATION_REQUIRED",
+                    "receipt type requires extensions.observation")
+            return None
+        observation = extensions.get("observation")
+        if not isinstance(observation, dict):
+            raise ReceiptValidationError(
+                "INVALID_OBSERVATION", "extensions.observation must be an object")
+        missing = sorted(_OBSERVATION_FIELDS - set(observation))
+        unknown = sorted(set(observation) - _OBSERVATION_FIELDS)
+        if missing or unknown:
+            detail = []
+            if missing:
+                detail.append("missing: %s" % ", ".join(missing))
+            if unknown:
+                detail.append("unsupported: %s" % ", ".join(unknown))
+            raise ReceiptValidationError(
+                "INVALID_OBSERVATION",
+                "extensions.observation fields invalid (%s)" % "; ".join(detail))
+        observed_at = cls._bounded_observation_text(
+            observation.get("observed_at"),
+            "extensions.observation.observed_at")
+        if (not _RFC3339_TIMESTAMP.fullmatch(observed_at)
+                or not cls._valid_rfc3339_datetime(observed_at)):
+            raise ReceiptValidationError(
+                "INVALID_OBSERVATION",
+                "extensions.observation.observed_at must be RFC3339")
+        cls._bounded_observation_text(
+            observation.get("target"), "extensions.observation.target")
+        cls._bounded_observation_text(
+            observation.get("target_revision"),
+            "extensions.observation.target_revision", nullable=True)
+        return observation
+
+    @staticmethod
+    def _valid_rfc3339_datetime(value):
+        try:
+            parsed = datetime.fromisoformat(
+                value[:-1] + "+00:00" if value.endswith("Z") else value)
+        except ValueError:
+            return False
+        return parsed.tzinfo is not None
+
+    @staticmethod
     def _claim(receipt, git_verification):
         head = [
             "ENGINEERING_FACT_RECEIPT_V1",
@@ -508,6 +608,15 @@ class ReceiptGateway:
                 receipt["outcome"].get("resulting_state")),
             "git_verification_status=%s" % git_verification["status"],
         ]
+        observation = (receipt.get("extensions") or {}).get("observation")
+        if observation is not None:
+            head.extend([
+                "observation_observed_at=%s" % observation["observed_at"],
+                "observation_target=%s" % observation["target"],
+                "observation_target_revision=%s" % (
+                    observation["target_revision"]
+                    if observation["target_revision"] is not None else "null"),
+            ])
         if git_verification.get("reason_code"):
             head.append("git_verification_reason=%s" %
                         git_verification["reason_code"])

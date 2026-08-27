@@ -25,7 +25,7 @@ from ingestion.adapters.local_file import LocalFileAdapter
 from ingestion.adapters.runtime_receipt import RuntimeReceiptAdapter
 from ingestion.envelope import validate_envelope
 from ingestion.pipeline import IngestionPipeline
-from ingestion.receipt import load_envelope, save_envelope
+from ingestion.receipt import load_envelope, load_receipt, save_envelope
 from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
                                    SEMANTIC_SECRET_BLOCKED,
                                    classify_source_content,
@@ -120,7 +120,72 @@ class _ControlledGlobalAdmissionEngine:
         self._engine.close()
 
 
-class _ControlledGlobalIngestionPipeline(IngestionPipeline):
+class _ObservationBoundNormalizer:
+    """Bind one validated occurrence time into the existing Normalizer."""
+
+    def __init__(self, delegate, observed_at):
+        self._delegate = delegate
+        self._observed_at = observed_at
+
+    def normalize(self, *args, **kwargs):
+        supplied = kwargs.get("observed_at")
+        if supplied is not None and supplied != self._observed_at:
+            raise WriteLoopError("OBSERVED_AT_BINDING_CONFLICT")
+        kwargs["observed_at"] = self._observed_at
+        return self._delegate.normalize(*args, **kwargs)
+
+
+class _ObservationBoundPipelineMixin:
+    """Keep observed_at in WriteLoop params without changing Pipeline APIs."""
+
+    def __init__(self, *args, observed_at=None, **kwargs):
+        self._bound_observed_at = observed_at
+        super().__init__(*args, **kwargs)
+        if observed_at is not None:
+            self._normalizer = _ObservationBoundNormalizer(
+                self._normalizer, observed_at)
+
+    def _prepare(self, *args, **kwargs):
+        prepared = super()._prepare(*args, **kwargs)
+        if (self._bound_observed_at is not None
+                and prepared.get("normalize_params") is not None):
+            params = dict(prepared["normalize_params"])
+            params["observed_at"] = self._bound_observed_at
+            prepared["normalize_params"] = params
+        return prepared
+
+    def retry(self, ingestion_id, approval_note=None):
+        if self._bound_observed_at is None:
+            receipt = load_receipt(self.root, ingestion_id)
+            observed_at = ((receipt or {}).get("normalize_params") or {}).get(
+                "observed_at")
+            if observed_at is not None:
+                return self._clone_with_observed_at(observed_at).retry(
+                    ingestion_id, approval_note=approval_note)
+        return super().retry(ingestion_id, approval_note=approval_note)
+
+    def _clone_with_observed_at(self, observed_at):
+        kwargs = {
+            "data_dir": self.data_dir,
+            "root": self.root,
+            "readmodel_dir": self.readmodel_dir,
+            "registry": self.registry,
+            "classifier": self._classifier,
+            "project_roots": self._project_roots,
+            "observed_at": observed_at,
+        }
+        if hasattr(self, "_resolved_binding"):
+            kwargs["resolved_binding"] = self._resolved_binding
+        return type(self)(**kwargs)
+
+
+class _ObservationBoundIngestionPipeline(
+        _ObservationBoundPipelineMixin, IngestionPipeline):
+    pass
+
+
+class _ControlledGlobalIngestionPipeline(
+        _ObservationBoundPipelineMixin, IngestionPipeline):
     """Existing Pipeline with a bounded, instance-local GLOBAL admission view."""
 
     def __init__(self, *args, resolved_binding, **kwargs):
@@ -135,9 +200,10 @@ class _ControlledGlobalIngestionPipeline(IngestionPipeline):
 
 def build_normalize_params(candidate_type, claim, claim_domain, *,
                            confidence="MEDIUM", authority_level=None,
-                           verification_status=None, sensitivity_class=None):
+                           verification_status=None, sensitivity_class=None,
+                           observed_at=None):
     """candidate -> pipeline normalize 参数（claim_text/memory_type 机械映射）。"""
-    return {
+    params = {
         "claim_text": claim,
         "memory_type": MEMORY_TYPE_BY_CANDIDATE_TYPE[candidate_type],
         "confidence": confidence,
@@ -146,6 +212,9 @@ def build_normalize_params(candidate_type, claim, claim_domain, *,
         "verification_status": verification_status,
         "sensitivity_class": sensitivity_class,
     }
+    if observed_at is not None:
+        params["observed_at"] = observed_at
+    return params
 
 
 class WriteLoop:
@@ -224,7 +293,8 @@ class WriteLoop:
                             source_revision=None, sensitivity_hint=None,
                             confidence="MEDIUM", authority_level=None,
                             verification_status=None, source_filename=None,
-                            note=None, _resolved_room_binding=None):
+                            note=None, observed_at=None,
+                            _resolved_room_binding=None):
         """Inline AgentReport -> Candidate（硬上限 1 MiB，先 gate 后存原文）。
 
         report 只接受 inline str/bytes；Adapter 的 1 MiB / UTF-8 strict 守卫在
@@ -259,8 +329,10 @@ class WriteLoop:
         normalize_params = build_normalize_params(
             candidate_type, claim, claim_domain, confidence=confidence,
             authority_level=authority_level,
-            verification_status=verification_status)
-        pipeline = self._pipeline_for_binding(_resolved_room_binding)
+            verification_status=verification_status,
+            observed_at=observed_at)
+        pipeline = self._pipeline_for_binding(
+            _resolved_room_binding, observed_at=observed_at)
         self._preflight_envelope(
             envelope, normalize_params, pipeline=pipeline)
         # 仅在 sensitivity 已通过后复用现有受控 envelope store；不另造
@@ -971,7 +1043,10 @@ class WriteLoop:
         raw = (candidate.get("intake_source") or {}).get(
             "controlled_room_binding")
         if raw is None:
-            return self.pipeline
+            observed_at = (candidate.get("normalize_params") or {}).get(
+                "observed_at")
+            return self._pipeline_for_binding(
+                None, observed_at=observed_at)
         expected = {
             "project_id", "room_id", "authority_scope", "resolution_method"}
         if not isinstance(raw, dict) or set(raw) != expected:
@@ -981,11 +1056,20 @@ class WriteLoop:
             candidate.get("project_id"), None, resolved_binding=binding)
         if candidate.get("room_id") != binding.room_id:
             raise WriteLoopError("CONTROLLED_ROOM_BINDING_INVALID")
-        return self._pipeline_for_binding(binding)
+        observed_at = (candidate.get("normalize_params") or {}).get(
+            "observed_at")
+        return self._pipeline_for_binding(binding, observed_at=observed_at)
 
-    def _pipeline_for_binding(self, binding):
+    def _pipeline_for_binding(self, binding, observed_at=None):
         if binding is None:
-            return self.pipeline
+            if observed_at is None:
+                return self.pipeline
+            return _ObservationBoundIngestionPipeline(
+                data_dir=self.data_dir,
+                root=os.path.join(self.data_dir, "ingestion"),
+                readmodel_dir=self.readmodel_dir,
+                project_roots=self._known_project_roots(),
+                observed_at=observed_at)
         if not isinstance(binding, ResolvedRoomBinding):
             raise WriteLoopError("CONTROLLED_ROOM_BINDING_REQUIRED")
         return _ControlledGlobalIngestionPipeline(
@@ -993,12 +1077,13 @@ class WriteLoop:
             root=os.path.join(self.data_dir, "ingestion"),
             readmodel_dir=self.readmodel_dir,
             project_roots=self._known_project_roots(),
-            resolved_binding=binding)
+            resolved_binding=binding,
+            observed_at=observed_at)
 
     @property
     def pipeline(self):
         if self._pipeline is None:
-            self._pipeline = IngestionPipeline(
+            self._pipeline = _ObservationBoundIngestionPipeline(
                 data_dir=self.data_dir,
                 root=os.path.join(self.data_dir, "ingestion"),
                 readmodel_dir=self.readmodel_dir,

@@ -215,6 +215,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         description=("Primary write entry for completed, blocked, failed, or friction-bearing "
                       "engineering work. Call emh_write_contract first, then submit "
                       "EMH_ENGINEERING_FACT_RECEIPT_V1 through the shared Receipt Gateway. "
+                      "This MCP transport requires actor WEB_CHATGPT and actor_role "
+                      "ORCHESTRATOR; mismatches fail with ACTOR_IDENTITY_CONFLICT. "
                       "A routine machine-contract-complete record is promoted through the "
                       "existing digest-bound WriteLoop/Pipeline as EMH_MACHINE_CONTRACT; "
                       "MANUAL mode retains the review boundary."),

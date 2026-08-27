@@ -41,6 +41,50 @@ Receipt digest 是去掉 `receipt_id` 后的规范 JCS-SHA256；`receipt_id` 由
 
 Agent 自报、`outcome.result=PASS` 和 Git 字段都只是待核证证据。`AGENT_REPORT` 保持 `OPERATIONAL_SECONDARY / INTERPRETATION / UNVERIFIED` 默认权威；`EMH_MACHINE_CONTRACT` 表示机器合同晋升身份，不把 Agent 来源伪装为机器事实或 Human Ruling。
 
+## Observation Binding Lite
+
+Observation Binding 复用既有 Receipt actor/provenance 与 Normalizer，不建立独立
+Observation 系统。事实源只在开放扩展点：
+
+```json
+{
+  "extensions": {
+    "observation": {
+      "observed_at": "2026-08-27T12:30:00Z",
+      "target": "runtime:emh-mcp-gateway",
+      "target_revision": "pid:29208"
+    }
+  }
+}
+```
+
+- `observed_at` 是事实实际发生、观察或验证的 RFC3339 时间；它沿既有
+  WriteLoop normalization 参数进入 `MEMORY.observed_at`。
+- `captured_at` 是 EMH 摄入时间，继续由 envelope/机器时钟生成并写入
+  `PROVENANCE.captured_at`。Receipt 顶层不开放 `captured_at`；扩展中的同名字段
+  也不能覆盖机器时间。两种时间不可相互替代。
+- observer 继续使用 `receipt.actor`、`receipt.actor_role` 与既有 provenance。
+  身份绑定不提升 authority；Agent observation 仍沿用既有
+  `OPERATIONAL_SECONDARY / INTERPRETATION` 语义。
+- `target` 是被观察对象；`target_revision` 为 string 或 null，词汇开放，可表达
+  `pid:`、`commit:`、`journal:`、`sha256:`、`receipt:`、`activation:` 等实例，
+  中央不限定为 PID。
+- `RUNTIME_ACCEPTANCE`、`INCIDENT_HISTORY`、`ENGINEERING_USAGE_FRICTION`、
+  `VERIFICATION`、`SELF_USAGE_TEST` 必须携带该三字段结构；无实例/版本概念时
+  `target_revision` 使用 null。
+- `READ_ONLY_INVESTIGATION`、`READ_ONLY_REVIEW` 仅在结论绑定特定 Runtime、
+  Commit、Canonical Revision、文件版本或 Connector 实例时建议携带。
+- 普通 `CONSTRUCTION`、`FIX`、`GOAL_CLOSEOUT` 等 Receipt 与未知类型不强制
+  observation；未知类型仍走 neutral fallback，不要求中央注册。
+- ReceiptGateway 从 `extensions.observation` 单向派生
+  `observation_observed_at`、`observation_target`、
+  `observation_target_revision` Recall claim header。Header 仅为派生展示，不是第二
+  事实源，也不得反向维护 extensions。
+- MCP transport 的 `emh_submit_engineering_receipt` 固定要求
+  `actor=WEB_CHATGPT`、`actor_role=ORCHESTRATOR`；不匹配返回
+  `ACTOR_IDENTITY_CONFLICT`，不静默改写、不中途创建 Candidate、无 Canonical
+  effect。CLI/其他受控非 MCP 入口不受该固定身份覆盖。
+
 ## Git Evidence 语义
 
 ### SUBMISSION_TIME_HEAD_GUARD

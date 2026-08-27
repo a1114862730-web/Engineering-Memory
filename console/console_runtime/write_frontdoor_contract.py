@@ -100,8 +100,8 @@ def _receipt_example():
         "project_id": "project:example",
         "goal_id": "GOAL-EXAMPLE",
         "task_id": None,
-        "actor": "CODEX",
-        "actor_role": "CONSTRUCTOR",
+        "actor": "WEB_CHATGPT",
+        "actor_role": "ORCHESTRATOR",
         "receipt_type": "CONSTRUCTION",
         "baseline": {"revision": None, "starting_state": {}},
         "outcome": {
@@ -169,6 +169,59 @@ def _receipt_semantics_contract():
             for entity_id, receipt_type in sorted(
                 LEGACY_RECEIPT_SEMANTIC_OVERRIDES.items())
         },
+    }
+
+
+def _observation_binding_contract():
+    return {
+        "purpose": (
+            "Bind version/runtime-specific observations to occurrence time "
+            "and target."),
+        "source_of_truth": "receipt.extensions.observation",
+        "derived_recall_view": "claim header derived one-way by ReceiptGateway",
+        "existing_identity": {
+            "observer": "receipt.actor + provenance",
+            "captured_at": "provenance.captured_at",
+        },
+        "extension": {
+            "observed_at": {
+                "type": "RFC3339 timestamp",
+                "meaning": "fact occurrence or observation time",
+            },
+            "target": {"type": "non-empty bounded string"},
+            "target_revision": {
+                "type": "string_or_null",
+                "vocabulary": "OPEN",
+            },
+        },
+        "required_for": [
+            "RUNTIME_ACCEPTANCE",
+            "INCIDENT_HISTORY",
+            "ENGINEERING_USAGE_FRICTION",
+            "VERIFICATION",
+            "SELF_USAGE_TEST",
+        ],
+        "recommended_for": ["READ_ONLY_INVESTIGATION", "READ_ONLY_REVIEW"],
+        "not_required_for": [
+            "CONSTRUCTION", "FIX", "TASK_ADMISSION", "TASK_COMPLETED",
+            "TASK_EXECUTION_RECEIPT", "GOAL_CLOSEOUT", "ARCHITECTURE_DESIGN",
+            "ARCHITECTURE_RED_TEAM", "GOAL_TREE_RECONCILIATION",
+            "POLICY_RECONCILIATION", "UNKNOWN_OR_UNMAPPED",
+        ],
+        "mcp_transport_identity": {
+            "actor": "WEB_CHATGPT",
+            "actor_role": "ORCHESTRATOR",
+            "mismatch": "ACTOR_IDENTITY_CONFLICT",
+            "rewrite": False,
+            "scope": "MCP_ONLY",
+        },
+        "rules": [
+            "observed_at and captured_at are distinct clocks and must not substitute for each other",
+            "captured_at is machine generated and cannot be caller overridden",
+            "target_revision vocabulary is open",
+            "observation metadata does not elevate authority",
+            "unknown receipt types remain recordable without mandatory observation registration",
+        ],
     }
 
 
@@ -415,6 +468,7 @@ def build_write_frontdoor_contract():
             },
             "receipt_semantics": _receipt_semantics_contract(),
         },
+        "observation_binding": _observation_binding_contract(),
         "git_contract": _git_contract(),
         "global_governance_route": {
             "availability": "LOCAL_CLI_ONLY",
