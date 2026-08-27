@@ -493,6 +493,8 @@ class ReceiptGateway:
     def _candidate_type(receipt):
         if receipt["outcome"]["result"] in ("FAILED", "BLOCKED", "EVIDENCE_GAP"):
             return "INCIDENT"
+        if receipt.get("receipt_type") == "GOAL_CLOSEOUT":
+            return "TASK_CLOSEOUT"
         if receipt["actor_role"] == "DESIGNER" or receipt.get("decisions"):
             return "DECISION"
         return "TASK_CLOSEOUT"

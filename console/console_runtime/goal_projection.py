@@ -6,6 +6,13 @@ _PENDING_CANDIDATE_STATUSES = frozenset({
     "DETECTED", "PREPARED", "READY_FOR_REVIEW",
 })
 _READY_RESULTS = frozenset({"PASS", "PARTIAL", "NO_CHANGE"})
+_CLOSEOUT_CANDIDATE_TYPES = frozenset({
+    "TASK_CLOSEOUT",
+    # Compatibility for Receipt Gateway records created before GOAL_CLOSEOUT
+    # took precedence over a non-empty decisions section.  Exact Receipt
+    # source binding remains mandatory below.
+    "DECISION",
+})
 
 
 def _empty_node(goal_id, project_id):
@@ -314,15 +321,10 @@ class GoalTreeProjection:
         result = ((receipt.get("outcome") or {}).get("result")
                   if receipt is not None else None)
         candidates = list(node["_candidates"].values())
-        closeout_approved = (
-            node["relation_type"] == "CLOSEOUT"
-            and receipt is not None
-            and receipt.get("receipt_type") == "GOAL_CLOSEOUT"
-            and any(candidate.get("candidate_type") == "TASK_CLOSEOUT"
-                    and candidate.get("status") == "APPROVED"
-                    and (candidate.get("canonical_refs") or {}).get(
-                        "canonical_revision")
-                    for candidate in candidates)
+        closeout_approved = any(
+            self._approved_closeout_candidate(closeout, candidates)
+            for _timestamp, closeout in node["_receipts"].values()
+            if closeout.get("receipt_type") == "GOAL_CLOSEOUT"
         )
         if closeout_approved:
             return "CLOSED"
@@ -335,6 +337,21 @@ class GoalTreeProjection:
             return "READY_FOR_CLOSEOUT"
         return "ACTIVE" if node["receipt_refs"] or node["candidate_refs"] \
             else "UNKNOWN"
+
+    @staticmethod
+    def _approved_closeout_candidate(receipt, candidates):
+        receipt_id = receipt.get("receipt_id")
+        if not receipt_id:
+            return False
+        return any(
+            candidate.get("candidate_type") in _CLOSEOUT_CANDIDATE_TYPES
+            and candidate.get("status") == "APPROVED"
+            and (candidate.get("canonical_refs") or {}).get(
+                "canonical_revision")
+            and (candidate.get("evidence") or {}).get("source_revision")
+                == receipt_id
+            for candidate in candidates
+        )
 
     @staticmethod
     def _root_lifecycle(root, nodes):

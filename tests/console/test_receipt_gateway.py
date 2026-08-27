@@ -309,6 +309,9 @@ def test_goal_closeout_machine_commit_closes_goal_tree(receipt_world):
     closeout["goal_id"] = "GOAL-AUTO-CLOSE-NODE"
     closeout["task_id"] = "CLOSEOUT-RECORD"
     closeout["receipt_type"] = "GOAL_CLOSEOUT"
+    closeout["decisions"] = [{
+        "decision": "Close only after the approved Receipt chain is durable",
+    }]
     closeout["extensions"] = {"goal_node": {
         "version": "EMH_GOAL_NODE_V1",
         "root_goal_id": root_goal,
@@ -318,6 +321,8 @@ def test_goal_closeout_machine_commit_closes_goal_tree(receipt_world):
     committed = gateway.submit_engineering_receipt(closeout)
 
     assert committed["candidate_status"] == "APPROVED"
+    candidate = gateway.write_loop.store.get(committed["candidate_id"])
+    assert candidate["candidate_type"] == "TASK_CLOSEOUT"
     history = gateway.inspect(
         kind="goal_history", project_id="project:sandbox-alpha",
         identifier=root_goal)

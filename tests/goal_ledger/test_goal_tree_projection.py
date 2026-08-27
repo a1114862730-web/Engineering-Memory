@@ -57,15 +57,22 @@ def _receipt(goal_id, *, root=None, parent=None, role=None, result="PASS",
     return normalize_receipt(value)[0]
 
 
-def _record(receipt, *, candidate_status="REJECTED", index=0):
+def _record(receipt, *, candidate_status="REJECTED", index=0,
+            candidate_type=None, source_revision=None):
     candidate_id = "CAND-FIXTURE-%03d" % index
     candidate = {
         "candidate_id": candidate_id,
-        "candidate_type": ("TASK_CLOSEOUT"
-                           if receipt["receipt_type"] == "GOAL_CLOSEOUT"
-                           else "EXPLICIT_REMEMBER"),
+        "candidate_type": candidate_type or (
+            "TASK_CLOSEOUT"
+            if receipt["receipt_type"] == "GOAL_CLOSEOUT"
+            else "EXPLICIT_REMEMBER"),
         "project_id": PROJECT_ID,
         "status": candidate_status,
+        "evidence": {
+            "source_revision": (source_revision
+                                if source_revision is not None
+                                else receipt["receipt_id"]),
+        },
     }
     if candidate_status == "APPROVED":
         candidate["canonical_refs"] = {
@@ -227,6 +234,71 @@ def test_root_closes_only_with_approved_structured_closeout_evidence():
 
     assert not_closed["root_lifecycle"] != "CLOSED"
     assert closed["root_lifecycle"] == "CLOSED"
+
+
+def test_fix_role_closes_from_source_bound_approved_closeout():
+    root = "GOAL-FIX-CLOSE-ROOT"
+    fix = "GOAL-FIX-CLOSE-NODE"
+    root_receipt = _receipt(root, root=root, parent=None, role="ROOT",
+                            result="BLOCKED")
+    construction = _receipt(fix, root=root, parent=root, role="FIX")
+    closeout = _receipt(
+        fix, root=root, parent=root, role="FIX", receipt_type="GOAL_CLOSEOUT")
+    records = [
+        _record(root_receipt, index=0),
+        _record(construction, index=1),
+        _record(closeout, candidate_status="APPROVED", index=2),
+    ]
+
+    history = GoalTreeProjection(FakeLedger(records)).goal_history(
+        PROJECT_ID, root)
+    nodes = {node["goal_id"]: node for node in history["nodes"]}
+
+    assert nodes[fix]["relation_type"] == "FIX"
+    assert nodes[fix]["lifecycle_status"] == "CLOSED"
+    assert history["root_lifecycle"] == "BLOCKED"
+
+
+def test_closeout_candidate_must_be_bound_to_exact_receipt():
+    root = "GOAL-BOUND-CLOSE-ROOT"
+    fix = "GOAL-BOUND-CLOSE-NODE"
+    receipts = [
+        _receipt(root, root=root, parent=None, role="ROOT"),
+        _receipt(fix, root=root, parent=root, role="FIX",
+                 receipt_type="GOAL_CLOSEOUT"),
+    ]
+    records = [
+        _record(receipts[0], index=0),
+        _record(receipts[1], candidate_status="APPROVED", index=1,
+                source_revision="EFR-OTHER-RECEIPT"),
+    ]
+
+    history = GoalTreeProjection(FakeLedger(records)).goal_history(
+        PROJECT_ID, root)
+    nodes = {node["goal_id"]: node for node in history["nodes"]}
+
+    assert nodes[fix]["lifecycle_status"] == "READY_FOR_CLOSEOUT"
+
+
+def test_legacy_decision_closeout_remains_valid_when_exactly_bound():
+    root = "GOAL-LEGACY-CLOSE-ROOT"
+    fix = "GOAL-LEGACY-CLOSE-NODE"
+    root_receipt = _receipt(root, root=root, parent=None, role="ROOT")
+    closeout = _receipt(
+        fix, root=root, parent=root, role="FIX", receipt_type="GOAL_CLOSEOUT")
+    later = _receipt(fix, root=root, parent=root, role="FIX")
+    records = [
+        _record(root_receipt, index=0),
+        _record(closeout, candidate_status="APPROVED", index=1,
+                candidate_type="DECISION"),
+        _record(later, index=2),
+    ]
+
+    history = GoalTreeProjection(FakeLedger(records)).goal_history(
+        PROJECT_ID, root)
+    nodes = {node["goal_id"]: node for node in history["nodes"]}
+
+    assert nodes[fix]["lifecycle_status"] == "CLOSED"
 
 
 def test_unknown_goal_and_root_return_explicit_not_found():
