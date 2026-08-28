@@ -11,6 +11,7 @@ from ingestion.receipt import load_receipt
 from runtime.jcs import canonical_json
 
 from .canonical import CanonicalSession, ProjectRoomBindingError
+from .actor_registry import ENABLED, interpret_actor
 from .contracts import receipt_candidate_type, receipt_semantic_profile
 from .goal_ledger import GoalLedgerStore
 from .handoff_snapshot import HandoffSnapshotStore
@@ -81,6 +82,7 @@ class ReceiptGateway:
         observation = None
         try:
             receipt, digest = normalize_receipt(raw_receipt)
+            self._validate_registered_actor(receipt)
             self._validate_transport_actor(receipt, transport)
             observation = self._validate_observation(receipt)
         except ReceiptValidationError as exc:
@@ -522,6 +524,14 @@ class ReceiptGateway:
     @staticmethod
     def _candidate_type(receipt):
         return receipt_candidate_type(receipt)
+
+    @staticmethod
+    def _validate_registered_actor(receipt):
+        partner = interpret_actor(receipt.get("actor"))
+        if partner["onboarding_status"] != ENABLED:
+            raise ReceiptValidationError(
+                "ACTOR_NOT_REGISTERED",
+                "receipt actor is not a registered enabled AI Partner")
 
     @staticmethod
     def _validate_transport_actor(receipt, transport):

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
                                    classify_structured_source)
-from .actor_registry import ENABLED, interpret_actor
+from .actor_registry import interpret_actor
 from .receipt_schema import normalize_receipt
 
 
@@ -117,16 +117,12 @@ class ReceiptProducer:
     def generate_receipt_payload(self, raw_result):
         task = self.collect_task_result(raw_result)
         attribution = interpret_actor(task["actor"])
-        actor_role = task.get("actor_role") or attribution["receipt_actor_role"]
+        actor_role = task.get("actor_role")
         if not actor_role:
             raise ReceiptProducerError(
                 "ACTOR_ROLE_REQUIRED",
-                "pending Agent requires an explicit non-authoritative receipt role")
+                "task result requires an explicit receipt execution role")
         actor_role = actor_role.upper()
-        expected_role = attribution.get("receipt_actor_role")
-        if expected_role and actor_role != expected_role:
-            raise ReceiptProducerError(
-                "ACTOR_ROLE_MISMATCH", "actor role conflicts with attribution")
 
         if actor_role == "READ_ONLY_REVIEWER":
             git_block = {"before": None, "after": None}
@@ -172,11 +168,6 @@ class ReceiptProducer:
 
     def submit_gateway(self, receipt, *, transport="CLI"):
         """Submit to the existing Gateway; never approve or ingest."""
-        attribution = interpret_actor(receipt.get("actor"))
-        if attribution["onboarding_status"] != ENABLED:
-            raise ReceiptProducerError(
-                "AGENT_PENDING_AUTHORIZATION",
-                "pending Agent cannot submit before human registry enablement")
         gateway = self.gateway
         if gateway is None:
             from .orchestrator import OrchestratorGateway

@@ -49,6 +49,7 @@ def task_result(**changes):
         "goal_id": "GOAL-PRODUCER-TEST",
         "task_id": "TASK-PRODUCER-1",
         "actor": "CODEX",
+        "actor_role": "CONSTRUCTOR",
         "outcome": {
             "result": "PASS",
             "resulting_state": {"status": "CONSTRUCTION_COMPLETE"},
@@ -87,6 +88,22 @@ def test_task_result_to_schema_valid_receipt_passes(git_repo):
     assert receipt["extensions"]["receipt_producer"]["authority_effect"] == "NONE"
     assert receipt["receipt_id"].startswith("EFR-")
     assert len(digest) == 64
+
+
+def test_registered_partner_role_is_task_scoped_not_registry_scoped(git_repo):
+    producer = ReceiptProducer(git_repo)
+
+    constructor, _ = producer.generate_receipt_payload(task_result())
+    designer, _ = producer.generate_receipt_payload(task_result(
+        actor_role="DESIGNER", receipt_type="ARCHITECTURE_DESIGN"))
+
+    assert constructor["actor"] == designer["actor"] == "CODEX"
+    assert constructor["actor_role"] == "CONSTRUCTOR"
+    assert designer["actor_role"] == "DESIGNER"
+    attribution = designer["extensions"]["receipt_producer"]["agent_attribution"]
+    assert attribution["registered"] is True
+    assert attribution["registry_semantics"] == "IDENTITY_REGISTRATION_ONLY"
+    assert "receipt_actor_role" not in attribution
 
 
 def test_unknown_task_result_field_is_blocked(git_repo):
@@ -129,6 +146,7 @@ def test_deepseek_read_only_role_has_null_git_block(git_repo, monkeypatch):
     monkeypatch.setattr(producer, "collect_git_fact", unexpected_git_collection)
     receipt, _digest = producer.generate_receipt_payload(task_result(
         actor="DEEPSEEK",
+        actor_role="READ_ONLY_REVIEWER",
         receipt_type="READ_ONLY_REVIEW",
         outcome={
             "result": "PASS",

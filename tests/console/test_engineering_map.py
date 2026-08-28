@@ -113,6 +113,8 @@ def test_execution_locator_has_required_areas_and_existing_paths():
         locator["goal_tree"]["entry_files"])
     assert "console/console_runtime/goal_projection.py" in (
         locator["goal_tree"]["entry_files"])
+    assert "console/console_runtime/actor_registry.py" in (
+        locator["receipt_chain"]["entry_files"])
     assert "console/console_runtime/mcp_server.py" in (
         locator["connector_transport"]["entry_files"])
     assert "console/console_runtime/policy.py" in (
@@ -176,6 +178,19 @@ def test_map_keeps_current_state_out_of_navigation_layer():
     ):
         assert forbidden_state_key not in serialized
     assert data["authority"] == "NAVIGATION_ONLY"
+
+
+def test_partner_registry_wall_is_identity_only():
+    data = _load_map()
+    human_map = HUMAN_MAP_PATH.read_text(encoding="utf-8")
+    receipt_chain = data["execution_locator"]["receipt_chain"]
+
+    assert "registered AI Partner registry" in receipt_chain["responsibility"]
+    for boundary in ("not IAM", "not a permanent role table",
+                     "not an action-permission matrix"):
+        assert boundary in receipt_chain["responsibility"]
+    for boundary in ("非 IAM", "非岗位表", "非权限矩阵"):
+        assert boundary in human_map
 
 
 def test_friction_003_points_to_contract_discovery_entry():

@@ -88,6 +88,7 @@
       },
       "entry_files": [
         "console/emh.py",
+        "console/console_runtime/actor_registry.py",
         "console/console_runtime/receipt_gateway.py",
         "console/console_runtime/receipt_schema.py",
         "console/console_runtime/write_loop.py",
@@ -119,7 +120,7 @@
         "tests/ingestion/test_full_chain.py",
         "tests/contracts/test_receipt_contract.py"
       ],
-      "responsibility": "Expose the side-effect-free Receipt validation command, bind submitted Receipts, create review Candidates and use only the two existing approval-gated Canonical commit paths."
+      "responsibility": "Locate the identity-only registered AI Partner registry, expose the side-effect-free Receipt validation command, bind submitted Receipts, create review Candidates and use only the two existing approval-gated Canonical commit paths. The registry is not IAM, not a permanent role table, and not an action-permission matrix."
     },
     "goal_tree": {
       "area": "Goal / GoalTree",

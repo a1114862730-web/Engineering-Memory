@@ -1,12 +1,12 @@
 # EMH_BOOTSTRAP_V1
 
-本协议是 ChatGPT 新窗口连接 EMH、恢复工程事实的唯一启动协议。它只编排已经存在的 EMH 读能力，不创建新工具、不修改 Canonical，也不授予任何写权限。
+本协议是可访问 EMH 读能力的 AI client / registered AI Partner 恢复工程事实的统一工程上下文启动入口。ChatGPT Connector 是其中一种实际调用路径，不是本协议的唯一适用者。本协议只编排已经存在的 EMH 读能力，不创建新工具、不修改 Canonical，也不授予任何写权限。
 
 ## 适用时机
 
 以下任一条件成立时，必须执行本协议：
 
-- 新建 ChatGPT 会话或窗口；
+- 新建可访问 EMH 的 AI client 会话或窗口；
 - 当前会话尚未取得本项目的 EMH Context Pack；
 - 项目身份、Canonical revision 或工程状态不确定；
 - 用户明确要求从 EMH 恢复当前工程上下文。

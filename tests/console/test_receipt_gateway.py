@@ -502,6 +502,67 @@ def test_cli_transport_preserves_non_mcp_actor_identity(receipt_world):
     assert result["ingestion_status"] == "ACCEPTED"
     assert result["executor_actor"] == {
         "actor": "CODEX", "actor_role": "CONSTRUCTOR"}
+    candidate = gateway.inspect(
+        kind="candidates", project_id="project:sandbox-alpha",
+        identifier=result["candidate_id"])["result"]
+    assert candidate["evidence"]["source_ref"].startswith(
+        "agent-report://CODEX/")
+    recalled = gateway.recall(
+        query="bounded receipt fact", project_id="project:sandbox-alpha",
+        intent="PROVENANCE", include_provenance=True)["result"]
+    assert any(item.get("submitter") == "CODEX"
+               for item in recalled["provenance"])
+
+
+def test_shared_gateway_rejects_unknown_actor_for_both_local_paths(
+        receipt_world, tmp_path, monkeypatch, capsys):
+    from console.emh import main
+
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt.update({
+        "task_id": "UNKNOWN-DIRECT-CLI",
+        "actor": "UNKNOWN_PARTNER",
+        "actor_role": "CONSTRUCTOR",
+    })
+    direct = gateway.submit_engineering_receipt(receipt, transport="CLI")
+    assert direct["ingestion_status"] == "REJECTED"
+    assert direct["reason_code"] == "ACTOR_NOT_REGISTERED"
+    assert direct["candidate_created"] is False
+
+    monkeypatch.setenv("EMH_CANONICAL_ROOT", str(receipt_world["root"]))
+    monkeypatch.setenv("EMH_RUN_DIR", str(receipt_world["run"]))
+    monkeypatch.setenv("EMH_READMODEL_DIR", str(receipt_world["readmodel"]))
+    task = {
+        "project_id": "project:sandbox-alpha",
+        "goal_id": "GOAL-UNKNOWN-PARTNER",
+        "task_id": "UNKNOWN-PRODUCE-SUBMIT",
+        "actor": "UNKNOWN_PARTNER",
+        "actor_role": "READ_ONLY_REVIEWER",
+        "receipt_type": "READ_ONLY_REVIEW",
+        "outcome": {"result": "PASS", "resulting_state": {"status": "DONE"}},
+    }
+    task_path = tmp_path / "unknown-task.json"
+    output_path = tmp_path / "unknown-receipt.json"
+    task_path.write_text(json.dumps(task), encoding="utf-8")
+    assert main([
+        "produce-receipt", "--task-result", str(task_path),
+        "--output", str(output_path), "--repo-root", str(WORKSPACE),
+        "--submit",
+    ]) == 2
+    produced = json.loads(capsys.readouterr().out)
+    assert produced["gateway"]["ingestion_status"] == "REJECTED"
+    assert produced["gateway"]["reason_code"] == "ACTOR_NOT_REGISTERED"
+
+
+def test_mcp_web_chatgpt_registration_and_transport_contract_remain_valid(
+        receipt_world):
+    result = receipt_world["gateway"].submit_engineering_receipt(
+        make_receipt(receipt_world["gateway"]))
+
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert result["executor_actor"] == {
+        "actor": "WEB_CHATGPT", "actor_role": "ORCHESTRATOR"}
 
 
 def test_observation_retry_rebinds_observed_at_without_nameerror(

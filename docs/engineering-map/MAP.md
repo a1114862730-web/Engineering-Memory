@@ -14,6 +14,7 @@
 | `AGENTS.md` | 固定项目身份、Bootstrap 第一条命令、地图指针 | 永久 Front Door；只放入口，不放完整协议 |
 | `console/console_runtime/` | MCP、Bootstrap、Recall、Receipt Gateway、Candidate 生命周期、Goal Ledger / Projection、编排及 Transport / Resident integration | 活跃交互层；按地图定位后再修改 |
 | `console/emh.py` | CLI 入口 | 活跃操作入口 |
+| `console/console_runtime/actor_registry.py` | 已注册 AI Partner 身份名册 | 非 IAM、非岗位表、非权限矩阵；具体任务职责由 Task Card 决定 |
 | `ingestion/` | 受控摄入、归一化、审批绑定与 Canonical commit | 活跃写链；语义受合同约束 |
 | `runtime/` | Journal、Checkpoint、SQLite、FTS、Read Model | 冻结 Canonical 核心；导航层不得修改 |
 | `schema/v0.1/` | Canonical JSON Schema | 冻结合同；导航层不得修改 |
@@ -77,6 +78,8 @@ produce -> console/emh.py validate-receipt -> Human / Review Gate
 ```
 
 Receipt 必须显式携带 `project_id`；Room 由 Canonical 唯一解析。冲突保留为 `CONFLICT` 或 `EVIDENCE_GAP`，禁止补写统一叙述。
+
+正式提交统一通过共享 Receipt Gateway 检查 `actor_registry.py` 中的 registered / enabled 身份。Registry 只确认 AI Partner 身份，不分配永久岗位、任务职责或写权限。
 
 Receipt 本地 normalization / schema / identity 校验的唯一标准入口：
 

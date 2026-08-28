@@ -784,10 +784,20 @@ class RecallEngine:
         return out
     @staticmethod
     def _render_provenance_item(prov):
+        submitter = None
+        source_ref = prov.get("source_ref")
+        prefix = "agent-report://"
+        if (prov.get("source_type") == "AGENT_REPORT"
+                and isinstance(source_ref, str)
+                and source_ref.startswith(prefix)):
+            identity, separator, report_id = source_ref[len(prefix):].partition("/")
+            if identity and separator and report_id:
+                submitter = identity
         return {
             "provenance_id": prov["provenance_id"],
             "source_type": prov.get("source_type"),
-            "source_ref": prov.get("source_ref"),
+            "source_ref": source_ref,
+            "submitter": submitter,
             "source_revision": prov.get("source_revision"),
             "authority_level": prov.get("authority_level"),
             "claim_domain": prov.get("claim_domain"),
