@@ -837,6 +837,80 @@ def test_goal_closeout_machine_commit_closes_goal_tree(receipt_world):
     assert history["result"]["root_lifecycle"] == "CLOSED"
 
 
+def test_live_receipt_chain_closeout_cuts_off_current_context_goal(receipt_world):
+    gateway = receipt_world["gateway"]
+    goal_a = "GOAL-CURRENT-CONTEXT-A"
+
+    admission_a = make_receipt(gateway)
+    admission_a.update({
+        "goal_id": goal_a,
+        "task_id": "ADMIT-GOAL-A",
+        "receipt_type": "TASK_ADMISSION",
+        "decisions": [],
+        "next_actions": [{"action": "OLD-GOAL-A-ACTION"}],
+        "unresolved": [],
+    })
+    admitted_a = gateway.submit_engineering_receipt(admission_a)
+    assert admitted_a["candidate_status"] == "APPROVED"
+    assert admitted_a["canonical_effect"] == "CANONICAL_COMMITTED"
+
+    before_closeout = restore_engineering_context(
+        gateway, "project:sandbox-alpha")
+    before_projection = before_closeout["current_context"]["projection"]
+    assert before_projection["active_goal"]["value"] == goal_a
+    assert before_projection["next_action"]["value"] == {
+        "action": "OLD-GOAL-A-ACTION"}
+
+    closeout_a = make_receipt(gateway)
+    closeout_a.update({
+        "goal_id": goal_a,
+        "task_id": "CLOSE-GOAL-A",
+        "receipt_type": "GOAL_CLOSEOUT",
+        "decisions": [],
+        "outcome": {
+            "result": "PASS",
+            "resulting_state": {"status": "CLOSED"},
+        },
+        "next_actions": [{"action": "CLOSEOUT-MUST-NOT-BE-CURRENT"}],
+        "unresolved": [],
+    })
+    closed_a = gateway.submit_engineering_receipt(closeout_a)
+    assert closed_a["candidate_status"] == "APPROVED"
+    assert closed_a["canonical_effect"] == "CANONICAL_COMMITTED"
+    closeout_candidate = gateway.write_loop.store.get(
+        closed_a["candidate_id"])
+    assert closeout_candidate["candidate_type"] == "TASK_CLOSEOUT"
+    assert closeout_candidate["canonical_refs"]["checkpoint_id"]
+
+    after_closeout = restore_engineering_context(
+        gateway, "project:sandbox-alpha")
+    after_projection = after_closeout["current_context"]["projection"]
+    assert after_projection["active_goal"]["value"] != goal_a
+    assert after_projection["next_action"]["value"] not in ({
+        "action": "OLD-GOAL-A-ACTION"}, {
+        "action": "CLOSEOUT-MUST-NOT-BE-CURRENT"})
+
+    admission_b = make_receipt(gateway)
+    admission_b.update({
+        "goal_id": "GOAL-CURRENT-CONTEXT-B",
+        "task_id": "ADMIT-GOAL-B",
+        "receipt_type": "TASK_ADMISSION",
+        "decisions": [],
+        "next_actions": [{"action": "GOAL-B-ACTION"}],
+        "unresolved": [],
+    })
+    admitted_b = gateway.submit_engineering_receipt(admission_b)
+    assert admitted_b["candidate_status"] == "APPROVED"
+
+    after_goal_b = restore_engineering_context(
+        gateway, "project:sandbox-alpha")
+    goal_b_projection = after_goal_b["current_context"]["projection"]
+    assert goal_b_projection["active_goal"]["value"] == \
+        "GOAL-CURRENT-CONTEXT-B"
+    assert goal_b_projection["next_action"]["value"] == {
+        "action": "GOAL-B-ACTION"}
+
+
 def test_manual_mode_retains_routine_receipt_confirmation_boundary(receipt_world):
     gateway = OrchestratorGateway(
         canonical_root_dir=str(receipt_world["root"]),
