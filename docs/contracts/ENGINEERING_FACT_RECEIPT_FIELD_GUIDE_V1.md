@@ -25,6 +25,12 @@ ENGINEERING_FACT_RECEIPT_V1
 
 `goal_id` 与 `task_id` 至少一个非空。`project_id` 只标识 Project；不得提交或推断 `room_id`。`baseline.revision` 不可核实时使用 `null`，不能伪造。Git 信息只能来自真实机器探测；不可用时记录 `EVIDENCE_GAP`。
 
+### meaningful friction 边界
+
+应记录改变工程路线或设计、暴露产品缺陷、导致 STOP/WARN/FAIL 或额外修复、重复出现且未来有复用价值、造成事实/版本/观察来源误判，或影响最终 closeout 的摩擦。
+
+单次普通 `rg` no-match、无影响的瞬时工具重试、展示性日志噪声，以及未改变工程状态的普通命令摩擦，默认不升格为 meaningful friction。该判断是交账指南，不是新的 machine gate；命令退出码本身也不能替代失败分类或工程判断。
+
 ## 2. Git guard 与历史 Git evidence
 
 | 需求 | 应放哪里 |

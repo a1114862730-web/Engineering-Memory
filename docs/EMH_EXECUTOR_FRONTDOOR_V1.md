@@ -1,6 +1,6 @@
 # EMH_EXECUTOR_FRONTDOOR_V1
 
-执行 AI 在施工、只读复核、设计或失败任务结束时，提交一份 [`ENGINEERING_FACT_RECEIPT_V1`](contracts/ENGINEERING_FACT_RECEIPT_V1.md)。完整协议见 [`EMH_SUBMISSION_PROTOCOL_V1`](contracts/EMH_SUBMISSION_PROTOCOL_V1.md)。
+执行 AI 在施工、只读复核、设计或失败任务结束时，必须交回足够形成 [`ENGINEERING_FACT_RECEIPT_V1`](contracts/ENGINEERING_FACT_RECEIPT_V1.md) 的工程事实；只有具备 EMH 接入且获得本轮提交授权的执行体才按本入口提交。完整协议见 [`EMH_SUBMISSION_PROTOCOL_V1`](contracts/EMH_SUBMISSION_PROTOCOL_V1.md)。
 
 ## 你需要做什么
 
@@ -12,6 +12,45 @@
    `git.after.head`。历史工程事实对应的 commit 放入 `evidence[]`，不得混作当前
    submission guard。
 6. 不确定内容进入 `unresolved` / `EVIDENCE_GAP`，禁止猜测统一事实。
+
+## 无 EMH 接入执行体的交账材料
+
+无 EMH 接入不免除工程交账。执行体至少返回以下 handoff facts；它们不是正式 Wire Receipt schema，提交者仍须在提交前读取 live `EMH_WRITE_FRONTDOOR_CONTRACT_V1`，按当前 closed envelope 生成 Receipt：
+
+```yaml
+EMH_HANDOFF:
+  goal_id:
+  task_id:
+  result:
+  facts:
+  decisions:
+  meaningful_friction:
+  verification:
+  unresolved:
+  next_actions:
+  constraints:
+  git_facts_if_applicable:
+  observation_facts_if_applicable:
+```
+
+若任务以 `HARD_STOP` 结束，`EMH_HANDOFF` 还必须携带以下停止报告字段：
+
+```yaml
+EMH_HANDOFF:
+  hard_stop:
+    failed_operation:
+    failure_class:
+    evidence:
+    why_not_retry:
+    why_not_field_repair:
+    blocked_remaining_work:
+```
+
+这些字段只同步顶层现场处置规则的报告要求，不新增 machine gate、failure class 或 Wire schema。
+
+当前默认链路是 `执行 AI 返回 → 用户 + ChatGPT 审阅 → 提交者读取 live contract → EMH Front Door`，不得描述成自动提交，也不得把 handoff 自报成 Receipt、Candidate 或 Canonical effect。
+
+若 Task Card 已携带由机器证据支持的 `extensions.goal_node` parentage，执行 AI 应原样回传，不得自行补造、修改，或根据名称、时间和相邻历史推断 parentage。`EMH_GOAL_NODE_V1` 没有 `phase` 字段；阶段只能留在 Task Card 文本、facts 或 `task_id`，不得扩展为 `goal_node.phase`。
 
 ## 标准执行顺序
 

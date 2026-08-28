@@ -17,13 +17,14 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 
 1. **产品主线**：Engineering Task → Executor Receipt → Receipt Gateway → Project Room → machine contract → Canonical → Readback。
 2. **Canonical Memory Contract**：`docs/CANONICAL_MEMORY_CONTRACT_V0_1.md`。
-3. 执行 AI 完成、阻塞或复核任务后主动提交 Receipt；Runtime Event / emitter / daemon 均不是必要前提。
+3. **工程交账连续性**：任何真实工程任务只要发生实际调查、施工、验证、复核、阻断或有意义工程摩擦，执行体结束时都必须交回足够生成 Engineering Fact Receipt 的结构化工程事实。有 EMH 接入且获得本轮提交授权时按 Executor Front Door 执行；无 EMH 接入时返回 `EMH_HANDOFF`，不得因无接入省略交账，也不得伪称已提交 EMH、已生成 Candidate 或已产生 Canonical effect。当前默认链路保持半自动：执行 AI 返回 → 用户 + ChatGPT 审阅 → 提交者读取 live contract 后经 EMH Front Door 正式提交；Runtime Event / emitter / daemon 均不是必要前提。
 4. **Agent != Canonical Writer**：Agent 只作为 evidence producer，不得直接写 canonical。
 5. **Receipt != Durable Canonical Memory**：Receipt 本身不是 Canonical；普通工程记录在机器合同完整通过后，由 `EMH_MACHINE_CONTRACT` 经既有 digest-bound WriteLoop/Pipeline 晋升。真正 authority-changing/destructive mutation 与 `MANUAL` 模式仍停在人工确认边界。
 6. **Machine Fact > Agent Self-report**：机器事实（Git/PowerShell 输出）可信度最高；Agent 自报不自动提升。
 7. 事实类 Canonical write 走既有 IngestionPipeline；RELATION 走既有 RelationWork；禁止第三条 journal writer。
 8. Secret / credential 不得进入 material store / candidate payload / canonical。
 9. **ROUTINE_RECORD_PIPELINE_NON_BLOCKING**：Routine append-only engineering recording is a default authorized capability of EMH. Future authorization, confirmation, security, policy or governance mechanisms MUST NOT make per-record human approval a prerequisite for routine engineering memory ingestion. 普通工程记录默认可写；安全机制约束 destructive mutation、authority change 与 high-impact Relation，不得以保护名义阻断正常工程记忆流。
+10. **大 Goal 连续执行**：一个统一 Goal 可以在同一任务内按阶段执行，但 `Phase != Package Boundary`。只要目标、授权范围、架构与安全模型未改变，普通 friction、局部修复和有界验证应在包内消化并继续；只有真实边界才允许停止或另开任务。`1 个主包 + 1 次综合复核 + 必要时 1 个统一修复/收口包` 是推荐模式，不是硬性数量上限。
 
 ## ChatGPT 读启动
 
@@ -58,11 +59,13 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 
 ## 本地施工现场处置
 
-命令退出码是事实证据，不直接等于 Goal 裁决。失败后先检查是否产生部分写入，再按语义分类；任何现场处置都不得扩大本轮授权文件、覆盖禁止范围、修改冻结核心或改变产品路线。
+`command exit != 0` 本身不等于任务失败，也不自动等于 `HARD_STOP`。失败后先检查是否产生部分写入，再判断失败性质、工程事实影响、授权范围内的恢复路径，以及继续是否会污染现场、伪造事实或突破安全边界；任何现场处置都不得扩大本轮授权文件、覆盖禁止范围、修改冻结核心或改变产品路线。禁止用 `COMMAND_FAILED → IMMEDIATE_TASK_STOP` 代替工程判断，也禁止为了继续而绕过安全门。
 
+- **NOTE_ONLY**：`rg` / grep / find 无匹配、预期探测空结果、展示性提示或不影响后续机器事实的普通噪声。若命令语义本就是“查有没有”，`NO_MATCH != EXECUTION_FAILURE`；记录后继续。
 - **FIELD_RETRY**：工具或执行载体的可恢复摩擦，尚未证明产品错误。刷新真实上下文后做有事实依据的 bounded retry；禁止盲目重复、安装依赖、修改全局环境或无限重试。
 - **FIELD_REPAIR**：测试已进入真实实现，根因位于当前 Goal 的授权写集。执行 `inspect → diagnose → repair → targeted retest → regression`；普通 assertion/error 不自动中止整个 Goal。
-- **HARD_STOP**：secret/credential 或安全风险、未知/越界写入、无法解释的外部 worktree mutation、必须突破授权范围、必须修改 `runtime/` 或 `schema/v0.1/`、架构/产品第一性冲突、不可逆或 destructive Git 风险、必须修改全局环境才能继续。
+- **CONTROLLED_FIELD_LOOP**：同一 Goal 内若出现 `探测 → 局部问题 → bounded repair → targeted verification` 的同类有限循环，只要仍在授权 scope 且不改变架构或安全模型，允许包内继续；不得机械裂成连续 FIX 小包。
+- **HARD_STOP**：仅用于真实边界，包括 secret/credential 或安全风险、数据完整性或真实产品断言失败且继续会产生错误结果、未知/越界写入、无法解释的外部 worktree mutation、未知 hang 且继续可能污染现场、必须突破授权范围、必须修改 `runtime/` 或 `schema/v0.1/`、新增 Schema 或改变权限模型、架构/产品第一性冲突、关键机器证据缺失且继续只能猜、不可逆或 destructive Git 风险、必须修改全局环境，或目标操作失败且不存在授权范围内的等价恢复路径。停止报告必须给出 `failed_operation`、`failure_class`、`evidence`、`why_not_retry`、`why_not_field_repair` 与 `blocked_remaining_work`。
 
 已验证的现场例：`PATCH_CONTEXT_MISMATCH → FIELD_RETRY`；`WRONG_TEST_EXECUTION_CARRIER → FIELD_RETRY`；`TARGETED_TEST_FAILURE_IN_AUTHORIZED_SCOPE → FIELD_REPAIR`；`rg` exit 1 先判定是否仅为 no-match，不得仅按退出码 Hard Stop。战略层的 Goal、架构、授权与冻结边界仍由用户/ChatGPT 决定；Codex 只处理当前范围内的实现、测试和现场摩擦。
 
