@@ -102,9 +102,25 @@ def test_execution_locator_has_required_areas_and_existing_paths():
         "mcp_front_door",
         "context_recovery",
         "receipt_chain",
+        "goal_tree",
+        "connector_transport",
+        "security_boundary",
         "contracts",
         "tests",
     }
+
+    assert "console/console_runtime/goal_ledger.py" in (
+        locator["goal_tree"]["entry_files"])
+    assert "console/console_runtime/goal_projection.py" in (
+        locator["goal_tree"]["entry_files"])
+    assert "console/console_runtime/mcp_server.py" in (
+        locator["connector_transport"]["entry_files"])
+    assert "console/console_runtime/policy.py" in (
+        locator["security_boundary"]["entry_files"])
+    assert "ingestion/approval.py" in (
+        locator["security_boundary"]["entry_files"])
+    assert "console/console_runtime/relation_work.py" in (
+        locator["security_boundary"]["related_files"])
 
     for area in locator.values():
         assert area["area"]

@@ -1,6 +1,6 @@
 {
-  "map_version": "1.0.3",
-  "source_head": "d338ea1414acfea0700367e3b50262141e43184c",
+  "map_version": "1.1.0",
+  "source_head": "43e3b9b7e013d6892bf6d6b219515052800ab813",
   "source_scope": "repository paths verified against the source_head provenance anchor and the generation worktree",
   "authority": "NAVIGATION_ONLY",
   "project": {
@@ -30,7 +30,8 @@
       "related_files": [
         "console/emh.py",
         "console/console_runtime/policy.py",
-        "console/console_runtime/audit.py"
+        "console/console_runtime/audit.py",
+        "console/console_runtime/write_frontdoor_contract.py"
       ],
       "contracts": [
         "docs/EMH_BOOTSTRAP_V1.md",
@@ -97,7 +98,10 @@
         "ingestion/approval.py",
         "console/console_runtime/relation_work.py",
         "console/console_runtime/heal_candidate.py",
-        "console/console_runtime/goal_ledger.py"
+        "console/console_runtime/goal_ledger.py",
+        "console/console_runtime/goal_projection.py",
+        "console/console_runtime/handoff_snapshot.py",
+        "console/console_runtime/intake_authorization.py"
       ],
       "contracts": [
         "docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md",
@@ -116,6 +120,78 @@
         "tests/contracts/test_receipt_contract.py"
       ],
       "responsibility": "Expose the side-effect-free Receipt validation command, bind submitted Receipts, create review Candidates and use only the two existing approval-gated Canonical commit paths."
+    },
+    "goal_tree": {
+      "area": "Goal / GoalTree",
+      "entry_files": [
+        "console/console_runtime/goal_ledger.py",
+        "console/console_runtime/goal_projection.py"
+      ],
+      "related_files": [
+        "console/console_runtime/receipt_schema.py",
+        "console/console_runtime/receipt_gateway.py",
+        "console/console_runtime/orchestrator.py"
+      ],
+      "contracts": [
+        "docs/contracts/EMH_OPERATIONAL_GOAL_TRACKING_V1.md",
+        "docs/EMH_EXECUTOR_FRONTDOOR_V1.md"
+      ],
+      "tests": [
+        "tests/goal_ledger/test_goal_ledger.py",
+        "tests/goal_ledger/test_goal_tree_projection.py",
+        "tests/mcp/test_goal_tree_inspect.py"
+      ],
+      "responsibility": "Append-only Goal Ledger, read-only Goal Tree projection and EMH_GOAL_NODE_V1 validation. EMH_GOAL_NODE_V1 has no phase field."
+    },
+    "connector_transport": {
+      "area": "Connector / Transport / Resident",
+      "entry_files": [
+        "console/console_runtime/mcp_server.py",
+        "console/console_runtime/tunnel_resident.py",
+        "console/console_runtime/resident.py",
+        "console/console_runtime/server.py",
+        "console/console_runtime/api.py"
+      ],
+      "related_files": [
+        "console/console_runtime/security.py",
+        "console/console_runtime/paths.py",
+        "console/start_emh_console.ps1",
+        "console/install_emh_gateway_tunnel.ps1",
+        "console/emh_runtime_watchdog.ps1"
+      ],
+      "contracts": [
+        "docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md"
+      ],
+      "tests": [
+        "tests/mcp/test_mcp_protocol.py"
+      ],
+      "responsibility": "Separate MCP tool exposure, orchestrator handlers, domain capability implementation and transport/resident layers. The ChatGPT Connector is a client/transport surface, not the EMH durable-memory core."
+    },
+    "security_boundary": {
+      "area": "Security / Authority Boundary",
+      "entry_files": [
+        "console/console_runtime/policy.py",
+        "console/console_runtime/security.py",
+        "console/console_runtime/audit.py",
+        "ingestion/sensitivity.py",
+        "ingestion/approval.py"
+      ],
+      "related_files": [
+        "console/console_runtime/gateway_contracts.py",
+        "console/console_runtime/relation_work.py",
+        "console/console_runtime/write_loop.py",
+        "runtime/readmodel_builder.py"
+      ],
+      "contracts": [
+        "docs/contracts/EMH_HUMAN_CONFIRMATION_BRIDGE_V1.md",
+        "docs/CANONICAL_MEMORY_CONTRACT_V0_1.md"
+      ],
+      "tests": [
+        "tests/ingestion/test_structured_secret_classification.py",
+        "tests/console/test_receipt_gateway.py",
+        "tests/mcp/test_gateway_contracts_policy.py"
+      ],
+      "responsibility": "Navigation index for machine-enforced authority boundaries including Agent != Canonical Writer, machine-fact verification, secret zero-footprint, routine machine promotion and high-impact human confirmation."
     },
     "contracts": {
       "area": "Contract Layer",
@@ -258,6 +334,29 @@
       "paths": ["docs/contracts", "console/console_runtime/contracts.py", "console/console_runtime/write_frontdoor_contract.py"],
       "test_domains": ["tests/contracts", "tests/mcp", "tests/schema"],
       "note": "Validate the corresponding machine contract and dependent gateway surfaces."
+    },
+    "goal_tree": {
+      "paths": [
+        "console/console_runtime/goal_ledger.py",
+        "console/console_runtime/goal_projection.py",
+        "console/console_runtime/receipt_schema.py"
+      ],
+      "test_domains": [
+        "tests/goal_ledger",
+        "tests/mcp"
+      ],
+      "note": "EMH_GOAL_NODE_V1 uses a closed relation_type vocabulary and has no phase field. Goal projection is read-only and rebuildable from ledger evidence."
+    },
+    "project_discovery": {
+      "paths": [
+        "console/console_runtime/projects.py",
+        "console/console_runtime/orchestrator.py"
+      ],
+      "test_domains": [
+        "tests/mcp",
+        "tests/console"
+      ],
+      "note": "Project resolution fails closed. console/run/project-registry.json is operational runtime state and is not a navigation-map authority."
     },
     "runtime_or_schema": {
       "paths": ["runtime", "schema/v0.1"],

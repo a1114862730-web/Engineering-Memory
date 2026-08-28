@@ -1,7 +1,7 @@
 # EMH Engineering Map
 
-> `map_version: 1.0.3`
-> `source_head: d338ea1414acfea0700367e3b50262141e43184c`
+> `map_version: 1.1.0`
+> `source_head: 43e3b9b7e013d6892bf6d6b219515052800ab813`
 
 本地图是 Engineering Memory Hub 的长期导航层，不是事实层或状态层。它帮助人和 AI 找到项目入口、合同、实现与测试；它不得承载或推断当前 Goal、当前 Phase、Next Action、约束、队列数量或工作树状态。
 
@@ -12,7 +12,7 @@
 | 资产 | 职责 | 生命周期 / 边界 |
 | --- | --- | --- |
 | `AGENTS.md` | 固定项目身份、Bootstrap 第一条命令、地图指针 | 永久 Front Door；只放入口，不放完整协议 |
-| `console/console_runtime/` | MCP、Bootstrap、Recall、Receipt Gateway、Candidate 生命周期与编排 | 活跃交互层；按地图定位后再修改 |
+| `console/console_runtime/` | MCP、Bootstrap、Recall、Receipt Gateway、Candidate 生命周期、Goal Ledger / Projection、编排及 Transport / Resident integration | 活跃交互层；按地图定位后再修改 |
 | `console/emh.py` | CLI 入口 | 活跃操作入口 |
 | `ingestion/` | 受控摄入、归一化、审批绑定与 Canonical commit | 活跃写链；语义受合同约束 |
 | `runtime/` | Journal、Checkpoint、SQLite、FTS、Read Model | 冻结 Canonical 核心；导航层不得修改 |
@@ -113,6 +113,9 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 | `docs/CANONICAL_MEMORY_CONTRACT_V0_1.md` | `ingestion/`、`runtime/`、`schema/v0.1/` | Canonical journal 与派生读面 |
 | Write Front Door 机器合同 | `write_frontdoor_contract.py` | 可发现的写入约束；不授予写权限 |
 | Goal Tracking 合同 | `goal_ledger.py` | append-only、可重建的非 Canonical ledger |
+| `docs/contracts/EMH_OPERATIONAL_GOAL_TRACKING_V1.md` | `goal_ledger.py`、`goal_projection.py`、`receipt_schema.py::_goal_node` | Goal Ledger 与只读 Goal Tree 投影；`EMH_GOAL_NODE_V1` 无 phase 字段 |
+| `docs/contracts/PROJECT_REGISTRY_V1.md` | `projects.py`、`OrchestratorGateway.project_discover` | fail-closed Project Discovery 与 Registry |
+| `docs/contracts/EMH_HUMAN_CONFIRMATION_BRIDGE_V1.md` | `relation_work.py::confirm_local` | operation-bound / one-shot / TTL-bound 人工确认 |
 
 ## Execution Locator Index
 
@@ -123,6 +126,9 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 | `mcp_front_door` | MCP / Front Door | 项目身份解析、只读 Bootstrap 与 MCP 编排入口 |
 | `context_recovery` | Context Recovery | Scoped Recall、健康检查与 fail-closed Current Context Projection |
 | `receipt_chain` | Receipt / Candidate / Canonical Write Chain | 只定位既有受控写链，不授予 Receipt、Candidate 或 Canonical 权限 |
+| `goal_tree` | Goal / GoalTree | Append-only Goal Ledger、只读 Goal Tree 投影与 Goal Node 校验 |
+| `connector_transport` | Connector / Transport / Resident | MCP 工具暴露、编排处理器及 transport / resident 层导航 |
+| `security_boundary` | Security / Authority Boundary | 机器执行的授权、安全、审批与人工确认边界导航 |
 | `contracts` | Contract Layer | 人类合同与机器合同入口 |
 | `tests` | Verification | 定向验证与正式 full suite 入口 |
 
