@@ -205,6 +205,17 @@ class CandidateStore:
                 out = [c for c in out if c["candidate_type"] == candidate_type]
             return [_copy(c) for c in out]
 
+    def by_receipt_id(self, receipt_id):
+        """Return exact Candidate bindings for one Receipt identity."""
+        with self._mutation():
+            out = []
+            for candidate in self._candidates.values():
+                fetch = (candidate.get("intake_source") or {}).get("fetch") or {}
+                if fetch.get("report_id") == receipt_id:
+                    out.append(candidate)
+            return [_copy(candidate) for candidate in sorted(
+                out, key=lambda item: item.get("candidate_id") or "")]
+
     def needs_review(self):
         return self.all(status="READY_FOR_REVIEW")
 

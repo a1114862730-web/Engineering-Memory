@@ -91,6 +91,76 @@ def test_approved_checkpoint_receipt_preserves_current_action_and_blockers():
     assert "CURRENT_PHASE_DATA_MISSING" in result["evidence_gaps"]
 
 
+def test_approved_exact_source_satisfies_human_review_action():
+    candidate = _candidate()
+    receipt = _receipt(next_actions=[{
+        "action": "HUMAN_REVIEW_CANDIDATE",
+        "authority": "HUMAN_REQUIRED",
+    }])
+
+    projection = _build(
+        [candidate], {candidate["candidate_id"]: receipt})["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-APPROVED"
+    assert projection["next_action"]["value"]["action"] == \
+        "HUMAN_REVIEW_CANDIDATE"
+    assert projection["next_action"]["status"] == "SUPERSEDED"
+    assert projection["next_action"]["source"]["candidate_id"] == \
+        candidate["candidate_id"]
+    assert projection["next_action"]["reason"] == {
+        "candidate_status": "APPROVED",
+        "checkpoint_exists": True,
+        "action": "HUMAN_REVIEW_CANDIDATE",
+        "satisfied_by": "EXACT_SOURCE_CANDIDATE_APPROVED",
+    }
+
+
+def test_ready_exact_source_keeps_human_review_action_available():
+    candidate = _candidate(
+        status="READY_FOR_REVIEW", candidate_id="CAND-PENDING-REVIEW")
+    receipt = _receipt(next_actions=[{
+        "action": "HUMAN_REVIEW_CANDIDATE",
+        "authority": "HUMAN_REQUIRED",
+    }])
+
+    projection = _build(
+        [candidate], {candidate["candidate_id"]: receipt})["projection"]
+
+    assert projection["next_action"]["status"] == "AVAILABLE"
+    assert projection["next_action"]["source"]["candidate_id"] == \
+        candidate["candidate_id"]
+
+
+def test_other_approved_candidate_cannot_satisfy_pending_source_review():
+    pending = _candidate(
+        status="READY_FOR_REVIEW", candidate_id="CAND-A",
+        created_at="2026-08-25T00:03:00Z",
+        prepared_at="2026-08-25T00:04:00Z",
+        intake_source={"fetch": {
+            "report_id": "EFR-" + "1" * 32,
+            "ingestion_id": "ING-A",
+        }})
+    approved = _candidate(
+        candidate_id="CAND-B",
+        intake_source={"fetch": {
+            "report_id": "EFR-" + "2" * 32,
+            "ingestion_id": "ING-B",
+        }})
+    receipts = {
+        "CAND-A": _receipt(
+            receipt_id="EFR-" + "1" * 32,
+            next_actions=[{"action": "HUMAN_REVIEW_CANDIDATE"}]),
+        "CAND-B": _receipt(
+            receipt_id="EFR-" + "2" * 32,
+            next_actions=[]),
+    }
+
+    projection = _build([pending, approved], receipts)["projection"]
+
+    assert projection["next_action"]["status"] == "AVAILABLE"
+    assert projection["next_action"]["source"]["candidate_id"] == "CAND-A"
+
+
 def test_canonical_decision_has_priority_over_receipt_decision():
     candidate = _candidate()
     canonical = {

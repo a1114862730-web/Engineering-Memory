@@ -230,6 +230,31 @@ class OrchestratorGateway:
                     result = [public_candidate(item) for item in
                               self.write_loop.store.all()
                               if item.get("project_id") == project["project_id"]][-limit:]
+            elif kind == "receipt_candidate":
+                if not identifier:
+                    raise GatewayError(
+                        "RECEIPT_ID_REQUIRED",
+                        "receipt_candidate requires an exact receipt_id")
+                matches = [item for item in
+                           self.write_loop.store.by_receipt_id(identifier)
+                           if item.get("project_id") == project["project_id"]]
+                if not matches:
+                    raise GatewayError(
+                        "RECEIPT_CANDIDATE_NOT_FOUND",
+                        "receipt candidate binding not found")
+                if len(matches) != 1:
+                    raise GatewayError(
+                        "RECEIPT_CANDIDATE_CONFLICT",
+                        "receipt has multiple candidate bindings")
+                item = matches[0]
+                refs = item.get("canonical_refs") or {}
+                result = {
+                    "receipt_id": identifier,
+                    "candidate_id": item.get("candidate_id"),
+                    "candidate_status": item.get("status"),
+                    "checkpoint_id": refs.get("checkpoint_id"),
+                    "canonical_revision": refs.get("canonical_revision"),
+                }
             elif kind == "relation_operations":
                 if identifier:
                     item = self.relations.get(identifier)

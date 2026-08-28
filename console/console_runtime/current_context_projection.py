@@ -178,7 +178,15 @@ def _checkpoint_bound(candidate):
     return bool(refs.get("checkpoint_id") and refs.get("canonical_revision"))
 
 
-def _currentness(candidate):
+def _action_name(value):
+    if isinstance(value, dict):
+        value = value.get("action")
+    if not isinstance(value, str):
+        return None
+    return value.strip().upper() or None
+
+
+def _currentness(candidate, *, field=None, value=None):
     status = candidate.get("status")
     checkpoint_exists = _checkpoint_bound(candidate)
     reason = {
@@ -188,10 +196,16 @@ def _currentness(candidate):
     if status in _PENDING_CANDIDATE_STATUSES:
         return "AVAILABLE", None
     if status == "APPROVED" and checkpoint_exists:
+        if (field == "next_action"
+                and _action_name(value) == "HUMAN_REVIEW_CANDIDATE"):
+            reason.update({
+                "action": "HUMAN_REVIEW_CANDIDATE",
+                "satisfied_by": "EXACT_SOURCE_CANDIDATE_APPROVED",
+            })
+            return "SUPERSEDED", reason
         # Canonical commit validates this record; it does not supersede the
-        # record's own action or blockers.  Selection among sources already
-        # chooses the newest explicit fact, so a later record replaces this
-        # value only when it actually supplies a successor value.
+        # record's unrelated actions or blockers.  Only the exact Candidate
+        # review boundary above is satisfied by this lifecycle transition.
         return "AVAILABLE", None
     if status == "REJECTED":
         return "INVALID", reason
@@ -316,9 +330,11 @@ def _select_source(field, sources, evidence_gaps):
                   if source["timestamp"] == latest_at]
         distinct = set()
         for source in latest:
-            signature = {"value": source["values"][field][0]}
+            value = source["values"][field][0]
+            signature = {"value": value}
             if field in _CURRENTNESS_FIELDS:
-                signature["currentness"] = _currentness(source["candidate"])[0]
+                signature["currentness"] = _currentness(
+                    source["candidate"], field=field, value=value)[0]
             distinct.add(canonical_json(signature))
         if len(distinct) != 1:
             evidence_gaps.append("%s_SOURCE_CONFLICT" % field.upper())
@@ -332,7 +348,8 @@ def _select_source(field, sources, evidence_gaps):
             source_type=chosen["source_type"], path=path)
         if field not in _CURRENTNESS_FIELDS:
             return _available(value, source)
-        status, reason = _currentness(chosen["candidate"])
+        status, reason = _currentness(
+            chosen["candidate"], field=field, value=value)
         if status == "AVAILABLE":
             return _available(value, source)
         return _historical(

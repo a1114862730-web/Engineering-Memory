@@ -238,8 +238,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
 
     @mcp.tool(
         name="emh_inspect", structured_output=True,
-        description=("Inspect sanitized candidates, relations, authority, audit, failures, "
-                     "projection or policy."),
+        description=("Inspect sanitized candidates, exact receipt-to-candidate bindings, "
+                     "relations, authority, audit, failures, projection or policy."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_inspect(kind: str, project_id: str | None = None, limit: int = 50,

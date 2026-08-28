@@ -21,6 +21,7 @@ from console_runtime.bootstrap import restore_engineering_context
 from console_runtime.contracts import (
     RECEIPT_SEMANTIC_PROFILES, receipt_candidate_type,
 )
+from console_runtime.current_context_projection import project_from_gateway
 from console_runtime.health import ingestion_audit
 from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.projects import SUBMISSION_SCOPE_GLOBAL_GOVERNANCE
@@ -927,6 +928,77 @@ def test_manual_mode_retains_routine_receipt_confirmation_boundary(receipt_world
     assert result["candidate_status"] == "READY_FOR_REVIEW"
     assert result["approval_policy"]["decision"] == "REQUIRE_CONFIRMATION"
     assert journal_bytes(receipt_world["root"]) == before
+
+
+def test_live_candidate_review_lifecycle_updates_projection_and_exact_lookup(
+        receipt_world):
+    gateway = OrchestratorGateway(
+        canonical_root_dir=str(receipt_world["root"]),
+        run_dir_path=str(receipt_world["run"]),
+        readmodel_dir_path=str(receipt_world["readmodel"]),
+        delegation_mode="MANUAL")
+    receipt = make_receipt(gateway)
+    receipt.update({
+        "goal_id": "GOAL-REVIEW-LIFECYCLE",
+        "task_id": "REVIEW-LIFECYCLE",
+        "next_actions": [{
+            "action": "HUMAN_REVIEW_CANDIDATE",
+            "authority": "HUMAN_REQUIRED",
+        }],
+        "unresolved": [],
+    })
+
+    submitted = gateway.submit_engineering_receipt(receipt)
+    assert submitted["candidate_status"] == "READY_FOR_REVIEW"
+    receipt_id = submitted["receipt_id"]
+    candidate_id = submitted["candidate_id"]
+
+    pending_projection = project_from_gateway(
+        gateway, recall={}, project_id="project:sandbox-alpha",
+        canonical_revision=gateway.project_context(
+            "project:sandbox-alpha")["canonical_revision"])["projection"]
+    assert pending_projection["next_action"]["status"] == "AVAILABLE"
+    assert pending_projection["next_action"]["source"]["candidate_id"] == \
+        candidate_id
+    pending_binding = gateway.inspect(
+        kind="receipt_candidate", project_id="project:sandbox-alpha",
+        identifier=receipt_id)["result"]
+    assert pending_binding == {
+        "receipt_id": receipt_id,
+        "candidate_id": candidate_id,
+        "candidate_status": "READY_FOR_REVIEW",
+        "checkpoint_id": None,
+        "canonical_revision": None,
+    }
+
+    candidate = gateway.write_loop.store.get(candidate_id)
+    approved = gateway.write_loop.approve(
+        candidate_id,
+        candidate_digest_confirm=candidate["candidate_digest"],
+        review_packet_digest_confirm=candidate["review_packet_digest"],
+        approved_by="TEST_EXACT_BINDING")
+    assert approved["status"] == "APPROVED"
+
+    approved_projection = project_from_gateway(
+        gateway, recall={}, project_id="project:sandbox-alpha",
+        canonical_revision=approved["canonical_refs"][
+            "canonical_revision"])["projection"]
+    assert approved_projection["active_goal"]["value"] == \
+        "GOAL-REVIEW-LIFECYCLE"
+    assert approved_projection["next_action"]["status"] == "SUPERSEDED"
+    assert approved_projection["next_action"]["source"]["candidate_id"] == \
+        candidate_id
+    approved_binding = gateway.inspect(
+        kind="receipt_candidate", project_id="project:sandbox-alpha",
+        identifier=receipt_id)["result"]
+    refs = approved["canonical_refs"]
+    assert approved_binding == {
+        "receipt_id": receipt_id,
+        "candidate_id": candidate_id,
+        "candidate_status": "APPROVED",
+        "checkpoint_id": refs["checkpoint_id"],
+        "canonical_revision": refs["canonical_revision"],
+    }
 
 
 def test_read_only_blocker_is_saved_as_incident_without_git_or_closure(receipt_world):
