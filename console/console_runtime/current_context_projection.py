@@ -199,7 +199,7 @@ def _currentness(candidate):
 
 def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
                        evidence_gaps):
-    sources = []
+    records = []
     for candidate in candidates:
         if candidate.get("project_id") != project_id:
             continue
@@ -222,10 +222,34 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
 
         semantic_profile, _known_semantic = receipt_semantic_profile(
             receipt.get("receipt_type"))
+        records.append((candidate, receipt, semantic_profile))
+
+    closeout_cutoffs = {}
+    for candidate, receipt, semantic_profile in records:
+        result = str(((receipt.get("outcome") or {}).get("result") or "")).upper()
+        goal_id = receipt.get("goal_id")
+        if (semantic_profile.true_goal_closeout
+                and result == "PASS"
+                and candidate.get("status") == "APPROVED"
+                and _checkpoint_bound(candidate)
+                and goal_id):
+            timestamp = _candidate_timestamp(candidate)
+            closeout_cutoffs[goal_id] = max(
+                closeout_cutoffs.get(goal_id, ""), timestamp)
+
+    sources = []
+    for candidate, receipt, semantic_profile in records:
+        status = candidate.get("status")
         eligibility = semantic_profile.current_context_eligibility
         if eligibility == "INELIGIBLE":
             # Receipt/Candidate bytes remain historical evidence; the profile
-            # only denies direct use as live working-state fields.
+            # denies direct use as live working-state fields.  A successful,
+            # Canonical-bound GOAL_CLOSEOUT was retained in the first pass so
+            # it can still invalidate earlier state for the same Goal.
+            continue
+        closeout_at = closeout_cutoffs.get(receipt.get("goal_id"))
+        if (closeout_at is not None
+                and _candidate_timestamp(candidate) <= closeout_at):
             continue
         conditional = eligibility == "CONDITIONAL"
 

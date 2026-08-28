@@ -1,6 +1,7 @@
 from console.console_runtime.current_context_projection import (
     PROJECTION_VERSION, build_current_context_projection, empty_projection,
 )
+from console.console_runtime.contracts import receipt_semantic_profile
 
 
 PROJECT = "project:engineering-memory"
@@ -248,6 +249,97 @@ def test_retrospective_receipts_are_never_current_context_sources():
         for field in ("active_goal", "current_phase", "latest_decision",
                       "next_action", "blockers"):
             assert result["projection"][field]["status"] == "EVIDENCE_GAP"
+
+
+def test_successful_goal_closeout_invalidates_only_older_same_goal_state():
+    goal_a = _candidate(
+        candidate_id="CAND-GOAL-A",
+        approved_at="2026-08-25T00:02:00Z",
+        intake_source={"fetch": {
+            "report_id": "EFR-" + "A" * 32,
+            "ingestion_id": "ING-GOAL-A",
+        }})
+    goal_a_receipt = _receipt(
+        receipt_id="EFR-" + "A" * 32,
+        goal_id="GOAL-A",
+        receipt_type="TASK_ADMISSION",
+        next_actions=[{"action": "ACTION-X"}],
+        unresolved=[])
+
+    before_closeout = _build(
+        [goal_a], {"CAND-GOAL-A": goal_a_receipt})["projection"]
+    assert before_closeout["active_goal"]["value"] == "GOAL-A"
+    assert before_closeout["next_action"]["value"] == {"action": "ACTION-X"}
+
+    closeout = _candidate(
+        candidate_id="CAND-GOAL-A-CLOSEOUT",
+        candidate_type="TASK_CLOSEOUT",
+        approved_at="2026-08-25T00:03:00Z",
+        intake_source={"fetch": {
+            "report_id": "EFR-" + "C" * 32,
+            "ingestion_id": "ING-GOAL-A-CLOSEOUT",
+        }})
+    closeout_receipt = _receipt(
+        receipt_id="EFR-" + "C" * 32,
+        goal_id="GOAL-A",
+        receipt_type="GOAL_CLOSEOUT",
+        outcome={"result": "PASS", "resulting_state": {"status": "CLOSED"}},
+        next_actions=[{"action": "CLOSEOUT_MUST_NOT_BECOME_CURRENT"}],
+        unresolved=[])
+    receipts = {
+        "CAND-GOAL-A": goal_a_receipt,
+        "CAND-GOAL-A-CLOSEOUT": closeout_receipt,
+    }
+
+    after_closeout = _build([goal_a, closeout], receipts)["projection"]
+    assert after_closeout["active_goal"]["value"] is None
+    assert after_closeout["next_action"]["value"] is None
+
+    profile, known = receipt_semantic_profile("GOAL_CLOSEOUT")
+    assert known is True
+    assert profile.current_context_eligibility == "INELIGIBLE"
+
+    goal_b = _candidate(
+        candidate_id="CAND-GOAL-B",
+        approved_at="2026-08-25T00:04:00Z",
+        intake_source={"fetch": {
+            "report_id": "EFR-" + "B" * 32,
+            "ingestion_id": "ING-GOAL-B",
+        }})
+    receipts["CAND-GOAL-B"] = _receipt(
+        receipt_id="EFR-" + "B" * 32,
+        goal_id="GOAL-B",
+        receipt_type="TASK_ADMISSION",
+        next_actions=[{"action": "ACTION-Y"}],
+        unresolved=[])
+
+    after_goal_b = _build([goal_a, closeout, goal_b], receipts)["projection"]
+    assert after_goal_b["active_goal"]["value"] == "GOAL-B"
+    assert after_goal_b["next_action"]["value"] == {"action": "ACTION-Y"}
+    assert after_goal_b["active_goal"]["source"]["candidate_id"] == \
+        "CAND-GOAL-B"
+
+
+def test_non_pass_goal_closeout_does_not_invalidate_current_state():
+    current = _candidate(candidate_id="CAND-CURRENT")
+    closeout = _candidate(
+        candidate_id="CAND-FAILED-CLOSEOUT",
+        candidate_type="TASK_CLOSEOUT",
+        approved_at="2026-08-25T00:03:00Z")
+    receipts = {
+        "CAND-CURRENT": _receipt(
+            goal_id="GOAL-A", next_actions=[{"action": "KEEP-CURRENT"}]),
+        "CAND-FAILED-CLOSEOUT": _receipt(
+            receipt_id="EFR-" + "F" * 32,
+            goal_id="GOAL-A",
+            receipt_type="GOAL_CLOSEOUT",
+            outcome={"result": "FAILED", "resulting_state": {}}),
+    }
+
+    projection = _build([current, closeout], receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-A"
+    assert projection["next_action"]["value"] == {"action": "KEEP-CURRENT"}
 
 
 def test_fix_receipt_keeps_existing_projection_compatibility():
