@@ -251,7 +251,7 @@ def test_retrospective_receipts_are_never_current_context_sources():
             assert result["projection"][field]["status"] == "EVIDENCE_GAP"
 
 
-def test_successful_goal_closeout_invalidates_only_older_same_goal_state():
+def test_closed_goal_suppresses_complete_same_goal_chain():
     goal_a = _candidate(
         candidate_id="CAND-GOAL-A",
         approved_at="2026-08-25T00:02:00Z",
@@ -275,6 +275,7 @@ def test_successful_goal_closeout_invalidates_only_older_same_goal_state():
         candidate_id="CAND-GOAL-A-CLOSEOUT",
         candidate_type="TASK_CLOSEOUT",
         approved_at="2026-08-25T00:03:00Z",
+        evidence={"source_revision": "EFR-" + "C" * 32},
         intake_source={"fetch": {
             "report_id": "EFR-" + "C" * 32,
             "ingestion_id": "ING-GOAL-A-CLOSEOUT",
@@ -299,9 +300,28 @@ def test_successful_goal_closeout_invalidates_only_older_same_goal_state():
     assert known is True
     assert profile.current_context_eligibility == "INELIGIBLE"
 
+    later_goal_a = _candidate(
+        candidate_id="CAND-GOAL-A-LATER",
+        approved_at="2026-08-25T00:04:00Z",
+        intake_source={"fetch": {
+            "report_id": "EFR-" + "D" * 32,
+            "ingestion_id": "ING-GOAL-A-LATER",
+        }})
+    receipts["CAND-GOAL-A-LATER"] = _receipt(
+        receipt_id="EFR-" + "D" * 32,
+        goal_id="GOAL-A",
+        receipt_type="TASK_ADMISSION",
+        next_actions=[{"action": "MUST_NOT_REOPEN"}],
+        unresolved=[])
+
+    after_later_goal_a = _build(
+        [goal_a, closeout, later_goal_a], receipts)["projection"]
+    assert after_later_goal_a["active_goal"]["value"] is None
+    assert after_later_goal_a["next_action"]["value"] is None
+
     goal_b = _candidate(
         candidate_id="CAND-GOAL-B",
-        approved_at="2026-08-25T00:04:00Z",
+        approved_at="2026-08-25T00:05:00Z",
         intake_source={"fetch": {
             "report_id": "EFR-" + "B" * 32,
             "ingestion_id": "ING-GOAL-B",
@@ -313,27 +333,56 @@ def test_successful_goal_closeout_invalidates_only_older_same_goal_state():
         next_actions=[{"action": "ACTION-Y"}],
         unresolved=[])
 
-    after_goal_b = _build([goal_a, closeout, goal_b], receipts)["projection"]
+    after_goal_b = _build(
+        [goal_a, closeout, later_goal_a, goal_b], receipts)["projection"]
     assert after_goal_b["active_goal"]["value"] == "GOAL-B"
     assert after_goal_b["next_action"]["value"] == {"action": "ACTION-Y"}
     assert after_goal_b["active_goal"]["source"]["candidate_id"] == \
         "CAND-GOAL-B"
 
 
-def test_non_pass_goal_closeout_does_not_invalidate_current_state():
+def test_partial_closed_with_evidence_gap_suppresses_current_state():
     current = _candidate(candidate_id="CAND-CURRENT")
     closeout = _candidate(
-        candidate_id="CAND-FAILED-CLOSEOUT",
+        candidate_id="CAND-PARTIAL-CLOSEOUT",
         candidate_type="TASK_CLOSEOUT",
-        approved_at="2026-08-25T00:03:00Z")
+        approved_at="2026-08-25T00:03:00Z",
+        evidence={"source_revision": "EFR-" + "F" * 32})
     receipts = {
         "CAND-CURRENT": _receipt(
             goal_id="GOAL-A", next_actions=[{"action": "KEEP-CURRENT"}]),
-        "CAND-FAILED-CLOSEOUT": _receipt(
+        "CAND-PARTIAL-CLOSEOUT": _receipt(
             receipt_id="EFR-" + "F" * 32,
             goal_id="GOAL-A",
             receipt_type="GOAL_CLOSEOUT",
-            outcome={"result": "FAILED", "resulting_state": {}}),
+            outcome={"result": "PARTIAL", "resulting_state": {
+                "status": "CLOSED_WITH_EVIDENCE_GAP",
+            }}),
+    }
+
+    projection = _build([current, closeout], receipts)["projection"]
+
+    assert projection["active_goal"]["value"] is None
+    assert projection["next_action"]["value"] is None
+
+
+def test_unbound_closeout_cannot_suppress_current_state():
+    current = _candidate(candidate_id="CAND-CURRENT")
+    closeout = _candidate(
+        candidate_id="CAND-UNBOUND-CLOSEOUT",
+        candidate_type="TASK_CLOSEOUT",
+        approved_at="2026-08-25T00:03:00Z",
+        evidence={"source_revision": "EFR-OTHER"})
+    receipts = {
+        "CAND-CURRENT": _receipt(
+            goal_id="GOAL-A", next_actions=[{"action": "KEEP-CURRENT"}]),
+        "CAND-UNBOUND-CLOSEOUT": _receipt(
+            receipt_id="EFR-" + "F" * 32,
+            goal_id="GOAL-A",
+            receipt_type="GOAL_CLOSEOUT",
+            outcome={"result": "PARTIAL", "resulting_state": {
+                "status": "CLOSED_WITH_EVIDENCE_GAP",
+            }}),
     }
 
     projection = _build([current, closeout], receipts)["projection"]

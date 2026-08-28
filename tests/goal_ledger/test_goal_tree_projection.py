@@ -243,7 +243,9 @@ def test_fix_role_closes_from_source_bound_approved_closeout():
                             result="BLOCKED")
     construction = _receipt(fix, root=root, parent=root, role="FIX")
     closeout = _receipt(
-        fix, root=root, parent=root, role="FIX", receipt_type="GOAL_CLOSEOUT")
+        fix, root=root, parent=root, role="FIX", result="PARTIAL",
+        resulting_state={"status": "CLOSED_WITH_EVIDENCE_GAP"},
+        receipt_type="GOAL_CLOSEOUT")
     records = [
         _record(root_receipt, index=0),
         _record(construction, index=1),

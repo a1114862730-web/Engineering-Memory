@@ -13,6 +13,7 @@ from ingestion.receipt import load_envelope
 from runtime.jcs import canonical_json
 
 from .contracts import receipt_semantic_profile
+from .goal_projection import approved_closeout_candidate
 from .receipt_schema import normalize_receipt
 
 
@@ -224,18 +225,12 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
             receipt.get("receipt_type"))
         records.append((candidate, receipt, semantic_profile))
 
-    closeout_cutoffs = {}
-    for candidate, receipt, semantic_profile in records:
-        result = str(((receipt.get("outcome") or {}).get("result") or "")).upper()
+    closed_goal_ids = set()
+    for candidate, receipt, _semantic_profile in records:
         goal_id = receipt.get("goal_id")
-        if (semantic_profile.true_goal_closeout
-                and result == "PASS"
-                and candidate.get("status") == "APPROVED"
-                and _checkpoint_bound(candidate)
-                and goal_id):
-            timestamp = _candidate_timestamp(candidate)
-            closeout_cutoffs[goal_id] = max(
-                closeout_cutoffs.get(goal_id, ""), timestamp)
+        if (goal_id
+                and approved_closeout_candidate(receipt, (candidate,))):
+            closed_goal_ids.add(goal_id)
 
     sources = []
     for candidate, receipt, semantic_profile in records:
@@ -243,13 +238,12 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
         eligibility = semantic_profile.current_context_eligibility
         if eligibility == "INELIGIBLE":
             # Receipt/Candidate bytes remain historical evidence; the profile
-            # denies direct use as live working-state fields.  A successful,
-            # Canonical-bound GOAL_CLOSEOUT was retained in the first pass so
-            # it can still invalidate earlier state for the same Goal.
+            # denies direct use as live working-state fields.
             continue
-        closeout_at = closeout_cutoffs.get(receipt.get("goal_id"))
-        if (closeout_at is not None
-                and _candidate_timestamp(candidate) <= closeout_at):
+        if receipt.get("goal_id") in closed_goal_ids:
+            # Goal Tree treats an exact, approved, Canonical-bound closeout as
+            # terminal for the complete same-Goal chain.  No reopen semantic
+            # exists, so later operational Receipts cannot revive that Goal.
             continue
         conditional = eligibility == "CONDITIONAL"
 

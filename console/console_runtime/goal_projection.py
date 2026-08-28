@@ -15,6 +15,24 @@ _CLOSEOUT_CANDIDATE_TYPES = frozenset({
 })
 
 
+def approved_closeout_candidate(receipt, candidates):
+    """Match the exact Canonical-bound closeout evidence used by Goal Tree."""
+    if receipt.get("receipt_type") != "GOAL_CLOSEOUT":
+        return False
+    receipt_id = receipt.get("receipt_id")
+    if not receipt_id:
+        return False
+    return any(
+        candidate.get("candidate_type") in _CLOSEOUT_CANDIDATE_TYPES
+        and candidate.get("status") == "APPROVED"
+        and (candidate.get("canonical_refs") or {}).get(
+            "canonical_revision")
+        and (candidate.get("evidence") or {}).get("source_revision")
+            == receipt_id
+        for candidate in candidates
+    )
+
+
 def _empty_node(goal_id, project_id):
     return {
         "goal_id": goal_id,
@@ -322,9 +340,8 @@ class GoalTreeProjection:
                   if receipt is not None else None)
         candidates = list(node["_candidates"].values())
         closeout_approved = any(
-            self._approved_closeout_candidate(closeout, candidates)
+            approved_closeout_candidate(closeout, candidates)
             for _timestamp, closeout in node["_receipts"].values()
-            if closeout.get("receipt_type") == "GOAL_CLOSEOUT"
         )
         if closeout_approved:
             return "CLOSED"
@@ -337,21 +354,6 @@ class GoalTreeProjection:
             return "READY_FOR_CLOSEOUT"
         return "ACTIVE" if node["receipt_refs"] or node["candidate_refs"] \
             else "UNKNOWN"
-
-    @staticmethod
-    def _approved_closeout_candidate(receipt, candidates):
-        receipt_id = receipt.get("receipt_id")
-        if not receipt_id:
-            return False
-        return any(
-            candidate.get("candidate_type") in _CLOSEOUT_CANDIDATE_TYPES
-            and candidate.get("status") == "APPROVED"
-            and (candidate.get("canonical_refs") or {}).get(
-                "canonical_revision")
-            and (candidate.get("evidence") or {}).get("source_revision")
-                == receipt_id
-            for candidate in candidates
-        )
 
     @staticmethod
     def _root_lifecycle(root, nodes):
