@@ -65,6 +65,70 @@ Human / Review Gate
 Submit Receipt
 ```
 
+### Resident Runtime 生效闭环
+
+磁盘代码正确、Git 提交完成或本地测试通过，只能证明磁盘施工结果；它们不能证明
+驻留进程已经重新加载代码：`DISK_CODE_PASS != RUNTIME_ACCEPTANCE`。涉及 Resident
+Runtime 的施工必须把磁盘验证与运行态验证分别取证。
+
+需要判断是否刷新 Resident Runtime 的改动包括但不限于 MCP server、orchestrator、
+MCP tool surface、runtime domain/capability、Resident Python process 会加载的模块、
+Runtime configuration，以及 Connector 实际依赖的运行时代码。固定收尾链为：
+
+1. 完成代码施工；
+2. 完成磁盘级测试；
+3. 确认 Git 与 worktree 状态；
+4. 明确判断本轮改动是否影响 Resident Runtime；
+5. 若影响，使用仓库既有的官方 refresh/restart 路径；
+6. refresh 后重新执行 live machine acceptance；
+7. 只有磁盘级与运行态级证据均通过，才可声明 `RUNTIME_ACCEPTANCE`，或执行
+   runtime-sensitive Goal closeout。
+
+当前 EMH Resident MCP Gateway 的正式 carrier 是仓库 installer 注册的 Windows
+Scheduled Task `EMH-MCP-Gateway`，正式 endpoint 为 `127.0.0.1:8790/mcp`。执行体
+必须先从现有 installer、task state、listener ownership 与 PID file 重新证明这一
+身份，再操作已注册的同一 task；不得凭历史命令或 PID 猜测。若仓库已有正式路径，
+禁止临时启动第二套 MCP server、自造后台进程、换端口冒充正式 Runtime、绕过正式
+Connector 链，或把临时 Python 进程结果当作 Resident Runtime 结果。
+
+Live acceptance 至少检查 Resident health、真实 `tools/list` 名称与数量，并通过正式
+MCP/Connector 执行至少一个只读能力调用；按任务需要使用带显式 `project_id` 的
+`emh_health`、`emh_bootstrap`、`emh_project_context` 或 `emh_inspect`。发生 refresh
+时，验收调用必须在 refresh 后重新发起，不得复用 refresh 前结果。
+
+```yaml
+RUNTIME_ACCEPTANCE:
+  requires:
+    - disk_tests_pass
+    - resident_runtime_refresh_assessed
+    - resident_runtime_refreshed_when_required
+    - live_runtime_machine_readback_pass
+```
+
+`resident_runtime_refresh_assessed=false` 时不得声明 Runtime Acceptance。推荐的最小
+执行回报为：
+
+```yaml
+RUNTIME_REFRESH:
+  required: true|false
+  reason: <为什么需要或不需要>
+  official_refresh_path_used: <实际路径或 NOT_APPLICABLE>
+  live_acceptance: PASS|FAIL|NOT_APPLICABLE
+```
+
+当磁盘代码与测试已正确，但 Resident Runtime 尚未刷新、导致 live MCP 仍表现旧行为
+时，使用以下现场分类：
+
+```yaml
+DISK_CODE_PASS_RUNTIME_STALE:
+  classification: FIELD_REPAIR
+```
+
+该情形不自动等于代码施工失败，也不自动创建新 Goal；应留在当前 Goal，刷新官方
+Runtime 后重新执行 live acceptance。只有 Runtime 无法启动、官方刷新路径损坏、
+refresh 后 live behavior 仍与 disk code 矛盾、安全边界异常，或出现无法解释的状态
+污染时，才升级 failure 分类。
+
 从仓库根执行唯一标准本地验证入口：
 
 ```powershell
