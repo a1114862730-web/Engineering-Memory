@@ -1,6 +1,8 @@
 import anyio
 import httpx
+import logging
 import pytest
+import re
 import socket
 import threading
 import time
@@ -8,7 +10,9 @@ import uvicorn
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.fastmcp.exceptions import ToolError
 
+import console_runtime.mcp_server as mcp_server_module
 from console_runtime.mcp_server import (
     MAX_HTTP_BODY_BYTES,
     RequestSizeLimitMiddleware,
@@ -35,6 +39,34 @@ BOOTSTRAP_STATUSES = {
     "ENGINEERING_CONTEXT_READY",
     "ENGINEERING_CONTEXT_NOT_READY",
 }
+
+EXPECTED_CRITICAL_INPUT_SCHEMAS = {
+    "emh_bootstrap": {
+        "properties": {
+            "project_id": {
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": None,
+                "title": "Project Id",
+            },
+        },
+        "title": "emh_bootstrapArguments",
+        "type": "object",
+    },
+    "emh_submit_engineering_receipt": {
+        "properties": {
+            "receipt": {
+                "additionalProperties": True,
+                "title": "Receipt",
+                "type": "object",
+            },
+        },
+        "required": ["receipt"],
+        "title": "emh_submit_engineering_receiptArguments",
+        "type": "object",
+    },
+}
+
+_CORRELATION_PATTERN = re.compile(r"correlation_id=([0-9a-f]{32})")
 
 READ_ONLY_TOOL_CALLS = {
     "emh_bootstrap": {"project_id": "project:sandbox-alpha"},
@@ -159,6 +191,12 @@ def test_fastmcp_registers_exact_tool_contract(gateway_world):
         actual_tools = {tool.name for tool in tools}
         assert actual_tools == EXPECTED_TOOLS, \
             "FastMCP registered tool surface differs from the formal contract"
+        actual_schemas = {
+            tool.name: tool.inputSchema for tool in tools
+            if tool.name in EXPECTED_CRITICAL_INPUT_SCHEMAS
+        }
+        assert actual_schemas == EXPECTED_CRITICAL_INPUT_SCHEMAS, \
+            "MCP observability changed a critical FastMCP input schema"
         discovery = next(tool for tool in tools
                          if tool.name == "emh_project_discover")
         assert discovery.annotations.readOnlyHint is True
@@ -166,6 +204,97 @@ def test_fastmcp_registers_exact_tool_contract(gateway_world):
         assert discovery.annotations.openWorldHint is False
 
     anyio.run(run)
+
+
+def test_mcp_tool_call_logs_pair_and_isolate_correlation_ids(
+        gateway_world, monkeypatch, caplog):
+    mcp, _gateway = _server(gateway_world)
+    monkeypatch.setattr(
+        mcp_server_module, "restore_engineering_context",
+        lambda gateway, project_id: {"status": "ENGINEERING_CONTEXT_READY"})
+    caplog.set_level(logging.INFO, logger="emh.mcp")
+
+    async def run():
+        for _ in range(2):
+            await mcp._tool_manager.call_tool(
+                "emh_bootstrap", {"project_id": "project:sandbox-alpha"})
+
+    anyio.run(run)
+    messages = [record.getMessage() for record in caplog.records
+                if record.getMessage().startswith("MCP_TOOL_CALL")]
+    starts = [message for message in messages if "phase=START" in message]
+    ends = [message for message in messages if "phase=END" in message]
+    assert len(starts) == len(ends) == 2
+    start_ids = [_CORRELATION_PATTERN.search(message).group(1)
+                 for message in starts]
+    end_ids = [_CORRELATION_PATTERN.search(message).group(1)
+               for message in ends]
+    assert start_ids == end_ids
+    assert start_ids[0] != start_ids[1]
+    assert all("tool_name=emh_bootstrap" in message for message in messages)
+    assert all("result_status=ENGINEERING_CONTEXT_READY" in message
+               for message in ends)
+
+
+def test_mcp_receipt_log_bridge_has_argument_zero_footprint(
+        gateway_world, monkeypatch, caplog):
+    mcp, gateway = _server(gateway_world)
+    sentinel = "SUPER_SECRET_SENTINEL_DO_NOT_LOG_928374"
+
+    def submit(receipt, *, transport):
+        assert receipt["evidence_text"] == sentinel
+        assert transport == "MCP"
+        return {
+            "transport_status": "OK",
+            "ingestion_status": "ACCEPTED",
+            "receipt_id": "EFR-TEST-123",
+        }
+
+    monkeypatch.setattr(gateway, "submit_engineering_receipt", submit)
+    caplog.set_level(logging.INFO, logger="emh.mcp")
+
+    async def run():
+        await mcp._tool_manager.call_tool(
+            "emh_submit_engineering_receipt",
+            {"receipt": {"evidence_text": sentinel}})
+
+    anyio.run(run)
+    captured = caplog.text
+    assert "phase=START" in captured
+    assert "phase=END" in captured
+    assert "tool_name=emh_submit_engineering_receipt" in captured
+    assert "result_status=ACCEPTED" in captured
+    assert "receipt_id=EFR-TEST-123" in captured
+    assert sentinel not in captured
+
+
+def test_mcp_tool_error_log_omits_exception_message(
+        gateway_world, monkeypatch, caplog):
+    mcp, _gateway = _server(gateway_world)
+    sentinel = "SUPER_SECRET_ERROR_MESSAGE_DO_NOT_LOG_482910"
+
+    def fail(gateway, project_id):
+        raise ValueError(sentinel)
+
+    monkeypatch.setattr(mcp_server_module, "restore_engineering_context", fail)
+    caplog.set_level(logging.INFO, logger="emh.mcp")
+
+    async def run():
+        with pytest.raises(ToolError):
+            await mcp._tool_manager.call_tool(
+                "emh_bootstrap", {"project_id": "project:sandbox-alpha"})
+
+    anyio.run(run)
+    messages = [record.getMessage() for record in caplog.records
+                if record.getMessage().startswith("MCP_TOOL_CALL")]
+    starts = [message for message in messages if "phase=START" in message]
+    errors = [message for message in messages if "phase=ERROR" in message]
+    assert len(starts) == len(errors) == 1
+    assert _CORRELATION_PATTERN.search(starts[0]).group(1) == \
+        _CORRELATION_PATTERN.search(errors[0]).group(1)
+    assert "tool_name=emh_bootstrap" in errors[0]
+    assert "error_type=ValueError" in errors[0]
+    assert sentinel not in caplog.text
 
 
 def test_real_mcp_client_lists_and_calls_over_streamable_http(gateway_world):

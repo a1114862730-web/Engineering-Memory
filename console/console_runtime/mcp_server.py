@@ -2,8 +2,10 @@
 import argparse
 import logging
 import os
+import re
 import site
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,52 @@ from .security import loopback_only
 
 DEFAULT_MCP_PORT = 8790
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
+
+_TOOL_CALL_LOGGER = logging.getLogger("emh.mcp")
+_SAFE_RESULT_STATUS = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_SAFE_RECEIPT_ID = re.compile(r"^EFR-[A-Z0-9-]{1,64}$")
+_SAFE_ERROR_TYPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+
+
+def _safe_log_token(value, pattern):
+    if isinstance(value, str) and pattern.fullmatch(value):
+        return value
+    return None
+
+
+def _observe_tool_call(tool_name, invoke):
+    """Log only allowlisted server-side tool-call correlation metadata."""
+    correlation_id = uuid.uuid4().hex
+    _TOOL_CALL_LOGGER.info(
+        "MCP_TOOL_CALL phase=START correlation_id=%s tool_name=%s",
+        correlation_id, tool_name)
+    try:
+        result = invoke()
+    except Exception as exc:
+        error_type = _safe_log_token(type(exc).__name__, _SAFE_ERROR_TYPE) or "Exception"
+        _TOOL_CALL_LOGGER.info(
+            "MCP_TOOL_CALL phase=ERROR correlation_id=%s tool_name=%s error_type=%s",
+            correlation_id, tool_name, error_type)
+        raise
+
+    result_status = None
+    receipt_id = None
+    if isinstance(result, dict):
+        for field in ("status", "ingestion_status", "transport_status"):
+            result_status = _safe_log_token(result.get(field), _SAFE_RESULT_STATUS)
+            if result_status is not None:
+                break
+        receipt_id = _safe_log_token(result.get("receipt_id"), _SAFE_RECEIPT_ID)
+
+    suffix = ""
+    if result_status is not None:
+        suffix += " result_status=%s" % result_status
+    if receipt_id is not None:
+        suffix += " receipt_id=%s" % receipt_id
+    _TOOL_CALL_LOGGER.info(
+        "MCP_TOOL_CALL phase=END correlation_id=%s tool_name=%s%s",
+        correlation_id, tool_name, suffix)
+    return result
 
 
 class RequestSizeLimitMiddleware:
@@ -139,7 +187,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_bootstrap(project_id: str | None = None) -> dict[str, Any]:
-        return restore_engineering_context(gateway, project_id)
+        return _observe_tool_call(
+            "emh_bootstrap",
+            lambda: restore_engineering_context(gateway, project_id))
 
     @mcp.tool(
         name="emh_project_discover", structured_output=True,
@@ -149,7 +199,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=True, openWorldHint=False))
     def emh_project_discover(query: str | None = None,
                              working_dir: str | None = None) -> dict[str, Any]:
-        return gateway.project_discover(query=query, working_dir=working_dir)
+        return _observe_tool_call(
+            "emh_project_discover",
+            lambda: gateway.project_discover(query=query, working_dir=working_dir))
 
     @mcp.tool(
         name="emh_project_context", structured_output=True,
@@ -157,7 +209,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_project_context(project_id: str | None = None) -> dict[str, Any]:
-        return gateway.project_context(project_id)
+        return _observe_tool_call(
+            "emh_project_context", lambda: gateway.project_context(project_id))
 
     @mcp.tool(
         name="emh_recall", structured_output=True,
@@ -170,10 +223,12 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                    include_history: bool = False,
                    include_provenance: bool = False,
                    closed_room_ids: list[str] | None = None) -> dict[str, Any]:
-        return gateway.recall(
-            query=query, project_id=project_id, intent=intent, budget=budget,
-            include_history=include_history, include_provenance=include_provenance,
-            closed_room_ids=closed_room_ids)
+        return _observe_tool_call(
+            "emh_recall",
+            lambda: gateway.recall(
+                query=query, project_id=project_id, intent=intent, budget=budget,
+                include_history=include_history, include_provenance=include_provenance,
+                closed_room_ids=closed_room_ids))
 
     @mcp.tool(
         name="emh_explain", structured_output=True,
@@ -183,8 +238,11 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     def emh_explain(query: str, project_id: str | None = None,
                     budget: int = 8000,
                     closed_room_ids: list[str] | None = None) -> dict[str, Any]:
-        return gateway.explain(query=query, project_id=project_id, budget=budget,
-                               closed_room_ids=closed_room_ids)
+        return _observe_tool_call(
+            "emh_explain",
+            lambda: gateway.explain(
+                query=query, project_id=project_id, budget=budget,
+                closed_room_ids=closed_room_ids))
 
     @mcp.tool(
         name="emh_write_contract", structured_output=True,
@@ -195,7 +253,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_write_contract() -> dict[str, Any]:
-        return gateway.write_contract()
+        return _observe_tool_call(
+            "emh_write_contract", lambda: gateway.write_contract())
 
     @mcp.tool(
         name="emh_memory_work", structured_output=True,
@@ -208,7 +267,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=False, openWorldHint=False))
     def emh_memory_work(action: str, request: dict) -> dict[str, Any]:
-        return gateway.memory_work(action=action, request=request)
+        return _observe_tool_call(
+            "emh_memory_work",
+            lambda: gateway.memory_work(action=action, request=request))
 
     @mcp.tool(
         name="emh_submit_engineering_receipt", structured_output=True,
@@ -223,7 +284,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_submit_engineering_receipt(receipt: dict) -> dict[str, Any]:
-        return gateway.submit_engineering_receipt(receipt, transport="MCP")
+        return _observe_tool_call(
+            "emh_submit_engineering_receipt",
+            lambda: gateway.submit_engineering_receipt(receipt, transport="MCP"))
 
     @mcp.tool(
         name="emh_relation_work", structured_output=True,
@@ -234,7 +297,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=False, openWorldHint=False))
     def emh_relation_work(action: str, request: dict) -> dict[str, Any]:
-        return gateway.relation_work(action=action, request=request)
+        return _observe_tool_call(
+            "emh_relation_work",
+            lambda: gateway.relation_work(action=action, request=request))
 
     @mcp.tool(
         name="emh_inspect", structured_output=True,
@@ -244,8 +309,11 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=True, openWorldHint=False))
     def emh_inspect(kind: str, project_id: str | None = None, limit: int = 50,
                     identifier: str | None = None) -> dict[str, Any]:
-        return gateway.inspect(kind=kind, project_id=project_id, limit=limit,
-                               identifier=identifier)
+        return _observe_tool_call(
+            "emh_inspect",
+            lambda: gateway.inspect(
+                kind=kind, project_id=project_id, limit=limit,
+                identifier=identifier))
 
     @mcp.tool(
         name="emh_health", structured_output=True,
@@ -253,7 +321,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_health(project_id: str | None = None) -> dict[str, Any]:
-        return gateway.health(project_id)
+        return _observe_tool_call(
+            "emh_health", lambda: gateway.health(project_id))
 
     return mcp, gateway
 
