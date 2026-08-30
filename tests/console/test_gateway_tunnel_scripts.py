@@ -30,11 +30,19 @@ SET_CREDENTIAL = CONSOLE_DIR / "set_emh_tunnel_credential.ps1"
 REQUIREMENTS = CONSOLE_DIR / "requirements-mcp.txt"
 POWERSHELL_SCRIPTS = (SET_CREDENTIAL, INSTALL, UNINSTALL)
 SECRET = "RUNTIME_KEY_SENTINEL_NOT_A_REAL_CREDENTIAL"
+ACTOR_SECRET = "ACTOR_KEY_SENTINEL_NOT_A_REAL_CREDENTIAL"
 
 
 def _fake_client(tmp_path):
     path = tmp_path / "tunnel-client.exe"
     path.write_bytes(b"not executed")
+    return path
+
+
+def _runtime_key_file(tmp_path, monkeypatch):
+    path = tmp_path / "openai-tunnel-runtime.key"
+    path.write_text(SECRET, encoding="utf-8")
+    monkeypatch.setattr(tunnel_resident, "DEFAULT_RUNTIME_KEY_FILE", path)
     return path
 
 
@@ -77,22 +85,36 @@ def _task_values(xml_text):
 def test_profile_run_injects_credential_only_into_child_environment(
         tmp_path, monkeypatch):
     client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
     run_dir = tmp_path / "run"
     monkeypatch.setenv("CONTROL_PLANE_API_KEY", "inherited-placeholder")
+    calls = []
     monkeypatch.setattr(tunnel_resident, "read_generic_credential",
-                        lambda target: SECRET)
+                        lambda target: calls.append(target) or ACTOR_SECRET)
     captured = _capture_run(monkeypatch)
 
     code = tunnel_resident.run_tunnel(
-        client, "local-http", "EMH/OpenAITunnelRuntime", run_dir)
+        client, "local-http", runtime_key, run_dir)
 
     assert code == 0
+    assert calls == ["EMH/WEB_CHATGPT"]
     assert captured["command"] == [
-        str(client.resolve()), "run", "--profile", "local-http"]
+        str(client.resolve()), "run", "--profile", "local-http",
+        "--control-plane.api-key", "file:" + str(runtime_key.resolve()),
+        "--mcp.extra-headers",
+        "Authorization: env:EMH_WEB_CHATGPT_BEARER",
+        "--mcp.discovery-extra-headers",
+        "Authorization: env:EMH_WEB_CHATGPT_BEARER",
+    ]
     assert SECRET not in repr(captured["command"])
-    assert captured["child_env"]["CONTROL_PLANE_API_KEY"] == SECRET
+    assert ACTOR_SECRET not in repr(captured["command"])
+    assert "CONTROL_PLANE_API_KEY" not in captured["child_env"]
+    assert "OPENAI_API_KEY" not in captured["child_env"]
+    assert captured["child_env"]["EMH_WEB_CHATGPT_BEARER"] \
+        == "Bearer " + ACTOR_SECRET
     # The carrier never mutates its own process environment.
     assert os.environ["CONTROL_PLANE_API_KEY"] == "inherited-placeholder"
+    assert "EMH_WEB_CHATGPT_BEARER" not in os.environ
     kwargs = captured["kwargs"]
     assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["stdout"] is subprocess.DEVNULL
@@ -103,6 +125,7 @@ def test_profile_run_injects_credential_only_into_child_environment(
 
     log_text = (run_dir / tunnel_resident.LOG_FILE).read_text(encoding="utf-8")
     assert SECRET not in log_text
+    assert ACTOR_SECRET not in log_text
     assert "CONTROL_PLANE_API_KEY" not in log_text
     rows = [json.loads(line) for line in log_text.splitlines()]
     assert [row["status"] for row in rows] == ["STARTING", "EXITED"]
@@ -112,44 +135,56 @@ def test_profile_run_injects_credential_only_into_child_environment(
 def test_doctor_uses_official_profile_command_and_silent_process(
         tmp_path, monkeypatch):
     client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
     monkeypatch.setattr(tunnel_resident, "read_generic_credential",
-                        lambda target: SECRET)
+                        lambda target: ACTOR_SECRET)
     captured = _capture_run(monkeypatch, returncode=7)
 
     code = tunnel_resident.run_tunnel(
-        client, "local-http", "EMH/OpenAITunnelRuntime",
-        tmp_path / "run", doctor=True)
+        client, "local-http", runtime_key, tmp_path / "run", doctor=True)
 
     assert code == 7
     assert captured["command"] == [
         str(client.resolve()), "doctor", "--profile", "local-http",
-        "--explain"]
+        "--explain", "--control-plane.api-key",
+        "file:" + str(runtime_key.resolve()), "--mcp.extra-headers",
+        "Authorization: env:EMH_WEB_CHATGPT_BEARER",
+        "--mcp.discovery-extra-headers",
+        "Authorization: env:EMH_WEB_CHATGPT_BEARER",
+    ]
     assert captured["kwargs"]["stdout"] is subprocess.DEVNULL
     assert captured["kwargs"]["stderr"] is subprocess.DEVNULL
 
 
-@pytest.mark.parametrize("profile,target", [
-    ("../profile", "EMH/OpenAITunnelRuntime"),
-    ("profile with spaces", "EMH/OpenAITunnelRuntime"),
-    ("local-http", "not-emh/runtime"),
-    ("local-http", "EMH/runtime\nsecret"),
+@pytest.mark.parametrize("profile,use_expected_file,actor_target", [
+    ("../profile", True, "EMH/WEB_CHATGPT"),
+    ("profile with spaces", True, "EMH/WEB_CHATGPT"),
+    ("local-http", False, "EMH/WEB_CHATGPT"),
+    ("local-http", True, "not-emh/actor"),
+    ("local-http", True, "EMH/actor\nsecret"),
 ])
 def test_profile_and_credential_target_are_closed_identifiers(
-        tmp_path, monkeypatch, profile, target):
+        tmp_path, monkeypatch, profile, use_expected_file, actor_target):
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
+    selected_key = runtime_key if use_expected_file else tmp_path / "other.key"
+    if not use_expected_file:
+        selected_key.write_text(SECRET, encoding="utf-8")
     calls = []
     monkeypatch.setattr(tunnel_resident, "read_generic_credential",
                         lambda value: calls.append(value) or SECRET)
     with pytest.raises(RuntimeError):
         tunnel_resident.run_tunnel(
-            _fake_client(tmp_path), profile, target, tmp_path / "run")
+            _fake_client(tmp_path), profile, selected_key, tmp_path / "run",
+            actor_credential_target=actor_target)
     assert calls == []
 
 
 def test_failure_log_records_error_code_not_secret_message(tmp_path, monkeypatch):
     client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
 
     def fail_without_exposing_value(target):
-        raise RuntimeError("credential failure included " + SECRET)
+        raise RuntimeError("credential failure included " + ACTOR_SECRET)
 
     monkeypatch.setattr(tunnel_resident, "read_generic_credential",
                         fail_without_exposing_value)
@@ -157,13 +192,14 @@ def test_failure_log_records_error_code_not_secret_message(tmp_path, monkeypatch
         tunnel_resident.main([
             "--tunnel-client", str(client),
             "--profile", "local-http",
-            "--credential-target", "EMH/OpenAITunnelRuntime",
+            "--runtime-key-file", str(runtime_key),
+            "--actor-credential-target", "EMH/WEB_CHATGPT",
             "--run-dir", str(tmp_path / "run"),
         ])
     assert stopped.value.code == 2
     log_text = (tmp_path / "run" / tunnel_resident.LOG_FILE).read_text(
         encoding="utf-8")
-    assert SECRET not in log_text
+    assert ACTOR_SECRET not in log_text
     assert "credential failure" not in log_text
     row = json.loads(log_text.splitlines()[-1])
     assert row["status"] == "FAILED"
@@ -185,7 +221,7 @@ def test_credential_provisioning_is_manual_secure_store_only():
     assert "target only" in script
 
 
-def test_runtime_credential_source_is_windows_credential_manager_only():
+def test_actor_credential_source_is_windows_credential_manager_only():
     source = (CONSOLE_DIR / "console_runtime" / "tunnel_resident.py").read_text(
         encoding="utf-8")
     reader = source.split("def read_generic_credential", 1)[1].split(
@@ -195,6 +231,19 @@ def test_runtime_credential_source_is_windows_credential_manager_only():
     assert "CredFree" in reader
     assert "os.environ" not in reader
     assert "os.getenv" not in reader
+
+
+def test_tunnel_runtime_key_is_passed_by_file_reference_without_reading():
+    source = (CONSOLE_DIR / "console_runtime" / "tunnel_resident.py").read_text(
+        encoding="utf-8")
+    runner = source.split("def run_tunnel", 1)[1].split(
+        "\ndef main", 1)[0]
+    assert '"file:" + str(runtime_key)' in runner
+    assert "read_text" not in runner
+    assert "read_bytes" not in runner
+    assert "open(" not in runner
+    assert 'environment.pop("CONTROL_PLANE_API_KEY", None)' in runner
+    assert 'environment.pop("OPENAI_API_KEY", None)' in runner
 
 
 def test_scheduled_tasks_are_direct_pythonw_hidden_and_loopback_only():
@@ -224,7 +273,9 @@ def test_scheduled_tasks_are_direct_pythonw_hidden_and_loopback_only():
     assert gateway["network"] == "false"
     assert "console_runtime\\tunnel_resident.py" in script
     assert tunnel["arguments"] == "$TunnelArgsXml"
-    assert "--credential-target" in script
+    assert "--runtime-key-file" in script
+    assert "--credential-target" not in script
+    assert "--actor-credential-target" in script
     assert tunnel["network"] == "true"
     assert "--host" not in tunnel["arguments"]
     assert "0.0.0.0" not in script
@@ -244,6 +295,9 @@ def test_task_state_and_arguments_never_contain_runtime_key():
     assert "token" not in lowered
     assert "secret" not in lowered
     assert "credential_target" in lowered  # identifier, never its value
+    assert "actor_credential_target" in lowered
+    assert "tunnel_runtime_carrier" in lowered
+    assert "runtime_key_file" not in lowered
     assert "$Secret" not in script
     assert SECRET not in script
 

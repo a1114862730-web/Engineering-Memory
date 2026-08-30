@@ -3,8 +3,10 @@
 param(
     [string]$TunnelClientPath,
     [string]$TunnelProfile,
+    [string]$RuntimeKeyFile = (
+        Join-Path $env:APPDATA "tunnel-client\secrets\openai-tunnel-runtime.key"),
     [ValidatePattern('^EMH/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')]
-    [string]$CredentialTarget = "EMH/OpenAITunnelRuntime",
+    [string]$ActorCredentialTarget = "EMH/WEB_CHATGPT",
     [ValidateSet("MANUAL", "DELEGATED", "CONFIRM_ON_HIGH_IMPACT")]
     [string]$DelegationMode = "CONFIRM_ON_HIGH_IMPACT",
     [string]$RuntimePythonExe,
@@ -91,6 +93,18 @@ if ($RuntimeSitePackages) {
 if ($LASTEXITCODE -ne 0) { throw "Selected pythonw.exe cannot load MCP dependencies" }
 $GatewayModule = "console_runtime.mcp_server"
 $TunnelResident = (Get-Item -LiteralPath (Join-Path $ConsoleDir "console_runtime\tunnel_resident.py") -ErrorAction Stop).FullName
+$ExpectedRuntimeKeyFile = [IO.Path]::GetFullPath(
+    (Join-Path $env:APPDATA "tunnel-client\secrets\openai-tunnel-runtime.key"))
+$RuntimeKeyFileFull = [IO.Path]::GetFullPath($RuntimeKeyFile)
+if (-not [StringComparer]::OrdinalIgnoreCase.Equals(
+        $RuntimeKeyFileFull, $ExpectedRuntimeKeyFile)) {
+    throw "RuntimeKeyFile must reuse the existing tunnel runtime key file"
+}
+$RuntimeKeyItem = Get-Item -LiteralPath $RuntimeKeyFileFull -Force -ErrorAction Stop
+if ($RuntimeKeyItem.PSIsContainer -or
+    ($RuntimeKeyItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "RuntimeKeyFile must be a regular file"
+}
 
 $GatewaySiteArgs = if ($RuntimeSitePackages) {
     ' --runtime-site-packages "{0}"' -f $RuntimeSitePackages
@@ -135,10 +149,10 @@ if ($RegisterTunnel) {
         throw "tunnel-client must resolve to an absolute file"
     }
     if (-not $SkipDoctor) {
-        & $PythonExe $TunnelResident --tunnel-client $TunnelClient --profile $TunnelProfile --credential-target $CredentialTarget --run-dir $RunDir --doctor
+        & $PythonExe $TunnelResident --tunnel-client $TunnelClient --profile $TunnelProfile --runtime-key-file $RuntimeKeyFileFull --actor-credential-target $ActorCredentialTarget --run-dir $RunDir --doctor
         if ($LASTEXITCODE -ne 0) { throw "tunnel-client doctor failed; no task was registered" }
     }
-    $TunnelArgs = '"{0}" --tunnel-client "{1}" --profile "{2}" --credential-target "{3}" --run-dir "{4}"' -f $TunnelResident, $TunnelClient, $TunnelProfile, $CredentialTarget, $RunDir
+    $TunnelArgs = '"{0}" --tunnel-client "{1}" --profile "{2}" --runtime-key-file "{3}" --actor-credential-target "{4}" --run-dir "{5}"' -f $TunnelResident, $TunnelClient, $TunnelProfile, $RuntimeKeyFileFull, $ActorCredentialTarget, $RunDir
     $TunnelArgsXml = [Security.SecurityElement]::Escape($TunnelArgs)
     $TunnelXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -211,7 +225,8 @@ $State = [ordered]@{
     endpoint = "http://127.0.0.1:$McpPort/mcp"
     delegation_mode = $DelegationMode
     tunnel_profile = $(if ($RegisterTunnel) { $TunnelProfile } else { $null })
-    credential_target = $(if ($RegisterTunnel) { $CredentialTarget } else { $null })
+    tunnel_runtime_carrier = $(if ($RegisterTunnel) { "EXISTING_FILE_REFERENCE" } else { $null })
+    actor_credential_target = $(if ($RegisterTunnel) { $ActorCredentialTarget } else { $null })
     inbound_firewall_required = $false
     visible_terminal = $false
     mechanism = "WINDOWS_TASK_SCHEDULER"

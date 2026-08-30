@@ -11,7 +11,11 @@ from ctypes import wintypes
 from pathlib import Path
 
 
-DEFAULT_CREDENTIAL_TARGET = "EMH/OpenAITunnelRuntime"
+DEFAULT_RUNTIME_KEY_FILE = (
+    Path.home() / "AppData" / "Roaming" / "tunnel-client" /
+    "secrets" / "openai-tunnel-runtime.key")
+DEFAULT_ACTOR_CREDENTIAL_TARGET = "EMH/WEB_CHATGPT"
+ACTOR_BEARER_ENV = "EMH_WEB_CHATGPT_BEARER"
 LOG_FILE = "tunnel-resident.log"
 PROFILE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 CREDENTIAL_TARGET_PATTERN = re.compile(
@@ -68,22 +72,40 @@ def _log(run_dir, status, **fields):
         handle.write(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n")
 
 
-def run_tunnel(tunnel_client, profile, credential_target, run_dir, doctor=False):
+def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
+               actor_credential_target=DEFAULT_ACTOR_CREDENTIAL_TARGET,
+               doctor=False):
     if not PROFILE_PATTERN.fullmatch(profile or ""):
         raise RuntimeError("tunnel profile is invalid")
-    if not CREDENTIAL_TARGET_PATTERN.fullmatch(credential_target or ""):
-        raise RuntimeError("credential target is invalid")
+    if not CREDENTIAL_TARGET_PATTERN.fullmatch(actor_credential_target or ""):
+        raise RuntimeError("actor credential target is invalid")
     executable = Path(tunnel_client).resolve()
     if not executable.is_file():
         raise RuntimeError("tunnel-client executable is unavailable")
-    api_key = read_generic_credential(credential_target)
+    runtime_key = Path(runtime_key_file).resolve()
+    expected_runtime_key = DEFAULT_RUNTIME_KEY_FILE.resolve()
+    if runtime_key != expected_runtime_key or not runtime_key.is_file():
+        raise RuntimeError("tunnel runtime key file is unavailable")
+    if runtime_key.is_symlink():
+        raise RuntimeError("tunnel runtime key file must not be a symlink")
+    actor_credential = read_generic_credential(actor_credential_target)
     environment = os.environ.copy()
-    environment["CONTROL_PLANE_API_KEY"] = api_key
+    environment.pop("CONTROL_PLANE_API_KEY", None)
+    environment.pop("OPENAI_API_KEY", None)
+    environment[ACTOR_BEARER_ENV] = "Bearer " + actor_credential
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     _log(run_dir, "DOCTOR_STARTING" if doctor else "STARTING", profile=profile)
     try:
         command = ([str(executable), "doctor", "--profile", profile, "--explain"]
                    if doctor else [str(executable), "run", "--profile", profile])
+        command.extend([
+            "--control-plane.api-key",
+            "file:" + str(runtime_key),
+            "--mcp.extra-headers",
+            "Authorization: env:" + ACTOR_BEARER_ENV,
+            "--mcp.discovery-extra-headers",
+            "Authorization: env:" + ACTOR_BEARER_ENV,
+        ])
         result = subprocess.run(
             command,
             env=environment, stdin=subprocess.DEVNULL,
@@ -93,21 +115,26 @@ def run_tunnel(tunnel_client, profile, credential_target, run_dir, doctor=False)
              profile=profile, returncode=result.returncode)
         return result.returncode
     finally:
-        environment.pop("CONTROL_PLANE_API_KEY", None)
-        api_key = None
+        environment.pop(ACTOR_BEARER_ENV, None)
+        actor_credential = None
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-tunnel-resident")
     parser.add_argument("--tunnel-client", required=True)
     parser.add_argument("--profile", required=True)
-    parser.add_argument("--credential-target", default=DEFAULT_CREDENTIAL_TARGET)
+    parser.add_argument("--runtime-key-file",
+                        default=str(DEFAULT_RUNTIME_KEY_FILE))
+    parser.add_argument("--actor-credential-target",
+                        default=DEFAULT_ACTOR_CREDENTIAL_TARGET)
     parser.add_argument("--run-dir", required=True)
     parser.add_argument("--doctor", action="store_true")
     args = parser.parse_args(argv)
     try:
         code = run_tunnel(args.tunnel_client, args.profile,
-                          args.credential_target, args.run_dir, doctor=args.doctor)
+                          args.runtime_key_file, args.run_dir,
+                          actor_credential_target=args.actor_credential_target,
+                          doctor=args.doctor)
     except Exception as exc:
         _log(args.run_dir, "FAILED", error_code=type(exc).__name__)
         code = 2
