@@ -27,6 +27,7 @@ from console_runtime.intake_authorization import (
     INTAKE_NOT_AUTHORIZED, check_manifest_intake_authorization,
 )
 from console_runtime.material_mainline import MaterialMainline
+from console_runtime.mcp_server import read_discovery_locator
 from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.paths import canonical_root, run_dir
 from console_runtime.projects import (ProjectResolutionError, known_projects,
@@ -59,9 +60,58 @@ def _relations():
     return RelationWork()
 
 
+def _gateway():
+    return OrchestratorGateway()
+
+
 # ---------------------------------------------------------------------------
 # 读命令
 # ---------------------------------------------------------------------------
+def cmd_actor(args):
+    gateway = _gateway()
+    try:
+        if args.actor_action == "register":
+            result = gateway.actors.register(args.actor_id)
+        elif args.actor_action == "rotate-credential":
+            result = gateway.actors.rotate_credential(args.actor_id)
+        elif args.actor_action == "list":
+            result = {"actors": gateway.actors.list()}
+        elif args.actor_action == "show":
+            result = gateway.actors.show(args.actor_id)
+        elif args.actor_action == "enable":
+            result = gateway.actors.set_enabled(args.actor_id, True)
+        elif args.actor_action == "disable":
+            result = gateway.actors.set_enabled(args.actor_id, False)
+        else:  # pragma: no cover - argparse enforces the closed set
+            raise ValueError("unknown actor action")
+    except ValueError as exc:
+        print(json.dumps({"status": getattr(exc, "code", "INVALID_REQUEST"),
+                          "message": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_project_actor(args):
+    gateway = _gateway()
+    try:
+        if args.project_action == "bind-actor":
+            result = gateway.bind_actor_project(args.actor_id, args.project_id)
+        elif args.project_action == "unbind-actor":
+            result = gateway.unbind_actor_project(args.actor_id, args.project_id)
+        elif args.project_action == "list-actors":
+            result = {"project_id": args.project_id,
+                      "bindings": gateway.list_project_actors(args.project_id)}
+        else:  # pragma: no cover - argparse enforces the closed set
+            raise ValueError("unknown project actor action")
+    except ValueError as exc:
+        print(json.dumps({"status": getattr(exc, "code", "INVALID_REQUEST"),
+                          "message": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_status(_args):
     health = build_health()
     print("EMH Console V1 — System Health")
@@ -147,6 +197,13 @@ def cmd_context(args):
         if items:
             print("  excluded.%s: %d" % (bucket, len(items)))
     return 0
+
+
+def cmd_discover(_args):
+    """Return the closed, non-secret machine-level EMH locator contract."""
+    result = read_discovery_locator()
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0 if result.get("installed") is True else 2
 
 
 def cmd_bootstrap(args):
@@ -504,8 +561,49 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status", help="系统健康").set_defaults(fn=cmd_status)
+    p = sub.add_parser(
+        "discover", help="机器级 EMH 定位（不要求 repo 或 Project）")
+    p.add_argument("--json", action="store_true",
+                   help="输出机器可读 discovery contract")
+    p.set_defaults(fn=cmd_discover)
     sub.add_parser("projects", help="已知项目").set_defaults(fn=cmd_projects)
     sub.add_parser("rooms", help="Room 列表").set_defaults(fn=cmd_rooms)
+
+    p = sub.add_parser("actor", help="本地 Actor identity owner 控制面")
+    asub = p.add_subparsers(dest="actor_action", required=True)
+    ar = asub.add_parser("register", help="注册稳定 Actor 并一次性签发 credential")
+    ar.add_argument("actor_id")
+    ar.set_defaults(fn=cmd_actor)
+    arc = asub.add_parser(
+        "rotate-credential",
+        help="原子替换已注册 Actor credential；不改变启用状态")
+    arc.add_argument("actor_id")
+    arc.set_defaults(fn=cmd_actor)
+    al = asub.add_parser("list", help="列出 Actor；不显示 credential verifier")
+    al.set_defaults(fn=cmd_actor)
+    ash = asub.add_parser("show", help="显示一个 Actor identity 状态")
+    ash.add_argument("actor_id")
+    ash.set_defaults(fn=cmd_actor)
+    ae = asub.add_parser("enable", help="启用已注册 Actor")
+    ae.add_argument("actor_id")
+    ae.set_defaults(fn=cmd_actor)
+    ad = asub.add_parser("disable", help="停用已注册 Actor")
+    ad.add_argument("actor_id")
+    ad.set_defaults(fn=cmd_actor)
+
+    p = sub.add_parser("project", help="现有 Project 的 Actor binding 控制面")
+    psub = p.add_subparsers(dest="project_action", required=True)
+    pb = psub.add_parser("bind-actor", help="将稳定 Actor 加入现有 Project")
+    pb.add_argument("actor_id")
+    pb.add_argument("project_id")
+    pb.set_defaults(fn=cmd_project_actor)
+    pu = psub.add_parser("unbind-actor", help="解除 Actor membership；不改历史")
+    pu.add_argument("actor_id")
+    pu.add_argument("project_id")
+    pu.set_defaults(fn=cmd_project_actor)
+    pl = psub.add_parser("list-actors", help="列出现有 Project 的 Actor bindings")
+    pl.add_argument("project_id")
+    pl.set_defaults(fn=cmd_project_actor)
 
     p = sub.add_parser(
         "bootstrap", help="只读恢复工程上下文（CLI/MCP 共用合同）")

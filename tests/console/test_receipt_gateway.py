@@ -566,6 +566,47 @@ def test_mcp_web_chatgpt_registration_and_transport_contract_remain_valid(
         "actor": "WEB_CHATGPT", "actor_role": "ORCHESTRATOR"}
 
 
+def test_authenticated_transport_actor_is_separate_from_executor_and_bound(
+        receipt_world):
+    gateway = receipt_world["gateway"]
+    gateway.actors.register(
+        "CLAUDE_TEST", credential="claude-receipt-test-token-0001")
+    gateway.bind_actor_project("CLAUDE_TEST", "project:sandbox-alpha")
+    receipt = make_receipt(gateway)
+    receipt.update({
+        "task_id": "TRANSPORT-EXECUTOR-SEPARATION",
+        "actor": "CODEX",
+        "actor_role": "CONSTRUCTOR",
+    })
+
+    accepted = gateway.submit_engineering_receipt(
+        receipt, transport="MCP", transport_actor="CLAUDE_TEST")
+
+    assert accepted["ingestion_status"] == "ACCEPTED"
+    assert accepted["transport_actor"] == {
+        "actor_id": "CLAUDE_TEST", "role": "MCP_CLIENT"}
+    assert accepted["executor_actor"] == {
+        "actor": "CODEX", "actor_role": "CONSTRUCTOR"}
+    candidate = gateway.write_loop.store.get(accepted["candidate_id"])
+    assert candidate["evidence"]["source_ref"].startswith(
+        "agent-report://CODEX/")
+    audit_before_unbind = gateway.audit.recent()[-1]
+    assert audit_before_unbind["actor"] == {
+        "actor_id": "CLAUDE_TEST", "role": "MCP_CLIENT"}
+
+    gateway.unbind_actor_project("CLAUDE_TEST", "project:sandbox-alpha")
+    blocked_receipt = make_receipt(gateway)
+    blocked_receipt["task_id"] = "UNBOUND-TRANSPORT"
+    blocked = gateway.submit_engineering_receipt(
+        blocked_receipt, transport="MCP", transport_actor="CLAUDE_TEST")
+
+    assert blocked["ingestion_status"] == "REJECTED"
+    assert blocked["reason_code"] == "ACTOR_NOT_BOUND"
+    assert blocked["candidate_created"] is False
+    assert gateway.write_loop.store.get(accepted["candidate_id"])[
+        "evidence"] == candidate["evidence"]
+
+
 def test_observation_retry_rebinds_observed_at_without_nameerror(
         receipt_world, monkeypatch):
     pipeline = receipt_world["gateway"].write_loop.pipeline
@@ -1150,6 +1191,13 @@ def test_secret_rejection_has_zero_candidate_and_zero_canary_bytes(receipt_world
     result = receipt_world["gateway"].submit_engineering_receipt(receipt)
     assert result["ingestion_status"] == "REJECTED"
     assert result["reason_code"] == "SECRET_BLOCKED"
+    assert result["diagnostic"]["field_path"].startswith("$")
+    assert result["diagnostic"]["rule_id"].startswith(
+        "HIGH_RISK_SECRET_PATTERNS[")
+    serialized_result = json.dumps(result, ensure_ascii=False)
+    assert canary not in serialized_result
+    assert canary[3:18] not in serialized_result
+    assert "credential" not in serialized_result.casefold()
     assert result["audit_receipt"]["phase"] == "OUTCOME"
     assert result["audit_receipt"]["audit_pending"] is False
     audit_rows = receipt_world["gateway"].audit.recent()

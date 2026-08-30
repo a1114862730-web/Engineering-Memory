@@ -44,11 +44,12 @@ class GatewayAudit:
         self._lock = WriterLock(str(self.root))
 
     def record(self, *, action, project, scope, input_reference, policy,
-               canonical_before, canonical_after, result, metadata=None):
+               canonical_before, canonical_after, result, metadata=None,
+               actor=None):
         receipt = {
             "audit_schema_version": AUDIT_SCHEMA_VERSION,
             "audit_id": "AUD-" + ulid(),
-            "actor": dict(ACTOR),
+            "actor": dict(actor or ACTOR),
             "action": action,
             "scope": _safe(scope or {}),
             "project": _safe(project or {}),
@@ -81,7 +82,7 @@ class GatewayAudit:
         }
 
     def begin(self, *, action, project, scope, input_reference, policy,
-              canonical_before):
+              canonical_before, actor=None):
         """Durably record write intent before any mutable workflow step."""
         return self.record(
             action=action, project=project, scope=scope,
@@ -89,11 +90,11 @@ class GatewayAudit:
             canonical_before=canonical_before,
             canonical_after=canonical_before,
             result={"status": "ATTEMPT_STARTED", "canonical_write": False},
-            metadata={"audit_phase": "INTENT"})
+            metadata={"audit_phase": "INTENT"}, actor=actor)
 
     def outcome(self, *, attempt_receipt, action, project, scope,
                 input_reference, policy, canonical_before, canonical_after,
-                result):
+                result, actor=None):
         """Append the terminal/continuable outcome for an existing intent."""
         receipt = self.record(
             action=action, project=project, scope=scope,
@@ -103,14 +104,14 @@ class GatewayAudit:
             metadata={
                 "audit_phase": "OUTCOME",
                 "attempt_audit_id": attempt_receipt["audit_id"],
-            })
+            }, actor=actor)
         receipt["attempt_audit_id"] = attempt_receipt["audit_id"]
         receipt["audit_pending"] = False
         return receipt
 
     def continuation(self, *, attempt_receipt, action, project, scope,
                      input_reference, policy, canonical_before,
-                     canonical_after, result, failed_phase):
+                     canonical_after, result, failed_phase, actor=None):
         """Append a bounded recovery outcome after the primary outcome failed."""
         receipt = self.record(
             action=action, project=project, scope=scope,
@@ -121,7 +122,7 @@ class GatewayAudit:
                 "audit_phase": "OUTCOME_CONTINUATION",
                 "attempt_audit_id": attempt_receipt["audit_id"],
                 "failed_phase": str(failed_phase)[:128],
-            })
+            }, actor=actor)
         receipt["attempt_audit_id"] = attempt_receipt["audit_id"]
         receipt["audit_pending"] = False
         return receipt

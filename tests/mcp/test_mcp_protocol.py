@@ -1,5 +1,7 @@
 import anyio
+from contextlib import asynccontextmanager
 import httpx
+import json
 import logging
 import pytest
 import re
@@ -13,6 +15,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.fastmcp.exceptions import ToolError
 
 import console_runtime.mcp_server as mcp_server_module
+import emh as emh_cli
 from console_runtime.mcp_server import (
     MAX_HTTP_BODY_BYTES,
     RequestSizeLimitMiddleware,
@@ -22,6 +25,7 @@ from console_runtime.canonical import CanonicalSession
 
 
 EXPECTED_TOOLS = {
+    "emh_actor_context",
     "emh_bootstrap",
     "emh_project_discover",
     "emh_project_context",
@@ -69,6 +73,7 @@ EXPECTED_CRITICAL_INPUT_SCHEMAS = {
 _CORRELATION_PATTERN = re.compile(r"correlation_id=([0-9a-f]{32})")
 
 READ_ONLY_TOOL_CALLS = {
+    "emh_actor_context": {},
     "emh_bootstrap": {"project_id": "project:sandbox-alpha"},
     "emh_project_discover": {"query": "sandbox alpha"},
     "emh_project_context": {"project_id": "project:sandbox-alpha"},
@@ -111,6 +116,23 @@ READ_ONLY_TOOL_CALLS = {
     },
     "emh_health": {"project_id": "project:sandbox-alpha"},
 }
+
+WEB_CREDENTIAL = "web-chatgpt-test-token-0001"
+CLAUDE_CREDENTIAL = "claude-mcp-test-token-0001"
+CURSOR_CREDENTIAL = "cursor-mcp-test-token-0001"
+UNBOUND_CREDENTIAL = "unbound-mcp-test-token-0001"
+
+
+def _auth_headers(credential=WEB_CREDENTIAL):
+    return {"Authorization": "Bearer " + credential}
+
+
+@asynccontextmanager
+async def _authenticated_streams(endpoint, credential=WEB_CREDENTIAL):
+    async with httpx.AsyncClient(headers=_auth_headers(credential)) as http:
+        async with streamable_http_client(
+                endpoint, http_client=http) as streams:
+            yield streams
 
 
 def _assert_bootstrap_contract(body):
@@ -174,13 +196,20 @@ def _assert_bootstrap_contract(body):
 
 
 def _server(gateway_world, port=8790):
-    return build_mcp_server(
+    mcp, gateway = build_mcp_server(
         canonical_root_dir=str(gateway_world["canonical"]),
         run_dir_path=str(gateway_world["run_dir"]),
         readmodel_dir_path=str(gateway_world["readmodel_dir"]),
         delegation_mode="CONFIRM_ON_HIGH_IMPACT",
         host="127.0.0.1", port=port,
     )
+    for actor_id, credential in (
+            ("WEB_CHATGPT", WEB_CREDENTIAL),
+            ("CLAUDE_TEST", CLAUDE_CREDENTIAL),
+            ("CURSOR_TEST", CURSOR_CREDENTIAL)):
+        gateway.actors.register(actor_id, credential=credential)
+        gateway.bind_actor_project(actor_id, "project:sandbox-alpha")
+    return mcp, gateway
 
 
 def test_fastmcp_registers_exact_tool_contract(gateway_world):
@@ -206,6 +235,92 @@ def test_fastmcp_registers_exact_tool_contract(gateway_world):
     anyio.run(run)
 
 
+def test_machine_discovery_locator_and_cli_are_path_independent(
+        tmp_path, monkeypatch, capsys):
+    locator = tmp_path / "user-config" / "emh" / "locator.json"
+    relocated_cli = tmp_path / "relocated-install" / "console" / "emh.py"
+    monkeypatch.setenv("EMH_DISCOVERY_LOCATOR", str(locator))
+
+    published = mcp_server_module.publish_discovery_locator(
+        host="127.0.0.1", port=9988, cli_entry=relocated_cli)
+    assert locator.is_file()
+    assert published["installed"] is True
+    assert published["protocol"] == "MCP_STREAMABLE_HTTP"
+    assert published["gateway"] == "http://127.0.0.1:9988/mcp"
+    assert published["cli_entry"] == str(relocated_cli.resolve())
+    assert published["project_id_required"] is False
+    assert published["project_membership_embedded"] is False
+    assert published["secret_material"] is False
+
+    assert emh_cli.main(["discover", "--json"]) == 0
+    cli_result = json.loads(capsys.readouterr().out)
+    assert cli_result == published
+    assert "project:" not in json.dumps(cli_result)
+    assert "credential" not in json.dumps(cli_result).casefold()
+    assert "token" not in json.dumps(cli_result).casefold()
+
+    tampered = dict(published)
+    tampered["credential"] = "sk-never-echo-this-value-123456"
+    locator.write_text(json.dumps(tampered), encoding="utf-8")
+    filtered = mcp_server_module.read_discovery_locator()
+    assert "credential" not in filtered
+    assert "sk-never-echo" not in json.dumps(filtered)
+
+    fallback = mcp_server_module.discovery_locator_path(
+        environ={}, home_dir=tmp_path / "another-home")
+    assert fallback == tmp_path / "another-home" / ".config" / "emh" / \
+        "locator.json"
+
+
+def test_project_resolution_priority_longest_match_and_fail_closed(
+        gateway_world, tmp_path):
+    _mcp, gateway = _server(gateway_world)
+    parent = tmp_path / "workspace"
+    nested = parent / "nested-project"
+    nested.mkdir(parents=True)
+    registry = {
+        "registry_version": "EMH_PROJECT_REGISTRY_V1",
+        "projects": {
+            "project:sandbox-alpha": {
+                "title": "Sandbox Alpha", "directories": [str(parent)]},
+            "project:quant-research-workbench": {
+                "title": "Quant", "directories": [str(nested)]},
+        },
+    }
+    (gateway_world["run_dir"] / "project-registry.json").write_text(
+        json.dumps(registry), encoding="utf-8")
+
+    explicit = gateway.project_discover(project_id="project:sandbox-alpha")
+    workspace = gateway.project_discover(working_dir=str(parent / "src"))
+    alias = gateway.project_discover(query="sandbox alpha")
+    ambiguous = gateway.project_discover(query="sandbox alpha quant")
+    conflict = gateway.project_discover(
+        project_id="project:sandbox-alpha",
+        working_dir=str(nested / "src"))
+    unknown = gateway.project_discover(query="unmapped natural language")
+
+    assert explicit["result"]["resolution_status"] == "RESOLVED"
+    assert explicit["result"]["resolution_method"] == "explicit_project_id"
+    assert workspace["result"]["resolution_status"] == "RESOLVED"
+    assert workspace["result"]["resolved_project_id"] \
+        == "project:sandbox-alpha"
+    assert workspace["result"]["resolution_method"] == "project_registry"
+    assert workspace["result"]["workspace_match_policy"] == "LONGEST"
+    assert alias["result"]["resolution_status"] == "RESOLVED"
+    assert alias["result"]["resolution_method"] == "query_alias"
+    assert ambiguous["result"]["resolution_status"] == "AMBIGUOUS"
+    assert conflict["result"]["resolution_status"] == "CONFLICT"
+    assert unknown["result"]["resolution_status"] == "NOT_FOUND"
+    assert any(item["project_id"] == "project:quant-research-workbench"
+               for item in unknown["result"]["known_projects"])
+
+    with CanonicalSession(str(gateway_world["canonical"])) as canon:
+        longest = gateway._resolve_workspace_project(
+            str(nested / "src"), canon, gateway._known_projects(canon))
+    assert longest["project_id"] == "project:quant-research-workbench"
+    assert longest["method"] == "project_registry"
+
+
 def test_mcp_tool_call_logs_pair_and_isolate_correlation_ids(
         gateway_world, monkeypatch, caplog):
     mcp, _gateway = _server(gateway_world)
@@ -217,7 +332,7 @@ def test_mcp_tool_call_logs_pair_and_isolate_correlation_ids(
     async def run():
         for _ in range(2):
             await mcp._tool_manager.call_tool(
-                "emh_bootstrap", {"project_id": "project:sandbox-alpha"})
+                "emh_write_contract", {})
 
     anyio.run(run)
     messages = [record.getMessage() for record in caplog.records
@@ -231,8 +346,8 @@ def test_mcp_tool_call_logs_pair_and_isolate_correlation_ids(
                for message in ends]
     assert start_ids == end_ids
     assert start_ids[0] != start_ids[1]
-    assert all("tool_name=emh_bootstrap" in message for message in messages)
-    assert all("result_status=ENGINEERING_CONTEXT_READY" in message
+    assert all("tool_name=emh_write_contract" in message for message in messages)
+    assert all("result_status=OK" in message
                for message in ends)
 
 
@@ -241,9 +356,10 @@ def test_mcp_receipt_log_bridge_has_argument_zero_footprint(
     mcp, gateway = _server(gateway_world)
     sentinel = "SUPER_SECRET_SENTINEL_DO_NOT_LOG_928374"
 
-    def submit(receipt, *, transport):
+    def submit(receipt, *, transport, transport_actor=None):
         assert receipt["evidence_text"] == sentinel
         assert transport == "MCP"
+        assert transport_actor == "WEB_CHATGPT"
         return {
             "transport_status": "OK",
             "ingestion_status": "ACCEPTED",
@@ -254,9 +370,19 @@ def test_mcp_receipt_log_bridge_has_argument_zero_footprint(
     caplog.set_level(logging.INFO, logger="emh.mcp")
 
     async def run():
-        await mcp._tool_manager.call_tool(
-            "emh_submit_engineering_receipt",
-            {"receipt": {"evidence_text": sentinel}})
+        base_app = mcp.streamable_http_app()
+        async with base_app.router.lifespan_context(base_app):
+            transport = httpx.ASGITransport(app=RequestSizeLimitMiddleware(base_app))
+            async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:8790",
+                    headers=_auth_headers()) as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp", http_client=http) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        await session.call_tool(
+                            "emh_submit_engineering_receipt",
+                            {"receipt": {"evidence_text": sentinel}})
 
     anyio.run(run)
     captured = caplog.text
@@ -273,16 +399,16 @@ def test_mcp_tool_error_log_omits_exception_message(
     mcp, _gateway = _server(gateway_world)
     sentinel = "SUPER_SECRET_ERROR_MESSAGE_DO_NOT_LOG_482910"
 
-    def fail(gateway, project_id):
+    def fail():
         raise ValueError(sentinel)
 
-    monkeypatch.setattr(mcp_server_module, "restore_engineering_context", fail)
+    monkeypatch.setattr(_gateway, "write_contract", fail)
     caplog.set_level(logging.INFO, logger="emh.mcp")
 
     async def run():
         with pytest.raises(ToolError):
             await mcp._tool_manager.call_tool(
-                "emh_bootstrap", {"project_id": "project:sandbox-alpha"})
+                "emh_write_contract", {})
 
     anyio.run(run)
     messages = [record.getMessage() for record in caplog.records
@@ -292,7 +418,7 @@ def test_mcp_tool_error_log_omits_exception_message(
     assert len(starts) == len(errors) == 1
     assert _CORRELATION_PATTERN.search(starts[0]).group(1) == \
         _CORRELATION_PATTERN.search(errors[0]).group(1)
-    assert "tool_name=emh_bootstrap" in errors[0]
+    assert "tool_name=emh_write_contract" in errors[0]
     assert "error_type=ValueError" in errors[0]
     assert sentinel not in caplog.text
 
@@ -306,7 +432,8 @@ def test_real_mcp_client_lists_and_calls_over_streamable_http(gateway_world):
         async with base_app.router.lifespan_context(base_app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(
-                    transport=transport, base_url="http://127.0.0.1:8790") as http:
+                    transport=transport, base_url="http://127.0.0.1:8790",
+                    headers=_auth_headers()) as http:
                 async with streamable_http_client(
                         "http://127.0.0.1:8790/mcp", http_client=http) as streams:
                     async with ClientSession(streams[0], streams[1]) as session:
@@ -333,28 +460,45 @@ def test_real_mcp_client_lists_and_calls_over_streamable_http(gateway_world):
                                 assert body["approved_by"] \
                                     == "EMH_MACHINE_CONTRACT"
                                 continue
+                            if name == "emh_write_contract":
+                                onboarding = body["result"][
+                                    "generic_ai_onboarding"]
+                                assert onboarding["lifecycle"][0] == "EMH_LOCATE"
+                                assert onboarding["lifecycle"].index(
+                                    "AUTH_PROBE") < onboarding["lifecycle"].index(
+                                        "BOOTSTRAP")
+                                assert onboarding["auth_probe"][
+                                    "tools_list_establishes_authentication"] is False
+                                assert onboarding["receipt_producer_preflight"][
+                                    "machine_local_absolute_paths_allowed"] is False
+                                assert set(onboarding["secret_injection"]) == {
+                                    "LOCAL_ENV_CARRIER", "HOST_UI_SECRET"}
+                                assert onboarding["reload"]["vocabulary"] == [
+                                    "RELOAD_NOT_REQUIRED", "RELOAD_REQUIRED"]
+                                descriptor = onboarding[
+                                    "client_adapter_descriptor"]
+                                assert "emh_discovery_method" in descriptor["fields"]
+                                assert descriptor["form"] == \
+                                    "DOCUMENTED_DESCRIPTOR_NOT_CODE_REGISTRY"
                             assert body["status"] in ("OK", "EVIDENCE_GAP"), name
                             assert {
                                 "status", "actor", "project", "scope",
                                 "canonical_revision", "evidence", "result", "warnings",
                             }.issubset(body), name
-                            assert body["actor"] == {
-                                "actor_id": "WEB_CHATGPT",
-                                "role": "ENGINEERING_ORCHESTRATOR",
-                            }
+                            expected_actor = (
+                                {"actor_id": None, "role": "UNAUTHENTICATED"}
+                                if name == "emh_write_contract" else
+                                {"actor_id": "WEB_CHATGPT", "role": "MCP_CLIENT"})
+                            assert body["actor"] == expected_actor
 
     anyio.run(run)
 
 
-def test_mcp_receipt_actor_spoof_and_mixed_role_fail_closed(gateway_world):
+def test_mcp_multi_actor_auth_and_transport_executor_separation(gateway_world):
     mcp, gateway = _server(gateway_world)
     base_app = mcp.streamable_http_app()
     app = RequestSizeLimitMiddleware(base_app)
-    before_journal = {
-        name: (gateway_world["canonical"] / name).read_bytes()
-        for name in ("events.jsonl", "journal_head.json", "checkpoint_head.json")
-    }
-    before_candidates = len(gateway.write_loop.store.all())
+    gateway.actors.register("UNBOUND_TEST", credential=UNBOUND_CREDENTIAL)
 
     def receipt(actor, actor_role, task_id):
         return {
@@ -367,52 +511,136 @@ def test_mcp_receipt_actor_spoof_and_mixed_role_fail_closed(gateway_world):
             "receipt_type": "CONSTRUCTION",
             "baseline": {"revision": None, "starting_state": {}},
             "outcome": {"result": "PASS", "resulting_state": {}},
-            "facts": [{"fact": "must not pass MCP actor binding"}],
+            "facts": [{"fact": "authenticated transport differs from executor"}],
             "decisions": [], "friction": [], "verification": [],
             "unresolved": [], "next_actions": [], "constraints": [],
             "evidence": [], "git": {"before": None, "after": None},
         }
 
     async def run():
-        bodies = []
-        async with base_app.router.lifespan_context(base_app):
+        async def call(credential, tool_name, arguments):
             transport = httpx.ASGITransport(app=app)
+            headers = {} if credential is None else _auth_headers(credential)
             async with httpx.AsyncClient(
                     transport=transport,
-                    base_url="http://127.0.0.1:8790") as http:
+                    base_url="http://127.0.0.1:8790",
+                    headers=headers) as http:
                 async with streamable_http_client(
                         "http://127.0.0.1:8790/mcp",
                         http_client=http) as streams:
                     async with ClientSession(
                             streams[0], streams[1]) as session:
                         await session.initialize()
-                        for actor, role, task_id in (
-                                ("CODEX", "CONSTRUCTOR", "SPOOFED-CODEX"),
-                                ("WEB_CHATGPT", "CONSTRUCTOR", "MIXED-ROLE")):
-                            result = await session.call_tool(
-                                "emh_submit_engineering_receipt",
-                                {"receipt": receipt(actor, role, task_id)})
-                            assert result.isError is False
-                            bodies.append(result.structuredContent)
-        return bodies
+                        if tool_name is None:
+                            return await session.list_tools()
+                        return await session.call_tool(tool_name, arguments)
 
-    bodies = anyio.run(run)
-    assert [body["reason_code"] for body in bodies] == [
-        "ACTOR_IDENTITY_CONFLICT", "ACTOR_IDENTITY_CONFLICT"]
-    for body in bodies:
-        assert body["ingestion_status"] == "REJECTED"
-        assert body["candidate_created"] is False
-        assert body["candidate_id"] is None
-        assert body["canonical_effect"] == "NONE"
-    assert bodies[0]["executor_actor"] == {
+        async with base_app.router.lifespan_context(base_app):
+            web_receipt = await call(
+                WEB_CREDENTIAL, "emh_submit_engineering_receipt",
+                {"receipt": receipt("CODEX", "CONSTRUCTOR", "CODEX-EXECUTOR")})
+            claude = await call(
+                CLAUDE_CREDENTIAL, "emh_actor_context", {})
+            cursor = await call(
+                CURSOR_CREDENTIAL, "emh_actor_context", {})
+            plain_name = await call("WEB_CHATGPT", "emh_actor_context", {})
+            unknown = await call(
+                "unknown-credential-0001", "emh_actor_context", {})
+            unauthenticated_tools = await call(None, None, {})
+            missing = await call(None, "emh_actor_context", {})
+            gateway.actors.set_enabled("CURSOR_TEST", False)
+            disabled = await call(
+                CURSOR_CREDENTIAL, "emh_actor_context", {})
+            unbound_actor = await call(
+                UNBOUND_CREDENTIAL, "emh_actor_context", {})
+            unbound_discovery = await call(
+                UNBOUND_CREDENTIAL, "emh_project_discover",
+                {"project_id": "project:sandbox-alpha"})
+            unbound_context = await call(
+                UNBOUND_CREDENTIAL, "emh_project_context",
+                {"project_id": "project:sandbox-alpha"})
+            unknown_project = await call(
+                CLAUDE_CREDENTIAL, "emh_project_context",
+                {"project_id": "project:does-not-exist"})
+        return tuple(item.structuredContent for item in (
+            web_receipt, claude, cursor, plain_name, unknown, missing, disabled,
+            unbound_actor, unbound_discovery, unbound_context,
+            unknown_project)), unauthenticated_tools
+
+    ((body, claude, cursor, plain_name, unknown, missing, disabled,
+      unbound_actor, unbound_discovery, unbound_context, unknown_project),
+     unauthenticated_tools) = anyio.run(run)
+    assert body["ingestion_status"] == "ACCEPTED"
+    assert body["transport_actor"] == {
+        "actor_id": "WEB_CHATGPT", "role": "MCP_CLIENT"}
+    assert body["executor_actor"] == {
         "actor": "CODEX", "actor_role": "CONSTRUCTOR"}
-    assert bodies[1]["executor_actor"] == {
-        "actor": "WEB_CHATGPT", "actor_role": "CONSTRUCTOR"}
-    assert len(gateway.write_loop.store.all()) == before_candidates
-    assert {
-        name: (gateway_world["canonical"] / name).read_bytes()
-        for name in ("events.jsonl", "journal_head.json", "checkpoint_head.json")
-    } == before_journal
+    candidate = gateway.write_loop.store.get(body["candidate_id"])
+    assert candidate["evidence"]["source_ref"].startswith("agent-report://CODEX/")
+    assert gateway.audit.recent()[-1]["actor"] == {
+        "actor_id": "WEB_CHATGPT", "role": "MCP_CLIENT"}
+    assert claude["actor"]["actor_id"] == "CLAUDE_TEST"
+    assert claude["result"]["actor"]["registered"] is True
+    assert claude["result"]["actor"]["onboarding_status"] == "ENABLED"
+    assert claude["result"]["actor"]["actor_id"] == "CLAUDE_TEST"
+    assert cursor["actor"]["actor_id"] == "CURSOR_TEST"
+    assert plain_name["status"] == "ACTOR_CREDENTIAL_INVALID"
+    assert unknown["status"] == "ACTOR_CREDENTIAL_INVALID"
+    assert {tool.name for tool in unauthenticated_tools.tools} == EXPECTED_TOOLS
+    assert missing["status"] == "ACTOR_CREDENTIAL_REQUIRED"
+    assert disabled["status"] == "ACTOR_DISABLED"
+    assert unbound_actor["result"]["project_bindings"] == []
+    assert unbound_discovery["result"]["resolution_status"] == "RESOLVED"
+    assert unbound_discovery["result"]["membership"] == "NOT_BOUND"
+    assert unbound_context["status"] == "ACTOR_NOT_BOUND"
+    assert unknown_project["status"] == "PROJECT_NOT_FOUND"
+    for path in gateway_world["run_dir"].rglob("*"):
+        if path.is_file():
+            raw = path.read_bytes()
+            for credential in (
+                    WEB_CREDENTIAL, CLAUDE_CREDENTIAL, CURSOR_CREDENTIAL,
+                    UNBOUND_CREDENTIAL):
+                assert credential.encode("utf-8") not in raw
+
+
+def test_mcp_secret_blocked_returns_zero_original_diagnostic(gateway_world):
+    mcp, gateway = _server(gateway_world)
+    base_app = mcp.streamable_http_app()
+    app = RequestSizeLimitMiddleware(base_app)
+    canary = "sk-abcdefghijklmnopqrstuvwxyz123456"
+    receipt = json.loads(json.dumps(
+        READ_ONLY_TOOL_CALLS["emh_submit_engineering_receipt"]["receipt"]))
+    receipt["task_id"] = "MCP-SECRET-DIAGNOSTIC"
+    receipt["facts"] = [{"credential": canary}]
+
+    async def run():
+        async with base_app.router.lifespan_context(base_app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:8790",
+                    headers=_auth_headers()) as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp",
+                        http_client=http) as streams:
+                    async with ClientSession(
+                            streams[0], streams[1]) as session:
+                        await session.initialize()
+                        result = await session.call_tool(
+                            "emh_submit_engineering_receipt",
+                            {"receipt": receipt})
+                        return result.structuredContent
+
+    body = anyio.run(run)
+    assert body["ingestion_status"] == "REJECTED"
+    assert body["reason_code"] == "SECRET_BLOCKED"
+    assert body["diagnostic"]["field_path"].startswith("$")
+    assert body["diagnostic"]["rule_id"].startswith(
+        "HIGH_RISK_SECRET_PATTERNS[")
+    serialized = json.dumps(body, ensure_ascii=False)
+    assert canary not in serialized
+    assert canary[3:20] not in serialized
+    assert "credential" not in serialized.casefold()
+    assert gateway.write_loop.store.all() == []
 
 
 def test_http_body_host_origin_and_loopback_boundaries(gateway_world):
@@ -478,7 +706,7 @@ def test_loopback_socket_fastmcp_client_lists_and_calls_all_tools(gateway_world)
         pytest.fail("loopback MCP server did not become ready")
 
     async def run():
-        async with streamable_http_client(
+        async with _authenticated_streams(
                 "http://127.0.0.1:%d/mcp" % port) as streams:
             async with ClientSession(streams[0], streams[1]) as session:
                 await session.initialize()
@@ -502,7 +730,9 @@ def test_loopback_socket_fastmcp_client_lists_and_calls_all_tools(gateway_world)
                         "status", "actor", "project", "scope",
                         "canonical_revision", "evidence", "result", "warnings",
                     }.issubset(body), name
-                    assert body["actor"]["actor_id"] == "WEB_CHATGPT"
+                    expected_actor = (None if name == "emh_write_contract"
+                                      else "WEB_CHATGPT")
+                    assert body["actor"]["actor_id"] == expected_actor
 
                 ids = gateway_world["world"]["ids"]
                 prepared_call = await session.call_tool(
@@ -594,7 +824,7 @@ def test_loopback_socket_memory_write_e2e_and_fresh_recall(gateway_world):
 
     async def run():
         endpoint = "http://127.0.0.1:%d/mcp" % port
-        async with streamable_http_client(endpoint) as streams:
+        async with _authenticated_streams(endpoint) as streams:
             async with ClientSession(streams[0], streams[1]) as session:
                 await session.initialize()
                 created_call = await session.call_tool(
@@ -700,7 +930,7 @@ def test_loopback_socket_memory_write_e2e_and_fresh_recall(gateway_world):
 
         # A second MCP session proves recall reads canonical/projection state,
         # not state cached in the write session.
-        async with streamable_http_client(endpoint) as fresh_streams:
+        async with _authenticated_streams(endpoint) as fresh_streams:
             async with ClientSession(
                     fresh_streams[0], fresh_streams[1]) as fresh_session:
                 await fresh_session.initialize()

@@ -1,9 +1,12 @@
-"""Protocol-independent WEB_CHATGPT Engineering Orchestrator Gateway."""
+"""Protocol-independent Engineering Memory Hub Orchestrator Gateway."""
 import hashlib
+import os
 from pathlib import Path
 
 from runtime.ids import ulid
 
+from .actor_project_bindings import ActorProjectBindings
+from .actor_registry import ActorRegistry, ActorRegistryError, ENABLED
 from .audit import GatewayAudit
 from .canonical import CanonicalSession
 from .goal_ledger import GoalLedgerStore
@@ -19,7 +22,7 @@ from .paths import canonical_root, readmodel_dir, run_dir
 from .policy import PolicyEngine
 from .projects import (
     ProjectResolutionError, detect_project_from_query, known_projects,
-    resolve_project,
+    load_registry, project_directories, resolve_project,
 )
 from .recall import RecallEngine, RecallError
 from .receipt_gateway import MACHINE_CONTRACT_APPROVER, ReceiptGateway
@@ -93,6 +96,8 @@ class OrchestratorGateway:
             canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
             readmodel_dir_path=self.readmodel_dir)
         self.audit = GatewayAudit(self.run_dir)
+        self.actors = ActorRegistry(self.run_dir)
+        self.actor_project_bindings = ActorProjectBindings(self.run_dir)
         self.goal_ledger = GoalLedgerStore(
             self.run_dir, canonical_root_dir=self.data_dir)
         self.goal_projection = GoalTreeProjection(self.goal_ledger)
@@ -100,7 +105,8 @@ class OrchestratorGateway:
             data_dir=self.data_dir, run_dir=self.run_dir,
             readmodel_dir=self.readmodel_dir, write_loop=self.write_loop,
             policy=self.policy, audit=self.audit,
-            goal_ledger=self.goal_ledger)
+            goal_ledger=self.goal_ledger, actor_registry=self.actors,
+            actor_project_bindings=self.actor_project_bindings)
 
     # ------------------------------------------------------------------
     # Read surface
@@ -110,6 +116,75 @@ class OrchestratorGateway:
             status="OK", project={}, scope={}, canonical_revision=None,
             result=build_write_frontdoor_contract())
 
+    def actor_context(self, actor_id):
+        """Return one authenticated Actor's identity and current memberships."""
+        actor = self.actors.show(actor_id)
+        if not actor["registered"]:
+            raise GatewayError("ACTOR_NOT_REGISTERED", "actor is not registered")
+        return response(
+            status="OK", project={}, scope={}, canonical_revision=None,
+            result={
+                "actor": actor,
+                "project_bindings": self.actor_project_bindings.list_for_actor(
+                    actor["actor_id"]),
+                "identity_semantics": "IDENTITY_ONLY",
+                "persistent_session": False,
+            })
+
+    def authenticate_actor(self, credential):
+        try:
+            return self.actors.authenticate(credential)
+        except ActorRegistryError as exc:
+            raise GatewayError(exc.code, str(exc)) from exc
+
+    def require_project_access(self, actor_id, project_id):
+        actor = self.actors.show(actor_id)
+        if not actor["registered"]:
+            raise GatewayError("ACTOR_NOT_REGISTERED", "actor is not registered")
+        if actor["onboarding_status"] != ENABLED:
+            raise GatewayError("ACTOR_DISABLED", "actor is disabled")
+        if project_id is None:
+            raise GatewayError(
+                "PROJECT_CONTEXT_REQUIRED", "explicit resolved project_id is required")
+        try:
+            with CanonicalSession(self.data_dir) as canon:
+                resolved = resolve_project(project_id, canonical=canon,
+                                           run_dir_path=str(self.run_dir))
+        except ProjectResolutionError as exc:
+            raise GatewayError("PROJECT_NOT_FOUND", "project is not resolved") from exc
+        if not resolved["verified"]:
+            raise GatewayError("PROJECT_NOT_FOUND", "project is not resolved")
+        if not self.actor_project_bindings.check(actor["actor_id"], project_id):
+            raise GatewayError("ACTOR_NOT_BOUND", "actor is not bound to project")
+        return {"actor": actor, "project": resolved, "membership": "BOUND"}
+
+    def bind_actor_project(self, actor_id, project_id):
+        actor = self.actors.show(actor_id)
+        if not actor["registered"]:
+            raise GatewayError("ACTOR_NOT_REGISTERED", "actor is not registered")
+        if actor["onboarding_status"] != ENABLED:
+            raise GatewayError("ACTOR_DISABLED", "actor is disabled")
+        with CanonicalSession(self.data_dir) as canon:
+            resolved = resolve_project(
+                project_id, canonical=canon, run_dir_path=str(self.run_dir))
+        if not resolved["verified"]:
+            raise GatewayError("PROJECT_NOT_FOUND", "project is not resolved")
+        return self.actor_project_bindings.bind(actor["actor_id"], project_id)
+
+    def unbind_actor_project(self, actor_id, project_id):
+        actor = self.actors.show(actor_id)
+        if not actor["registered"]:
+            raise GatewayError("ACTOR_NOT_REGISTERED", "actor is not registered")
+        return self.actor_project_bindings.unbind(actor["actor_id"], project_id)
+
+    def list_project_actors(self, project_id):
+        with CanonicalSession(self.data_dir) as canon:
+            resolved = resolve_project(
+                project_id, canonical=canon, run_dir_path=str(self.run_dir))
+        if not resolved["verified"]:
+            raise GatewayError("PROJECT_NOT_FOUND", "project is not resolved")
+        return self.actor_project_bindings.list_for_project(project_id)
+
     def project_context(self, project_id=None):
         try:
             project, scope, snapshot, result = self._context(project_id)
@@ -118,27 +193,41 @@ class OrchestratorGateway:
         except Exception as exc:
             return self._error(exc, project_id=project_id)
 
-    def project_discover(self, *, query=None, working_dir=None):
+    def project_discover(self, *, project_id=None, query=None, working_dir=None,
+                         transport_actor=None):
         """Resolve one project mechanically without selecting a canonical default."""
         try:
-            validate_payload_shape({"query": query, "working_dir": working_dir})
+            validate_payload_shape({"project_id": project_id, "query": query,
+                                    "working_dir": working_dir})
             with CanonicalSession(self.data_dir) as canon:
-                candidates = sanitize_remote(known_projects(canon))
+                candidates = sanitize_remote(self._known_projects(canon))
                 revision = canon.canonical_revision()
-                if working_dir is not None:
-                    resolved = resolve_project(
-                        working_dir=working_dir, canonical=canon,
+                explicit = None
+                if project_id is not None:
+                    explicit = resolve_project(
+                        project_id, canonical=canon,
                         run_dir_path=str(self.run_dir))
-                elif query is not None:
-                    project_id = detect_project_from_query(query)
-                    if project_id is None:
-                        return self._project_discovery_required(
-                            candidates, revision)
-                    resolved = resolve_project(project_id, canonical=canon)
-                    resolved["method"] = "query_alias"
-                else:
+                workspace = None
+                if working_dir is not None:
+                    workspace = self._resolve_workspace_project(
+                        working_dir, canon, candidates)
+                query_resolved = None
+                if query is not None:
+                    query_project_id = detect_project_from_query(query)
+                    if query_project_id is not None:
+                        query_resolved = resolve_project(
+                            query_project_id, canonical=canon,
+                            run_dir_path=str(self.run_dir))
+                        query_resolved["method"] = "query_alias"
+                resolved_options = [item for item in (
+                    explicit, workspace, query_resolved) if item is not None]
+                if not resolved_options:
                     return self._project_discovery_required(
-                        candidates, revision)
+                        candidates, revision, resolution_status="NOT_FOUND")
+                if len({item["project_id"] for item in resolved_options}) != 1:
+                    return self._project_discovery_required(
+                        candidates, revision, resolution_status="CONFLICT")
+                resolved = explicit or workspace or query_resolved
             project = {
                 "project_id": resolved["project_id"],
                 "method": resolved["method"],
@@ -151,17 +240,27 @@ class OrchestratorGateway:
                     "project_id": resolved["project_id"],
                     "resolved_project_id": resolved["project_id"],
                     "resolution_method": resolved["method"],
+                    "resolution_status": "RESOLVED",
+                    "workspace_match_policy": (
+                        "LONGEST" if resolved["method"] == "project_registry"
+                        else None),
                     "verified": resolved["verified"],
+                    "membership": None if transport_actor is None else (
+                        "BOUND" if self.actor_project_bindings.check(
+                            transport_actor, resolved["project_id"])
+                        else "NOT_BOUND"),
                     "known_projects": candidates,
                 })
-        except ProjectResolutionError:
+        except ProjectResolutionError as exc:
             try:
                 with CanonicalSession(self.data_dir) as canon:
-                    candidates = sanitize_remote(known_projects(canon))
+                    candidates = sanitize_remote(self._known_projects(canon))
                     revision = canon.canonical_revision()
             except Exception:
                 candidates, revision = [], None
-            return self._project_discovery_required(candidates, revision)
+            status = "AMBIGUOUS" if "多个项目" in str(exc) else "NOT_FOUND"
+            return self._project_discovery_required(
+                candidates, revision, resolution_status=status)
         except Exception as exc:
             return self._error(exc)
 
@@ -216,7 +315,8 @@ class OrchestratorGateway:
         except Exception as exc:
             return self._error(exc, project_id=project_id)
 
-    def inspect(self, *, kind, project_id=None, limit=50, identifier=None):
+    def inspect(self, *, kind, project_id=None, limit=50, identifier=None,
+                transport_actor=None):
         try:
             project, scope, snapshot, _result = self._context(project_id)
             limit = max(1, min(int(limit), 200))
@@ -300,7 +400,8 @@ class OrchestratorGateway:
                                   for item in canon.entities_by_type("PROVENANCE")
                                   if item.get("room_scope") in allowed]
                 result = {
-                    "actor": dict(ACTOR),
+                    "actor": (self._transport_audit_actor(transport_actor)
+                              or dict(ACTOR)),
                     "delegation_mode": self.policy.delegation_mode,
                     "decisions": sorted(
                         decisions, key=lambda item: item["decision_id"])[-limit:],
@@ -339,7 +440,8 @@ class OrchestratorGateway:
                               ("canonical", "sqlite", "fts", "read_model")}
             elif kind == "policy":
                 result = {"delegation_mode": self.policy.delegation_mode,
-                          "actor": dict(ACTOR)}
+                          "actor": (self._transport_audit_actor(transport_actor)
+                                    or dict(ACTOR))}
             elif kind == "handoff_snapshots":
                 rows = [row for row in self.receipts.handoffs.all()
                         if row.get("project_id") == project["project_id"]]
@@ -365,12 +467,18 @@ class OrchestratorGateway:
     # Candidate workflow
     # ------------------------------------------------------------------
     def submit_engineering_receipt(self, receipt, *, transport="MCP",
-                                   submission_scope="PROJECT"):
+                                   submission_scope="PROJECT",
+                                   transport_actor=None):
         """One external Receipt entry; never directly appends Journal events."""
-        return self.receipts.submit(
-            receipt, transport=transport, submission_scope=submission_scope)
+        body = self.receipts.submit(
+            receipt, transport=transport, submission_scope=submission_scope,
+            transport_actor=transport_actor)
+        if transport_actor is not None:
+            body["transport_actor"] = {
+                "actor_id": transport_actor, "role": "MCP_CLIENT"}
+        return body
 
-    def memory_work(self, *, action, request):
+    def memory_work(self, *, action, request, transport_actor=None):
         request = dict(request or {})
         attempt_receipt = None
         before = None
@@ -405,16 +513,20 @@ class OrchestratorGateway:
             policy_action = "candidate.%s" % (
                 "approve" if action == "ingest" else action)
             policy = self._candidate_policy(policy_action, candidate, request, scope)
+            policy = self._bind_policy_actor(policy, transport_actor)
             if policy["decision"] != "ALLOW":
                 return self._policy_stop(
                     policy, project, scope, before, policy_action,
                     "candidate:%s" % (request.get("candidate_id") or "new"),
-                    public_candidate(candidate))
+                    public_candidate(candidate),
+                    actor=self._transport_audit_actor(transport_actor))
             attempt_receipt = self.audit.begin(
                 action=policy_action, project=project, scope=scope,
                 input_reference=input_ref, policy=policy,
-                canonical_before=before)
-            result, input_ref = self._apply_candidate_action(action, request, candidate)
+                canonical_before=before,
+                actor=self._transport_audit_actor(transport_actor))
+            result, input_ref = self._apply_candidate_action(
+                action, request, candidate, transport_actor=transport_actor)
             after = self._snapshot()
             ledger_warnings = self._emit_candidate_ledger(action, result)
             audit_receipt, audit_warnings = self._audit_outcome(
@@ -422,7 +534,8 @@ class OrchestratorGateway:
                 project=project, scope=scope, input_reference=input_ref,
                 policy=policy, canonical_before=before, canonical_after=after,
                 result={"status": result.get("status"),
-                        "candidate_id": result.get("candidate_id")})
+                        "candidate_id": result.get("candidate_id")},
+                actor=self._transport_audit_actor(transport_actor))
             return response(
                 status=result.get("status") or "OK", project=project, scope=scope,
                 canonical_revision=after["revision"], result=result,
@@ -435,13 +548,16 @@ class OrchestratorGateway:
                                      attempt_receipt=attempt_receipt,
                                      canonical_before=before, project=project,
                                      scope=scope, policy=policy,
-                                     input_reference=input_ref)
+                                     input_reference=input_ref,
+                                     actor=self._transport_audit_actor(
+                                         transport_actor))
 
-    def _apply_candidate_action(self, action, request, candidate):
+    def _apply_candidate_action(self, action, request, candidate,
+                                transport_actor=None):
         if action == "create":
             raw = self._inline_bytes(request)
             created = self.write_loop.intake_agent_report(
-                raw, agent_name="WEB_CHATGPT",
+                raw, agent_name=transport_actor or "WEB_CHATGPT",
                 report_id=request.get("report_id") or ("MCP-" + ulid()),
                 candidate_type=request.get("candidate_type") or "EXPLICIT_REMEMBER",
                 claim=request.get("claim") or "",
@@ -452,7 +568,7 @@ class OrchestratorGateway:
                 confidence=request.get("confidence") or "MEDIUM",
                 authority_level=None, verification_status=None,
                 source_filename=request.get("source_filename"),
-                note="WEB_CHATGPT MCP candidate")
+                note="Authenticated MCP candidate")
             public = public_candidate(created)
             return public, "inline-agent-report:%s" % (
                 (created.get("evidence") or {}).get("content_hash") or "accepted")
@@ -468,7 +584,8 @@ class OrchestratorGateway:
         if action == "attach_evidence":
             raw = self._inline_bytes(request)
             updated = self.write_loop.attach_evidence(
-                candidate_id, raw, agent_name="WEB_CHATGPT",
+                candidate_id, raw,
+                agent_name=transport_actor or "WEB_CHATGPT",
                 report_id=request.get("report_id") or ("MCP-" + ulid()),
                 source_revision=request.get("source_revision"),
                 sensitivity_hint=request.get("sensitivity_hint"),
@@ -538,7 +655,7 @@ class OrchestratorGateway:
     # ------------------------------------------------------------------
     # Relation workflow
     # ------------------------------------------------------------------
-    def relation_work(self, *, action, request):
+    def relation_work(self, *, action, request, transport_actor=None):
         request = dict(request or {})
         attempt_receipt = None
         before = None
@@ -602,15 +719,18 @@ class OrchestratorGateway:
                     bound_confirmation=bound)
             else:
                 raise GatewayError("UNKNOWN_ACTION", "unknown relation_work action")
+            policy = self._bind_policy_actor(policy, transport_actor)
             if policy["decision"] != "ALLOW":
                 return self._policy_stop(
                     policy, project, scope, before, policy_action,
                     "relation-operation:%s" % (request.get("operation_id") or "new"),
-                    sanitize_remote(operation))
+                    sanitize_remote(operation),
+                    actor=self._transport_audit_actor(transport_actor))
             attempt_receipt = self.audit.begin(
                 action=policy_action, project=project, scope=scope,
                 input_reference=input_ref, policy=policy,
-                canonical_before=before)
+                canonical_before=before,
+                actor=self._transport_audit_actor(transport_actor))
             if action == "prepare":
                 result = self.relations.prepare(
                     project_id=project["project_id"],
@@ -636,7 +756,7 @@ class OrchestratorGateway:
                 result = self.relations.commit(
                     request.get("operation_id"),
                     review_packet_digest_confirm=review_digest,
-                    approved_by="WEB_CHATGPT",
+                    approved_by=transport_actor or "WEB_CHATGPT",
                     approval_note=request.get("approval_note"),
                     confirmation_id=confirmation_id)
                 input_ref = "relation-operation:%s" % request.get("operation_id")
@@ -656,7 +776,8 @@ class OrchestratorGateway:
                 policy=policy, canonical_before=before, canonical_after=after,
                 result={"status": result.get("status"),
                         "operation_id": result.get("operation_id"),
-                        "relation_id": (result.get("relation") or {}).get("relation_id")})
+                        "relation_id": (result.get("relation") or {}).get("relation_id")},
+                actor=self._transport_audit_actor(transport_actor))
             return response(
                 status=result.get("status") or "OK", project=project, scope=scope,
                 canonical_revision=after["revision"], result=sanitize_remote(result),
@@ -669,7 +790,9 @@ class OrchestratorGateway:
                                      attempt_receipt=attempt_receipt,
                                      canonical_before=before, project=project,
                                      scope=scope, policy=policy,
-                                     input_reference=input_ref)
+                                     input_reference=input_ref,
+                                     actor=self._transport_audit_actor(
+                                         transport_actor))
 
     # ------------------------------------------------------------------
     # Shared mechanics
@@ -733,8 +856,45 @@ class OrchestratorGateway:
             if owned:
                 canon.close()
 
+    def _resolve_workspace_project(self, working_dir, canon, candidates):
+        candidate_path = os.path.normcase(str(Path(working_dir).resolve()))
+        matches = []
+        for project in candidates:
+            project_id = project.get("project_id")
+            for root in project_directories(
+                    project_id, run_dir_path=str(self.run_dir)):
+                normalized_root = os.path.normcase(str(Path(root).resolve()))
+                boundary = normalized_root.rstrip("\\/") + os.sep
+                if (candidate_path == normalized_root
+                        or candidate_path.startswith(boundary)):
+                    matches.append((len(normalized_root), project_id))
+        if not matches:
+            raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
+        longest = max(length for length, _project_id in matches)
+        project_ids = sorted({project_id for length, project_id in matches
+                              if length == longest})
+        if len(project_ids) != 1:
+            raise ProjectResolutionError(
+                "PROJECT_CONTEXT_REQUIRED: working directory 命中多个项目")
+        resolved = resolve_project(
+            project_ids[0], canonical=canon, run_dir_path=str(self.run_dir))
+        resolved["method"] = "project_registry"
+        return resolved
+
+    def _known_projects(self, canon):
+        projects = {item["project_id"]: dict(item)
+                    for item in known_projects(canon)}
+        for project_id, entry in load_registry(str(self.run_dir)).items():
+            projects[project_id] = {
+                "project_id": project_id,
+                "title": entry.get("title", project_id),
+                "directories": list(entry.get("directories") or []),
+            }
+        return [projects[key] for key in sorted(projects)]
+
     @staticmethod
-    def _project_discovery_required(candidates, canonical_revision):
+    def _project_discovery_required(candidates, canonical_revision,
+                                    resolution_status="NOT_FOUND"):
         return response(
             status="PROJECT_CONTEXT_REQUIRED", project={}, scope={},
             canonical_revision=canonical_revision,
@@ -742,6 +902,7 @@ class OrchestratorGateway:
                 "project_id": None,
                 "resolved_project_id": None,
                 "resolution_method": None,
+                "resolution_status": resolution_status,
                 "known_projects": candidates,
             })
 
@@ -804,12 +965,14 @@ class OrchestratorGateway:
             raise GatewayError("INPUT_TOO_LARGE", "inline evidence exceeds 1 MiB")
         return raw
 
-    def _policy_stop(self, policy, project, scope, before, action, input_ref, result):
+    def _policy_stop(self, policy, project, scope, before, action, input_ref,
+                     result, actor=None):
         receipt = self.audit.record(
             action=action, project=project, scope=scope,
             input_reference=input_ref, policy=policy,
             canonical_before=before, canonical_after=before,
-            result={"status": policy["decision"], "canonical_write": False})
+            result={"status": policy["decision"], "canonical_write": False},
+            actor=actor)
         return response(
             status=policy["decision"], project=project, scope=scope,
             canonical_revision=before["revision"], result=result or {},
@@ -826,9 +989,22 @@ class OrchestratorGateway:
                 unique[row["provenance_id"]] = public_evidence(row)
         return [unique[key] for key in sorted(unique)]
 
+    @staticmethod
+    def _transport_audit_actor(actor_id):
+        if actor_id is None:
+            return None
+        return {"actor_id": actor_id, "role": "MCP_CLIENT"}
+
+    def _bind_policy_actor(self, policy, actor_id):
+        if actor_id is None:
+            return policy
+        bound = dict(policy)
+        bound["actor"] = self._transport_audit_actor(actor_id)
+        return bound
+
     def _audit_outcome(self, *, attempt_receipt, action, project, scope,
                        input_reference, policy, canonical_before,
-                       canonical_after, result):
+                       canonical_after, result, actor=None):
         """Finish a durable audit intent without changing workflow truth."""
         try:
             return self.audit.outcome(
@@ -836,7 +1012,8 @@ class OrchestratorGateway:
                 project=project, scope=scope,
                 input_reference=input_reference, policy=policy,
                 canonical_before=canonical_before,
-                canonical_after=canonical_after, result=result), []
+                canonical_after=canonical_after, result=result,
+                actor=actor), []
         except Exception as primary:
             try:
                 receipt = self.audit.continuation(
@@ -845,7 +1022,7 @@ class OrchestratorGateway:
                     input_reference=input_reference, policy=policy,
                     canonical_before=canonical_before,
                     canonical_after=canonical_after, result=result,
-                    failed_phase=type(primary).__name__)
+                    failed_phase=type(primary).__name__, actor=actor)
                 return receipt, [
                     "Primary audit outcome append failed; append-only "
                     "continuation recorded."]
@@ -868,7 +1045,7 @@ class OrchestratorGateway:
 
     def _write_error(self, exc, *, action, request, attempt_receipt=None,
                      canonical_before=None, project=None, scope=None,
-                     policy=None, input_reference=None):
+                     policy=None, input_reference=None, actor=None):
         if (attempt_receipt is not None and canonical_before is not None
                 and project is not None and scope is not None):
             try:
@@ -884,6 +1061,9 @@ class OrchestratorGateway:
                 "action": action, "actor": dict(ACTOR),
                 "delegation_mode": self.policy.delegation_mode,
             }
+            if actor is not None:
+                effective_policy = dict(effective_policy)
+                effective_policy["actor"] = actor
             receipt, audit_warnings = self._audit_outcome(
                 attempt_receipt=attempt_receipt, action=action,
                 project=project, scope=scope,
@@ -892,7 +1072,7 @@ class OrchestratorGateway:
                 canonical_before=canonical_before,
                 canonical_after=canonical_after,
                 result={"status": "ERROR",
-                        "error_code": type(exc).__name__})
+                        "error_code": type(exc).__name__}, actor=actor)
             body = self._error(
                 exc, project_id=(project or {}).get("project_id"))
             body["audit_receipt"] = receipt
@@ -906,6 +1086,8 @@ class OrchestratorGateway:
             policy = {"decision": "DENY", "reason": type(exc).__name__,
                       "action": action, "actor": dict(ACTOR),
                       "delegation_mode": self.policy.delegation_mode}
+            if actor is not None:
+                policy["actor"] = actor
             receipt = self.audit.record(
                 action=action, project=project, scope=scope,
                 input_reference=(input_reference or
@@ -913,7 +1095,8 @@ class OrchestratorGateway:
                                   if request.get("candidate_id")
                                   else "request:rejected")),
                 policy=policy, canonical_before=before, canonical_after=before,
-                result={"status": "ERROR", "error_code": type(exc).__name__})
+                result={"status": "ERROR", "error_code": type(exc).__name__},
+                actor=actor)
             body = self._error(exc, project_id=project_id)
             body["audit_receipt"] = receipt
             body["policy"] = policy

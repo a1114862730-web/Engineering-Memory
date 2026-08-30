@@ -8,10 +8,13 @@ from datetime import datetime
 from pathlib import Path
 
 from ingestion.receipt import load_receipt
+from ingestion.sensitivity import (SEMANTIC_SECRET_BLOCKED,
+                                   classify_source_content)
 from runtime.jcs import canonical_json
 
 from .canonical import CanonicalSession, ProjectRoomBindingError
-from .actor_registry import ENABLED, interpret_actor
+from .actor_project_bindings import ActorProjectBindings
+from .actor_registry import ActorRegistry, ENABLED
 from .contracts import receipt_candidate_type, receipt_semantic_profile
 from .goal_ledger import GoalLedgerStore
 from .handoff_snapshot import HandoffSnapshotStore
@@ -32,8 +35,6 @@ INGESTION_REVIEW = "REVIEW_REQUIRED"
 INGESTION_CONFLICT = "CONFLICT"
 INGESTION_REJECTED = "REJECTED"
 MAX_CLAIM_CHARS = 16000
-MCP_ACTOR = "WEB_CHATGPT"
-MCP_ACTOR_ROLE = "ORCHESTRATOR"
 OBSERVATION_REQUIRED_RECEIPT_TYPES = frozenset({
     "RUNTIME_ACCEPTANCE",
     "INCIDENT_HISTORY",
@@ -53,19 +54,24 @@ class ReceiptGateway:
     """Validate, bind and commit routine engineering receipts through WriteLoop."""
 
     def __init__(self, *, data_dir, run_dir, readmodel_dir, write_loop,
-                 policy, audit, goal_ledger=None):
+                 policy, audit, goal_ledger=None, actor_registry=None,
+                 actor_project_bindings=None):
         self.data_dir = str(Path(data_dir).resolve())
         self.run_dir = Path(run_dir)
         self.readmodel_dir = str(Path(readmodel_dir).resolve())
         self.write_loop = write_loop
         self.policy = policy
         self.audit = audit
+        self.actor_registry = actor_registry or ActorRegistry(self.run_dir)
+        self.actor_project_bindings = actor_project_bindings or \
+            ActorProjectBindings(self.run_dir)
         self.handoffs = HandoffSnapshotStore(self.run_dir)
         self.goal_ledger = goal_ledger or GoalLedgerStore(
             self.run_dir, canonical_root_dir=self.data_dir)
 
     def submit(self, raw_receipt, *, transport="MCP",
-               submission_scope=SUBMISSION_SCOPE_PROJECT):
+               submission_scope=SUBMISSION_SCOPE_PROJECT,
+               transport_actor=None):
         if submission_scope not in SUBMISSION_SCOPES:
             return self._base(
                 transport_status=TRANSPORT_OK,
@@ -83,7 +89,7 @@ class ReceiptGateway:
         try:
             receipt, digest = normalize_receipt(raw_receipt)
             self._validate_registered_actor(receipt)
-            self._validate_transport_actor(receipt, transport)
+            self._validate_transport_actor(transport_actor, transport)
             observation = self._validate_observation(receipt)
         except ReceiptValidationError as exc:
             body = self._base(
@@ -108,15 +114,30 @@ class ReceiptGateway:
                 reason_code=type(exc).__name__.upper(),
                 message="project could not be bound to exactly one canonical Room")
 
+        if (str(transport).upper() == "MCP" and transport_actor is not None
+                and not self.actor_project_bindings.check(
+                    transport_actor, project["project_id"])):
+            body = self._base(
+                receipt=receipt, digest=digest, project=project, room=room,
+                canonical_revision=before["revision"],
+                transport_status=TRANSPORT_OK,
+                ingestion_status=INGESTION_REJECTED,
+                reason_code="ACTOR_NOT_BOUND",
+                message="transport actor is not bound to resolved project")
+            body["candidate_created"] = False
+            return body
+
         existing, identity_conflict = self._existing_candidate(
             receipt, payload_hash, room["room_id"])
         if identity_conflict:
             return self._audited_no_write(
                 receipt, digest, project, scope, before,
-                INGESTION_CONFLICT, "RECEIPT_ID_REUSE", transport)
+                INGESTION_CONFLICT, "RECEIPT_ID_REUSE", transport,
+                transport_actor=transport_actor)
         if existing is not None:
             return self._replay(receipt, digest, project, room, scope, before,
-                                existing, transport)
+                                existing, transport,
+                                transport_actor=transport_actor)
         historical = self._historical_ingestion(payload_hash, room["room_id"])
         if historical is not None:
             historical_status = historical.get("status")
@@ -152,13 +173,15 @@ class ReceiptGateway:
         if baseline is not None and baseline != before["revision"]:
             return self._audited_no_write(
                 receipt, digest, project, scope, before,
-                INGESTION_CONFLICT, "BASELINE_REVISION_CONFLICT", transport)
+                INGESTION_CONFLICT, "BASELINE_REVISION_CONFLICT", transport,
+                transport_actor=transport_actor)
 
         git_verification = self._verify_git(receipt, project["project_id"])
         if git_verification["status"] == "CONFLICT":
             body = self._audited_no_write(
                 receipt, digest, project, scope, before,
-                INGESTION_CONFLICT, "GIT_EVIDENCE_CONFLICT", transport)
+                INGESTION_CONFLICT, "GIT_EVIDENCE_CONFLICT", transport,
+                transport_actor=transport_actor)
             body["git_verification"] = git_verification
             return body
 
@@ -167,14 +190,21 @@ class ReceiptGateway:
             return self._audited_no_write(
                 receipt, digest, project, scope, before,
                 INGESTION_REJECTED, "POLICY_%s" % policy["decision"], transport,
-                policy=policy)
+                policy=policy, transport_actor=transport_actor)
 
         input_ref = "receipt:%s" % receipt["receipt_id"]
         attempt = self.audit.begin(
             action="receipt.submit", project=project, scope=scope,
-            input_reference=input_ref, policy=policy, canonical_before=before)
+            input_reference=input_ref, policy=policy, canonical_before=before,
+            actor=self._audit_actor(transport_actor))
         candidate = None
+        sensitivity_diagnostic = None
         try:
+            sensitivity_preflight = classify_source_content(
+                payload.decode("utf-8"),
+                project_roots=self.write_loop._known_project_roots())
+            if sensitivity_preflight["decision"] == SEMANTIC_SECRET_BLOCKED:
+                sensitivity_diagnostic = sensitivity_preflight.get("diagnostic")
             semantic_profile, _known_semantic = receipt_semantic_profile(
                 receipt["receipt_type"])
             candidate = self.write_loop.intake_agent_report(
@@ -271,9 +301,11 @@ class ReceiptGateway:
             body["policy"] = policy
             body["approval_policy"] = approval_policy
             body["approved_by"] = approved_by
+            body["transport_actor"] = self._transport_actor(transport_actor)
             body["warnings"].extend(ledger_warnings)
             body["audit_receipt"], warning = self._audit_outcome(
-                attempt, project, scope, input_ref, policy, before, after, body)
+                attempt, project, scope, input_ref, policy, before, after, body,
+                transport_actor=transport_actor)
             if warning:
                 body["warnings"].append(warning)
             return body
@@ -287,7 +319,8 @@ class ReceiptGateway:
                 reason_code="EMH_TEMPORARILY_UNAVAILABLE",
                 message=type(exc).__name__)
             body["audit_receipt"], warning = self._audit_outcome(
-                attempt, project, scope, input_ref, policy, before, after, body)
+                attempt, project, scope, input_ref, policy, before, after, body,
+                transport_actor=transport_actor)
             if warning:
                 body["warnings"].append(warning)
             return body
@@ -302,8 +335,14 @@ class ReceiptGateway:
                 ingestion_status=INGESTION_REJECTED,
                 reason_code=reason,
                 message="receipt failed controlled intake")
+            if reason == "SECRET_BLOCKED" and sensitivity_diagnostic is not None:
+                body["diagnostic"] = {
+                    "field_path": sensitivity_diagnostic["field_path"],
+                    "rule_id": sensitivity_diagnostic["rule_id"],
+                }
             body["audit_receipt"], warning = self._audit_outcome(
-                attempt, project, scope, input_ref, policy, before, after, body)
+                attempt, project, scope, input_ref, policy, before, after, body,
+                transport_actor=transport_actor)
             if warning:
                 body["warnings"].append(warning)
             return body
@@ -322,7 +361,8 @@ class ReceiptGateway:
             body["exception_class"] = type(exc).__name__
             body["candidate_created"] = candidate_created
             body["audit_receipt"], warning = self._audit_outcome(
-                attempt, project, scope, input_ref, policy, before, after, body)
+                attempt, project, scope, input_ref, policy, before, after, body,
+                transport_actor=transport_actor)
             if warning:
                 body["warnings"].append(warning)
             raise
@@ -414,7 +454,7 @@ class ReceiptGateway:
         return found
 
     def _replay(self, receipt, digest, project, room, scope, snapshot,
-                candidate, transport):
+                candidate, transport, transport_actor=None):
         if candidate.get("status") == "DETECTED":
             try:
                 prepared = self.write_loop.prepare(candidate["candidate_id"])
@@ -461,7 +501,8 @@ class ReceiptGateway:
                         "ingestion_status": status,
                         "reason_code": "IDEMPOTENT_REPLAY",
                         "candidate_id": candidate.get("candidate_id"),
-                        "canonical_write": False})
+                        "canonical_write": False},
+                actor=self._audit_actor(transport_actor))
         except Exception as exc:
             body["warnings"].append(
                 "Replay audit append pending (%s)." % type(exc).__name__)
@@ -525,23 +566,38 @@ class ReceiptGateway:
     def _candidate_type(receipt):
         return receipt_candidate_type(receipt)
 
-    @staticmethod
-    def _validate_registered_actor(receipt):
-        partner = interpret_actor(receipt.get("actor"))
+    def _validate_registered_actor(self, receipt):
+        partner = self.actor_registry.show(receipt.get("actor"))
         if partner["onboarding_status"] != ENABLED:
             raise ReceiptValidationError(
+                "ACTOR_DISABLED" if partner["registered"] else
                 "ACTOR_NOT_REGISTERED",
                 "receipt actor is not a registered enabled AI Partner")
 
-    @staticmethod
-    def _validate_transport_actor(receipt, transport):
+    def _validate_transport_actor(self, transport_actor, transport):
         if str(transport).upper() != "MCP":
             return
-        if (receipt.get("actor") != MCP_ACTOR
-                or receipt.get("actor_role") != MCP_ACTOR_ROLE):
+        # ``None`` preserves protocol-independent in-process compatibility.
+        # The HTTP MCP surface always supplies an authenticated actor.
+        if transport_actor is None:
+            return
+        partner = self.actor_registry.show(transport_actor)
+        if not partner["registered"]:
             raise ReceiptValidationError(
-                "ACTOR_IDENTITY_CONFLICT",
-                "MCP receipts require actor WEB_CHATGPT and actor_role ORCHESTRATOR")
+                "ACTOR_NOT_REGISTERED", "transport actor is not registered")
+        if partner["onboarding_status"] != ENABLED:
+            raise ReceiptValidationError(
+                "ACTOR_DISABLED", "transport actor is disabled")
+
+    @staticmethod
+    def _transport_actor(actor_id):
+        if actor_id is None:
+            return None
+        return {"actor_id": actor_id, "role": "MCP_CLIENT"}
+
+    @classmethod
+    def _audit_actor(cls, actor_id):
+        return cls._transport_actor(actor_id)
 
     @staticmethod
     def _bounded_observation_text(value, field, *, nullable=False):
@@ -652,7 +708,8 @@ class ReceiptGateway:
         return "\n".join(head)[:MAX_CLAIM_CHARS]
 
     def _audited_no_write(self, receipt, digest, project, scope, before,
-                          ingestion_status, reason_code, transport, policy=None):
+                          ingestion_status, reason_code, transport, policy=None,
+                          transport_actor=None):
         policy = policy or self.policy.evaluate("receipt.submit", scope=scope)
         audit_receipt = self.audit.record(
             action="receipt.submit", project=project, scope=scope,
@@ -661,7 +718,8 @@ class ReceiptGateway:
             result={"transport_status": TRANSPORT_OK,
                     "ingestion_status": ingestion_status,
                     "reason_code": reason_code,
-                    "canonical_write": False})
+                    "canonical_write": False},
+            actor=self._audit_actor(transport_actor))
         body = self._base(
             receipt=receipt, digest=digest, project=project,
             canonical_revision=before["revision"],
@@ -673,7 +731,7 @@ class ReceiptGateway:
         return body
 
     def _audit_outcome(self, attempt, project, scope, input_ref, policy,
-                       before, after, result):
+                       before, after, result, transport_actor=None):
         try:
             return self.audit.outcome(
                 attempt_receipt=attempt, action="receipt.submit",
@@ -687,7 +745,8 @@ class ReceiptGateway:
                         "candidate_created": result.get("candidate_created"),
                         "canonical_effect": result.get("canonical_effect"),
                         "approved_by": result.get("approved_by"),
-                        "exception_class": result.get("exception_class")}), None
+                        "exception_class": result.get("exception_class")},
+                actor=self._audit_actor(transport_actor)), None
         except Exception as exc:
             pending = dict(attempt)
             pending.update({"audit_pending": True,

@@ -215,6 +215,17 @@ def _observation_binding_contract():
             "rewrite": False,
             "scope": "MCP_ONLY",
         },
+        "mcp_transport_identity_status": (
+            "RETIRED_FIXED_IDENTITY_COMPATIBILITY_EXAMPLE"),
+        "mcp_authenticated_transport_actor": {
+            "source": "OPAQUE_LOCAL_BEARER_CREDENTIAL",
+            "resolution": "credential_to_registered_actor_id",
+            "credential_storage": "SALTED_SHA256_VERIFIER_ONLY",
+            "caller_actor_string_trusted": False,
+            "membership_required_for_project_scope": True,
+            "separate_from_receipt_executor": True,
+            "credential_in_receipt_or_audit": False,
+        },
         "rules": [
             "observed_at and captured_at are distinct clocks and must not substitute for each other",
             "captured_at is machine generated and cannot be caller overridden",
@@ -388,6 +399,152 @@ def _candidate_action_contract(action):
     }
 
 
+def _onboarding_contract():
+    return {
+        "contract_version": "EMH_GENERIC_AI_ONBOARDING_V1",
+        "lifecycle": [
+            "EMH_LOCATE", "SELF_DISCOVER", "CAPABILITY_CHECK",
+            "ACTOR_RESOLVE_OR_REGISTER", "PROJECT_DISCOVER",
+            "PROJECT_BINDING", "TRANSPORT_CONFIG",
+            "SECRET_INJECTION_BOUNDARY", "RELOAD_IF_REQUIRED",
+            "AUTH_PROBE", "BOOTSTRAP", "WRITE_CONTRACT",
+            "REAL_ACCEPTANCE", "READY",
+        ],
+        "responsibilities": {
+            "AI": [
+                "EMH_LOCATE", "SELF_DISCOVER", "CAPABILITY_CHECK",
+                "PROJECT_DISCOVER", "TRANSPORT_CONFIG", "AUTH_PROBE",
+                "BOOTSTRAP", "WRITE_CONTRACT", "REAL_ACCEPTANCE",
+            ],
+            "OWNER": [
+                "ACTOR_REGISTRATION_AUTHORIZATION",
+                "PROJECT_BINDING_AUTHORIZATION", "SECRET_INJECTION",
+                "CLIENT_RELOAD_APPROVAL_WHEN_REQUIRED",
+            ],
+            "EMH": [
+                "STABLE_DISCOVERY_ENTRY", "NON_SECRET_LOCATOR_FACTS",
+                "IDENTITY_AUTHENTICATION", "MEMBERSHIP_ENFORCEMENT",
+                "PROJECT_RESOLUTION", "DIAGNOSTIC_RESPONSES",
+                "BOOTSTRAP_RECALL_RECEIPT_FRONT_DOOR",
+            ],
+            "CLIENT_ADAPTER": [
+                "MACHINE_LEVEL_DISCOVERY_INVOCATION",
+                "MCP_CAPABILITY_DECLARATION", "USER_OWNED_CONFIG_LOCATION",
+                "SECRET_CARRIER_MECHANISM", "RELOAD_SEMANTICS",
+                "TOOL_NAMESPACE_BEHAVIOR",
+            ],
+        },
+        "discovery": {
+            "step": "EMH_LOCATE",
+            "cli_command": "emh discover --json",
+            "machine_readable": True,
+            "locator_semantics": "STANDARD_USER_CONFIG_HOME",
+            "published_by": "MCP_GATEWAY_RESIDENT_STARTUP",
+            "source_of_truth": "CURRENT_GATEWAY_RUNTIME_CONFIGURATION",
+            "requires_repository_path": False,
+            "requires_project_path": False,
+            "requires_project_id": False,
+            "embeds_project_membership": False,
+            "contains_secret_material": False,
+            "endpoint_is_deployment_fact_not_protocol_semantics": True,
+            "next_step": "emh_project_discover",
+        },
+        "auth_probe": {
+            "tool": "emh_actor_context",
+            "mandatory_before": "BOOTSTRAP",
+            "tools_list_establishes_authentication": False,
+            "tool_visibility_establishes_onboarding_success": False,
+            "pass_conditions": {
+                "result.actor.registered": True,
+                "result.actor.onboarding_status": "ENABLED",
+                "result.actor.actor_id": "EXPECTED_ACTOR_ID",
+                "transport_authentication": "VALID",
+            },
+            "write_allowed_after_failure": False,
+        },
+        "diagnostics": {
+            "MCP_UNREACHABLE": {
+                "owner": "CLIENT_ADAPTER",
+                "action": "VERIFY_DISCOVERED_ENDPOINT_AND_RUNTIME",
+            },
+            "ACTOR_CREDENTIAL_REQUIRED": {"action": "OWNER_SECRET_INJECTION"},
+            "ACTOR_CREDENTIAL_INVALID": {
+                "action": "VERIFY_CARRIER_OR_ROTATE_CREDENTIAL_AND_RELOAD_IF_REQUIRED",
+            },
+            "ACTOR_DISABLED": {"action": "OWNER_ENABLE_ACTOR"},
+            "ACTOR_NOT_BOUND": {
+                "contract_meaning": "ACTOR_NOT_MEMBER",
+                "action": "OWNER_BIND_ACTOR_TO_PROJECT",
+            },
+            "PROJECT_NOT_FOUND": {
+                "action": "PROJECT_DISCOVER_OR_OWNER_REGISTER_PROJECT",
+            },
+            "SECRET_BLOCKED": {
+                "diagnostic_fields": ["field_path", "rule_id"],
+                "raw_value_returned": False,
+                "matched_substring_returned": False,
+                "credential_returned": False,
+            },
+        },
+        "receipt_producer_preflight": {
+            "sanitize_before_submit": True,
+            "machine_local_absolute_paths_allowed": False,
+            "portable_path_examples": [
+                "$CLIENT_HOME/config.yml", "<USER_HOME>/.client/config.yml",
+                "<PROJECT_ROOT>/relative/path",
+            ],
+            "secret_blocked_is_not_a_discovery_strategy": True,
+        },
+        "secret_injection": {
+            "LOCAL_ENV_CARRIER": {
+                "applicable_to": ["LOCAL_AI", "SELF_HOSTED_AI"],
+                "config_stores_env_reference_only": True,
+                "owner_injects_secret": True,
+                "ai_reads_secret_value": False,
+                "reload_may_be_required": True,
+            },
+            "HOST_UI_SECRET": {
+                "applicable_to": ["HOSTED_AI", "HOST_CONNECTOR"],
+                "trusted_host_ui_or_secret_mechanism": True,
+                "emh_authorization_protocol": "BEARER",
+                "credential_in_prompt_config_report_or_git": False,
+                "host_ui_implementation_in_scope": False,
+            },
+        },
+        "reload": {
+            "vocabulary": ["RELOAD_NOT_REQUIRED", "RELOAD_REQUIRED"],
+            "client_adapter_supplies_hint": True,
+            "emh_hardcodes_client_restart_commands": False,
+        },
+        "client_adapter_descriptor": {
+            "form": "DOCUMENTED_DESCRIPTOR_NOT_CODE_REGISTRY",
+            "fields": [
+                "client", "emh_discovery_method", "mcp_transport",
+                "config_layer", "secret_carrier", "reload_semantics",
+                "tool_namespace", "self_discovery_hint",
+            ],
+            "deepseek_harness_example": {
+                "client": "DeepSeek Harness",
+                "emh_discovery_method": "STANDARD_USER_CONFIG_EMH_LOCATOR",
+                "mcp_transport": "streamable-http",
+                "config_layer": "user-owned Cordis patch",
+                "secret_carrier": "LOCAL_ENV_CARRIER",
+                "reload_semantics": (
+                    "RELOAD_REQUIRED when env is injected after process start"),
+                "tool_namespace": "mcp__<serverName>__<tool>",
+                "self_discovery_hint": "read the standard per-user EMH locator",
+            },
+        },
+        "credential_owner_actions": {
+            "ISSUE": "actor register",
+            "ROTATE_OR_RENEW": "actor rotate-credential",
+            "REVOKE_ACCESS": "actor disable",
+            "RESTORE_ACCESS": "actor enable",
+            "new_aliases_added": False,
+        },
+    }
+
+
 def build_write_frontdoor_contract():
     """Return a fresh JSON-compatible discovery contract with no runtime state."""
     actions = {
@@ -406,6 +563,7 @@ def build_write_frontdoor_contract():
             "read_only": True,
             "requires_project_context": False,
         },
+        "generic_ai_onboarding": _onboarding_contract(),
         "intent_routes": {
             "record_engineering_result_or_friction": {
                 "tool": "emh_submit_engineering_receipt",
@@ -467,6 +625,13 @@ def build_write_frontdoor_contract():
                 "RETRYABLE_ERROR": "Transport friction; no ingestion terminal state formed.",
             },
             "receipt_semantics": _receipt_semantics_contract(),
+            "identity_separation": {
+                "transport_actor": (
+                    "authenticated MCP client identity resolved from a local credential"),
+                "executor_actor": "receipt.actor plus receipt.actor_role provenance",
+                "may_differ": True,
+                "transport_actor_rewrites_executor": False,
+            },
         },
         "observation_binding": _observation_binding_contract(),
         "git_contract": _git_contract(),
@@ -556,7 +721,9 @@ def build_write_frontdoor_contract():
             "caller_may_select_room": False,
             "caller_confirm_or_public_digests_are_trusted_approval": False,
             "tool_visibility_grants_write_authority": False,
-            "server_actor_identity_is_fixed": True,
+            "server_actor_identity_is_fixed": False,
+            "mcp_caller_actor_self_claim_trusted": False,
+            "mcp_credential_material_recorded": False,
             "secrets_allowed_in_receipt_or_candidate": False,
         },
         "architecture_invariants": {

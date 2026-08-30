@@ -30,6 +30,7 @@ Agent 不得从聊天意图直接推导工具参数。在调用 EMH 之前，必
 
 | 工具 | 现有用途 | 边界 |
 | --- | --- | --- |
+| `emh_actor_context` | 查看已认证 Actor 的 identity 状态与当前 Project bindings | 只读；需要有效 Actor credential，不要求 Project membership |
 | `emh_bootstrap` | 通过 project context、`CURRENT_CONTEXT` recall 与 projection inspection 恢复工程项目上下文 | 只读、幂等；要求显式 `project_id`，任何不一致均 fail-closed |
 | `emh_project_context` | 加载当前项目的 GLOBAL + ACTIVE Room 上下文与 CLOSED catalog | 只读 |
 | `emh_recall` | 按项目作用域执行确定性 Recall | 只读；intent 使用现有闭集 |
@@ -39,6 +40,64 @@ Agent 不得从聊天意图直接推导工具参数。在调用 EMH 之前，必
 | `emh_memory_work` | 通过现有受控 WriteLoop 处理 Memory Candidate | 含写 action；必须受 policy、review 与本文闭集约束 |
 | `emh_submit_engineering_receipt` | 通过共享 Receipt Gateway 提交 `EMH_ENGINEERING_FACT_RECEIPT_V1` | 非只读、幂等；普通机器合同完整记录经既有 WriteLoop/Pipeline 晋升，MANUAL/不完整证据停审 |
 | `emh_relation_work` | 对显式 Canonical Relation 执行现有受控 prepare/commit 工作流 | high-impact commit 只消费本地 CLI 签发的现有 operation-bound confirmation；Agent 自报无效 |
+
+## 3.1 通用 Actor 准入与本地认证
+
+MCP transport 不再永久等同于 `WEB_CHATGPT`。本地 owner 先在现有 CLI 控制面注册稳定 Actor；注册不要求 Project、Room、任务、Goal 或 workspace：
+
+```text
+emh actor register CLAUDE_LOCAL
+emh actor list
+emh actor show CLAUDE_LOCAL
+emh actor disable CLAUDE_LOCAL
+emh actor enable CLAUDE_LOCAL
+```
+
+首次 `register` 返回一次 opaque local credential。EMH 运行态只持久化 salted verifier，不持久化 credential 明文；credential 不得进入 Git、Receipt、Candidate、Canonical、Gateway audit 或日志。若 credential 丢失，本协议不授权从 verifier 恢复明文，也不授权 caller 自报 `{"actor":"CLAUDE_LOCAL"}` 代替认证。
+
+MCP client 对 `127.0.0.1:8790/mcp` 的请求使用：
+
+```text
+Authorization: Bearer <local-actor-credential>
+```
+
+服务端执行 `credential → registered enabled actor_id`。缺失、未知或 disabled credential 分别 fail closed；Actor name、client name、model name及 Receipt 的 `actor` 字段均不是 transport authentication。
+
+## 3.2 Actor 与现有 Project 的最小 Binding
+
+Actor 可以保持零 Project，也可以加入多个 Project；一个 Project 可以保持零 Actor，也可以绑定多个 Actor。Owner 只对现有 Project 维护 membership：
+
+```text
+emh project bind-actor CLAUDE_LOCAL project:engineering-memory
+emh project list-actors project:engineering-memory
+emh project unbind-actor CLAUDE_LOCAL project:engineering-memory
+```
+
+Binding 只表达 `actor_id ↔ project_id`，不表达 owner/editor/viewer、任务岗位、永久 authority、Room membership 或 Session。`unbind` 只移除当前 membership，不修改历史 Receipt、Candidate、Provenance 或 Canonical，也不删除 Actor 或 Project。
+
+Project-scoped Bootstrap、Recall、Context、Candidate inspection、Relation 与所有写调用至少要求：
+
+```text
+registered enabled Actor
++ resolved Project
++ valid Actor-to-Project binding
++ existing system-resolved Room
++ existing Receipt/Candidate policy gates
+```
+
+`ACTOR_NOT_REGISTERED`、`ACTOR_DISABLED`、`ACTOR_NOT_BOUND`、`AMBIGUOUS`、`NOT_FOUND` 或 resolution conflict 均不得进入写路径。未绑定但已认证的 Actor仍可使用 `emh_actor_context` 和 `emh_project_discover`；`emh_write_contract` 保持 context-free、read-only，便于发现 onboarding 要求。
+
+## 3.3 Project Resolution 闭集
+
+通用 MCP client 使用同一 Project Registry、Project Discovery 与 Canonical Room resolver。确定性优先级为：
+
+1. explicit `project_id`；
+2. exact / longest workspace mapping；
+3. registered project root；
+4. unique query alias；
+5. natural-language candidate discovery（只返回候选，不作 best guess）。
+
+若同时提供的 explicit Project 与 workspace/query 事实冲突，返回 resolution conflict；低优先级信息不得覆盖高优先级。最终只允许 `RESOLVED` 进入 project-scoped 操作；`AMBIGUOUS` 与 `NOT_FOUND` 均禁止写。Caller 始终不提供 `room_id`，Project → exactly one ACTIVE/default-detail Project Room 继续由既有 Canonical resolver 完成。
 
 ## 4. Read Flow
 
@@ -110,6 +169,15 @@ Candidate 不等于 Durable Canonical Memory；普通记录由 `EMH_MACHINE_CONT
 
 High-impact Relation 的 confirmation 生产入口是本地 CLI：`emh relation confirm-local <operation_id> --review-packet-digest-confirm <digest> --approved-by <local_actor>`。它直接复用 `RelationWork.confirm_local` 的 operation binding、one-shot、默认 15 分钟 TTL 与 append-only confirmation audit；MCP `relation.commit` 只消费它，不能由 `confirm=true` 或 AI 自报签发。
 
+MCP transport Actor 与 Receipt executor provenance 严格分离：
+
+```text
+Authorization credential → transport_actor
+Receipt actor + actor_role → executor provenance
+```
+
+两者可以相同，也可以不同。Transport authentication 不改写 Receipt executor；Receipt executor 字段也不能认证 MCP caller。响应与 Gateway audit 单独保留 transport Actor，既有 Agent Report / Provenance 路径继续保留 Receipt executor；credential material 两边都不记录。
+
 `emh_memory_work(action="create", ...)` 的存在不构成绕过 Receipt-first 主链的授权。只有明示合同、任务授权与 policy 同时允许时，才可进入对应 Candidate action。
 
 ## 7. `emh_memory_work` 现有闭集
@@ -178,3 +246,125 @@ request schema。
 `tools/list → emh_write_contract → emh_submit_engineering_receipt` 是记录工程结果、失败、
 阻塞或摩擦的默认发现链。`emh_memory_work` 只在任务明示 Candidate 操作且 policy 允许时
 使用；不得把内部 Candidate 状态暴露成 Agent 必须自行编排的正常提交流程。
+
+## 11. Generic AI Onboarding Lifecycle
+
+本协议面向标准 MCP client，而不是为每家 AI 建一套 Core adapter。ChatGPT、Claude Code、Cursor、Cline、DeepSeek、K3、Codex 与未来 MCP client 共用以下生命周期：
+
+```text
+EMH_LOCATE
+→ SELF_DISCOVER
+→ CAPABILITY_CHECK
+→ ACTOR_RESOLVE_OR_REGISTER
+→ PROJECT_DISCOVER
+→ PROJECT_BINDING
+→ TRANSPORT_CONFIG
+→ SECRET_INJECTION_BOUNDARY
+→ RELOAD_IF_REQUIRED
+→ AUTH_PROBE
+→ BOOTSTRAP
+→ WRITE_CONTRACT
+→ REAL_ACCEPTANCE
+→ READY
+```
+
+### 11.1 EMH_LOCATE 与 Project 分离
+
+`EMH_LOCATE` 是第 0 步。当前 deployment adapter 在 Gateway resident 启动时，把当前实际 endpoint、protocol 与 CLI entry 发布到标准 user-config 语义下的 `EMH_DISCOVERY_LOCATOR_V1`；`emh discover` 读取同一闭集 locator 并输出 JSON。Locator 的固定语义是“标准用户配置目录中的 EMH 门牌号”，不是某个 Windows 用户路径、仓库路径、端口或 Scheduled Task 名。
+
+Client Adapter 按跨平台 user-config 约定解析门牌号：显式 `EMH_DISCOVERY_LOCATOR` override（受控测试/部署）优先，其次为 `$XDG_CONFIG_HOME/emh/locator.json`、`$LOCALAPPDATA/emh/locator.json`、`$APPDATA/emh/locator.json`，最后为 `<USER_HOME>/.config/emh/locator.json`。这些是 adapter 解析规则；协议不把任一当前机器展开后的绝对路径写死。
+
+Locator 不要求 repo path、project path 或 `project_id`，不包含 Project membership、业务内容、credential、verifier、token、Canonical 或 Candidate payload。endpoint 与 CLI entry 是当前 deployment fact，不是跨平台协议常量。定位成功后，Project 获取必须继续调用现有 `emh_project_discover` / Project Registry；禁止把 Project 清单塞入 locator，也禁止全盘扫描 Git 仓库猜 Project。
+
+### 11.2 责任边界
+
+- AI：执行 `EMH_LOCATE`、self-discovery、capability check、`PROJECT_DISCOVER`、transport config、`AUTH_PROBE`、Bootstrap、Write Contract 与 real acceptance。
+- Owner：授权 Actor registration 与 Project binding；通过可信边界注入 secret；必要时批准 client reload。
+- EMH：发布稳定、机器可读、零 secret 的 discovery facts；执行 identity authentication、membership enforcement、Project resolution、diagnostic、Bootstrap/Recall/Receipt Front Door。
+- Client Adapter：知道如何读取 machine-level locator，并声明 MCP capability、用户配置层、secret carrier、reload semantics 与 tool namespace。
+
+不得为此新建 onboarding state machine、daemon/service、diagnostic service、client registry 或第二套 installation registry。
+
+### 11.3 强制 AUTH_PROBE
+
+`tools/list success != authenticated`，`tool visibility != onboarding success`。任何 MCP AI 在 Bootstrap 前必须调用 `emh_actor_context`，并同时验证：
+
+```yaml
+result.actor.registered: true
+result.actor.onboarding_status: ENABLED
+result.actor.actor_id: <expected actor>
+authentication: valid
+```
+
+任一条件失败均禁止 Bootstrap 后的真实写入。`emh_actor_context` 不要求 Project membership；Project-scoped Bootstrap 仍会独立执行 membership gate。
+
+### 11.4 Diagnostic Contract
+
+| 状态 | 责任/动作 |
+| --- | --- |
+| `MCP_UNREACHABLE` | Client Adapter 检查 locator 返回的 endpoint 与 runtime |
+| `ACTOR_CREDENTIAL_REQUIRED` | Owner 通过可信 carrier 注入 secret |
+| `ACTOR_CREDENTIAL_INVALID` | 检查 carrier；必要时 `actor rotate-credential` 并按 client hint reload |
+| `ACTOR_DISABLED` | Owner 执行 `actor enable` |
+| `ACTOR_NOT_BOUND` | 现有码，合同含义等同 `ACTOR_NOT_MEMBER`；Owner bind Actor to Project |
+| `PROJECT_NOT_FOUND` | 执行 project discovery；若确实不存在，由 Owner 注册 Project |
+| `SECRET_BLOCKED` | 读取零原文 `diagnostic.field_path` 与 `diagnostic.rule_id`，先 sanitize 再提交 |
+
+`SECRET_BLOCKED` 响应禁止包含命中原文、matched substring、credential/token、regex capture、secret value 或 path 原文值。它只指出安全结构位置与稳定规则标识。
+
+### 11.5 Secret Carrier 与 Reload
+
+`LOCAL_ENV_CARRIER` 适用于 local/self-hosted AI：config 只保存 env reference，Owner 注入 secret，AI 不读取值；若进程已启动，Client Adapter 可返回 `RELOAD_REQUIRED`。
+
+`HOST_UI_SECRET` 适用于 hosted AI / Host connector：Owner 通过可信 Host UI 或 connector secret mechanism 输入；EMH wire protocol 仍为 Authorization Bearer；credential 不得进入 prompt、config report 或 Git。本协议只定义该合同，不实现 ChatGPT Host UI 或 hosted secret adapter。
+
+Reload 闭集只有 `RELOAD_NOT_REQUIRED` 与 `RELOAD_REQUIRED`。具体操作 hint 由 Client Adapter 给出；EMH 不硬编码 DeepSeek、K3、Cursor、Claude 或其他 client 的 restart 命令。
+
+### 11.6 Client Adapter Descriptor
+
+Descriptor 仅为文档形态，不是 code registry/schema。最小字段为：
+
+```yaml
+client:
+emh_discovery_method:
+mcp_transport:
+config_layer:
+secret_carrier:
+reload_semantics:
+tool_namespace:
+self_discovery_hint:
+```
+
+DeepSeek Harness 首个真实样例：
+
+```yaml
+client: DeepSeek Harness
+emh_discovery_method: STANDARD_USER_CONFIG_EMH_LOCATOR
+mcp_transport: streamable-http
+config_layer: user-owned Cordis patch
+secret_carrier: LOCAL_ENV_CARRIER
+reload_semantics: RELOAD_REQUIRED when env injected after process start
+tool_namespace: mcp__<serverName>__<tool>
+self_discovery_hint: read the standard per-user EMH locator
+```
+
+不得在 descriptor 中硬编码当前用户或仓库的绝对路径。
+
+### 11.7 Receipt Producer Preflight 与 Owner UX
+
+Receipt producer 必须在提交前主动 sanitize。机器本地绝对路径不得直接进入 Receipt/Canonical；应改写为 `$CLIENT_HOME/config.yml`、`<USER_HOME>/.client/config.yml` 或 `<PROJECT_ROOT>/relative/path`。`SECRET_BLOCKED` 是 fail-closed gate，不是靠试错发现内容禁令的策略；本包不改变 frozen sensitivity matcher 的跨平台策略。
+
+Owner credential UX 只复用现有动作：
+
+```text
+ISSUE           → actor register
+ROTATE / RENEW  → actor rotate-credential
+REVOKE ACCESS   → actor disable
+RESTORE ACCESS  → actor enable
+```
+
+普通用户无需理解 salt、verifier、SHA-256 或 registry internal schema；本包不新增 `renew` / `revoke` alias。
+
+不同客户端的配置文件位置、UI 或 header 语法属于部署 adapter；Actor Registry、Binding、Project Resolution、Room Resolution、Receipt Gateway、WriteLoop 与 Canonical Pipeline保持同一 Core。本阶段只实现 local-first loopback transport 与 Windows 现有 resident adapter 边界，不声明 Linux systemd、macOS launchd、跨平台 installer、OAuth、RBAC、persistent Session 或 SaaS 已完成。
+
+ChatGPT compatibility 由 `WEB_CHATGPT` 作为普通 registered Actor + local credential + Project binding 保留；它不再是 MCP 协议本身的身份。现有 CLI Receipt path 不使用 MCP credential，但继续在共享 Receipt Gateway 校验 executor Actor registration 并复用同一 Project → Room → WriteLoop → Canonical 主路。

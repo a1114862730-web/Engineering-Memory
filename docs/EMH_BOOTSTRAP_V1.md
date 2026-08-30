@@ -23,6 +23,25 @@
 
 ## 启动读链
 
+### 0. AUTH_PROBE
+
+首次接入或新 MCP client 必须在 Bootstrap 前调用：
+
+```text
+emh_actor_context()
+```
+
+`tools/list success != authenticated`，`tool visibility != onboarding success`。只有响应同时满足以下条件才可继续：
+
+```yaml
+status: OK
+result.actor.registered: true
+result.actor.onboarding_status: ENABLED
+result.actor.actor_id: <expected actor>
+```
+
+缺失 credential、无效 credential、disabled Actor 或 identity 不符均必须停止，不得继续真实写入。`emh_actor_context` 不要求 Project membership；后续 Project-scoped 调用仍独立执行 binding gate。
+
 ### 1. 解析项目
 
 调用：
@@ -150,15 +169,15 @@ ENGINEERING_CONTEXT_READY:
 ENGINEERING_CONTEXT_NOT_READY:
   project_id: project:... | null
   observed_canonical_revisions: []
-  failed_step: emh_project_context | emh_recall | emh_inspect | revision_consistency
+  failed_step: emh_actor_context | emh_project_context | emh_recall | emh_inspect | revision_consistency
   error: ...
   evidence_gaps: []
 ```
 
 ## 权限与安全边界
 
-- Bootstrap 全程只调用 `emh_project_context`、`emh_recall`、`emh_inspect`。
+- MCP Bootstrap 全程只调用 `emh_actor_context`、`emh_project_context`、`emh_recall`、`emh_inspect`；本地 CLI 入口不以 MCP credential 作为 transport authentication。
 - 不调用 `emh_memory_work`、`emh_relation_work` 或 `emh_submit_engineering_receipt`。
 - 不读取、输出或传递 tunnel runtime key、Credential Manager blob、写入令牌或其他 secret。
-- MCP 固定 Actor/Policy/Audit、Room 解析、confirmation 与 Canonical transaction 边界继续生效；Bootstrap 不绕过这些边界。
+- MCP authenticated Actor、Policy/Audit、Room 解析、confirmation 与 Canonical transaction 边界继续生效；Bootstrap 不绕过这些边界。
 - `ENGINEERING_CONTEXT_READY` 只证明该 revision 的读上下文已经恢复，不证明内容已完成迁移、不批准 Canonical 写入，也不授权 Git 操作。

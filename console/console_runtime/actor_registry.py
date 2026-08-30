@@ -1,34 +1,68 @@
-"""Registered AI Partner identities for the operational EMH boundary.
+"""Stable local AI identities and opaque MCP credential verification.
 
-The registry answers only whether an identity is registered and enabled.  It
-is not IAM, a permanent role table, or an action-permission matrix.  Receipt
-roles describe one task's execution context and are validated by the Receipt
-contract, not assigned here.
+This registry owns identity registration only. Project membership lives in
+``actor_project_bindings`` and task roles remain Receipt facts. Built-in
+actors preserve compatibility, while owner-created records in the runtime
+directory make the registry lifecycle-capable without an account database.
 """
 from copy import deepcopy
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+from tempfile import NamedTemporaryFile
+
+from runtime.writer_lock import WriterLock
+
+from .candidate_store import now_iso
+from .paths import run_dir
 
 
-AGENT_REGISTRY_VERSION = "EMH_AI_PARTNER_IDENTITY_REGISTRY_V2"
+AGENT_REGISTRY_VERSION = "EMH_AI_PARTNER_IDENTITY_REGISTRY_V3"
+REGISTRY_FILENAME = "actor-registry.json"
 ENABLED = "ENABLED"
+DISABLED = "DISABLED"
 PENDING_AUTHORIZATION = "PENDING_AUTHORIZATION"
+_ACTOR_ID = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 
 _PARTNERS = {
     "WEB_CHATGPT": {
         "agent_id": "WEB_CHATGPT",
         "actor_id": "WEB_CHATGPT",
         "onboarding_status": ENABLED,
+        "registration_source": "BUILTIN_COMPATIBILITY",
     },
     "CODEX": {
         "agent_id": "CODEX",
         "actor_id": "CODEX",
         "onboarding_status": ENABLED,
+        "registration_source": "BUILTIN_COMPATIBILITY",
     },
     "DEEPSEEK": {
         "agent_id": "DEEPSEEK",
         "actor_id": "DEEPSEEK",
         "onboarding_status": ENABLED,
+        "registration_source": "BUILTIN_COMPATIBILITY",
     },
 }
+
+
+class ActorRegistryError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def normalize_actor_id(actor_id):
+    normalized = str(actor_id or "").strip().upper()
+    if not _ACTOR_ID.fullmatch(normalized):
+        raise ActorRegistryError(
+            "INVALID_ACTOR_ID",
+            "actor_id must match [A-Z][A-Z0-9_]{1,63}")
+    return normalized
 
 
 def _pending_agent(agent_id):
@@ -39,12 +73,191 @@ def _pending_agent(agent_id):
     }
 
 
-def interpret_actor(actor_id):
+def _public(record, *, registered):
+    body = {key: deepcopy(value) for key, value in record.items()
+            if key not in ("credential_salt", "credential_verifier")}
+    body["registered"] = bool(registered)
+    body["credential_configured"] = bool(record.get("credential_verifier"))
+    body["registry_version"] = AGENT_REGISTRY_VERSION
+    body["registry_semantics"] = "IDENTITY_REGISTRATION_ONLY"
+    return body
+
+
+class ActorRegistry:
+    """Runtime-local Actor lifecycle with verifier-only credential storage."""
+
+    def __init__(self, run_dir_path=None):
+        self.root = Path(run_dir_path or run_dir())
+        self.path = self.root / REGISTRY_FILENAME
+        self._lock = WriterLock(str(self.root / "actor-registry-lock"))
+
+    def _load(self):
+        if not self.path.exists():
+            return {}
+        try:
+            value = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ActorRegistryError(
+                "ACTOR_REGISTRY_UNAVAILABLE",
+                "actor registry cannot be read") from exc
+        if (not isinstance(value, dict)
+                or value.get("registry_version") != AGENT_REGISTRY_VERSION
+                or not isinstance(value.get("actors"), dict)):
+            raise ActorRegistryError(
+                "ACTOR_REGISTRY_INVALID",
+                "actor registry has an unsupported structure")
+        return value["actors"]
+
+    def _write(self, actors):
+        self.root.mkdir(parents=True, exist_ok=True)
+        body = {
+            "registry_version": AGENT_REGISTRY_VERSION,
+            "actors": {key: actors[key] for key in sorted(actors)},
+        }
+        self._lock.acquire(writer_id="actor-registry-%d" % os.getpid())
+        temporary = None
+        try:
+            with NamedTemporaryFile(
+                    mode="w", encoding="utf-8", newline="", delete=False,
+                    dir=str(self.root), prefix=".actor-registry-",
+                    suffix=".tmp") as handle:
+                temporary = Path(handle.name)
+                json.dump(body, handle, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"))
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
+            self._lock.release()
+
+    @staticmethod
+    def _credential_record(credential):
+        if not isinstance(credential, str) or len(credential) < 16:
+            raise ActorRegistryError(
+                "INVALID_ACTOR_CREDENTIAL",
+                "actor credential must contain at least 16 characters")
+        salt = secrets.token_bytes(16)
+        verifier = hashlib.sha256(salt + credential.encode("utf-8")).hexdigest()
+        return salt.hex(), verifier
+
+    def register(self, actor_id, *, credential=None):
+        actor_id = normalize_actor_id(actor_id)
+        actors = self._load()
+        if actor_id in actors:
+            record = actors[actor_id]
+            if record.get("credential_verifier"):
+                return {"created": False, "credential": None,
+                        "actor": _public(record, registered=True)}
+            issued = credential if credential is not None else secrets.token_urlsafe(32)
+            salt, verifier = self._credential_record(issued)
+            record["credential_salt"] = salt
+            record["credential_verifier"] = verifier
+            record["updated_at"] = now_iso()
+            actors[actor_id] = record
+            self._write(actors)
+            return {"created": False, "credential_issued": True,
+                    "credential": issued,
+                    "actor": _public(record, registered=True)}
+        issued = credential if credential is not None else secrets.token_urlsafe(32)
+        salt, verifier = self._credential_record(issued)
+        now = now_iso()
+        record = {
+            "agent_id": actor_id,
+            "actor_id": actor_id,
+            "onboarding_status": ENABLED,
+            "registration_source": "LOCAL_OWNER",
+            "registered_at": now,
+            "updated_at": now,
+            "credential_salt": salt,
+            "credential_verifier": verifier,
+        }
+        actors[actor_id] = record
+        self._write(actors)
+        return {"created": True, "credential": issued,
+                "actor": _public(record, registered=True)}
+
+    def rotate_credential(self, actor_id):
+        actor_id = normalize_actor_id(actor_id)
+        actors = self._load()
+        record = actors.get(actor_id)
+        if record is None:
+            raise ActorRegistryError(
+                "ACTOR_NOT_REGISTERED", "actor is not registered")
+        issued = secrets.token_urlsafe(32)
+        salt, verifier = self._credential_record(issued)
+        record["credential_salt"] = salt
+        record["credential_verifier"] = verifier
+        record["updated_at"] = now_iso()
+        actors[actor_id] = record
+        self._write(actors)
+        return {"rotated": True, "credential": issued,
+                "actor": _public(record, registered=True)}
+
+    def show(self, actor_id):
+        try:
+            normalized = normalize_actor_id(actor_id)
+        except ActorRegistryError:
+            normalized = str(actor_id or "").strip().upper() or None
+        dynamic = self._load().get(normalized)
+        if dynamic is not None:
+            return _public(dynamic, registered=True)
+        builtin = _PARTNERS.get(normalized)
+        if builtin is not None:
+            return _public(builtin, registered=True)
+        return _public(_pending_agent(normalized), registered=False)
+
+    def list(self):
+        merged = {key: deepcopy(value) for key, value in _PARTNERS.items()}
+        merged.update(self._load())
+        return [_public(merged[key], registered=True) for key in sorted(merged)]
+
+    def set_enabled(self, actor_id, enabled):
+        actor_id = normalize_actor_id(actor_id)
+        actors = self._load()
+        record = actors.get(actor_id)
+        if record is None:
+            builtin = _PARTNERS.get(actor_id)
+            if builtin is None:
+                raise ActorRegistryError(
+                    "ACTOR_NOT_REGISTERED", "actor is not registered")
+            record = deepcopy(builtin)
+            record.update({
+                "registered_at": now_iso(),
+                "credential_salt": None,
+                "credential_verifier": None,
+            })
+        record["onboarding_status"] = ENABLED if enabled else DISABLED
+        record["updated_at"] = now_iso()
+        actors[actor_id] = record
+        self._write(actors)
+        return _public(record, registered=True)
+
+    def authenticate(self, credential):
+        if not isinstance(credential, str) or not credential:
+            raise ActorRegistryError(
+                "ACTOR_CREDENTIAL_REQUIRED", "actor credential is required")
+        encoded = credential.encode("utf-8")
+        for _actor_id, record in sorted(self._load().items()):
+            salt = record.get("credential_salt")
+            verifier = record.get("credential_verifier")
+            if not isinstance(salt, str) or not isinstance(verifier, str):
+                continue
+            try:
+                actual = hashlib.sha256(bytes.fromhex(salt) + encoded).hexdigest()
+            except ValueError:
+                continue
+            if hmac.compare_digest(actual, verifier):
+                if record.get("onboarding_status") != ENABLED:
+                    raise ActorRegistryError(
+                        "ACTOR_DISABLED", "authenticated actor is disabled")
+                return _public(record, registered=True)
+        raise ActorRegistryError(
+            "ACTOR_CREDENTIAL_INVALID", "actor credential is not recognized")
+
+
+def interpret_actor(actor_id, run_dir_path=None):
     """Return detached registration facts; unknown identities fail closed."""
-    normalized = str(actor_id or "").strip().upper() or None
-    known = _PARTNERS.get(normalized)
-    record = deepcopy(known) if known is not None else _pending_agent(normalized)
-    record["registered"] = known is not None
-    record["registry_version"] = AGENT_REGISTRY_VERSION
-    record["registry_semantics"] = "IDENTITY_REGISTRATION_ONLY"
-    return record
+    return ActorRegistry(run_dir_path).show(actor_id)
