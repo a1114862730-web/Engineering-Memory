@@ -21,6 +21,46 @@ PROFILE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 CREDENTIAL_TARGET_PATTERN = re.compile(
     r"^EMH/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _LOG_FIELDS = frozenset(("profile", "returncode", "error_code"))
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_CHILD_TERMINATION_TIMEOUT_SECONDS = 5
+_PROCESS_LIFETIME_JOB_HANDLE = None
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
 
 
 class CREDENTIALW(ctypes.Structure):
@@ -72,6 +112,70 @@ def _log(run_dir, status, **fields):
         handle.write(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n")
 
 
+def _load_job_api():
+    if sys.platform != "win32":
+        raise RuntimeError("Windows Job Objects are required")
+    kernel32 = ctypes.WinDLL("Kernel32.dll", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [
+        wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _last_windows_error():
+    return ctypes.WinError(ctypes.get_last_error())
+
+
+def _bind_current_process_to_kill_on_close_job():
+    """Bind this wrapper and all future children to its process lifetime."""
+    global _PROCESS_LIFETIME_JOB_HANDLE
+    if _PROCESS_LIFETIME_JOB_HANDLE is not None:
+        raise RuntimeError("process lifetime job is already initialized")
+    kernel32 = _load_job_api()
+    job_handle = kernel32.CreateJobObjectW(None, None)
+    if not job_handle:
+        raise _last_windows_error()
+    try:
+        limits = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        limits.BasicLimitInformation.LimitFlags = (
+            _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        if not kernel32.SetInformationJobObject(
+                job_handle, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise _last_windows_error()
+        if not kernel32.AssignProcessToJobObject(
+                job_handle, kernel32.GetCurrentProcess()):
+            raise _last_windows_error()
+    except BaseException:
+        kernel32.CloseHandle(job_handle)
+        raise
+    # CreateJobObjectW(NULL, NULL) returns a non-inheritable handle.  Keep the
+    # sole handle open for the wrapper process lifetime: closing it here would
+    # also kill this wrapper, while process termination closes it in the kernel
+    # and atomically terminates every process in the nested job.
+    _PROCESS_LIFETIME_JOB_HANDLE = job_handle
+
+
+def _terminate_spawned_child(process):
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=_CHILD_TERMINATION_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=_CHILD_TERMINATION_TIMEOUT_SECONDS)
+
+
 def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                actor_credential_target=DEFAULT_ACTOR_CREDENTIAL_TARGET,
                doctor=False):
@@ -106,14 +210,30 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
             "--mcp.discovery-extra-headers",
             "Authorization: env:" + ACTOR_BEARER_ENV,
         ])
-        result = subprocess.run(
-            command,
-            env=environment, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=flags)
+        if doctor:
+            result = subprocess.run(
+                command,
+                env=environment, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=flags)
+            returncode = result.returncode
+        else:
+            # Bind before spawn so there is no CreateProcess-to-Assign race.
+            # The child inherits job membership, but never the job handle.
+            _bind_current_process_to_kill_on_close_job()
+            process = subprocess.Popen(
+                command,
+                env=environment, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=flags, close_fds=True)
+            try:
+                returncode = process.wait()
+            except BaseException:
+                _terminate_spawned_child(process)
+                raise
         _log(run_dir, "DOCTOR_EXITED" if doctor else "EXITED",
-             profile=profile, returncode=result.returncode)
-        return result.returncode
+             profile=profile, returncode=returncode)
+        return returncode
     finally:
         environment.pop(ACTOR_BEARER_ENV, None)
         actor_credential = None

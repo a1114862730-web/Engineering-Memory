@@ -47,9 +47,30 @@ def _runtime_key_file(tmp_path, monkeypatch):
 
 
 def _capture_run(monkeypatch, returncode=0):
-    captured = {}
+    captured = {"events": []}
+
+    class FakeProcess:
+        pid = 4242
+
+        def __init__(self):
+            self.returncode = None
+
+        def wait(self, timeout=None):
+            captured.setdefault("wait_timeouts", []).append(timeout)
+            self.returncode = returncode
+            return returncode
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            captured["terminated"] = True
+
+        def kill(self):
+            captured["killed"] = True
 
     def fake_run(command, **kwargs):
+        captured["events"].append("run")
         captured["command"] = list(command)
         captured["kwargs"] = dict(kwargs)
         # The carrier clears its private dictionary after the child returns;
@@ -57,7 +78,23 @@ def _capture_run(monkeypatch, returncode=0):
         captured["child_env"] = dict(kwargs["env"])
         return SimpleNamespace(returncode=returncode)
 
+    def fake_popen(command, **kwargs):
+        captured["events"].append("spawn")
+        captured["command"] = list(command)
+        captured["kwargs"] = dict(kwargs)
+        captured["child_env"] = dict(kwargs["env"])
+        process = FakeProcess()
+        captured["process"] = process
+        return process
+
+    def fake_bind():
+        captured["events"].append("bind")
+
     monkeypatch.setattr(tunnel_resident.subprocess, "run", fake_run)
+    monkeypatch.setattr(tunnel_resident.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        tunnel_resident, "_bind_current_process_to_kill_on_close_job",
+        fake_bind)
     return captured
 
 
@@ -78,6 +115,7 @@ def _task_values(xml_text):
         "network": value(".//t:Settings/t:RunOnlyIfNetworkAvailable"),
         "restart_interval": value(".//t:RestartOnFailure/t:Interval"),
         "restart_count": value(".//t:RestartOnFailure/t:Count"),
+        "multiple_instances": value(".//t:Settings/t:MultipleInstancesPolicy"),
         "principal_user": value(".//t:Principals/t:Principal/t:UserId"),
     }
 
@@ -122,6 +160,9 @@ def test_profile_run_injects_credential_only_into_child_environment(
     assert kwargs.get("shell") in (None, False)
     assert kwargs["creationflags"] == getattr(
         subprocess, "CREATE_NO_WINDOW", 0)
+    assert kwargs["close_fds"] is True
+    assert captured["events"] == ["bind", "spawn"]
+    assert captured["wait_timeouts"] == [None]
 
     log_text = (run_dir / tunnel_resident.LOG_FILE).read_text(encoding="utf-8")
     assert SECRET not in log_text
@@ -154,6 +195,233 @@ def test_doctor_uses_official_profile_command_and_silent_process(
     ]
     assert captured["kwargs"]["stdout"] is subprocess.DEVNULL
     assert captured["kwargs"]["stderr"] is subprocess.DEVNULL
+    assert captured["events"] == ["run"]
+
+
+def test_resident_job_uses_kill_on_close_and_binds_current_process(
+        monkeypatch):
+    events = []
+    job_handle = 0x1234
+    current_process = 0x5678
+
+    class FakeKernel32:
+        def CreateJobObjectW(self, security, name):
+            events.append(("create", security, name))
+            return job_handle
+
+        def SetInformationJobObject(self, handle, info_class, info, size):
+            limits = info._obj
+            events.append((
+                "set", handle, info_class,
+                limits.BasicLimitInformation.LimitFlags, size))
+            return True
+
+        def GetCurrentProcess(self):
+            events.append(("current",))
+            return current_process
+
+        def AssignProcessToJobObject(self, handle, process):
+            events.append(("assign", handle, process))
+            return True
+
+        def CloseHandle(self, handle):
+            events.append(("close", handle))
+            return True
+
+    monkeypatch.setattr(tunnel_resident, "_PROCESS_LIFETIME_JOB_HANDLE", None)
+    monkeypatch.setattr(tunnel_resident, "_load_job_api", FakeKernel32)
+
+    tunnel_resident._bind_current_process_to_kill_on_close_job()
+
+    assert events == [
+        ("create", None, None),
+        ("set", job_handle,
+         tunnel_resident._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+         tunnel_resident._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+         tunnel_resident.ctypes.sizeof(
+             tunnel_resident._JOBOBJECT_EXTENDED_LIMIT_INFORMATION)),
+        ("current",),
+        ("assign", job_handle, current_process),
+    ]
+    assert tunnel_resident._PROCESS_LIFETIME_JOB_HANDLE == job_handle
+
+
+def test_resident_job_bind_failure_closes_handle_and_spawns_nothing(
+        tmp_path, monkeypatch):
+    client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
+    run_dir = tmp_path / "run"
+    spawned = []
+    closed = []
+
+    class FakeKernel32:
+        def CreateJobObjectW(self, security, name):
+            return 0x1234
+
+        def SetInformationJobObject(self, handle, info_class, info, size):
+            return True
+
+        def GetCurrentProcess(self):
+            return 0x5678
+
+        def AssignProcessToJobObject(self, handle, process):
+            return False
+
+        def CloseHandle(self, handle):
+            closed.append(handle)
+            return True
+
+    monkeypatch.setattr(tunnel_resident, "_PROCESS_LIFETIME_JOB_HANDLE", None)
+    monkeypatch.setattr(tunnel_resident, "_load_job_api", FakeKernel32)
+    monkeypatch.setattr(
+        tunnel_resident, "_last_windows_error",
+        lambda: OSError("job bind failed " + ACTOR_SECRET))
+    monkeypatch.setattr(tunnel_resident, "read_generic_credential",
+                        lambda target: ACTOR_SECRET)
+    monkeypatch.setattr(
+        tunnel_resident.subprocess, "Popen",
+        lambda *args, **kwargs: spawned.append((args, kwargs)))
+
+    with pytest.raises(SystemExit) as stopped:
+        tunnel_resident.main([
+            "--tunnel-client", str(client),
+            "--profile", "local-http",
+            "--runtime-key-file", str(runtime_key),
+            "--run-dir", str(run_dir),
+        ])
+
+    assert stopped.value.code == 2
+    assert closed == [0x1234]
+    assert spawned == []
+    log_text = (run_dir / tunnel_resident.LOG_FILE).read_text(encoding="utf-8")
+    assert ACTOR_SECRET not in log_text
+    rows = [json.loads(line) for line in log_text.splitlines()]
+    assert [row["status"] for row in rows] == ["STARTING", "FAILED"]
+    assert rows[-1]["error_code"] == "OSError"
+
+
+def test_wrapper_shutdown_terminates_and_reaps_spawned_child(
+        tmp_path, monkeypatch):
+    client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
+    events = []
+
+    class InterruptingProcess:
+        pid = 4242
+        returncode = None
+
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            if timeout is None:
+                raise KeyboardInterrupt()
+            self.returncode = 1
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            events.append(("terminate",))
+
+        def kill(self):
+            events.append(("kill",))
+
+    monkeypatch.setattr(tunnel_resident, "read_generic_credential",
+                        lambda target: ACTOR_SECRET)
+    monkeypatch.setattr(
+        tunnel_resident, "_bind_current_process_to_kill_on_close_job",
+        lambda: events.append(("bind",)))
+    monkeypatch.setattr(
+        tunnel_resident.subprocess, "Popen",
+        lambda *args, **kwargs: events.append(("spawn",)) or
+        InterruptingProcess())
+
+    with pytest.raises(KeyboardInterrupt):
+        tunnel_resident.run_tunnel(
+            client, "local-http", runtime_key, tmp_path / "run")
+
+    assert events == [
+        ("bind",), ("spawn",), ("wait", None), ("terminate",),
+        ("wait", tunnel_resident._CHILD_TERMINATION_TIMEOUT_SECONDS),
+    ]
+
+
+def test_child_hang_escalates_to_bounded_kill(tmp_path, monkeypatch):
+    client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
+    events = []
+
+    class HangingProcess:
+        pid = 4242
+        returncode = None
+
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            if timeout is None:
+                raise RuntimeError("wrapper wait failed")
+            if len([event for event in events if event[0] == "wait"]) == 2:
+                raise subprocess.TimeoutExpired("tunnel-client", timeout)
+            self.returncode = 1
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            events.append(("terminate",))
+
+        def kill(self):
+            events.append(("kill",))
+
+    monkeypatch.setattr(tunnel_resident, "read_generic_credential",
+                        lambda target: ACTOR_SECRET)
+    monkeypatch.setattr(
+        tunnel_resident, "_bind_current_process_to_kill_on_close_job",
+        lambda: events.append(("bind",)))
+    monkeypatch.setattr(
+        tunnel_resident.subprocess, "Popen",
+        lambda *args, **kwargs: events.append(("spawn",)) or HangingProcess())
+
+    with pytest.raises(RuntimeError, match="wrapper wait failed"):
+        tunnel_resident.run_tunnel(
+            client, "local-http", runtime_key, tmp_path / "run")
+
+    timeout = tunnel_resident._CHILD_TERMINATION_TIMEOUT_SECONDS
+    assert events == [
+        ("bind",), ("spawn",), ("wait", None), ("terminate",),
+        ("wait", timeout), ("kill",), ("wait", timeout),
+    ]
+
+
+def test_child_cleanup_failure_is_surfaced(tmp_path, monkeypatch):
+    client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
+
+    class CleanupFailureProcess:
+        pid = 4242
+        returncode = None
+
+        def wait(self, timeout=None):
+            raise RuntimeError("wrapper wait failed")
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            raise OSError("cleanup failed")
+
+    monkeypatch.setattr(tunnel_resident, "read_generic_credential",
+                        lambda target: ACTOR_SECRET)
+    monkeypatch.setattr(
+        tunnel_resident, "_bind_current_process_to_kill_on_close_job",
+        lambda: None)
+    monkeypatch.setattr(
+        tunnel_resident.subprocess, "Popen",
+        lambda *args, **kwargs: CleanupFailureProcess())
+
+    with pytest.raises(OSError, match="cleanup failed"):
+        tunnel_resident.run_tunnel(
+            client, "local-http", runtime_key, tmp_path / "run")
 
 
 @pytest.mark.parametrize("profile,use_expected_file,actor_target", [
@@ -241,7 +509,8 @@ def test_tunnel_runtime_key_is_passed_by_file_reference_without_reading():
     assert '"file:" + str(runtime_key)' in runner
     assert "read_text" not in runner
     assert "read_bytes" not in runner
-    assert "open(" not in runner
+    assert "runtime_key.open(" not in runner
+    assert "open(runtime_key" not in runner
     assert 'environment.pop("CONTROL_PLANE_API_KEY", None)' in runner
     assert 'environment.pop("OPENAI_API_KEY", None)' in runner
 
@@ -259,6 +528,7 @@ def test_scheduled_tasks_are_direct_pythonw_hidden_and_loopback_only():
         assert task["principal_user"] == "$UserXml"
         assert task["restart_interval"] == "PT1M"
         assert task["restart_count"] == "3"
+        assert task["multiple_instances"] == "IgnoreNew"
         for forbidden in ("powershell.exe", "pwsh.exe", "cmd.exe",
                           "python.exe"):
             assert forbidden not in xml_text.lower()
