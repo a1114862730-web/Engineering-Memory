@@ -371,6 +371,20 @@ controlled Autostart stop followed by running only the Watchdog produced
 and was followed by another `HEALTHY` receipt at 21:00. No PowerShell, CMD or
 Python console window was observed in that bounded recovery window.
 
+## Tunnel single-owner retirement note (2026-08-30)
+
+The Autostart and Watchdog observations above are retained as historical
+evidence, but those tasks are no longer part of the supported runtime. The sole
+Tunnel lifecycle owner is now the `EMH-MCP-Tunnel` Scheduled Task, whose action
+hosts `console/console_runtime/tunnel_resident.py` and whose task definition
+owns restart-on-failure behavior.
+
+The exact legacy task names `EMH-Tunnel-Watchdog` and
+`EMH-Tunnel-Autostart` are retired by the formal installer and covered by the
+formal uninstaller. No wildcard task removal is permitted. Ignored historical
+launchers under `tools/tunnel-client/startup/` may remain as `LEGACY_UNUSED`,
+but they must not own or recover the Tunnel runtime.
+
 ## Final assessment
 
 ```yaml

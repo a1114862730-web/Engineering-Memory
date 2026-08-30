@@ -307,3 +307,43 @@ def test_gateway_pythonw_runtime_does_not_require_console_log_handles():
     run_call = source.split("uvicorn.run(app", 1)[1].split(")", 1)[0]
     assert "log_config=None" in run_call
     assert "access_log=False" in run_call
+
+
+def _powershell_string_array(script, variable):
+    match = re.search(
+        rf"\${re.escape(variable)}\s*=\s*@\((.*?)\)", script, re.DOTALL)
+    assert match is not None
+    return set(re.findall(r'"([A-Za-z0-9-]+)"', match.group(1)))
+
+
+def test_installer_retires_only_exact_legacy_tunnel_tasks():
+    script = INSTALL.read_text(encoding="utf-8")
+    legacy = _powershell_string_array(script, "LegacyTunnelTaskNames")
+
+    assert legacy == {"EMH-Tunnel-Watchdog", "EMH-Tunnel-Autostart"}
+    assert legacy.isdisjoint({"EMH-MCP-Gateway", "EMH-MCP-Tunnel"})
+    retirement = script.split("$LegacyTunnelTaskNames =", 1)[1].split(
+        'schtasks.exe /Create /XML $GatewayXmlPath', 1)[0]
+    assert "schtasks.exe /Query /TN $LegacyTaskName" in retirement
+    assert "schtasks.exe /End /TN $LegacyTaskName" in retirement
+    assert "schtasks.exe /Delete /TN $LegacyTaskName /F" in retirement
+    create_targets = set(re.findall(
+        r'schtasks\.exe /Create .*? /TN "([A-Za-z0-9-]+)"', script))
+    assert create_targets == {"EMH-MCP-Gateway", "EMH-MCP-Tunnel"}
+    assert "runtimes status emh --json" in retirement
+    assert "must be retired before formal registration" in retirement
+    assert "emh_tunnel_ensure.py" not in script
+    assert "runtimes connect" not in script
+
+
+def test_uninstaller_covers_formal_and_legacy_tasks_by_exact_name():
+    script = UNINSTALL.read_text(encoding="utf-8")
+    formal = _powershell_string_array(script, "FormalMcpTaskNames")
+    legacy = _powershell_string_array(script, "LegacyTunnelTaskNames")
+
+    assert formal == {"EMH-MCP-Gateway", "EMH-MCP-Tunnel"}
+    assert legacy == {"EMH-Tunnel-Watchdog", "EMH-Tunnel-Autostart"}
+    assert formal.isdisjoint(legacy)
+    assert 'foreach ($TaskName in @($LegacyTunnelTaskNames + $FormalMcpTaskNames))' in script
+    assert '"EMH-*"' not in script
+    assert '"*Tunnel*"' not in script

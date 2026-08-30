@@ -17,7 +17,9 @@ if (Test-Path -LiteralPath $RunDir) {
     }
 }
 
-foreach ($TaskName in @("EMH-MCP-Tunnel", "EMH-MCP-Gateway")) {
+$FormalMcpTaskNames = @("EMH-MCP-Tunnel", "EMH-MCP-Gateway")
+$LegacyTunnelTaskNames = @("EMH-Tunnel-Watchdog", "EMH-Tunnel-Autostart")
+foreach ($TaskName in @($LegacyTunnelTaskNames + $FormalMcpTaskNames)) {
     schtasks.exe /End /TN $TaskName 2>$null | Out-Null
     schtasks.exe /Delete /TN $TaskName /F 2>$null | Out-Null
 }

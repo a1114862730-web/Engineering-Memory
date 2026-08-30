@@ -162,6 +162,35 @@ if ($RegisterTunnel) {
     Set-Content -LiteralPath $TunnelXmlPath -Value $TunnelXml -Encoding Unicode
 }
 
+$LegacyTunnelTaskNames = @(
+    "EMH-Tunnel-Watchdog",
+    "EMH-Tunnel-Autostart"
+)
+foreach ($LegacyTaskName in $LegacyTunnelTaskNames) {
+    schtasks.exe /Query /TN $LegacyTaskName 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        schtasks.exe /End /TN $LegacyTaskName 2>$null | Out-Null
+        schtasks.exe /Delete /TN $LegacyTaskName /F 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to retire legacy tunnel task: $LegacyTaskName"
+        }
+    }
+}
+
+if ($RegisterTunnel) {
+    $LegacyRuntimeJson = & $TunnelClient runtimes status emh --json 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        try {
+            $LegacyRuntimeStatus = $LegacyRuntimeJson | ConvertFrom-Json
+        } catch {
+            throw "Legacy tunnel runtime status could not be parsed"
+        }
+        if ($LegacyRuntimeStatus.process_running -eq $true) {
+            throw "Legacy tunnel runtime alias emh must be retired before formal registration"
+        }
+    }
+}
+
 schtasks.exe /Create /XML $GatewayXmlPath /TN "EMH-MCP-Gateway" /F
 if ($LASTEXITCODE -ne 0) { throw "Failed to register EMH-MCP-Gateway" }
 try {
