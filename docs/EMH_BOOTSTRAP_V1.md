@@ -42,6 +42,8 @@ result.actor.actor_id: <expected actor>
 
 缺失 credential、无效 credential、disabled Actor 或 identity 不符均必须停止，不得继续真实写入。`emh_actor_context` 不要求 Project membership；后续 Project-scoped 调用仍独立执行 binding gate。
 
+AUTH_PROBE 只消费已经由 transport boundary 解析出的 stable `actor_id`。当前 Resident 继续使用 `LEGACY_FIXED`；未激活的 SDK auth 测试路径使用 request-scoped verified principal → explicit transport binding → existing Actor Registry。OAuth subject、scope、issuer、client name、model name与 Receipt executor 均不得直接当作 Actor 或 Project membership。M1/M2 代码能力不等于 production OAuth ready。
+
 ### 1. 解析项目
 
 调用：
@@ -180,4 +182,5 @@ ENGINEERING_CONTEXT_NOT_READY:
 - 不调用 `emh_memory_work`、`emh_relation_work` 或 `emh_submit_engineering_receipt`。
 - 不读取、输出或传递 tunnel runtime key、Credential Manager blob、写入令牌或其他 secret。
 - MCP authenticated Actor、Policy/Audit、Room 解析、confirmation 与 Canonical transaction 边界继续生效；Bootstrap 不绕过这些边界。
+- SDK auth path 的 principal carrier 只存在于请求 context；请求结束后必须清除。原始 Authorization material 不得进入 Bootstrap 响应、日志、Receipt、Candidate、Canonical 或 binding store。
 - `ENGINEERING_CONTEXT_READY` 只证明该 revision 的读上下文已经恢复，不证明内容已完成迁移、不批准 Canonical 写入，也不授权 Git 操作。

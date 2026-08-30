@@ -36,6 +36,9 @@ from console_runtime.projects import (ProjectResolutionError, known_projects,
                                       SUBMISSION_SCOPE_PROJECT)
 from console_runtime.recall import RecallEngine
 from console_runtime.relation_work import RelationWork, RelationWorkError
+from console_runtime.transport_principal_bindings import (
+    TransportPrincipalBindings, TransportPrincipalBindingError,
+)
 from console_runtime.receipt_producer import (ReceiptProducer,
                                               ReceiptProducerError,
                                               write_receipt)
@@ -62,6 +65,10 @@ def _relations():
 
 def _gateway():
     return OrchestratorGateway()
+
+
+def _transport_bindings():
+    return TransportPrincipalBindings()
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +112,37 @@ def cmd_project_actor(args):
         else:  # pragma: no cover - argparse enforces the closed set
             raise ValueError("unknown project actor action")
     except ValueError as exc:
+        print(json.dumps({"status": getattr(exc, "code", "INVALID_REQUEST"),
+                          "message": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_transport_principal(args):
+    """Owner-only local transport-principal binding control surface."""
+    store = _transport_bindings()
+    try:
+        if args.transport_principal_action == "list":
+            result = {"bindings": store.list()}
+        elif args.transport_principal_action == "inspect":
+            result = {"binding": store.inspect(args.binding_id)}
+        elif args.transport_principal_action == "bind":
+            result = store.bind(
+                transport_profile_id=args.profile_id,
+                issuer=args.issuer,
+                subject=args.subject,
+                client_id_or_azp=args.client_id,
+                actor_id=args.actor_id)
+        elif args.transport_principal_action == "disable":
+            result = {"binding": store.set_enabled(args.binding_id, False)}
+        elif args.transport_principal_action == "enable":
+            result = {"binding": store.set_enabled(args.binding_id, True)}
+        elif args.transport_principal_action == "unbind":
+            result = store.unbind(args.binding_id)
+        else:  # pragma: no cover - argparse enforces the closed set
+            raise ValueError("unknown transport-principal action")
+    except (TransportPrincipalBindingError, ValueError) as exc:
         print(json.dumps({"status": getattr(exc, "code", "INVALID_REQUEST"),
                           "message": str(exc)}, ensure_ascii=False, indent=2))
         return 2
@@ -604,6 +642,30 @@ def build_parser():
     pl = psub.add_parser("list-actors", help="列出现有 Project 的 Actor bindings")
     pl.add_argument("project_id")
     pl.set_defaults(fn=cmd_project_actor)
+
+    p = sub.add_parser(
+        "transport-principal",
+        help="本地 Owner 管理 external principal 到现有 Actor 的绑定")
+    tsub = p.add_subparsers(dest="transport_principal_action", required=True)
+    tl = tsub.add_parser("list", help="列出 transport principal bindings")
+    tl.set_defaults(fn=cmd_transport_principal)
+    ti = tsub.add_parser("inspect", help="按 exact binding_id 检查 binding")
+    ti.add_argument("binding_id")
+    ti.set_defaults(fn=cmd_transport_principal)
+    tb = tsub.add_parser("bind", help="绑定 verified principal 到已注册 Actor")
+    tb.add_argument("--profile-id", required=True)
+    tb.add_argument("--issuer", required=True)
+    tb.add_argument("--subject", required=True)
+    tb.add_argument("--client-id", required=True)
+    tb.add_argument("--actor-id", required=True)
+    tb.set_defaults(fn=cmd_transport_principal)
+    for action, help_text in (
+            ("disable", "立即停用 exact binding"),
+            ("enable", "重新启用 exact binding"),
+            ("unbind", "按 exact binding_id 删除 binding")):
+        item = tsub.add_parser(action, help=help_text)
+        item.add_argument("binding_id")
+        item.set_defaults(fn=cmd_transport_principal)
 
     p = sub.add_parser(
         "bootstrap", help="只读恢复工程上下文（CLI/MCP 共用合同）")

@@ -63,6 +63,27 @@ Authorization: Bearer <local-actor-credential>
 
 服务端执行 `credential → registered enabled actor_id`。缺失、未知或 disabled credential 分别 fail closed；Actor name、client name、model name及 Receipt 的 `actor` 字段均不是 transport authentication。
 
+### 3.1.1 M1/M2 Transport Auth 薄适配能力（未激活）
+
+代码装配面定义三个闭集 mode：`LEGACY_FIXED`、`DUAL`、`OAUTH_ONLY`。生产默认与当前 Resident 均保持 `LEGACY_FIXED`；本阶段没有 production external verifier、没有真实 Authorization Server 配置，也没有启用 `DUAL` / `OAUTH_ONLY`。后二者缺少显式 verifier、HTTPS issuer、resource 或 required scope 时必须在装配阶段 fail closed。
+
+`DUAL` 只用于离线测试与后续受控迁移：无 transport profile 标记的现有 compatibility request 只进入既有 Actor opaque verifier；显式 `REMOTE_OAUTH` request 只进入 injected external verifier，不做 token 字符串形状猜测，也不在两个 verifier 之间 fall through。`OAUTH_ONLY` 将所有 Bearer 交给 external verifier，legacy opaque material 不得进入 Actor verifier。当前 Tunnel 不发送新的 profile 标记，也未改变参数。
+
+SDK auth path 复用 MCP SDK 1.26.0 的 Bearer middleware、protected-resource metadata、`WWW-Authenticate`、required-scope enforcement 与 request context。EMH 的薄 adapter 只把 injected external verifier 已验证的 principal 放入 SDK `AccessToken` 子类；`client_id` 保持真实 client/azp，`actor_id` 不塞入 `client_id`。tool handler 通过 SDK `get_access_token()` 读取请求级 carrier，不再次解析 Authorization header。production external validation backend 仍为 `NOT_IMPLEMENTED`，deterministic verifier 只允许从测试依赖注入。
+
+External principal 的显式绑定由本地 Owner CLI 管理：
+
+```text
+emh transport-principal list
+emh transport-principal inspect <binding_id>
+emh transport-principal bind --profile-id REMOTE_OAUTH --issuer <https issuer> --subject <subject> --client-id <client/azp> --actor-id <existing actor>
+emh transport-principal disable <binding_id>
+emh transport-principal enable <binding_id>
+emh transport-principal unbind <binding_id>
+```
+
+运行时文件 `console/run/transport-principal-bindings.json` 只保存 exact `(profile, normalized issuer, subject, client/azp) → existing actor_id`、binding status 与时间戳；它不是 Canonical、Memory、credential store 或 Project membership source。bind 不创建 Actor、不启用 Actor、不创建 Project membership；resolve 每请求重新检查 binding status 与现有 Actor Registry。credential、token、refresh material、jti、signature、client secret、Project、Receipt role 与 Canonical authority 禁止进入该 store。
+
 ## 3.2 Actor 与现有 Project 的最小 Binding
 
 Actor 可以保持零 Project，也可以加入多个 Project；一个 Project 可以保持零 Actor，也可以绑定多个 Actor。Owner 只对现有 Project 维护 membership：
@@ -365,6 +386,6 @@ RESTORE ACCESS  → actor enable
 
 普通用户无需理解 salt、verifier、SHA-256 或 registry internal schema；本包不新增 `renew` / `revoke` alias。
 
-不同客户端的配置文件位置、UI 或 header 语法属于部署 adapter；Actor Registry、Binding、Project Resolution、Room Resolution、Receipt Gateway、WriteLoop 与 Canonical Pipeline保持同一 Core。本阶段只实现 local-first loopback transport 与 Windows 现有 resident adapter 边界，不声明 Linux systemd、macOS launchd、跨平台 installer、OAuth、RBAC、persistent Session 或 SaaS 已完成。
+不同客户端的配置文件位置、UI 或 header 语法属于部署 adapter；Actor Registry、Binding、Project Resolution、Room Resolution、Receipt Gateway、WriteLoop 与 Canonical Pipeline保持同一 Core。本阶段具备未激活、无真实 backend 的 M1/M2 Resource Server assembly 与 principal binding 代码能力；不声明 production OAuth、Linux systemd、macOS launchd、跨平台 installer、RBAC、persistent Session 或 SaaS 已完成。
 
 ChatGPT compatibility 由 `WEB_CHATGPT` 作为普通 registered Actor + local credential + Project binding 保留；它不再是 MCP 协议本身的身份。现有 CLI Receipt path 不使用 MCP credential，但继续在共享 Receipt Gateway 校验 executor Actor registration 并复用同一 Project → Room → WriteLoop → Canonical 主路。

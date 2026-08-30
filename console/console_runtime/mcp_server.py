@@ -41,6 +41,8 @@ if _WORKSPACE not in sys.path:
     sys.path.insert(0, _WORKSPACE)
 
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
@@ -49,6 +51,15 @@ from .gateway_contracts import DELEGATION_MODES, GatewayError
 from .orchestrator import OrchestratorGateway
 from .paths import ensure_run_dir, run_dir
 from .security import loopback_only
+from .transport_auth import (
+    DUAL, LEGACY_FIXED, OAUTH_ONLY, LegacyActorAccessToken,
+    TransportAuthError, TransportProfileMiddleware, TransportTokenVerifier,
+    VerifiedPrincipalAccessToken, normalize_external_issuer,
+    normalize_resource, validate_auth_mode,
+)
+from .transport_principal_bindings import (
+    TransportPrincipalBindingError, TransportPrincipalBindings,
+)
 
 
 DEFAULT_MCP_PORT = 8790
@@ -221,13 +232,36 @@ def _access_failure(exc, actor_id=None):
     }
 
 
+def _sdk_actor(gateway, transport_bindings):
+    access_token = get_access_token()
+    if isinstance(access_token, LegacyActorAccessToken):
+        actor = gateway.actors.show(access_token.actor_id)
+        if not actor["registered"]:
+            raise GatewayError("ACTOR_NOT_REGISTERED", "actor is not registered")
+        if actor["onboarding_status"] != "ENABLED":
+            raise GatewayError("ACTOR_DISABLED", "actor is disabled")
+        return actor["actor_id"]
+    if isinstance(access_token, VerifiedPrincipalAccessToken):
+        try:
+            return transport_bindings.resolve(
+                access_token.principal())["actor_id"]
+        except TransportPrincipalBindingError as exc:
+            raise GatewayError(exc.code, str(exc)) from exc
+    raise GatewayError(
+        "TRANSPORT_PRINCIPAL_REQUIRED", "verified transport principal is required")
+
+
 def _authenticated_call(tool_name, gateway, ctx, invoke, *, project_id=None,
-                        require_membership=False):
+                        require_membership=False, auth_mode=LEGACY_FIXED,
+                        transport_bindings=None):
     def call():
         actor_id = None
         try:
-            actor = gateway.authenticate_actor(_bearer_credential(ctx))
-            actor_id = actor["actor_id"]
+            if auth_mode == LEGACY_FIXED:
+                actor = gateway.authenticate_actor(_bearer_credential(ctx))
+                actor_id = actor["actor_id"]
+            else:
+                actor_id = _sdk_actor(gateway, transport_bindings)
             if require_membership:
                 gateway.require_project_access(actor_id, project_id)
             return _stamp_transport_actor(invoke(actor_id), actor_id)
@@ -352,8 +386,12 @@ class RequestSizeLimitMiddleware:
 
 def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      readmodel_dir_path=None, delegation_mode=None,
-                     host="127.0.0.1", port=DEFAULT_MCP_PORT):
+                     host="127.0.0.1", port=DEFAULT_MCP_PORT,
+                     auth_mode=LEGACY_FIXED, external_verifier=None,
+                     auth_issuer=None, auth_resource=None,
+                     auth_required_scope=None):
     loopback_only(host)
+    validate_auth_mode(auth_mode)
     gateway = OrchestratorGateway(
         canonical_root_dir=canonical_root_dir, run_dir_path=run_dir_path,
         readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode)
@@ -363,6 +401,24 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                        "[::1]:%d" % port],
         allowed_origins=["http://127.0.0.1:%d" % port,
                          "http://localhost:%d" % port])
+    auth_settings = None
+    token_verifier = None
+    transport_bindings = None
+    if auth_mode != LEGACY_FIXED:
+        if external_verifier is None:
+            raise TransportAuthError(
+                "EXTERNAL_VERIFIER_REQUIRED", "external verifier is required")
+        auth_issuer = normalize_external_issuer(auth_issuer)
+        auth_resource = normalize_resource(auth_resource)
+        token_verifier = TransportTokenVerifier(
+            mode=auth_mode, actor_registry=gateway.actors,
+            external_verifier=external_verifier, issuer=auth_issuer,
+            resource=auth_resource, required_scope=auth_required_scope)
+        auth_settings = AuthSettings(
+            issuer_url=auth_issuer, resource_server_url=auth_resource,
+            required_scopes=[auth_required_scope])
+        transport_bindings = TransportPrincipalBindings(
+            run_dir_path or gateway.run_dir, actor_registry=gateway.actors)
     mcp = FastMCP(
         "EMH Engineering Orchestrator Gateway",
         instructions=(
@@ -382,7 +438,15 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             "Actor-to-Project binding. Receipt executor provenance is independent from "
             "the authenticated MCP transport Actor."),
         host=host, port=port, streamable_http_path="/mcp",
-        json_response=True, stateless_http=True, transport_security=security)
+        json_response=True, stateless_http=True, transport_security=security,
+        auth=auth_settings, token_verifier=token_verifier)
+
+    def authenticated_call(tool_name, ctx, invoke, *, project_id=None,
+                           require_membership=False):
+        return _authenticated_call(
+            tool_name, gateway, ctx, invoke, project_id=project_id,
+            require_membership=require_membership, auth_mode=auth_mode,
+            transport_bindings=transport_bindings)
 
     @mcp.tool(
         name="emh_bootstrap", structured_output=True,
@@ -393,8 +457,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=True, openWorldHint=False))
     def emh_bootstrap(ctx: Context,
                       project_id: str | None = None) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_bootstrap", gateway, ctx,
+        return authenticated_call(
+            "emh_bootstrap", ctx,
             lambda _actor: restore_engineering_context(gateway, project_id),
             project_id=project_id, require_membership=True)
 
@@ -407,8 +471,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     def emh_project_discover(ctx: Context, project_id: str | None = None,
                              query: str | None = None,
                              working_dir: str | None = None) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_project_discover", gateway, ctx,
+        return authenticated_call(
+            "emh_project_discover", ctx,
             lambda actor: gateway.project_discover(
                 project_id=project_id, query=query, working_dir=working_dir,
                 transport_actor=actor))
@@ -420,8 +484,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_actor_context(ctx: Context) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_actor_context", gateway, ctx,
+        return authenticated_call(
+            "emh_actor_context", ctx,
             lambda actor: gateway.actor_context(actor))
 
     @mcp.tool(
@@ -431,8 +495,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=True, openWorldHint=False))
     def emh_project_context(ctx: Context,
                             project_id: str | None = None) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_project_context", gateway, ctx,
+        return authenticated_call(
+            "emh_project_context", ctx,
             lambda _actor: gateway.project_context(project_id),
             project_id=project_id, require_membership=True)
 
@@ -447,8 +511,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                    include_history: bool = False,
                    include_provenance: bool = False,
                    closed_room_ids: list[str] | None = None) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_recall", gateway, ctx,
+        return authenticated_call(
+            "emh_recall", ctx,
             lambda _actor: gateway.recall(
                 query=query, project_id=project_id, intent=intent, budget=budget,
                 include_history=include_history, include_provenance=include_provenance,
@@ -463,8 +527,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     def emh_explain(query: str, ctx: Context, project_id: str | None = None,
                     budget: int = 8000,
                     closed_room_ids: list[str] | None = None) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_explain", gateway, ctx,
+        return authenticated_call(
+            "emh_explain", ctx,
             lambda _actor: gateway.explain(
                 query=query, project_id=project_id, budget=budget,
                 closed_room_ids=closed_room_ids),
@@ -478,7 +542,12 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "requires no project or chat context."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
-    def emh_write_contract() -> dict[str, Any]:
+    def emh_write_contract(ctx: Context) -> dict[str, Any]:
+        if auth_mode != LEGACY_FIXED:
+            return authenticated_call(
+                "emh_write_contract", ctx,
+                lambda actor: _stamp_transport_actor(
+                    gateway.write_contract(), actor))
         return _observe_tool_call(
             "emh_write_contract",
             lambda: _stamp_transport_actor(gateway.write_contract(), None))
@@ -495,8 +564,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=False, openWorldHint=False))
     def emh_memory_work(action: str, request: dict,
                         ctx: Context) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_memory_work", gateway, ctx,
+        return authenticated_call(
+            "emh_memory_work", ctx,
             lambda actor: gateway.memory_work(
                 action=action, request=request, transport_actor=actor),
             project_id=_candidate_project_id(gateway, request),
@@ -516,8 +585,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=True, openWorldHint=False))
     def emh_submit_engineering_receipt(receipt: dict,
                                        ctx: Context) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_submit_engineering_receipt", gateway, ctx,
+        return authenticated_call(
+            "emh_submit_engineering_receipt", ctx,
             lambda actor: gateway.submit_engineering_receipt(
                 receipt, transport="MCP", transport_actor=actor))
 
@@ -531,8 +600,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=False, openWorldHint=False))
     def emh_relation_work(action: str, request: dict,
                           ctx: Context) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_relation_work", gateway, ctx,
+        return authenticated_call(
+            "emh_relation_work", ctx,
             lambda actor: gateway.relation_work(
                 action=action, request=request, transport_actor=actor),
             project_id=_relation_project_id(gateway, request),
@@ -547,8 +616,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     def emh_inspect(kind: str, ctx: Context, project_id: str | None = None,
                     limit: int = 50,
                     identifier: str | None = None) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_inspect", gateway, ctx,
+        return authenticated_call(
+            "emh_inspect", ctx,
             lambda actor: gateway.inspect(
                 kind=kind, project_id=project_id, limit=limit,
                 identifier=identifier, transport_actor=actor),
@@ -561,12 +630,22 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=True, openWorldHint=False))
     def emh_health(ctx: Context,
                    project_id: str | None = None) -> dict[str, Any]:
-        return _authenticated_call(
-            "emh_health", gateway, ctx,
+        return authenticated_call(
+            "emh_health", ctx,
             lambda _actor: gateway.health(project_id),
             project_id=project_id, require_membership=True)
 
     return mcp, gateway
+
+
+def build_mcp_application(**kwargs):
+    """Assemble the ASGI boundary without activating any resident runtime."""
+    auth_mode = kwargs.get("auth_mode", LEGACY_FIXED)
+    mcp, gateway = build_mcp_server(**kwargs)
+    app = mcp.streamable_http_app()
+    if auth_mode != LEGACY_FIXED:
+        app = TransportProfileMiddleware(app, auth_mode)
+    return RequestSizeLimitMiddleware(app), gateway, mcp
 
 
 def main(argv=None):
@@ -580,6 +659,8 @@ def main(argv=None):
                         help=argparse.SUPPRESS)
     parser.add_argument("--delegation-mode", choices=DELEGATION_MODES,
                         default="CONFIRM_ON_HIGH_IMPACT")
+    parser.add_argument("--auth-mode", choices=(LEGACY_FIXED, DUAL, OAUTH_ONLY),
+                        default=LEGACY_FIXED)
     args = parser.parse_args(argv)
     loopback_only(args.host)
     if not 1 <= args.port <= 65535:
@@ -598,11 +679,11 @@ def main(argv=None):
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
         handlers=[logging.FileHandler(log_file, encoding="utf-8")])
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
-    mcp, _gateway = build_mcp_server(
+    app, _gateway, _mcp = build_mcp_application(
         canonical_root_dir=args.canonical_root, run_dir_path=args.run_dir,
         readmodel_dir_path=args.readmodel_dir,
-        delegation_mode=args.delegation_mode, host=args.host, port=args.port)
-    app = RequestSizeLimitMiddleware(mcp.streamable_http_app())
+        delegation_mode=args.delegation_mode, host=args.host, port=args.port,
+        auth_mode=args.auth_mode)
     publish_discovery_locator(host=args.host, port=args.port)
     pid_file = run_path / "mcp-gateway.pid"
     pid_file.write_text(str(os.getpid()), encoding="ascii")
