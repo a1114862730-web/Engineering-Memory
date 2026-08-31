@@ -12,6 +12,7 @@
 
 - [`CANONICAL_MEMORY_CONTRACT_V0_1.md`](CANONICAL_MEMORY_CONTRACT_V0_1.md)：Canonical、authority、provenance、Relation、Journal 与 Read Model 的正式语义；
 - [`EMH_CONVERSATION_EXTRACTION_PROTOCOL_V1.md`](EMH_CONVERSATION_EXTRACTION_PROTOCOL_V1.md)：Conversation 的 bounded、sanitized、exact-bytes 与 locator 边界；
+- [`EMH_EVIDENCE_SET_V1.md`](contracts/EMH_EVIDENCE_SET_V1.md)：复用唯一 EvidenceStore 的 binary-safe 单对象 intake 与 manifest-only 多对象映射；不复制 member bytes，也不产生 Receipt、Candidate 或 Canonical effect；
 - [`ENGINEERING_FACT_RECEIPT_V1.md`](contracts/ENGINEERING_FACT_RECEIPT_V1.md) 与 [`EMH_SUBMISSION_PROTOCOL_V1.md`](contracts/EMH_SUBMISSION_PROTOCOL_V1.md)：正常 Receipt-first 提交合同；
 - [`POST_HOC_MEMORY_MAINLINE_V1.md`](POST_HOC_MEMORY_MAINLINE_V1.md)：仅作为 legacy import、recovery 与 unstructured fallback；`POST_HOC_MEMORY_MAINLINE` 不是 Routine Primary Pipeline。
 
