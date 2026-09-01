@@ -14,8 +14,12 @@ for entry in (WORKSPACE, WORKSPACE / "console"):
 
 from console import emh as emh_cli
 from console_runtime.receipt_producer import (
+    MACHINE_OWNED_FIELDS,
+    PRODUCER_INPUT_VERSION,
+    ReceiptInputCompiler,
     ReceiptProducer,
     ReceiptProducerError,
+    submit_receipt_input,
 )
 
 
@@ -59,6 +63,79 @@ def task_result(**changes):
     }
     value.update(changes)
     return value
+
+
+def producer_input(**changes):
+    value = {
+        "producer_input_version": PRODUCER_INPUT_VERSION,
+        "project_id": "project:sandbox-alpha",
+        "goal_id": "GOAL-PRODUCER-TEST",
+        "task_id": "TASK-PRODUCER-INPUT-1",
+        "executor": {"actor": "CODEX", "actor_role": "CONSTRUCTOR"},
+        "receipt_type": "CONSTRUCTION",
+        "outcome": {
+            "result": "PASS",
+            "resulting_state": {"status": "CONSTRUCTION_COMPLETE"},
+        },
+        "facts": [{"fact": "bounded construction result"}],
+        "decisions": [],
+        "friction": [],
+        "verification": [{"check": "targeted", "result": "PASS"}],
+        "unresolved": [],
+        "next_actions": [{"action": "INDEPENDENT_REVIEW"}],
+        "constraints": [{"constraint": "NO_DIRECT_CANONICAL_WRITE"}],
+        "evidence": [],
+        "git_evidence_mode": "NOT_APPLICABLE",
+    }
+    value.update(changes)
+    return value
+
+
+class FakeGateway:
+    def __init__(self, run_dir, revision="journal:canonical-test"):
+        self.run_dir = Path(run_dir)
+        self.revision = revision
+        self.context_calls = 0
+        self.submissions = []
+        self.submission_result = {
+            "transport_status": "OK",
+            "ingestion_status": "ACCEPTED",
+            "candidate_id": "CAND-TEST",
+            "canonical_effect": "CANONICAL_COMMITTED",
+        }
+
+    def project_context(self, project_id):
+        self.context_calls += 1
+        if self.revision is None:
+            return {"status": "PROJECT_CONTEXT_REQUIRED",
+                    "canonical_revision": None}
+        return {"status": "OK", "project": {"project_id": project_id},
+                "canonical_revision": self.revision}
+
+    def submit_engineering_receipt(self, receipt, *, transport,
+                                   transport_actor=None):
+        self.submissions.append({
+            "receipt": receipt,
+            "transport": transport,
+            "transport_actor": transport_actor,
+        })
+        return dict(self.submission_result)
+
+
+def compiler_gateway(tmp_path, git_repo=None):
+    run_dir = tmp_path / "compiler-run"
+    run_dir.mkdir(parents=True)
+    projects = {}
+    if git_repo is not None:
+        projects["project:sandbox-alpha"] = {
+            "title": "Sandbox Alpha",
+            "directories": [str(git_repo)],
+        }
+    (run_dir / "project-registry.json").write_text(json.dumps({
+        "registry_version": "EMH_PROJECT_REGISTRY_V1",
+        "projects": projects,
+    }), encoding="utf-8")
+    return FakeGateway(run_dir)
 
 
 def cli_args(git_repo, source, output):
@@ -175,3 +252,183 @@ def test_malformed_input_returns_structured_failure_without_traceback(
     assert "Traceback" not in captured.out
     assert captured.err == ""
     assert not output.exists()
+
+
+def test_producer_input_compiles_exact_full_receipt_and_fresh_revision(
+        tmp_path):
+    gateway = compiler_gateway(tmp_path)
+    receipt, digest = ReceiptInputCompiler(gateway).compile(producer_input())
+
+    assert receipt["receipt_version"] == "EMH_ENGINEERING_FACT_RECEIPT_V1"
+    assert receipt["receipt_id"].startswith("EFR-")
+    assert receipt["baseline"] == {
+        "revision": "journal:canonical-test", "starting_state": {}}
+    assert receipt["git"] == {"before": None, "after": None}
+    assert len(digest) == 64
+    assert gateway.context_calls == 1
+
+
+def test_current_project_state_separates_canonical_and_git_machine_facts(
+        tmp_path, git_repo):
+    (git_repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    gateway = compiler_gateway(tmp_path, git_repo)
+    receipt, _digest = ReceiptInputCompiler(gateway).compile(producer_input(
+        git_evidence_mode="CURRENT_PROJECT_STATE"))
+    head = subprocess.run(
+        ["git", "-C", str(git_repo), "rev-parse", "HEAD"], check=True,
+        capture_output=True, text=True).stdout.strip()
+
+    assert receipt["baseline"]["revision"] == "journal:canonical-test"
+    assert receipt["baseline"]["revision"] != head
+    assert receipt["git"]["after"]["head"] == head
+    assert receipt["git"]["after"]["status_porcelain"] == ["?? dirty.txt"]
+
+
+@pytest.mark.parametrize("field", sorted(MACHINE_OWNED_FIELDS))
+def test_caller_machine_owned_fields_are_rejected(tmp_path, field):
+    gateway = compiler_gateway(tmp_path)
+    value = producer_input()
+    value[field] = {"caller": "must not own this"}
+
+    with pytest.raises(ReceiptProducerError) as caught:
+        ReceiptInputCompiler(gateway).compile(value)
+
+    assert caught.value.code == "MACHINE_FIELD_FORBIDDEN"
+    assert caught.value.field_path == field
+    assert gateway.context_calls == 0
+
+
+def test_closed_producer_input_and_executor_are_rejected_before_machine_reads(
+        tmp_path):
+    gateway = compiler_gateway(tmp_path)
+    for value, path in (
+            (producer_input(unknown_field=True), "unknown_field"),
+            (producer_input(executor={
+                "actor": "CODEX", "actor_role": "CONSTRUCTOR",
+                "transport_role": "MCP_CLIENT"}), "executor.transport_role")):
+        with pytest.raises(ReceiptProducerError) as caught:
+            ReceiptInputCompiler(gateway).compile(value)
+        assert caught.value.code == "UNKNOWN_PRODUCER_FIELD"
+        assert caught.value.field_path == path
+    assert gateway.context_calls == 0
+
+
+def test_dispatch_is_explicit_fail_closed_and_preserves_full_route(tmp_path):
+    gateway = compiler_gateway(tmp_path)
+    full = {"receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+            "opaque": "existing gateway validates this"}
+    full_result = submit_receipt_input(
+        gateway, full, transport="MCP", transport_actor="WEB_CHATGPT")
+    ambiguous = submit_receipt_input(gateway, {
+        "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+        "producer_input_version": PRODUCER_INPUT_VERSION,
+    })
+    missing = submit_receipt_input(gateway, {"project_id": "project:test"})
+    unknown_version = submit_receipt_input(
+        gateway, producer_input(producer_input_version="UNKNOWN"))
+
+    assert full_result["ingestion_status"] == "ACCEPTED"
+    assert gateway.submissions[0] == {
+        "receipt": full, "transport": "MCP",
+        "transport_actor": "WEB_CHATGPT"}
+    assert ambiguous["reason_code"] == "AMBIGUOUS_INPUT_DISCRIMINATOR"
+    assert missing["reason_code"] == "INPUT_DISCRIMINATOR_REQUIRED"
+    assert unknown_version["reason_code"] == "UNKNOWN_PRODUCER_VERSION"
+    assert len(gateway.submissions) == 1
+
+
+def test_invalid_actor_role_replay_rejects_without_candidate_or_canonical(
+        tmp_path):
+    gateway = compiler_gateway(tmp_path)
+    result = submit_receipt_input(gateway, producer_input(
+        executor={"actor": "CODEX", "actor_role": "MCP_CLIENT"}))
+
+    assert result["producer_status"] == "PRODUCER_REJECTED"
+    assert result["producer_stage"] == "PRE_INTAKE_VALIDATION"
+    assert result["reason_code"] == "INVALID_ACTOR_ROLE"
+    assert result["diagnostic"] == {
+        "field_path": "executor.actor_role", "rule_id": "INVALID_ACTOR_ROLE"}
+    assert result["candidate_id"] is None
+    assert result["canonical_effect"] == "NONE"
+    assert gateway.submissions == []
+
+
+def test_executor_provenance_and_resulting_state_placement_are_preserved(
+        tmp_path):
+    gateway = compiler_gateway(tmp_path)
+    submit_receipt_input(
+        gateway, producer_input(outcome={
+            "result": "PASS", "resulting_state": {"status": "TEST"}}),
+        transport="MCP", transport_actor="CLAUDE_TEST")
+    submitted = gateway.submissions[0]
+    receipt = submitted["receipt"]
+
+    assert receipt["actor"] == "CODEX"
+    assert receipt["actor_role"] == "CONSTRUCTOR"
+    assert submitted["transport_actor"] == "CLAUDE_TEST"
+    assert receipt["outcome"]["resulting_state"]["status"] == "TEST"
+    assert "resulting_state" not in receipt
+
+
+def test_compiled_receipt_is_deeply_immutable_before_gateway_submit(tmp_path):
+    gateway = compiler_gateway(tmp_path)
+    receipt, _digest = ReceiptInputCompiler(gateway).compile(producer_input())
+
+    with pytest.raises(TypeError):
+        receipt["baseline"]["revision"] = "journal:changed"
+    with pytest.raises(TypeError):
+        receipt["facts"].append({"fact": "rewritten"})
+
+
+def test_canonical_revision_is_refreshed_for_each_compile_call(tmp_path):
+    gateway = compiler_gateway(tmp_path)
+    compiler = ReceiptInputCompiler(gateway)
+    first, _digest = compiler.compile(producer_input())
+    gateway.revision = "journal:canonical-next"
+    second, _digest = compiler.compile(producer_input(task_id="TASK-NEXT"))
+
+    assert first["baseline"]["revision"] == "journal:canonical-test"
+    assert second["baseline"]["revision"] == "journal:canonical-next"
+    assert gateway.context_calls == 2
+
+
+def test_machine_fact_resolution_failures_are_bounded_and_do_not_submit(
+        tmp_path):
+    unavailable = compiler_gateway(tmp_path / "canonical")
+    unavailable.revision = None
+    canonical = submit_receipt_input(unavailable, producer_input())
+
+    raising = compiler_gateway(tmp_path / "canonical-exception")
+
+    def unavailable_context(_project_id):
+        raise OSError("synthetic context failure")
+
+    raising.project_context = unavailable_context
+    canonical_exception = submit_receipt_input(raising, producer_input())
+
+    no_git_root = compiler_gateway(tmp_path / "git")
+    git = submit_receipt_input(no_git_root, producer_input(
+        git_evidence_mode="CURRENT_PROJECT_STATE"))
+
+    assert canonical["reason_code"] == "CANONICAL_REVISION_UNAVAILABLE"
+    assert canonical_exception["reason_code"] == \
+        "CANONICAL_REVISION_UNAVAILABLE"
+    assert canonical["producer_stage"] == "MACHINE_FACT_RESOLUTION"
+    assert git["reason_code"] == "PROJECT_GIT_ROOT_UNAVAILABLE"
+    assert git["producer_stage"] == "MACHINE_FACT_RESOLUTION"
+    assert canonical["candidate_id"] is git["candidate_id"] is None
+    assert unavailable.submissions == raising.submissions == \
+        no_git_root.submissions == []
+
+
+def test_no_automatic_retry_after_gateway_conflict(tmp_path):
+    gateway = compiler_gateway(tmp_path)
+    gateway.submission_result = {
+        "transport_status": "OK", "ingestion_status": "CONFLICT",
+        "reason_code": "BASELINE_REVISION_CONFLICT", "candidate_id": None,
+        "canonical_effect": "NONE",
+    }
+    result = submit_receipt_input(gateway, producer_input())
+
+    assert result["reason_code"] == "BASELINE_REVISION_CONFLICT"
+    assert len(gateway.submissions) == 1

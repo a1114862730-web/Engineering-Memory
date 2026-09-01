@@ -50,6 +50,7 @@ from .bootstrap import restore_engineering_context
 from .gateway_contracts import DELEGATION_MODES, GatewayError
 from .orchestrator import OrchestratorGateway
 from .paths import ensure_run_dir, run_dir
+from .receipt_producer import submit_receipt_input
 from .security import loopback_only
 from .transport_auth import (
     DUAL, LEGACY_FIXED, OAUTH_ONLY, LegacyActorAccessToken,
@@ -575,7 +576,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         name="emh_submit_engineering_receipt", structured_output=True,
         description=("Primary write entry for completed, blocked, failed, or friction-bearing "
                       "engineering work. Call emh_write_contract first, then submit "
-                      "EMH_ENGINEERING_FACT_RECEIPT_V1 through the shared Receipt Gateway. "
+                      "either EMH_ENGINEERING_FACT_RECEIPT_V1 or the closed "
+                      "EMH_RECEIPT_PRODUCER_INPUT_V1 through the shared Receipt Gateway. "
                       "The authenticated transport Actor comes from the local Bearer "
                       "credential and may differ from Receipt executor provenance. "
                       "A routine machine-contract-complete record is promoted through the "
@@ -587,8 +589,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                        ctx: Context) -> dict[str, Any]:
         return authenticated_call(
             "emh_submit_engineering_receipt", ctx,
-            lambda actor: gateway.submit_engineering_receipt(
-                receipt, transport="MCP", transport_actor=actor))
+            lambda actor: submit_receipt_input(
+                gateway, receipt, transport="MCP", transport_actor=actor))
 
     @mcp.tool(
         name="emh_relation_work", structured_output=True,

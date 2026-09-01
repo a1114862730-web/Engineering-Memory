@@ -23,6 +23,13 @@ from .receipt_schema import (
     RECEIPT_VERSION,
     REQUIRED_FIELDS as RECEIPT_REQUIRED_FIELDS,
 )
+from .receipt_producer import (
+    GIT_EVIDENCE_MODES,
+    MACHINE_OWNED_FIELDS,
+    PRODUCER_INPUT_VERSION,
+    PRODUCER_OPTIONAL_FIELDS,
+    PRODUCER_REQUIRED_FIELDS,
+)
 
 
 WRITE_FRONTDOOR_CONTRACT_VERSION = "EMH_WRITE_FRONTDOOR_CONTRACT_V1"
@@ -117,6 +124,65 @@ def _receipt_example():
         "constraints": [{"constraint": "NO_DIRECT_CANONICAL_WRITE"}],
         "evidence": [],
         "git": {"before": None, "after": None},
+    }
+
+
+def _producer_input_example():
+    return {
+        "producer_input_version": PRODUCER_INPUT_VERSION,
+        "project_id": "project:example",
+        "goal_id": "GOAL-EXAMPLE",
+        "task_id": "TASK-EXAMPLE",
+        "executor": {"actor": "CODEX", "actor_role": "CONSTRUCTOR"},
+        "receipt_type": "CONSTRUCTION",
+        "outcome": {
+            "result": "PASS",
+            "resulting_state": {"status": "CONSTRUCTION_RECORDED"},
+        },
+        "facts": [{"fact": "Bounded engineering work completed."}],
+        "decisions": [],
+        "friction": [],
+        "verification": [],
+        "unresolved": [],
+        "next_actions": [{"action": "INDEPENDENT_REVIEW"}],
+        "constraints": [{"constraint": "NO_DIRECT_CANONICAL_WRITE"}],
+        "evidence": [],
+        "git_evidence_mode": "NOT_APPLICABLE",
+        "baseline_starting_state": {},
+    }
+
+
+def _receipt_producer_contract():
+    return {
+        "input_version": PRODUCER_INPUT_VERSION,
+        "same_tool": "emh_submit_engineering_receipt",
+        "request_shape": {"receipt": _producer_input_example()},
+        "required_fields": sorted(PRODUCER_REQUIRED_FIELDS),
+        "optional_fields": sorted(PRODUCER_OPTIONAL_FIELDS),
+        "closed_input": True,
+        "unknown_fields": "REJECTED",
+        "machine_owned_fields": sorted(MACHINE_OWNED_FIELDS),
+        "machine_owned_nested_fields": [
+            "baseline.revision", "git.before", "git.after",
+        ],
+        "git_evidence_modes": sorted(GIT_EVIDENCE_MODES),
+        "canonical_revision_source": "FRESH_PROJECT_CANONICAL_PER_SUBMIT_CALL",
+        "git_root_source": "EXACTLY_ONE_PROJECT_REGISTRY_GIT_ROOT",
+        "executor_source": "producer_input.executor",
+        "transport_actor_source": "AUTHENTICATED_MCP_CONTEXT",
+        "transport_actor_rewrites_executor": False,
+        "compiled_receipt_immutable_for_submit_call": True,
+        "automatic_fact_rewriting": False,
+        "automatic_conflict_retry": False,
+        "new_candidate_state": False,
+        "new_human_approval": False,
+        "failure": {
+            "before_candidate": True,
+            "candidate_id": None,
+            "canonical_effect": "NONE",
+            "diagnostic_fields": ["field_path", "rule_id"],
+            "raw_value_returned": False,
+        },
     }
 
 
@@ -605,6 +671,15 @@ def build_write_frontdoor_contract():
         "receipt_first": {
             "tool": "emh_submit_engineering_receipt",
             "request_shape": {"receipt": receipt_example},
+            "input_dispatch": {
+                "full_receipt": {"discriminator": "receipt_version"},
+                "producer_input": {
+                    "discriminator": "producer_input_version",
+                    "version": PRODUCER_INPUT_VERSION,
+                },
+                "both_discriminators": "REJECTED",
+                "missing_discriminator": "REJECTED",
+            },
             "receipt_version": RECEIPT_VERSION,
             "required_fields": sorted(RECEIPT_REQUIRED_FIELDS),
             "optional_fields": sorted(RECEIPT_OPTIONAL_FIELDS),
@@ -633,6 +708,7 @@ def build_write_frontdoor_contract():
                 "transport_actor_rewrites_executor": False,
             },
         },
+        "receipt_producer": _receipt_producer_contract(),
         "observation_binding": _observation_binding_contract(),
         "git_contract": _git_contract(),
         "global_governance_route": {

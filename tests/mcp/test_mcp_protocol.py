@@ -123,6 +123,30 @@ CURSOR_CREDENTIAL = "cursor-mcp-test-token-0001"
 UNBOUND_CREDENTIAL = "unbound-mcp-test-token-0001"
 
 
+def producer_receipt_input(task_id, *, facts=None):
+    return {
+        "producer_input_version": "EMH_RECEIPT_PRODUCER_INPUT_V1",
+        "project_id": "project:sandbox-alpha",
+        "goal_id": "GOAL-MCP-PRODUCER",
+        "task_id": task_id,
+        "executor": {"actor": "CODEX", "actor_role": "CONSTRUCTOR"},
+        "receipt_type": "CONSTRUCTION",
+        "outcome": {
+            "result": "PASS",
+            "resulting_state": {"status": "PRODUCER_COMPILED"},
+        },
+        "facts": facts or [{"fact": "bounded Producer MCP acceptance"}],
+        "decisions": [],
+        "friction": [],
+        "verification": [],
+        "unresolved": [],
+        "next_actions": [],
+        "constraints": [{"constraint": "NO_DIRECT_CANONICAL_WRITE"}],
+        "evidence": [],
+        "git_evidence_mode": "NOT_APPLICABLE",
+    }
+
+
 def _auth_headers(credential=WEB_CREDENTIAL):
     return {"Authorization": "Bearer " + credential}
 
@@ -233,6 +257,108 @@ def test_fastmcp_registers_exact_tool_contract(gateway_world):
         assert discovery.annotations.openWorldHint is False
 
     anyio.run(run)
+
+
+def test_same_mcp_tool_dispatches_producer_and_keeps_exact_tool_count(
+        gateway_world):
+    mcp, _gateway = _server(gateway_world)
+    base_app = mcp.streamable_http_app()
+    app = RequestSizeLimitMiddleware(base_app)
+
+    async def run():
+        async with base_app.router.lifespan_context(base_app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:8790",
+                    headers=_auth_headers()) as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp", http_client=http) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+                        ambiguous = await session.call_tool(
+                            "emh_submit_engineering_receipt", {"receipt": {
+                                "receipt_version":
+                                    "EMH_ENGINEERING_FACT_RECEIPT_V1",
+                                "producer_input_version":
+                                    "EMH_RECEIPT_PRODUCER_INPUT_V1",
+                            }})
+                        accepted = await session.call_tool(
+                            "emh_submit_engineering_receipt", {"receipt":
+                                producer_receipt_input("MCP-PRODUCER-ACCEPT")})
+                        return tools, ambiguous.structuredContent, \
+                            accepted.structuredContent
+
+    tools, ambiguous, accepted = anyio.run(run)
+    assert {tool.name for tool in tools.tools} == EXPECTED_TOOLS
+    assert len(tools.tools) == 12
+    assert ambiguous["producer_status"] == "PRODUCER_REJECTED"
+    assert ambiguous["reason_code"] == "AMBIGUOUS_INPUT_DISCRIMINATOR"
+    assert ambiguous["candidate_id"] is None
+    assert accepted["ingestion_status"] == "ACCEPTED"
+    assert accepted["executor_actor"] == {
+        "actor": "CODEX", "actor_role": "CONSTRUCTOR"}
+    assert accepted["transport_actor"] == {
+        "actor_id": "WEB_CHATGPT", "role": "MCP_CLIENT"}
+
+
+def test_full_and_producer_routes_share_secret_scanner_with_zero_candidate(
+        gateway_world):
+    mcp, gateway = _server(gateway_world)
+    base_app = mcp.streamable_http_app()
+    app = RequestSizeLimitMiddleware(base_app)
+    revision = gateway.project_context(
+        "project:sandbox-alpha")["canonical_revision"]
+    synthetic_secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
+    safe_block_fixture = [{"credential": synthetic_secret}]
+    full = {
+        "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+        "project_id": "project:sandbox-alpha",
+        "goal_id": "GOAL-MCP-PRODUCER",
+        "task_id": "MCP-FULL-SECRET-BLOCK",
+        "actor": "CODEX",
+        "actor_role": "CONSTRUCTOR",
+        "receipt_type": "CONSTRUCTION",
+        "baseline": {"revision": revision, "starting_state": {}},
+        "outcome": {"result": "PASS", "resulting_state": {}},
+        "facts": safe_block_fixture,
+        "decisions": [], "friction": [], "verification": [],
+        "unresolved": [], "next_actions": [], "constraints": [],
+        "evidence": [], "git": {"before": None, "after": None},
+    }
+    candidate_count = len(gateway.write_loop.store.all())
+
+    async def run():
+        async with base_app.router.lifespan_context(base_app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:8790",
+                    headers=_auth_headers()) as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp", http_client=http) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        full_result = await session.call_tool(
+                            "emh_submit_engineering_receipt", {"receipt": full})
+                        producer_result = await session.call_tool(
+                            "emh_submit_engineering_receipt", {"receipt":
+                                producer_receipt_input(
+                                    "MCP-PRODUCER-SECRET-BLOCK",
+                                    facts=safe_block_fixture)})
+                        return full_result.structuredContent, \
+                            producer_result.structuredContent
+
+    full_result, producer_result = anyio.run(run)
+    for body in (full_result, producer_result):
+        assert body["ingestion_status"] == "REJECTED"
+        assert body["reason_code"] == "SECRET_BLOCKED"
+        assert body["candidate_id"] is None
+        assert body["canonical_effect"] == "NONE"
+        assert set(body["diagnostic"]) == {"field_path", "rule_id"}
+        assert synthetic_secret not in json.dumps(body)
+    assert producer_result["producer_status"] == "PRODUCER_REJECTED"
+    assert producer_result["producer_stage"] == "PRE_INTAKE_VALIDATION"
+    assert len(gateway.write_loop.store.all()) == candidate_count
 
 
 def test_machine_discovery_locator_and_cli_are_path_independent(
@@ -382,7 +508,11 @@ def test_mcp_receipt_log_bridge_has_argument_zero_footprint(
                         await session.initialize()
                         await session.call_tool(
                             "emh_submit_engineering_receipt",
-                            {"receipt": {"evidence_text": sentinel}})
+                            {"receipt": {
+                                "receipt_version":
+                                    "EMH_ENGINEERING_FACT_RECEIPT_V1",
+                                "evidence_text": sentinel,
+                            }})
 
     anyio.run(run)
     captured = caplog.text

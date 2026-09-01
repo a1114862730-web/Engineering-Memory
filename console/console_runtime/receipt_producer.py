@@ -1,8 +1,9 @@
-"""Fact-only producer for ENGINEERING_FACT_RECEIPT_V1.
+"""Thin compilers for ENGINEERING_FACT_RECEIPT_V1.
 
-The producer converts one bounded task-result object plus local Git machine
-facts into the existing receipt schema. It can submit that receipt to the
-existing Gateway, but exposes no approval, ingest, Journal, or Canonical write.
+The formal MCP path accepts a closed Producer input, resolves Canonical and Git
+machine facts, freezes the compiled Receipt, and invokes the existing Gateway.
+The older file-based helper remains for offline CLI compatibility only. Neither
+path exposes approval, ingest, Journal, or direct Canonical authority.
 """
 import json
 import subprocess
@@ -11,10 +12,13 @@ from pathlib import Path
 from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
                                    classify_structured_source)
 from .actor_registry import interpret_actor
-from .receipt_schema import normalize_receipt
+from .projects import project_directories
+from .receipt_schema import ReceiptValidationError, normalize_receipt
 
 
 PRODUCER_VERSION = "EMH_RECEIPT_PRODUCER_V1"
+PRODUCER_INPUT_VERSION = "EMH_RECEIPT_PRODUCER_INPUT_V1"
+GIT_EVIDENCE_MODES = frozenset({"NOT_APPLICABLE", "CURRENT_PROJECT_STATE"})
 MAX_TASK_RESULT_BYTES = 1024 * 1024
 _SECTIONS = (
     "facts", "decisions", "friction", "verification", "unresolved",
@@ -24,12 +28,299 @@ _TASK_RESULT_FIELDS = frozenset({
     "project_id", "goal_id", "task_id", "actor", "actor_role",
     "receipt_type", "baseline", "outcome", "extensions", *_SECTIONS,
 })
+PRODUCER_REQUIRED_FIELDS = frozenset({
+    "producer_input_version", "project_id", "goal_id", "task_id",
+    "executor", "receipt_type", "outcome", "git_evidence_mode", *_SECTIONS,
+})
+PRODUCER_OPTIONAL_FIELDS = frozenset({
+    "baseline_starting_state", "extensions",
+})
+MACHINE_OWNED_FIELDS = frozenset({
+    "receipt_version", "receipt_id", "baseline", "git",
+    "canonical_revision", "candidate_id", "checkpoint_id",
+    "transport_actor", "room_id", "canonical_room_id",
+})
+_EXECUTOR_FIELDS = frozenset({"actor", "actor_role"})
+_PRODUCER_PRE_INTAKE_GATEWAY_REJECTIONS = frozenset({
+    "SECRET_BLOCKED", "ACTOR_NOT_REGISTERED", "ACTOR_DISABLED",
+    "OBSERVATION_REQUIRED", "INVALID_OBSERVATION",
+})
+
+
+class _FrozenDict(dict):
+    """A dict-compatible immutable value for the existing Receipt validator."""
+
+    def _immutable(self, *_args, **_kwargs):
+        raise TypeError("compiled receipt is immutable")
+
+    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = \
+        _immutable
+
+
+class _FrozenList(list):
+    """A list-compatible immutable value for the existing Receipt validator."""
+
+    def _immutable(self, *_args, **_kwargs):
+        raise TypeError("compiled receipt is immutable")
+
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = append = clear = extend = \
+        insert = pop = remove = reverse = sort = _immutable
+
+
+def _freeze(value):
+    if isinstance(value, dict):
+        return _FrozenDict({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return _FrozenList(_freeze(item) for item in value)
+    return value
 
 
 class ReceiptProducerError(ValueError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, stage="PARSE", field_path=None,
+                 rule_id=None):
         super().__init__(message)
         self.code = code
+        self.stage = stage
+        self.field_path = field_path
+        self.rule_id = rule_id or code
+
+
+def _producer_failure(error):
+    return {
+        "transport_status": "OK",
+        "ingestion_status": "REJECTED",
+        "producer_status": "PRODUCER_REJECTED",
+        "producer_stage": error.stage,
+        "reason_code": error.code,
+        "diagnostic": {
+            "field_path": error.field_path,
+            "rule_id": error.rule_id,
+        },
+        "candidate_id": None,
+        "candidate_created": False,
+        "canonical_effect": "NONE",
+    }
+
+
+def _schema_field_path(code):
+    return {
+        "INVALID_ACTOR_ROLE": "executor.actor_role",
+        "INVALID_OUTCOME": "outcome.result",
+        "INVALID_PROJECT": "project_id",
+        "INVALID_RECEIPT_TYPE": "receipt_type",
+        "TASK_IDENTITY_REQUIRED": "goal_id",
+        "ROLE_GIT_CONFLICT": "git_evidence_mode",
+    }.get(code)
+
+
+class ReceiptInputCompiler:
+    """Compile closed semantic input into one immutable full Receipt."""
+
+    def __init__(self, gateway):
+        self.gateway = gateway
+
+    @staticmethod
+    def _parse(raw_input):
+        if not isinstance(raw_input, dict):
+            raise ReceiptProducerError(
+                "INVALID_PRODUCER_INPUT", "producer input must be an object",
+                field_path=None, rule_id="PRODUCER_INPUT_OBJECT_REQUIRED")
+        forbidden = sorted(set(raw_input) & MACHINE_OWNED_FIELDS)
+        if forbidden:
+            raise ReceiptProducerError(
+                "MACHINE_FIELD_FORBIDDEN",
+                "caller supplied a machine-owned field",
+                field_path=forbidden[0], rule_id="MACHINE_FIELD_OWNERSHIP")
+        unknown = sorted(
+            set(raw_input) - PRODUCER_REQUIRED_FIELDS - PRODUCER_OPTIONAL_FIELDS)
+        if unknown:
+            raise ReceiptProducerError(
+                "UNKNOWN_PRODUCER_FIELD", "producer input is closed",
+                field_path=unknown[0], rule_id="PRODUCER_INPUT_CLOSED")
+        missing = sorted(PRODUCER_REQUIRED_FIELDS - set(raw_input))
+        if missing:
+            raise ReceiptProducerError(
+                "MISSING_PRODUCER_FIELD", "producer input is incomplete",
+                field_path=missing[0], rule_id="PRODUCER_REQUIRED_FIELD")
+        if raw_input.get("producer_input_version") != PRODUCER_INPUT_VERSION:
+            raise ReceiptProducerError(
+                "UNKNOWN_PRODUCER_VERSION", "unsupported producer input version",
+                field_path="producer_input_version",
+                rule_id="PRODUCER_INPUT_VERSION")
+        executor = raw_input.get("executor")
+        if not isinstance(executor, dict):
+            raise ReceiptProducerError(
+                "INVALID_PRODUCER_INPUT", "executor must be an object",
+                field_path="executor", rule_id="EXECUTOR_OBJECT_REQUIRED")
+        executor_unknown = sorted(set(executor) - _EXECUTOR_FIELDS)
+        if executor_unknown:
+            raise ReceiptProducerError(
+                "UNKNOWN_PRODUCER_FIELD", "executor input is closed",
+                field_path="executor.%s" % executor_unknown[0],
+                rule_id="EXECUTOR_INPUT_CLOSED")
+        executor_missing = sorted(_EXECUTOR_FIELDS - set(executor))
+        if executor_missing:
+            raise ReceiptProducerError(
+                "MISSING_PRODUCER_FIELD", "executor input is incomplete",
+                field_path="executor.%s" % executor_missing[0],
+                rule_id="EXECUTOR_REQUIRED_FIELD")
+        mode = raw_input.get("git_evidence_mode")
+        if mode not in GIT_EVIDENCE_MODES:
+            raise ReceiptProducerError(
+                "INVALID_GIT_EVIDENCE_MODE", "unsupported Git evidence mode",
+                field_path="git_evidence_mode", rule_id="GIT_EVIDENCE_MODE_ENUM")
+        starting_state = raw_input.get("baseline_starting_state", {})
+        if not isinstance(starting_state, dict):
+            raise ReceiptProducerError(
+                "INVALID_PRODUCER_INPUT",
+                "baseline_starting_state must be an object",
+                field_path="baseline_starting_state",
+                rule_id="BASELINE_STARTING_STATE_OBJECT")
+        return raw_input
+
+    def _canonical_revision(self, project_id):
+        try:
+            context = self.gateway.project_context(project_id)
+        except Exception as exc:
+            raise ReceiptProducerError(
+                "CANONICAL_REVISION_UNAVAILABLE",
+                "current project Canonical revision is unavailable",
+                stage="MACHINE_FACT_RESOLUTION", field_path="project_id",
+                rule_id="FRESH_PROJECT_CANONICAL_REVISION_REQUIRED") from exc
+        revision = context.get("canonical_revision") \
+            if isinstance(context, dict) and context.get("status") == "OK" \
+            else None
+        if not isinstance(revision, str) or not revision.startswith("journal:"):
+            raise ReceiptProducerError(
+                "CANONICAL_REVISION_UNAVAILABLE",
+                "current project Canonical revision is unavailable",
+                stage="MACHINE_FACT_RESOLUTION", field_path="project_id",
+                rule_id="FRESH_PROJECT_CANONICAL_REVISION_REQUIRED")
+        return revision
+
+    def _git_root(self, project_id):
+        roots = sorted({
+            Path(path).resolve()
+            for path in project_directories(
+                project_id, run_dir_path=str(self.gateway.run_dir))
+            if Path(path).is_dir() and (Path(path) / ".git").exists()
+        }, key=lambda path: str(path).casefold())
+        if len(roots) != 1:
+            raise ReceiptProducerError(
+                "PROJECT_GIT_ROOT_UNAVAILABLE",
+                "exactly one registered Git root is required",
+                stage="MACHINE_FACT_RESOLUTION", field_path="project_id",
+                rule_id="UNIQUE_REGISTERED_GIT_ROOT_REQUIRED")
+        return roots[0]
+
+    @staticmethod
+    def _git(root, *args):
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(root), *args], check=False,
+                capture_output=True, text=True, shell=False, timeout=10,
+                encoding="utf-8", errors="replace")
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ReceiptProducerError(
+                "GIT_FACT_UNAVAILABLE", "Git machine fact is unavailable",
+                stage="MACHINE_FACT_RESOLUTION", field_path="git_evidence_mode",
+                rule_id="GIT_MACHINE_PROBE_REQUIRED") from exc
+        if result.returncode != 0:
+            raise ReceiptProducerError(
+                "GIT_FACT_UNAVAILABLE", "Git machine fact is unavailable",
+                stage="MACHINE_FACT_RESOLUTION", field_path="git_evidence_mode",
+                rule_id="GIT_MACHINE_PROBE_REQUIRED")
+        return result.stdout
+
+    def _git_block(self, project_id, mode):
+        if mode == "NOT_APPLICABLE":
+            return {"before": None, "after": None}
+        root = self._git_root(project_id)
+        head = self._git(root, "rev-parse", "HEAD").strip()
+        status = self._git(
+            root, "status", "--porcelain=v1", "--untracked-files=all")
+        return {
+            "before": None,
+            "after": {"head": head, "status_porcelain": status.splitlines()},
+        }
+
+    def compile(self, raw_input):
+        source = self._parse(raw_input)
+        project_id = source["project_id"]
+        revision = self._canonical_revision(project_id)
+        git_block = self._git_block(project_id, source["git_evidence_mode"])
+        executor = source["executor"]
+        receipt = {
+            "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+            "project_id": project_id,
+            "goal_id": source["goal_id"],
+            "task_id": source["task_id"],
+            "actor": executor["actor"],
+            "actor_role": executor["actor_role"],
+            "receipt_type": source["receipt_type"],
+            "baseline": {
+                "revision": revision,
+                "starting_state": source.get("baseline_starting_state", {}),
+            },
+            "outcome": source["outcome"],
+            "git": git_block,
+            "extensions": source.get("extensions", {}),
+        }
+        for section in _SECTIONS:
+            receipt[section] = source[section]
+        try:
+            normalized, digest = normalize_receipt(receipt)
+        except ReceiptValidationError as exc:
+            raise ReceiptProducerError(
+                exc.code, "compiled Receipt failed shared schema validation",
+                stage="PRE_INTAKE_VALIDATION",
+                field_path=_schema_field_path(exc.code),
+                rule_id=exc.code) from exc
+        return _freeze(normalized), digest
+
+
+def submit_receipt_input(gateway, raw_input, *, transport="MCP",
+                         transport_actor=None):
+    """Strictly dispatch full Receipts or Producer input through one MCP tool."""
+    if not isinstance(raw_input, dict):
+        return _producer_failure(ReceiptProducerError(
+            "INPUT_DISCRIMINATOR_REQUIRED", "receipt input must be an object",
+            field_path=None, rule_id="RECEIPT_INPUT_OBJECT_REQUIRED"))
+    has_receipt = "receipt_version" in raw_input
+    has_producer = "producer_input_version" in raw_input
+    if has_receipt and has_producer:
+        return _producer_failure(ReceiptProducerError(
+            "AMBIGUOUS_INPUT_DISCRIMINATOR", "input discriminator is ambiguous",
+            field_path="producer_input_version",
+            rule_id="SINGLE_INPUT_DISCRIMINATOR_REQUIRED"))
+    if has_receipt:
+        return gateway.submit_engineering_receipt(
+            raw_input, transport=transport, transport_actor=transport_actor)
+    if not has_producer:
+        return _producer_failure(ReceiptProducerError(
+            "INPUT_DISCRIMINATOR_REQUIRED", "input discriminator is missing",
+            field_path=None, rule_id="INPUT_DISCRIMINATOR_REQUIRED"))
+    try:
+        compiled, _digest = ReceiptInputCompiler(gateway).compile(raw_input)
+    except ReceiptProducerError as exc:
+        return _producer_failure(exc)
+    result = gateway.submit_engineering_receipt(
+        compiled, transport=transport, transport_actor=transport_actor)
+    if (isinstance(result, dict)
+            and result.get("ingestion_status") == "REJECTED"
+            and result.get("candidate_id") is None
+            and result.get("reason_code") in
+                _PRODUCER_PRE_INTAKE_GATEWAY_REJECTIONS):
+        result["producer_status"] = "PRODUCER_REJECTED"
+        result["producer_stage"] = "PRE_INTAKE_VALIDATION"
+        result["candidate_created"] = False
+        result["canonical_effect"] = "NONE"
+        diagnostic = result.get("diagnostic") or {}
+        result["diagnostic"] = {
+            "field_path": diagnostic.get("field_path"),
+            "rule_id": diagnostic.get("rule_id") or result["reason_code"],
+        }
+    return result
 
 
 class ReceiptProducer:
