@@ -73,6 +73,22 @@ def _latest_decision(decisions, evidence_gaps):
     return latest[0]
 
 
+def _reconcile_latest_decision(recall_latest_decision, projection,
+                               evidence_gaps):
+    """Reconcile the consumer aggregate without changing either source."""
+    if recall_latest_decision is not None:
+        return recall_latest_decision, evidence_gaps
+    projected = projection.get("latest_decision") \
+        if isinstance(projection, dict) else None
+    if (not isinstance(projected, dict)
+            or projected.get("status") != "AVAILABLE"
+            or projected.get("value") is None):
+        return None, evidence_gaps
+    return projected["value"], [
+        gap for gap in evidence_gaps if gap != "LATEST_DECISION_MISSING"
+    ]
+
+
 def _ready_response(gateway, project_context, recall, projection):
     included = recall["result"]["included"]
     active_constraints = list(included["constraints"])
@@ -109,6 +125,8 @@ def _ready_response(gateway, project_context, recall, projection):
         canonical_revision=project_context["canonical_revision"],
         canonical_decision=latest_decision)
     evidence_gaps.extend(projected["evidence_gaps"])
+    latest_decision, evidence_gaps = _reconcile_latest_decision(
+        latest_decision, projected["projection"], evidence_gaps)
     current_context = {
         "memories": list(included["memories"]),
         "decisions": list(included["decisions"]),

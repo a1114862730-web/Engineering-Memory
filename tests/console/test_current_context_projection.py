@@ -55,6 +55,19 @@ def _build(candidates, receipts, canonical_decision=None):
     )
 
 
+def _chain_candidate(candidate_id, timestamp, marker, status="APPROVED"):
+    timestamps = ({"approved_at": timestamp} if status == "APPROVED"
+                  else {"prepared_at": timestamp})
+    return _candidate(
+        status=status,
+        candidate_id=candidate_id,
+        intake_source={"fetch": {
+            "report_id": "EFR-" + marker * 32,
+            "ingestion_id": "ING-" + candidate_id,
+        }},
+        **timestamps)
+
+
 def test_empty_projection_is_complete_and_fail_closed():
     projection = empty_projection("READ_CHAIN_NOT_READY")
     assert projection["projection_version"] == PROJECTION_VERSION
@@ -211,6 +224,225 @@ def test_newer_committed_successor_replaces_older_current_action():
     assert projection["next_action"]["value"] == {"action": "NEW_ACTION"}
     assert projection["next_action"]["status"] == "AVAILABLE"
     assert projection["next_action"]["source"]["candidate_id"] == "CAND-NEWER"
+
+
+def test_completed_matching_task_suppresses_stale_action_and_blockers():
+    older = _candidate(
+        candidate_id="CAND-OLD-CHECKPOINT",
+        approved_at="2026-08-25T00:02:00Z",
+        intake_source={"fetch": {
+            "report_id": "EFR-" + "1" * 32,
+            "ingestion_id": "ING-OLD-CHECKPOINT",
+        }})
+    completion = _candidate(
+        candidate_id="CAND-TASK-COMPLETION",
+        approved_at="2026-08-25T00:03:00Z",
+        intake_source={"fetch": {
+            "report_id": "EFR-" + "2" * 32,
+            "ingestion_id": "ING-TASK-COMPLETION",
+        }})
+    receipts = {
+        "CAND-OLD-CHECKPOINT": _receipt(
+            receipt_id="EFR-" + "1" * 32,
+            goal_id="GOAL-X",
+            task_id="BUILD_SUPPORT_PACKET",
+            next_actions=[{"action": "REVIEW_SUPPORT_PACKET"}],
+            unresolved=[{"item": "Support review remains pending."}]),
+        "CAND-TASK-COMPLETION": _receipt(
+            receipt_id="EFR-" + "2" * 32,
+            goal_id="GOAL-X",
+            task_id="REVIEW_SUPPORT_PACKET",
+            receipt_type="READ_ONLY_REVIEW",
+            outcome={"result": "PASS", "resulting_state": {
+                "support_packet_review": "PASS",
+            }},
+            next_actions=[],
+            unresolved=[]),
+    }
+
+    projection = _build([older, completion], receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-X"
+    for field in ("next_action", "blockers"):
+        assert projection[field] == {
+            "value": None,
+            "status": "EVIDENCE_GAP",
+            "source": None,
+            "reason": "SOURCE_NEXT_ACTION_COMPLETED",
+        }
+
+
+def test_only_exact_later_qualifying_task_completion_suppresses_action():
+    cases = (
+        ("TASK_COMPLETED", "PASS", "REVIEW_SUPPORT_PACKET", True),
+        ("TASK_COMPLETED", "PASS", " review_support_packet ", True),
+        ("VERIFICATION", "PASS", "REVIEW_SUPPORT_PACKET", True),
+        ("TASK_COMPLETED", "FAILED", "REVIEW_SUPPORT_PACKET", False),
+        ("TASK_COMPLETED", "BLOCKED", "REVIEW_SUPPORT_PACKET", False),
+        ("TASK_COMPLETED", "NO_CHANGE", "REVIEW_SUPPORT_PACKET", False),
+        ("CONSTRUCTION", "PASS", "REVIEW_SUPPORT_PACKET", False),
+        ("TASK_COMPLETED", "PASS", "REVIEW_SUPPORT_PACKET_EXTRA", False),
+    )
+    for index, (receipt_type, result, task_id, suppressed) in enumerate(cases):
+        old = _chain_candidate(
+            "CAND-OLD-%d" % index, "2026-08-25T00:02:00Z", "1")
+        later = _chain_candidate(
+            "CAND-LATER-%d" % index, "2026-08-25T00:03:00Z", "2")
+        receipts = {
+            old["candidate_id"]: _receipt(
+                receipt_id="EFR-" + "1" * 32,
+                goal_id="GOAL-X",
+                task_id="BUILD_SUPPORT_PACKET",
+                next_actions=[{"action": "REVIEW_SUPPORT_PACKET"}],
+                unresolved=[]),
+            later["candidate_id"]: _receipt(
+                receipt_id="EFR-" + "2" * 32,
+                goal_id="GOAL-X",
+                task_id=task_id,
+                receipt_type=receipt_type,
+                outcome={"result": result, "resulting_state": {}},
+                next_actions=[],
+                unresolved=[]),
+        }
+
+        selected = _build([old, later], receipts)["projection"]["next_action"]
+
+        if suppressed:
+            assert selected["value"] is None
+            assert selected["status"] == "EVIDENCE_GAP"
+            assert selected["reason"] == "SOURCE_NEXT_ACTION_COMPLETED"
+        else:
+            assert selected["value"] == {"action": "REVIEW_SUPPORT_PACKET"}
+            assert selected["status"] == "AVAILABLE"
+
+
+def test_matching_completion_requires_approved_checkpoint_evidence():
+    old = _chain_candidate(
+        "CAND-OLD-APPROVED", "2026-08-25T00:02:00Z", "1")
+    pending = _chain_candidate(
+        "CAND-COMPLETION-PENDING", "2026-08-25T00:03:00Z", "2",
+        status="READY_FOR_REVIEW")
+    receipts = {
+        old["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "1" * 32,
+            goal_id="GOAL-X",
+            task_id="TASK-A",
+            next_actions=[{"action": "TASK-B"}],
+            unresolved=[]),
+        pending["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "2" * 32,
+            goal_id="GOAL-X",
+            task_id="TASK-B",
+            receipt_type="TASK_COMPLETED",
+            outcome={"result": "PASS", "resulting_state": {}},
+            next_actions=[],
+            unresolved=[]),
+    }
+
+    selected = _build([old, pending], receipts)["projection"]["next_action"]
+
+    assert selected["value"] == {"action": "TASK-B"}
+    assert selected["status"] == "AVAILABLE"
+
+
+def test_newer_structured_successor_wins_after_task_completion():
+    old = _chain_candidate(
+        "CAND-OLD-TASK-B", "2026-08-25T00:02:00Z", "1")
+    completion = _chain_candidate(
+        "CAND-COMPLETE-TASK-B", "2026-08-25T00:03:00Z", "2")
+    successor = _chain_candidate(
+        "CAND-STRUCTURED-TASK-C", "2026-08-25T00:04:00Z", "3")
+    receipts = {
+        old["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "1" * 32,
+            goal_id="GOAL-X",
+            task_id="TASK-A",
+            next_actions=[{"action": "TASK-B"}],
+            unresolved=[{"item": "TASK-B pending"}]),
+        completion["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "2" * 32,
+            goal_id="GOAL-X",
+            task_id="TASK-B",
+            receipt_type="TASK_COMPLETED",
+            outcome={"result": "PASS", "resulting_state": {}},
+            next_actions=[],
+            unresolved=[]),
+        successor["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "3" * 32,
+            goal_id="GOAL-X",
+            task_id="RECORD_SUCCESSOR",
+            receipt_type="TASK_COMPLETED",
+            outcome={"result": "PASS", "resulting_state": {
+                "current_context": {
+                    "next_action": {"action": "TASK-C"},
+                    "blockers": [],
+                },
+            }},
+            next_actions=[],
+            unresolved=[]),
+    }
+
+    projection = _build(
+        [old, completion, successor], receipts)["projection"]
+
+    assert projection["next_action"]["value"] == {"action": "TASK-C"}
+    assert projection["next_action"]["status"] == "AVAILABLE"
+    assert projection["blockers"]["value"] == []
+    assert projection["blockers"]["status"] == "AVAILABLE"
+
+
+def test_auth3_replay_fails_closed_without_dropping_active_parent_goal():
+    tasks = (
+        ("CAND-AUTH3-OLD", "1", "2026-08-31T18:02:00Z",
+         "CONSTRUCTION", "BUILD_SUPPORT_PACKET", "PASS"),
+        ("CAND-AUTH3-REVIEW", "2", "2026-08-31T18:15:00Z",
+         "READ_ONLY_REVIEW", "SUPPORT_REVIEW", "PASS"),
+        ("CAND-AUTH3-ESCALATE", "3", "2026-08-31T18:26:00Z",
+         "TASK_COMPLETED", "SUPPORT_ESCALATION", "PASS"),
+        ("CAND-AUTH3-EVIDENCE", "4", "2026-09-01T02:24:00Z",
+         "TASK_COMPLETED", "SUPPORT_EVIDENCE_SUBMISSION", "PASS"),
+        ("CAND-AUTH3-GIT", "5", "2026-09-01T02:33:00Z",
+         "TASK_COMPLETED", "SUPPORT_PACKET_GIT_CLOSEOUT", "PASS"),
+        ("CAND-AUTH3-FREEZE", "6", "2026-09-01T02:34:00Z",
+         "TASK_COMPLETED", "AUTH3_FREEZE_AND_RETURN", "PASS"),
+    )
+    candidates = []
+    receipts = {}
+    for candidate_id, marker, timestamp, receipt_type, task_id, result in tasks:
+        candidate = _chain_candidate(candidate_id, timestamp, marker)
+        candidates.append(candidate)
+        if candidate_id == "CAND-AUTH3-OLD":
+            receipt = _receipt(
+                receipt_id="EFR-" + marker * 32,
+                goal_id="GOAL-CROSS-AI",
+                task_id=task_id,
+                receipt_type=receipt_type,
+                outcome={"result": result, "resulting_state": {
+                    "support_packet": "AWAITING_REVIEW",
+                }},
+                next_actions=[{"action": "SUPPORT_REVIEW"}],
+                unresolved=[{"item": "Support review remains pending."}])
+        else:
+            receipt = _receipt(
+                receipt_id="EFR-" + marker * 32,
+                goal_id="GOAL-CROSS-AI",
+                task_id=task_id,
+                receipt_type=receipt_type,
+                outcome={"result": result, "resulting_state": {
+                    "status": task_id + "_COMPLETE",
+                }},
+                next_actions=[],
+                unresolved=[])
+        receipts[candidate_id] = receipt
+
+    projection = _build(candidates, receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-CROSS-AI"
+    assert projection["active_goal"]["status"] == "AVAILABLE"
+    assert projection["next_action"]["value"] is None
+    assert projection["next_action"]["status"] == "EVIDENCE_GAP"
+    assert projection["blockers"]["value"] is None
+    assert projection["blockers"]["status"] == "EVIDENCE_GAP"
 
 
 def test_pending_structured_goal_state_precedes_receipt_derived_state():

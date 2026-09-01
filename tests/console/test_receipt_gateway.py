@@ -17,6 +17,7 @@ from ingestion.pipeline import IngestionPipeline
 from runtime.fts5_discovery import Fts5DiscoveryIndex
 
 from console_runtime.canonical import CanonicalSession, ProjectRoomBindingError
+from console_runtime import bootstrap as bootstrap_module
 from console_runtime.bootstrap import restore_engineering_context
 from console_runtime.contracts import (
     RECEIPT_SEMANTIC_PROFILES, receipt_candidate_type,
@@ -94,6 +95,112 @@ def journal_bytes(root):
         name: (Path(root) / name).read_bytes()
         for name in ("events.jsonl", "journal_head.json", "checkpoint_head.json")
     }
+
+
+def bootstrap_inputs(decisions=()):
+    revision = "journal:" + "a" * 64
+    project_context = {
+        "project": {"project_id": "project:sandbox-alpha"},
+        "scope": {"active_project_room_id": "ROOM-ACTIVE"},
+        "canonical_revision": revision,
+        "warnings": [],
+    }
+    recall = {
+        "result": {
+            "included": {
+                "memories": [],
+                "decisions": list(decisions),
+                "incidents": [],
+                "constraints": [{
+                    "entity_id": "MEM-CONSTRAINT",
+                    "entity_type": "MEMORY",
+                    "freshness_status": "FRESH",
+                }],
+            },
+            "excluded": {},
+        },
+        "warnings": [],
+    }
+    return project_context, recall, {"warnings": []}
+
+
+def projected_latest_decision(value=None, *, status="AVAILABLE", gaps=()):
+    return {
+        "projection": {
+            "latest_decision": {
+                "value": value,
+                "status": status,
+                "source": None,
+                "reason": None,
+            },
+        },
+        "evidence_gaps": list(gaps),
+    }
+
+
+def test_bootstrap_uses_available_projection_decision_as_aggregate(
+        monkeypatch):
+    receipt_decision = {"answer": "RETURN_TO_CROSS_AI_ACCESS"}
+    monkeypatch.setattr(
+        bootstrap_module, "project_from_gateway",
+        lambda *args, **kwargs: projected_latest_decision(receipt_decision))
+    project_context, recall, projection = bootstrap_inputs()
+
+    result = bootstrap_module._ready_response(
+        object(), project_context, recall, projection)
+
+    assert result["latest_decision"] == receipt_decision
+    assert "LATEST_DECISION_MISSING" not in result["evidence_gaps"]
+
+
+def test_bootstrap_native_decision_precedes_projection_fallback(monkeypatch):
+    native_decision = {
+        "entity_id": "DEC-NATIVE",
+        "entity_type": "DECISION",
+        "decision": "NATIVE_DECISION",
+        "temporal": {"decided_at": "2026-09-01T00:00:00Z"},
+    }
+    receipt_decision = {"answer": "RECEIPT_DECISION"}
+    monkeypatch.setattr(
+        bootstrap_module, "project_from_gateway",
+        lambda *args, **kwargs: projected_latest_decision(receipt_decision))
+    project_context, recall, projection = bootstrap_inputs([native_decision])
+
+    result = bootstrap_module._ready_response(
+        object(), project_context, recall, projection)
+
+    assert result["latest_decision"] == native_decision
+
+
+def test_bootstrap_retains_missing_gap_when_both_decision_views_are_empty(
+        monkeypatch):
+    monkeypatch.setattr(
+        bootstrap_module, "project_from_gateway",
+        lambda *args, **kwargs: projected_latest_decision(
+            status="EVIDENCE_GAP"))
+    project_context, recall, projection = bootstrap_inputs()
+
+    result = bootstrap_module._ready_response(
+        object(), project_context, recall, projection)
+
+    assert result["latest_decision"] is None
+    assert "LATEST_DECISION_MISSING" in result["evidence_gaps"]
+
+
+def test_bootstrap_projection_fallback_removes_only_decision_missing_gap(
+        monkeypatch):
+    receipt_decision = {"answer": "RETURN_TO_CROSS_AI_ACCESS"}
+    monkeypatch.setattr(
+        bootstrap_module, "project_from_gateway",
+        lambda *args, **kwargs: projected_latest_decision(
+            receipt_decision, gaps=("SOME_OTHER_GAP",)))
+    project_context, recall, projection = bootstrap_inputs()
+
+    result = bootstrap_module._ready_response(
+        object(), project_context, recall, projection)
+
+    assert result["latest_decision"] == receipt_decision
+    assert result["evidence_gaps"] == ["SOME_OTHER_GAP"]
 
 
 def test_submit_binds_project_and_machine_contract_commits_once(receipt_world):

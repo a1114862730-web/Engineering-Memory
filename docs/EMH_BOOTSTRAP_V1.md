@@ -89,7 +89,13 @@ emh_recall(
   固定来源优先级，再在同一优先级内比较时间；同一时点存在不同值时必须返回
   `EVIDENCE_GAP`，不得写成“最新时间永远赢”。
 - `active_constraints` 取自 `result.included.constraints`；为空时输出空列表并标记 `EVIDENCE_GAP`，禁止从仓库背景或旧会话补造 Canonical 约束。
-- `latest_decision` 取自 `result.included.decisions` 中具有可比较 Canonical 时间字段的最新项；为空或无法确定唯一最新项时输出 `null` 并标记 `EVIDENCE_GAP`。
+- Recall 聚合的 `latest_decision` 取自 `result.included.decisions` 中具有可比较
+  Canonical 时间字段的最新 native Canonical Decision；Projection 的
+  `latest_decision` 则表示当前工程状态决策，也可以来自 exact Receipt-backed
+  structured state。native Recall Decision 优先；仅当 Recall 聚合为空且
+  Projection 返回非空 `AVAILABLE` 值时，Bootstrap 使用该值作为 consumer-facing
+  reconciled aggregate，并且不同时输出 `LATEST_DECISION_MISSING`。两边均无可用值时
+  仍输出 `null` 并保留该 `EVIDENCE_GAP`。
 - `excluded`、`warnings` 与 freshness 不得静默丢弃；它们必须影响输出中的 gaps/warnings。
 
 ### 3. 检查读模型

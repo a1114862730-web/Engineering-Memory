@@ -26,6 +26,10 @@ _PENDING_CANDIDATE_STATUSES = frozenset({
     "DETECTED", "PREPARED", "READY_FOR_REVIEW",
 })
 _CURRENTNESS_FIELDS = frozenset({"next_action", "blockers"})
+_TASK_COMPLETION_RECEIPT_TYPES = frozenset({
+    "TASK_COMPLETED", "READ_ONLY_REVIEW", "VERIFICATION",
+})
+_TASK_COMPLETION_RESULTS = frozenset({"PASS"})
 
 
 def empty_projection(reason="DATA_MISSING"):
@@ -186,6 +190,40 @@ def _action_name(value):
     return value.strip().upper() or None
 
 
+def _qualifying_task_completion(source):
+    candidate = source["candidate"]
+    receipt = source["receipt"]
+    receipt_type = _action_name(receipt.get("receipt_type"))
+    result = _action_name((receipt.get("outcome") or {}).get("result"))
+    semantic_profile, known_semantic = receipt_semantic_profile(receipt_type)
+    return bool(
+        candidate.get("status") == "APPROVED"
+        and _checkpoint_bound(candidate)
+        and known_semantic
+        and semantic_profile.retrospective
+        and receipt_type in _TASK_COMPLETION_RECEIPT_TYPES
+        and result in _TASK_COMPLETION_RESULTS
+    )
+
+
+def _source_next_action_completed(source, sources):
+    next_action = source["values"].get("next_action")
+    if next_action is None:
+        return False
+    action = _action_name(next_action[0])
+    goal_id = _action_name(source["receipt"].get("goal_id"))
+    timestamp = source["timestamp"]
+    if not action or not goal_id or not timestamp:
+        return False
+    return any(
+        later["timestamp"] > timestamp
+        and _action_name(later["receipt"].get("goal_id")) == goal_id
+        and _action_name(later["receipt"].get("task_id")) == action
+        and _qualifying_task_completion(later)
+        for later in sources
+    )
+
+
 def _currentness(candidate, *, field=None, value=None):
     status = candidate.get("status")
     checkpoint_exists = _checkpoint_bound(candidate)
@@ -335,6 +373,8 @@ def _select_source(field, sources, evidence_gaps):
             if field in _CURRENTNESS_FIELDS:
                 signature["currentness"] = _currentness(
                     source["candidate"], field=field, value=value)[0]
+                signature["source_next_action_completed"] = \
+                    _source_next_action_completed(source, sources)
             distinct.add(canonical_json(signature))
         if len(distinct) != 1:
             evidence_gaps.append("%s_SOURCE_CONFLICT" % field.upper())
@@ -348,6 +388,10 @@ def _select_source(field, sources, evidence_gaps):
             source_type=chosen["source_type"], path=path)
         if field not in _CURRENTNESS_FIELDS:
             return _available(value, source)
+        if _source_next_action_completed(chosen, sources):
+            evidence_gaps.append(
+                "%s_SOURCE_NEXT_ACTION_COMPLETED" % field.upper())
+            return _gap("SOURCE_NEXT_ACTION_COMPLETED")
         status, reason = _currentness(
             chosen["candidate"], field=field, value=value)
         if status == "AVAILABLE":
