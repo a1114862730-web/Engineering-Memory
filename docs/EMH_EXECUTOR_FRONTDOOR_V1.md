@@ -13,6 +13,19 @@
    submission guard。
 6. 不确定内容进入 `unresolved` / `EVIDENCE_GAP`，禁止猜测统一事实。
 
+### Phase transition 导航状态
+
+当 Receipt 声明阶段迁移并更新当前导航时，`outcome.resulting_state`（或其
+`current_context` 对象）必须在同一 Receipt 内同时给出 `current_phase`、
+`latest_decision`、`next_action` 与 `blockers`。`blockers` 的非空列表设置当前
+阻断，空列表显式清除当前阻断；省略该字段不表示沿用旧 checkpoint 的阻断。
+
+`unresolved` 记录本次工程交账中尚未解决的事项，不自动等同于当前 Goal 的导航
+阻断。为兼容已经存在的 phase-transition Receipt，投影只可在同一导航 Receipt
+省略 `blockers` 且其顶层 `unresolved` 为非空列表时，将该列表作为有来源标记的
+兼容 fallback；否则必须返回 `EVIDENCE_GAP`。任何情况下都不得从更旧 Receipt
+继承与新阶段或新 decision 矛盾的 blockers。
+
 ## 无 EMH 接入执行体的交账材料
 
 无 EMH 接入不免除工程交账。执行体至少返回以下 handoff facts；它们不是正式 Wire Receipt schema，提交者仍须在提交前读取 live `EMH_WRITE_FRONTDOOR_CONTRACT_V1`，按当前 closed envelope 生成 Receipt：
@@ -51,6 +64,23 @@ EMH_HANDOFF:
 当前默认链路是 `执行 AI 返回 → 用户 + ChatGPT 审阅 → 提交者读取 live contract → EMH Front Door`，不得描述成自动提交，也不得把 handoff 自报成 Receipt、Candidate 或 Canonical effect。
 
 若 Task Card 已携带由机器证据支持的 `extensions.goal_node` parentage，执行 AI 应原样回传，不得自行补造、修改，或根据名称、时间和相邻历史推断 parentage。`EMH_GOAL_NODE_V1` 没有 `phase` 字段；阶段只能留在 Task Card 文本、facts 或 `task_id`，不得扩展为 `goal_node.phase`。
+
+### Continuous friction feedback
+
+每个执行体的最终返回都必须包含 `FRICTION_FEEDBACK`，包括最终结果为 PASS 或本轮没有摩擦时。该段是 Executor evidence/report contract，不是新的 Wire Receipt 字段；正式提交者将其中有意义的条目映射到 Receipt 的 `friction`、`facts`、`verification` 或 `unresolved`，并继续读取 live write contract。
+
+```yaml
+FRICTION_FEEDBACK:
+  - id:
+    layer: preflight | lookup | result_shape | context_payload | git_hygiene | contract | docs | runtime | host_client
+    observed: <exact machine fact or direct product-use observation>
+    severity: BLOCKER | REAL_FRICTION | PAPER_CUT
+    owner: EMH_PRODUCT | ORCHESTRATION_TEMPLATE | HOST_CLIENT_EXTERNAL | EXECUTOR_SELF_ERROR
+    disposition: FIXED_IN_SAME_PACKAGE | EXTERNALLY_UNCONTROLLABLE_BUT_DIAGNOSABLE | PROVEN_NOT_PRODUCT_DEFECT
+    suggestion: <bounded actionable direction>
+```
+
+没有条目时必须返回 `FRICTION_FEEDBACK: []`。执行体必须把自身命令、参数或工具使用错误标为 `EXECUTOR_SELF_ERROR`，不得包装成产品缺陷。反馈不扩大任务授权、不自动触发施工、不代表 Candidate approval 或 Canonical effect，也不得因为最终 PASS 而省略。
 
 ## 标准执行顺序
 
@@ -95,6 +125,25 @@ Live acceptance 至少检查 Resident health、真实 `tools/list` 名称与数�
 MCP/Connector 执行至少一个只读能力调用；按任务需要使用带显式 `project_id` 的
 `emh_health`、`emh_bootstrap`、`emh_project_context` 或 `emh_inspect`。发生 refresh
 时，验收调用必须在 refresh 后重新发起，不得复用 refresh 前结果。
+
+### Client Tool Schema 漂移纪律
+
+`fresh conversation != fresh MCP schema`。服务端 tool schema 变化后，执行体必须比较
+自身实际可见 schema 与 server 当前 `tools/list`；新建 conversation 不能单独证明 adapter
+或 Host process 已刷新工具注册表。发现不一致时固定执行：
+
+```text
+schema drift detected
+  -> do not guess undeclared parameters
+  -> fail closed
+  -> return CLIENT_SCHEMA_REFRESH_REQUIRED with the required refresh class
+  -> wait for Owner adapter / Host reload when required
+  -> recheck fresh client-visible schema against current server tools/list
+```
+
+Owner 负责需要的 client adapter / Host reload 与 secret 注入边界。若 server raw
+`tools/list` 已机械证明正确，client schema stale 不要求重启 Gateway，也不要求变更
+credential。执行体不得把任务卡中的参数提示当作 client schema，或用猜测调用绕过门禁。
 
 ```yaml
 RUNTIME_ACCEPTANCE:
@@ -164,3 +213,13 @@ Receipt Gateway、不创建 Candidate、不写 Audit/Checkpoint/Canonical。使�
 - `RETRYABLE_ERROR`：EMH 传输/可用性摩擦；不等于工程任务失败，可重试同一 Receipt。
 
 Raw Material Synthesis 仅保留为 legacy import / recovery / unstructured fallback；正常工程主链不再依赖重解析 Markdown 来猜 CURRENT。
+
+## Cross-AI continuity 与 Final Acceptance friction
+
+真实 Cross-AI continuity challenge 使用 non-secret、system-grade CSPRNG，最小熵
+128 bits。任务卡保持 implementation-neutral：不强制 Web Crypto、Python `secrets`、
+Windows CNG 或任何特定 runtime API，也不请求 EMH RNG API。
+
+若 Task / Executor Receipt 获批后才发现 meaningful friction，Executor 不得修改历史
+Receipt 或 approved Candidate claim。必须把它合并进 Final Acceptance closeout Receipt，
+或单独提交 `ENGINEERING_USAGE_FRICTION` Receipt；禁止静默遗漏或只保留在聊天。

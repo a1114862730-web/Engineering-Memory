@@ -16,6 +16,8 @@ Read 原则：
 - 禁止 vector DB / embedding；禁止自动 current-truth 推断（DISPUTED 无自动
   winner；SUPERSEDED 以 canonical Relation SUPERSEDES 与实体 status 为准）。
 """
+import json
+
 from .contracts import (
     CONTEXT_PACK_CONTRACT_VERSION,
     DEEP_HISTORY_INTENTS,
@@ -58,6 +60,11 @@ _WHY_CAUSAL_RELATION_TYPES = frozenset({
 
 _WHY_MIN_RESERVED_CHARS = 512
 _WHY_MAX_RESERVED_CHARS = 2048
+
+GENERAL_RECALL_MAX_SERIALIZED_CHARS = 65536
+DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS = 32768
+_EXCLUDED_REFERENCE_LIMIT = 32
+_PRIMARY_LOCATOR_LIMIT = 128
 
 
 class RecallError(ValueError):
@@ -149,6 +156,8 @@ class RecallEngine:
                 canon, req, project, scope_rooms, l1, l2, l3,
                 superseded_ids, content_budget=content_budget,
                 why_reserved=why_reserved))
+            if req["intent"] == "CURRENT_CONTEXT" and not deep:
+                self._compact_current_context_pack(pack)
             if req["intent"] == "PROVENANCE":
                 pack["provenance"] = self._provenance_search(
                     canon, req, scope_rooms, pack)
@@ -164,7 +173,98 @@ class RecallEngine:
             pack["budget_report"]["overflow"] = bool(
                 pack["budget_report"]["overflow_count"])
             pack["generated_at"] = now_iso()  # 唯一时间戳字段（deterministic 验证排除）
-            return pack
+            return self._bound_context_pack(pack, req)
+
+    @staticmethod
+    def _bounded_text(value, limit=512):
+        if not isinstance(value, str):
+            return value
+        return value if len(value) <= limit else value[:limit] + "..."
+
+    @staticmethod
+    def _receipt_identity_from_claim(claim):
+        if not isinstance(claim, str):
+            return {}
+        identity = {}
+        for line in claim.splitlines()[:8]:
+            key, separator, value = line.partition("=")
+            if separator and key in (
+                    "goal_id", "task_id", "receipt_type", "outcome"):
+                identity[key] = value or None
+        return identity
+
+    def _compact_current_context_item(self, item):
+        compact = {
+            key: item.get(key) for key in (
+                "entity_id", "entity_type", "status", "room_id",
+                "memory_type", "freshness_status", "authority_scope",
+                "recall_semantic", "temporal",
+            ) if key in item
+        }
+        if item.get("entity_type") == "MEMORY":
+            compact["receipt_identity"] = self._receipt_identity_from_claim(
+                item.get("claim"))
+        elif item.get("entity_type") == "DECISION":
+            compact["title"] = self._bounded_text(item.get("title"), 160)
+            compact["decision"] = self._bounded_text(item.get("decision"), 512)
+        elif item.get("entity_type") == "INCIDENT":
+            compact["title"] = self._bounded_text(item.get("title"), 160)
+            compact["severity"] = item.get("severity")
+        return compact
+
+    def _compact_current_context_pack(self, pack):
+        """Keep default startup navigation bounded as Canonical grows."""
+        included = pack.get("included") or {}
+        retained_ids = set()
+        omitted = {}
+        for bucket in ("memories", "decisions", "incidents", "constraints"):
+            items = list(included.get(bucket) or [])
+            retained = items[:8]
+            included[bucket] = [
+                self._compact_current_context_item(item) for item in retained]
+            retained_ids.update(
+                item.get("entity_id") for item in retained
+                if item.get("entity_id"))
+            omitted[bucket] = max(0, len(items) - len(retained))
+
+        excluded = pack.get("excluded") or {}
+        excluded_by_reason = {}
+        excluded_total = 0
+        for reason, bucket in sorted(excluded.items()):
+            count = bucket.get("total_count", 0) if isinstance(bucket, dict) \
+                else len(bucket)
+            excluded_by_reason[reason] = count
+            excluded_total += count
+            excluded[reason] = {
+                "items": [],
+                "total_count": count,
+                "returned_ref_count": 0,
+                "omitted_count": count,
+            }
+
+        pack["why_recalled"] = {
+            entity_id: reason
+            for entity_id, reason in sorted(
+                (pack.get("why_recalled") or {}).items())
+            if entity_id in retained_ids
+        }
+        pack["why_excluded"] = {
+            "summary": "Default CURRENT_CONTEXT omits per-entity exclusions.",
+            "excluded_by_reason": excluded_by_reason,
+        }
+        pack["provenance"] = list(pack.get("provenance") or [])[:8]
+        scope = pack.get("scope") or {}
+        closed = list(scope.get("discoverable_closed_rooms") or [])
+        scope["discoverable_closed_rooms"] = closed[:8]
+        scope["omitted_discoverable_closed_room_count"] = max(
+            0, len(closed) - 8)
+        pack["budget_summary"] = {
+            "excluded_total": excluded_total,
+            "excluded_by_reason": excluded_by_reason,
+            "working_set_omitted_by_bucket": omitted,
+            "deep_history_available": True,
+            "retrieval_tools": ["emh_recall", "emh_explain"],
+        }
 
     # ======================================================================
     # Project / Scope
@@ -624,15 +724,15 @@ class RecallEngine:
                 provenance = trial
             chars += len(str(provenance)) if provenance else 0
 
-        for key in excluded:
-            excluded[key].sort(key=lambda e: self._entity_id_of(e))
+        compact_excluded = self._compact_excluded(excluded)
+        compact_why_excluded = self._compact_why_excluded(why_excluded)
         return {
             "included": included,
             "historical": historical,
-            "excluded": excluded,
+            "excluded": compact_excluded,
             "provenance": provenance,
             "why_recalled": why_recalled,
-            "why_excluded": why_excluded,
+            "why_excluded": compact_why_excluded,
             "budget_report": {
                 "limit": req["budget"],
                 "content_limit": budget,
@@ -644,10 +744,6 @@ class RecallEngine:
                 ],
                 "why_reserved_chars": why_reserved,
                 "overflow_count": len(excluded["budget"]),
-                "overflow_entity_ids": [
-                    self._entity_id_of(entity)
-                    for entity in excluded["budget"]
-                ],
             },
         }
 
@@ -666,12 +762,163 @@ class RecallEngine:
 
     def _exclude(self, excluded, key, entity, why_excluded, reason):
         eid = self._entity_id_of(entity)
-        excluded[key].append(entity)
-        why_excluded[eid] = {"entity_id": eid, "reason": reason,
-                             "entity_type": self._entity_type_of(entity)}
+        etype = self._entity_type_of(entity)
+        excluded[key].append({
+            "entity_id": eid,
+            "entity_type": etype,
+            "exclusion_reason": key.upper(),
+            "locator": self._entity_locator(etype, eid),
+        })
+        bucket = why_excluded.setdefault(
+            key, {"total_count": 0, "reasons": {}})
+        bucket["total_count"] += 1
+        bucket["reasons"][reason] = bucket["reasons"].get(reason, 0) + 1
+
+    @staticmethod
+    def _entity_locator(entity_type, entity_id):
+        namespace = {
+            "MEMORY": "memory", "DECISION": "decision",
+            "INCIDENT": "incident", "PROVENANCE": "provenance",
+            "RELATION": "relation", "ROOM": "room",
+        }.get(entity_type, "entity")
+        return "%s:%s" % (namespace, entity_id)
+
+    def _compact_excluded(self, excluded):
+        compact = {}
+        for key in sorted(excluded):
+            items = sorted(
+                excluded[key],
+                key=lambda item: (
+                    item.get("entity_id") or "", item.get("locator") or ""))
+            returned = items[:_EXCLUDED_REFERENCE_LIMIT]
+            compact[key] = {
+                "items": returned,
+                "total_count": len(items),
+                "returned_ref_count": len(returned),
+                "omitted_count": len(items) - len(returned),
+            }
+        return compact
+
+    @staticmethod
+    def _compact_why_excluded(why_excluded):
+        compact = {}
+        for key in sorted(why_excluded):
+            source = why_excluded[key]
+            compact[key] = {
+                "total_count": source["total_count"],
+                "reasons": [
+                    {"reason": reason, "count": count}
+                    for reason, count in sorted(source["reasons"].items())
+                ],
+            }
+        return compact
+
+    @staticmethod
+    def _serialized_chars(value):
+        return len(json.dumps(
+            value, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":")))
+
+    def _bound_context_pack(self, pack, req):
+        hard_limit = (DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS
+                      if req["budget"] == DEFAULT_RECALL_BUDGET
+                      else GENERAL_RECALL_MAX_SERIALIZED_CHARS)
+        pack["response_bound"] = {
+            "hard_limit": hard_limit,
+            "serialized_chars": 0,
+            "structured_response_complete": True,
+        }
+        serialized = self._serialized_chars(pack)
+        pack["response_bound"]["serialized_chars"] = serialized
+        serialized = self._serialized_chars(pack)
+        pack["response_bound"]["serialized_chars"] = serialized
+        if serialized <= hard_limit:
+            return pack
+
+        # Secondary locator catalogs are bounded before any primary included
+        # entity is removed.  The normal path already compacted excluded and
+        # diagnostics, so this is the third deterministic compaction stage.
+        closed = (pack.get("scope") or {}).get("discoverable_closed_rooms") or []
+        if len(closed) > _EXCLUDED_REFERENCE_LIMIT:
+            pack["scope"]["discoverable_closed_rooms"] = \
+                closed[:_EXCLUDED_REFERENCE_LIMIT]
+            pack["scope"]["omitted_discoverable_closed_room_count"] = \
+                len(closed) - _EXCLUDED_REFERENCE_LIMIT
+        serialized = self._serialized_chars(pack)
+        pack["response_bound"]["serialized_chars"] = serialized
+        serialized = self._serialized_chars(pack)
+        pack["response_bound"]["serialized_chars"] = serialized
+        if serialized <= hard_limit:
+            return pack
+        return self._response_bound_gap(pack, hard_limit)
+
+    def _response_bound_gap(self, pack, hard_limit):
+        primary = []
+        counts = {}
+        for bucket, items in (pack.get("included") or {}).items():
+            counts[bucket] = len(items)
+            for item in items:
+                primary.append({
+                    "entity_id": item.get("entity_id"),
+                    "entity_type": item.get("entity_type"),
+                    "locator": self._entity_locator(
+                        item.get("entity_type"), item.get("entity_id")),
+                    "bucket": bucket,
+                })
+        returned = primary[:_PRIMARY_LOCATOR_LIMIT]
+        excluded_counts = {
+            key: {
+                "total_count": value.get("total_count", 0),
+                "returned_ref_count": 0,
+                "omitted_count": value.get("total_count", 0),
+                "items": [],
+            }
+            for key, value in sorted((pack.get("excluded") or {}).items())
+        }
+        gap = {
+            "context_pack_contract_version": pack.get(
+                "context_pack_contract_version"),
+            "canonical_revision": pack.get("canonical_revision"),
+            "state_digest": pack.get("state_digest"),
+            "project": pack.get("project"),
+            "query": pack.get("query"),
+            "intent": pack.get("intent"),
+            "scope": {
+                "room_ids": list((pack.get("scope") or {}).get("room_ids") or []),
+                "budget": (pack.get("scope") or {}).get("budget"),
+                "include_history": (pack.get("scope") or {}).get(
+                    "include_history"),
+                "include_provenance": (pack.get("scope") or {}).get(
+                    "include_provenance"),
+            },
+            "status": "EVIDENCE_GAP",
+            "reason_code": "RECALL_RESPONSE_BOUND_EXCEEDED",
+            "primary_entity_locators": returned,
+            "primary_entity_counts": counts,
+            "omitted_primary_locator_count": len(primary) - len(returned),
+            "excluded": excluded_counts,
+            "why_excluded": {
+                "summary": "Secondary diagnostics omitted to preserve hard bound.",
+            },
+            "budget_report": pack.get("budget_report"),
+            "context_chars": pack.get("context_chars"),
+            "generated_at": pack.get("generated_at"),
+            "response_bound": {
+                "hard_limit": hard_limit,
+                "serialized_chars": 0,
+                "structured_response_complete": True,
+            },
+        }
+        serialized = self._serialized_chars(gap)
+        gap["response_bound"]["serialized_chars"] = serialized
+        serialized = self._serialized_chars(gap)
+        gap["response_bound"]["serialized_chars"] = serialized
+        return gap
 
     @staticmethod
     def _entity_type_of(entity):
+        if entity.get("entity_type"):
+            return entity["entity_type"]
         if "memory_id" in entity:
             return "MEMORY"
         if "decision_id" in entity:
@@ -841,7 +1088,6 @@ class RecallEngine:
         }
         if candidate is not None:
             why["fts"] = {"score": candidate["score"], "rank": candidate["rank"],
-                          "excerpt": candidate["excerpt"],
                           "query_source": candidate.get("query_source", "user_query")}
         return why
 

@@ -33,6 +33,10 @@ from .receipt_producer import (
 
 
 WRITE_FRONTDOOR_CONTRACT_VERSION = "EMH_WRITE_FRONTDOOR_CONTRACT_V1"
+WRITE_CONTRACT_SECTIONS = (
+    "FULL", "INDEX", "ONBOARDING", "RECEIPT_FIRST", "RECEIPT_PRODUCER",
+    "GIT", "CANDIDATE", "RELATION", "SECURITY",
+)
 
 WRITE_ACTIONS = frozenset({
     "create", "revise", "attach_evidence", "reject", "prepare", "approve",
@@ -159,6 +163,8 @@ def _receipt_producer_contract():
         "request_shape": {"receipt": _producer_input_example()},
         "required_fields": sorted(PRODUCER_REQUIRED_FIELDS),
         "optional_fields": sorted(PRODUCER_OPTIONAL_FIELDS),
+        "actor_roles": sorted(ACTOR_ROLES),
+        "outcome_values": sorted(OUTCOME_RESULTS),
         "closed_input": True,
         "unknown_fields": "REJECTED",
         "machine_owned_fields": sorted(MACHINE_OWNED_FIELDS),
@@ -456,17 +462,16 @@ def _candidate_action_contract(action):
         ),
         "required_fields": sorted(required),
         "optional_fields": sorted(allowed - required),
-        "allowed_fields": sorted(allowed),
         "at_least_one_of": list(requirements["at_least_one_of"]),
         "forbidden_fields": {
-            "rule": "ALL_FIELDS_NOT_LISTED_IN_ALLOWED_FIELDS",
+            "rule": "ALL_FIELDS_NOT_LISTED_IN_REQUIRED_OR_OPTIONAL_FIELDS",
             "examples": ["room_id", "canonical_room_id", "payload", "canonical"],
         },
     }
 
 
-def _onboarding_contract():
-    return {
+def _onboarding_contract(*, detailed=True):
+    contract = {
         "contract_version": "EMH_GENERIC_AI_ONBOARDING_V1",
         "lifecycle": [
             "EMH_LOCATE", "SELF_DISCOVER", "CAPABILITY_CHECK",
@@ -481,23 +486,32 @@ def _onboarding_contract():
                 "EMH_LOCATE", "SELF_DISCOVER", "CAPABILITY_CHECK",
                 "PROJECT_DISCOVER", "TRANSPORT_CONFIG", "AUTH_PROBE",
                 "BOOTSTRAP", "WRITE_CONTRACT", "REAL_ACCEPTANCE",
+                "CHECK_CLIENT_VISIBLE_TOOL_SCHEMA",
+                "COMPARE_CLIENT_SCHEMA_TO_SERVER_TOOLS_LIST",
+                "FAIL_CLOSED_ON_SCHEMA_MISMATCH",
+                "REPORT_REQUIRED_SCHEMA_REFRESH_CLASS",
+                "DO_NOT_GUESS_UNDECLARED_PARAMETERS",
             ],
             "OWNER": [
                 "ACTOR_REGISTRATION_AUTHORIZATION",
                 "PROJECT_BINDING_AUTHORIZATION", "SECRET_INJECTION",
                 "CLIENT_RELOAD_APPROVAL_WHEN_REQUIRED",
+                "CLIENT_ADAPTER_OR_HOST_RELOAD_WHEN_REQUIRED",
             ],
             "EMH": [
                 "STABLE_DISCOVERY_ENTRY", "NON_SECRET_LOCATOR_FACTS",
                 "IDENTITY_AUTHENTICATION", "MEMBERSHIP_ENFORCEMENT",
                 "PROJECT_RESOLUTION", "DIAGNOSTIC_RESPONSES",
                 "BOOTSTRAP_RECALL_RECEIPT_FRONT_DOOR",
+                "PUBLISH_CURRENT_TOOLS_LIST",
+                "MACHINE_READABLE_SCHEMA_LIFECYCLE_CONTRACT",
+                "DO_NOT_ASSERT_NEW_CONVERSATION_REFRESHES_SCHEMA",
             ],
             "CLIENT_ADAPTER": [
                 "MACHINE_LEVEL_DISCOVERY_INVOCATION",
                 "MCP_CAPABILITY_DECLARATION", "USER_OWNED_CONFIG_LOCATION",
                 "SECRET_CARRIER_MECHANISM", "RELOAD_SEMANTICS",
-                "TOOL_NAMESPACE_BEHAVIOR",
+                "TOOL_NAMESPACE_BEHAVIOR", "TOOL_SCHEMA_REFRESH_SEMANTICS",
             ],
         },
         "discovery": {
@@ -551,6 +565,11 @@ def _onboarding_contract():
                 "matched_substring_returned": False,
                 "credential_returned": False,
             },
+            "CLIENT_SCHEMA_REFRESH_REQUIRED": {
+                "owner": "OWNER",
+                "action": "APPLY_SCHEMA_REFRESH_DECISION_AND_RECHECK",
+                "gateway_restart_required_when_server_raw_schema_current": False,
+            },
         },
         "receipt_producer_preflight": {
             "sanitize_before_submit": True,
@@ -579,8 +598,61 @@ def _onboarding_contract():
         },
         "reload": {
             "vocabulary": ["RELOAD_NOT_REQUIRED", "RELOAD_REQUIRED"],
+            "reasons": [
+                "SECRET_INJECTED_AFTER_CLIENT_START",
+                "TRANSPORT_CONFIGURATION_CHANGED",
+                "SERVER_TOOL_SCHEMA_CHANGED_WITHOUT_LIVE_SCHEMA_REFRESH",
+            ],
             "client_adapter_supplies_hint": True,
             "emh_hardcodes_client_restart_commands": False,
+            "client_reload_is_owner_action": True,
+            "gateway_restart_required_when_server_raw_schema_current": False,
+            "credential_change_required_for_schema_refresh": False,
+        },
+        "tool_schema_lifecycle": {
+            "source_of_truth": "CURRENT_MCP_SERVER_TOOLS_LIST",
+            "registration_scope": {
+                "client_adapter_defined": True,
+                "possible_scopes": [
+                    "PER_TOOLS_LIST_CALL", "TRANSPORT_CONNECTION",
+                    "ADAPTER_PLUGIN_INSTANCE", "HOST_PROCESS", "SESSION",
+                ],
+            },
+            "fresh_conversation_proves_fresh_schema": False,
+            "schema_refresh_triggers": [
+                "TOOLS_LIST_CHANGED_NOTIFICATION", "MCP_TRANSPORT_RECONNECT",
+                "CLIENT_ADAPTER_RELOAD", "CLIENT_HOST_PROCESS_RELOAD",
+            ],
+            "schema_change_acceptance": {
+                "compare_client_visible_schema_to_current_server_tools_list": True,
+            },
+            "fresh_session": {
+                "sufficient_when": [
+                    "SCHEMA_REGISTRATION_SCOPE_IS_SESSION",
+                    "ADAPTER_FETCHES_TOOLS_LIST_FOR_EVERY_SESSION",
+                ],
+                "insufficient_when": {
+                    "registration_scope": [
+                        "ADAPTER_PLUGIN_INSTANCE", "HOST_PROCESS"],
+                    "and_no_refresh_event": [
+                        "TOOLS_LIST_CHANGED_NOTIFICATION",
+                        "MCP_TRANSPORT_RECONNECT",
+                    ],
+                },
+            },
+            "schema_refresh_decision": {
+                "server_schema_current_client_schema_current": {
+                    "action": "RELOAD_NOT_REQUIRED"},
+                "server_schema_current_client_schema_stale_tools_list_changed_"
+                "supported_and_received": {"action": "RELOAD_NOT_REQUIRED"},
+                "server_schema_current_client_schema_stale_transport_reconnect_"
+                "available": {"action": "MCP_TRANSPORT_RECONNECT"},
+                "server_schema_current_client_schema_stale_process_registry": {
+                    "action": "CLIENT_HOST_PROCESS_RELOAD"},
+                "static_client_tool_descriptor": {
+                    "action": "REGENERATE_OR_REFRESH_CLIENT_DESCRIPTOR"},
+                "server_raw_schema_stale": {"action": "SERVER_SCHEMA_REPAIR"},
+            },
         },
         "client_adapter_descriptor": {
             "form": "DOCUMENTED_DESCRIPTOR_NOT_CODE_REGISTRY",
@@ -588,6 +660,10 @@ def _onboarding_contract():
                 "client", "emh_discovery_method", "mcp_transport",
                 "config_layer", "secret_carrier", "reload_semantics",
                 "tool_namespace", "self_discovery_hint",
+                "tool_schema_registration_scope",
+                "tool_schema_refresh_events",
+                "fresh_session_refreshes_tool_schema",
+                "server_schema_change_reload_semantics",
             ],
             "deepseek_harness_example": {
                 "client": "DeepSeek Harness",
@@ -596,9 +672,18 @@ def _onboarding_contract():
                 "config_layer": "user-owned Cordis patch",
                 "secret_carrier": "LOCAL_ENV_CARRIER",
                 "reload_semantics": (
-                    "RELOAD_REQUIRED when env is injected after process start"),
+                    "RELOAD_REQUIRED when env is injected after process start or "
+                    "server schema changes without a live refresh event"),
                 "tool_namespace": "mcp__<serverName>__<tool>",
                 "self_discovery_hint": "read the standard per-user EMH locator",
+                "tool_schema_registration_scope": (
+                    "HOST_PROCESS_OR_PLUGIN_INSTANCE"),
+                "tool_schema_refresh_events": [
+                    "TOOLS_LIST_CHANGED_NOTIFICATION", "MCP_TRANSPORT_RECONNECT",
+                ],
+                "fresh_session_refreshes_tool_schema": False,
+                "server_schema_change_reload_semantics": (
+                    "RELOAD_REQUIRED_WHEN_NO_LIST_CHANGED_OR_RECONNECT_OCCURRED"),
             },
         },
         "credential_owner_actions": {
@@ -609,9 +694,214 @@ def _onboarding_contract():
             "new_aliases_added": False,
         },
     }
+    if detailed:
+        return contract
+
+    task_responsibilities = {
+        "AI": {
+            "CHECK_CLIENT_VISIBLE_TOOL_SCHEMA",
+            "COMPARE_CLIENT_SCHEMA_TO_SERVER_TOOLS_LIST",
+            "FAIL_CLOSED_ON_SCHEMA_MISMATCH",
+            "REPORT_REQUIRED_SCHEMA_REFRESH_CLASS",
+            "DO_NOT_GUESS_UNDECLARED_PARAMETERS",
+        },
+        "OWNER": {"CLIENT_ADAPTER_OR_HOST_RELOAD_WHEN_REQUIRED"},
+        "EMH": {
+            "PUBLISH_CURRENT_TOOLS_LIST",
+            "MACHINE_READABLE_SCHEMA_LIFECYCLE_CONTRACT",
+            "DO_NOT_ASSERT_NEW_CONVERSATION_REFRESHES_SCHEMA",
+        },
+        "CLIENT_ADAPTER": {"TOOL_SCHEMA_REFRESH_SEMANTICS"},
+    }
+    for owner, values in task_responsibilities.items():
+        contract["responsibilities"][owner] = [
+            value for value in contract["responsibilities"][owner]
+            if value not in values]
+    contract["diagnostics"].pop("CLIENT_SCHEMA_REFRESH_REQUIRED")
+    contract["reload"] = {
+        "vocabulary": ["RELOAD_NOT_REQUIRED", "RELOAD_REQUIRED"],
+        "reasons": list(contract["reload"]["reasons"]),
+        "client_adapter_supplies_hint": True,
+        "emh_hardcodes_client_restart_commands": False,
+        "detail_section": "ONBOARDING",
+    }
+    contract["tool_schema_lifecycle"] = {
+        "source_of_truth": "CURRENT_MCP_SERVER_TOOLS_LIST",
+        "fresh_conversation_proves_fresh_schema": False,
+        "detail_section": "ONBOARDING",
+    }
+    descriptor = contract["client_adapter_descriptor"]
+    descriptor["fields"] = descriptor["fields"][:8]
+    descriptor["schema_refresh_detail_section"] = "ONBOARDING"
+    example = descriptor["deepseek_harness_example"]
+    example["reload_semantics"] = (
+        "RELOAD_REQUIRED when env is injected after process start")
+    for field in (
+            "tool_schema_registration_scope", "tool_schema_refresh_events",
+            "fresh_session_refreshes_tool_schema",
+            "server_schema_change_reload_semantics"):
+        example.pop(field)
+    return contract
 
 
-def build_write_frontdoor_contract():
+def _section_metadata(section):
+    return {
+        "contract_version": WRITE_FRONTDOOR_CONTRACT_VERSION,
+        "selected_section": section,
+        "authoritative": True,
+        "available_sections": list(WRITE_CONTRACT_SECTIONS),
+        "result": "OK",
+    }
+
+
+def _section_index():
+    return {
+        **_section_metadata("INDEX"),
+        "primary_receipt_route": {
+            "tool": "emh_submit_engineering_receipt",
+            "request_shape": {"receipt": {"producer_input_version": PRODUCER_INPUT_VERSION}},
+            "producer_input_discriminator": "producer_input_version",
+            "producer_input_version": PRODUCER_INPUT_VERSION,
+            "required_fields": sorted(PRODUCER_REQUIRED_FIELDS),
+            "routine_boundary": {
+                "machine_approver": "EMH_MACHINE_CONTRACT",
+                "per_record_human_confirmation_required": False,
+                "manual_or_high_impact": "HUMAN_REVIEW_AND_DIGEST_BOUND_APPROVAL",
+            },
+            "sequence": [
+                "READ_INDEX",
+                "ASSEMBLE_CLOSED_PRODUCER_INPUT",
+                "SUBMIT_WITH_emh_submit_engineering_receipt",
+                "READBACK",
+            ],
+        },
+        "field_semantics": _field_semantics(),
+        "git_evidence_overview": {
+            "modes": sorted(GIT_EVIDENCE_MODES),
+            "submission_guard": "git.after.head",
+            "read_section_when_needed": "GIT",
+            "security_detail_section": "SECURITY",
+            "full_contract_section": "FULL",
+        },
+        "sections": {
+            "FULL": "Complete authoritative write Front Door Contract.",
+            "INDEX": "Bounded closed section catalog.",
+            "ONBOARDING": "Generic AI lifecycle, AUTH_PROBE, secrets and reload.",
+            "RECEIPT_FIRST": "Primary engineering Receipt route and outcomes.",
+            "RECEIPT_PRODUCER": "Self-contained Producer input assembly contract.",
+            "GIT": "Git evidence shape, guards, nullability and actor roles.",
+            "CANDIDATE": "Controlled Candidate exception route and lifecycle.",
+            "RELATION": "Relation preparation and trusted confirmation boundary.",
+            "SECURITY": "Authority, secret and routine-record invariants.",
+        },
+        "unknown_section": {
+            "result": "REJECTED",
+            "reason_code": "UNKNOWN_WRITE_CONTRACT_SECTION",
+        },
+    }
+
+
+def _field_semantics():
+    return {
+        "baseline.revision": {
+            "domain": "EMH_CANONICAL_REVISION",
+            "example": "journal:<digest>",
+            "not": ["GIT_HEAD", "BRANCH", "COMMIT_HASH"],
+        },
+        "git.after.head": {
+            "domain": "SUBMISSION_TIME_GIT_HEAD_GUARD",
+            "example": "<git commit SHA>",
+        },
+        "producer_input_machine_owned": [
+            "baseline.revision", "git.before", "git.after",
+        ],
+        "baseline_revision_conflict": {
+            "field_path": "baseline.revision",
+            "expected_domain": "EMH_CANONICAL_REVISION",
+            "observed_value_returned": False,
+            "next_action": [
+                "READ_CURRENT_CANONICAL_REVISION",
+                "USE_EMH_RECEIPT_PRODUCER_INPUT_V1",
+            ],
+        },
+    }
+
+
+def _compact_receipt_semantics():
+    semantics = _receipt_semantics_contract()
+    return {
+        "profile_version": semantics["profile_version"],
+        "classification_rule": semantics["classification_rule"],
+        "known_receipt_types": sorted(semantics["mapping"]),
+        "unknown_fallback": semantics["unknown_fallback"],
+        "rules": semantics["rules"],
+        "full_mapping_section": "FULL",
+    }
+
+
+def _compact_onboarding_contract():
+    contract = _onboarding_contract(detailed=False)
+    return {
+        "contract_version": contract["contract_version"],
+        "lifecycle": contract["lifecycle"],
+        "auth_probe": contract["auth_probe"],
+        "discovery": contract["discovery"],
+        "project_resolution": {
+            "explicit": "VALIDATE_PROJECT_AND_ACTOR_MEMBERSHIP",
+            "omitted_with_one_enabled_binding": "SOLE_AUTHORIZED_ACTOR_BINDING",
+            "omitted_with_zero_or_multiple_bindings": "FAIL_CLOSED",
+        },
+        "secret_injection": contract["secret_injection"],
+        "reload": contract["reload"],
+        "tool_schema_lifecycle": contract["tool_schema_lifecycle"],
+        "diagnostic_boundary": {
+            "server_can_observe": [
+                "MCP_TRANSPORT", "TOOLS_LIST_AT_GATEWAY", "CURRENT_SERVER_SCHEMA",
+            ],
+            "server_cannot_observe": [
+                "HOST_TOOL_REGISTRATION", "MODEL_CALLABLE_TOOL_VISIBILITY",
+            ],
+        },
+    }
+
+
+def _compact_observation_binding_contract():
+    contract = _observation_binding_contract()
+    return {
+        "source_of_truth": contract["source_of_truth"],
+        "extension": contract["extension"],
+        "required_for": contract["required_for"],
+        "identity_separation": {
+            "transport_actor": "AUTHENTICATED_MCP_CONTEXT",
+            "executor": "RECEIPT_ACTOR_PROVENANCE",
+            "separate": True,
+        },
+        "authority_elevation": False,
+        "detail_section": "RECEIPT_FIRST",
+    }
+
+
+def _compact_git_contract():
+    return {
+        "field_semantics": _field_semantics(),
+        "submission_guard": {
+            "field": "git.after.head",
+            "runtime_fact": "git rev-parse HEAD from the registered project Git root",
+            "mismatch": "GIT_EVIDENCE_CONFLICT",
+        },
+        "nullability": {
+            "read_only_or_not_applicable": {"before": None, "after": None},
+            "machine_checkable_claim_requires": "git.after.head",
+        },
+        "routine_machine_contract": {
+            "machine_approver": "EMH_MACHINE_CONTRACT",
+            "per_record_human_confirmation_required": False,
+        },
+        "detail_section": "GIT",
+    }
+
+
+def build_write_frontdoor_contract(section="INDEX"):
     """Return a fresh JSON-compatible discovery contract with no runtime state."""
     actions = {
         action: _candidate_action_contract(action)
@@ -621,7 +911,7 @@ def build_write_frontdoor_contract():
         )
     }
     receipt_example = _receipt_example()
-    return {
+    full = {
         "contract_version": WRITE_FRONTDOOR_CONTRACT_VERSION,
         "tool_identity": {
             "name": "emh_write_contract",
@@ -629,7 +919,7 @@ def build_write_frontdoor_contract():
             "read_only": True,
             "requires_project_context": False,
         },
-        "generic_ai_onboarding": _onboarding_contract(),
+        "generic_ai_onboarding": _compact_onboarding_contract(),
         "intent_routes": {
             "record_engineering_result_or_friction": {
                 "tool": "emh_submit_engineering_receipt",
@@ -700,6 +990,7 @@ def build_write_frontdoor_contract():
                 "RETRYABLE_ERROR": "Transport friction; no ingestion terminal state formed.",
             },
             "receipt_semantics": _receipt_semantics_contract(),
+            "field_semantics": _field_semantics(),
             "identity_separation": {
                 "transport_actor": (
                     "authenticated MCP client identity resolved from a local credential"),
@@ -707,10 +998,27 @@ def build_write_frontdoor_contract():
                 "may_differ": True,
                 "transport_actor_rewrites_executor": False,
             },
+            "cross_ai_continuity_challenge": {
+                "secret": False,
+                "system_grade_csprng": True,
+                "minimum_entropy_bits": 128,
+                "implementation_neutral": True,
+                "required_runtime_api": None,
+            },
+            "late_discovered_friction": {
+                "consolidation_required": True,
+                "historical_receipt_mutation": "FORBIDDEN",
+                "approved_candidate_claim_mutation": "FORBIDDEN",
+                "allowed_routes": [
+                    "FINAL_ACCEPTANCE_RECEIPT",
+                    "ENGINEERING_USAGE_FRICTION_RECEIPT",
+                ],
+                "chat_only_or_silent_omission": "FORBIDDEN",
+            },
         },
         "receipt_producer": _receipt_producer_contract(),
-        "observation_binding": _observation_binding_contract(),
-        "git_contract": _git_contract(),
+        "observation_binding": _compact_observation_binding_contract(),
+        "git_contract": _compact_git_contract(),
         "global_governance_route": {
             "availability": "LOCAL_CLI_ONLY",
             "command_option": "--submission-scope GLOBAL_GOVERNANCE",
@@ -835,3 +1143,81 @@ def build_write_frontdoor_contract():
             "canonical_effect": "NONE",
         },
     }
+    # FULL preserves every callable route and authority boundary while avoiding
+    # duplicate explanatory examples that are available from focused sections.
+    full["candidate_route"].pop("incorrect_examples", None)
+    full["candidate_route"].pop("correct_example", None)
+    full.pop("discovery_sequence", None)
+    full.pop("global_governance_route", None)
+    full["architecture_invariants"] = {
+        "routine_record_pipeline_non_blocking": True,
+        "routine_per_record_human_confirmation_required": False,
+        "protected_high_impact_boundaries": [
+            "DESTRUCTIVE_MUTATION", "AUTHORITY_CHANGE", "HIGH_IMPACT_RELATION",
+        ],
+        "detail_section": "SECURITY",
+    }
+    full["lifecycle"] = {
+        "receipt_flow": full["lifecycle"]["receipt_flow"],
+        "candidate_statuses": full["lifecycle"]["candidate_statuses"],
+        "candidate_lifecycle_detail_section": "CANDIDATE",
+    }
+    full.pop("repair_record", None)
+    full.update(_section_metadata("FULL"))
+    if section == "FULL":
+        return full
+    if section == "INDEX":
+        return _section_index()
+    metadata = _section_metadata(section)
+    if section == "ONBOARDING":
+        return {**metadata, "generic_ai_onboarding": _compact_onboarding_contract()}
+    if section == "RECEIPT_FIRST":
+        receipt_first = dict(full["receipt_first"])
+        receipt_first["receipt_semantics"] = _compact_receipt_semantics()
+        return {
+            **metadata,
+            "intent_routes": full["intent_routes"],
+            "receipt_first": receipt_first,
+        }
+    if section == "RECEIPT_PRODUCER":
+        return {
+            **metadata,
+            "receipt_producer": full["receipt_producer"],
+            "identity_separation": full["receipt_first"]["identity_separation"],
+        }
+    if section == "GIT":
+        return {
+            **metadata,
+            "git_contract": _git_contract(),
+            "git_evidence_modes": full["receipt_producer"]["git_evidence_modes"],
+            "failure": full["receipt_producer"]["failure"],
+        }
+    if section == "CANDIDATE":
+        candidate_route = dict(full["candidate_route"])
+        candidate_route["correct_example"] = {
+            "action": "create",
+            "request": {
+                "project_id": "project:example",
+                "candidate_type": "INCIDENT",
+                "claim": "A bounded engineering friction was observed.",
+                "claim_domain": "RUNTIME",
+                "evidence_text": "Exact sanitized evidence for review.",
+            },
+        }
+        return {
+            **metadata,
+            "candidate_route": candidate_route,
+            "lifecycle": full["lifecycle"],
+        }
+    if section == "RELATION":
+        return {
+            **metadata,
+            "relation_confirmation_route": full["relation_confirmation_route"],
+        }
+    if section == "SECURITY":
+        return {
+            **metadata,
+            "security_boundaries": full["security_boundaries"],
+            "architecture_invariants": full["architecture_invariants"],
+        }
+    raise ValueError("UNKNOWN_WRITE_CONTRACT_SECTION")

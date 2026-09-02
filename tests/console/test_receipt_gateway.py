@@ -153,7 +153,8 @@ def test_bootstrap_uses_available_projection_decision_as_aggregate(
     assert "LATEST_DECISION_MISSING" not in result["evidence_gaps"]
 
 
-def test_bootstrap_native_decision_precedes_projection_fallback(monkeypatch):
+def test_bootstrap_projection_decision_precedes_unbound_recall_decision(
+        monkeypatch):
     native_decision = {
         "entity_id": "DEC-NATIVE",
         "entity_type": "DECISION",
@@ -169,7 +170,7 @@ def test_bootstrap_native_decision_precedes_projection_fallback(monkeypatch):
     result = bootstrap_module._ready_response(
         object(), project_context, recall, projection)
 
-    assert result["latest_decision"] == native_decision
+    assert result["latest_decision"] == receipt_decision
 
 
 def test_bootstrap_retains_missing_gap_when_both_decision_views_are_empty(
@@ -201,6 +202,62 @@ def test_bootstrap_projection_fallback_removes_only_decision_missing_gap(
 
     assert result["latest_decision"] == receipt_decision
     assert result["evidence_gaps"] == ["SOME_OTHER_GAP"]
+
+
+def test_bootstrap_reads_compact_excluded_counts_without_false_zero_gaps(
+        monkeypatch):
+    monkeypatch.setattr(
+        bootstrap_module, "project_from_gateway",
+        lambda *args, **kwargs: projected_latest_decision({"answer": "READY"}))
+    project_context, recall, projection = bootstrap_inputs()
+    recall["result"]["excluded"] = {
+        "budget": {
+            "items": [{"entity_id": "MEM-REF"}],
+            "total_count": 211,
+            "returned_ref_count": 1,
+            "omitted_count": 210,
+        },
+        "superseded": {
+            "items": [{"entity_id": "MEM-OLD"}],
+            "total_count": 1,
+            "returned_ref_count": 1,
+            "omitted_count": 0,
+        },
+        "stale": {"items": [], "total_count": 0,
+                  "returned_ref_count": 0, "omitted_count": 0},
+        "closed_room": {"refs": [], "count": 0, "omitted_count": 0},
+        "wrong_project": {"items": [], "total_count": 0,
+                          "returned_ref_count": 0, "omitted_count": 0},
+    }
+
+    result = bootstrap_module._ready_response(
+        object(), project_context, recall, projection)
+
+    assert "RECALL_EXCLUDED_BUDGET:211" not in result["evidence_gaps"]
+    assert "RECALL_EXCLUDED_SUPERSEDED:1" in result["evidence_gaps"]
+    assert result["budget_summary"]["excluded_by_reason"]["budget"] == 211
+    assert not any(gap.endswith(":4") for gap in result["evidence_gaps"])
+    assert not any("STALE" in gap or "CLOSED_ROOM" in gap
+                   or "WRONG_PROJECT" in gap
+                   for gap in result["evidence_gaps"])
+
+
+def test_bootstrap_excluded_count_keeps_legacy_list_compatibility(monkeypatch):
+    monkeypatch.setattr(
+        bootstrap_module, "project_from_gateway",
+        lambda *args, **kwargs: projected_latest_decision({"answer": "READY"}))
+    project_context, recall, projection = bootstrap_inputs()
+    recall["result"]["excluded"] = {
+        "budget": [{"entity_id": "MEM-A"}, {"entity_id": "MEM-B"}],
+        "superseded": [],
+    }
+
+    result = bootstrap_module._ready_response(
+        object(), project_context, recall, projection)
+
+    assert "RECALL_EXCLUDED_BUDGET:2" not in result["evidence_gaps"]
+    assert result["budget_summary"]["excluded_by_reason"]["budget"] == 2
+    assert not any("SUPERSEDED" in gap for gap in result["evidence_gaps"])
 
 
 def test_submit_binds_project_and_machine_contract_commits_once(receipt_world):
@@ -288,7 +345,7 @@ def test_receipt_machine_digest_approval_then_recall_uses_existing_path_a(
     recalled = gateway.recall(
         query="bounded receipt fact",
         project_id="project:sandbox-alpha",
-        intent="CURRENT_CONTEXT")
+        intent="HISTORY")
     claims = [item.get("claim") or ""
               for item in recalled["result"]["included"]["memories"]]
     assert any("bounded receipt fact" in claim for claim in claims)
@@ -673,6 +730,54 @@ def test_mcp_web_chatgpt_registration_and_transport_contract_remain_valid(
         "actor": "WEB_CHATGPT", "actor_role": "ORCHESTRATOR"}
 
 
+def test_receipt_policy_decision_semantics_characterization(receipt_world):
+    policy = receipt_world["gateway"].policy
+    submit = policy.evaluate(
+        "receipt.submit", scope={"authority_scope": "ROOM"})
+    routine_approve = policy.evaluate(
+        "candidate.approve", scope={"authority_scope": "ROOM"},
+        authority_impact="ROUTINE", evidence_complete=True)
+    high_impact = policy.evaluate(
+        "candidate.approve", scope={"authority_scope": "GLOBAL"},
+        authority_impact="HIGH", evidence_complete=True)
+
+    assert (submit["decision"], submit["reason"]) == (
+        "ALLOW", "read or operational workflow action")
+    assert (routine_approve["decision"], routine_approve["reason"]) == (
+        "ALLOW", "routine complete-evidence write")
+    assert (high_impact["decision"], high_impact["reason"]) == (
+        "REQUIRE_CONFIRMATION",
+        "high-impact, global, or incomplete-evidence write")
+
+
+def test_local_cli_has_no_authenticated_policy_principal_but_keeps_legacy_actor(
+        receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "LOCAL-CLI-PRINCIPAL-LABEL"
+
+    accepted = gateway.submit_engineering_receipt(
+        receipt, transport="CLI", transport_actor=None)
+
+    assert accepted["ingestion_status"] == "ACCEPTED"
+    assert accepted["authenticated_transport_actor"] is None
+    assert accepted["policy_evaluation_principal"] == {
+        "actor_id": None,
+        "role": None,
+        "source": "NO_AUTHENTICATED_TRANSPORT",
+    }
+    assert accepted["tool_access_context"] == {
+        "authentication_required": False,
+        "mode": "LOCAL_CLI",
+    }
+    assert accepted["policy"]["actor"] == {
+        "actor_id": "WEB_CHATGPT",
+        "role": "ENGINEERING_ORCHESTRATOR",
+    }
+    assert (accepted["policy"]["decision"], accepted["policy"]["reason"]) \
+        == ("ALLOW", "read or operational workflow action")
+
+
 def test_authenticated_transport_actor_is_separate_from_executor_and_bound(
         receipt_world):
     gateway = receipt_world["gateway"]
@@ -694,6 +799,18 @@ def test_authenticated_transport_actor_is_separate_from_executor_and_bound(
         "actor_id": "CLAUDE_TEST", "role": "MCP_CLIENT"}
     assert accepted["executor_actor"] == {
         "actor": "CODEX", "actor_role": "CONSTRUCTOR"}
+    assert accepted["authenticated_transport_actor"] == {
+        "actor_id": "CLAUDE_TEST", "role": "MCP_CLIENT"}
+    assert accepted["receipt_executor"] == {
+        "actor": "CODEX", "actor_role": "CONSTRUCTOR"}
+    assert accepted["policy_evaluation_principal"] == {
+        "actor_id": "CLAUDE_TEST", "role": "MCP_CLIENT"}
+    assert accepted["policy"]["actor"] == \
+        accepted["policy_evaluation_principal"]
+    assert accepted["tool_access_context"] == {
+        "authentication_required": True,
+        "mode": "AUTHENTICATED_MCP",
+    }
     candidate = gateway.write_loop.store.get(accepted["candidate_id"])
     assert candidate["evidence"]["source_ref"].startswith(
         "agent-report://CODEX/")
@@ -712,6 +829,45 @@ def test_authenticated_transport_actor_is_separate_from_executor_and_bound(
     assert blocked["candidate_created"] is False
     assert gateway.write_loop.store.get(accepted["candidate_id"])[
         "evidence"] == candidate["evidence"]
+
+
+@pytest.mark.parametrize("transport_actor,executor_actor,executor_role", [
+    ("WEB_CHATGPT", "WEB_CHATGPT", "ORCHESTRATOR"),
+    ("CODEX", "CODEX", "CONSTRUCTOR"),
+    ("DEEPSEEK", "DEEPSEEK", "READ_ONLY_REVIEWER"),
+])
+def test_receipt_identity_labels_follow_authenticated_transport_without_policy_drift(
+        receipt_world, transport_actor, executor_actor, executor_role):
+    gateway = receipt_world["gateway"]
+    gateway.bind_actor_project(transport_actor, "project:sandbox-alpha")
+    receipt = make_receipt(gateway)
+    receipt.update({
+        "task_id": "IDENTITY-%s" % transport_actor,
+        "actor": executor_actor,
+        "actor_role": executor_role,
+        "git": {"before": None, "after": None},
+    })
+
+    accepted = gateway.submit_engineering_receipt(
+        receipt, transport="MCP", transport_actor=transport_actor)
+
+    principal = {"actor_id": transport_actor, "role": "MCP_CLIENT"}
+    executor = {"actor": executor_actor, "actor_role": executor_role}
+    assert accepted["ingestion_status"] == "ACCEPTED"
+    assert accepted["authenticated_transport_actor"] == principal
+    assert accepted["transport_actor"] == principal
+    assert accepted["actor"] == principal
+    assert accepted["policy_evaluation_principal"] == principal
+    assert accepted["policy"]["actor"] == principal
+    assert accepted["receipt_executor"] == executor
+    assert accepted["executor_actor"] == executor
+    assert (accepted["policy"]["decision"], accepted["policy"]["reason"]) == (
+        "ALLOW", "read or operational workflow action")
+    assert (accepted["approval_policy"]["decision"],
+            accepted["approval_policy"]["reason"]) == (
+                "ALLOW", "routine complete-evidence write")
+    assert accepted["approved_by"] == "EMH_MACHINE_CONTRACT"
+    assert "credential" not in json.dumps(accepted).casefold()
 
 
 def test_observation_retry_rebinds_observed_at_without_nameerror(
@@ -1430,7 +1586,8 @@ def test_handoff_is_pointer_only_and_not_a_current_source(receipt_world):
     assert snapshot["current_projection_source"] is False
     assert "bounded receipt fact" not in json.dumps(snapshot)
     after = gateway.recall(
-        query="bounded receipt fact", project_id="project:sandbox-alpha")
+        query="bounded receipt fact", project_id="project:sandbox-alpha",
+        intent="HISTORY", include_history=True)
     assert before["canonical_revision"] != after["canonical_revision"]
     assert any("bounded receipt fact" in (item.get("claim") or "")
                for item in after["result"]["included"]["memories"])
@@ -1530,8 +1687,10 @@ def test_post_fts_room_check_populates_wrong_project(receipt_world, monkeypatch)
 
     monkeypatch.setattr(engine, "_l2_relevant", injected)
     pack = engine.recall({"query": "sandbox alpha",
-                          "project_id": "project:sandbox-alpha"})
-    assert [item["memory_id"] for item in pack["excluded"]["wrong_project"]] \
+                          "project_id": "project:sandbox-alpha",
+                          "intent": "HISTORY", "include_history": True})
+    assert [item["entity_id"] for item in
+            pack["excluded"]["wrong_project"]["items"]] \
         == [closed_id]
     assert all(item["entity_id"] != closed_id
                for item in pack["included"]["memories"])

@@ -1,14 +1,18 @@
 """Independent loopback-only Streamable HTTP MCP server for EMH."""
 import argparse
+import copy
+import hashlib
 import json
 import logging
 import os
 import re
 import site
 import sys
+import threading
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 _RUNTIME_SITE_FLAG = "--runtime-site-packages"
@@ -44,12 +48,17 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import (CallToolRequest, CallToolResult, JSONRPCResponse,
+                       ListToolsRequest, TextContent, ToolAnnotations)
 
 from .bootstrap import restore_engineering_context
-from .gateway_contracts import DELEGATION_MODES, GatewayError
-from .orchestrator import OrchestratorGateway
+from .gateway_contracts import (DELEGATION_MODES, GatewayError,
+                                MAX_TOOL_STRING_CHARS)
+from .orchestrator import (EXACT_LOOKUP_MAX_SERIALIZED_CHARS,
+                           OrchestratorGateway)
 from .paths import ensure_run_dir, run_dir
+from .recall import (DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS,
+                     GENERAL_RECALL_MAX_SERIALIZED_CHARS)
 from .receipt_producer import submit_receipt_input
 from .security import loopback_only
 from .transport_auth import (
@@ -68,6 +77,37 @@ MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 DISCOVERY_LOCATOR_VERSION = "EMH_DISCOVERY_LOCATOR_V1"
 DISCOVERY_PROTOCOL = "MCP_STREAMABLE_HTTP"
 
+InspectKind = Literal[
+    "candidates", "receipt_candidate", "relation_operations", "relations",
+    "audit", "authority", "goal_current", "goal_history", "goal_evidence",
+    "failures", "projection", "policy", "handoff_snapshots", "exact_lookup",
+]
+WriteContractSection = Literal[
+    "FULL", "INDEX", "ONBOARDING", "RECEIPT_FIRST", "RECEIPT_PRODUCER",
+    "GIT", "CANDIDATE", "RELATION", "SECURITY",
+]
+
+_WRITE_CONTRACT_WIRE_LIMITS = {
+    "FULL": 24576,
+    "INDEX": 8192,
+    "ONBOARDING": 6144,
+    "RECEIPT_PRODUCER": 8192,
+    "GIT": 8192,
+    "RECEIPT_FIRST": 8192,
+    "CANDIDATE": 8192,
+    "RELATION": 8192,
+    "SECURITY": 8192,
+}
+_WRITE_CONTRACT_SECTIONS = (
+    "FULL", "INDEX", "ONBOARDING", "RECEIPT_FIRST", "RECEIPT_PRODUCER",
+    "GIT", "CANDIDATE", "RELATION", "SECURITY",
+)
+_MODEL_VISIBLE_RECALL_VIEW_VERSION = "EMH_MODEL_VISIBLE_RECALL_VIEW_V1"
+_MODEL_VISIBLE_RECALL_MAX_UTF8_BYTES = 16384
+_RECALL_INCLUDED_BUCKETS = (
+    "memories", "decisions", "incidents", "constraints",
+)
+
 _TOOL_CALL_LOGGER = logging.getLogger("emh.mcp")
 _SAFE_RESULT_STATUS = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _SAFE_RECEIPT_ID = re.compile(r"^EFR-[A-Z0-9-]{1,64}$")
@@ -80,6 +120,577 @@ _DISCOVERY_FIELDS = frozenset({
     "project_membership_embedded", "secret_material", "runtime_status",
     "locator_semantics",
 })
+
+
+def _utc_now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _tool_schema_manifest(tools):
+    manifest = []
+    for tool in sorted(tools, key=lambda item: item.name):
+        annotations = tool.annotations
+        if hasattr(annotations, "model_dump"):
+            annotations = annotations.model_dump(
+                mode="json", by_alias=True, exclude_none=True)
+        manifest.append({
+            "name": tool.name,
+            "description": tool.description,
+            "input_schema": tool.parameters,
+            "annotations": annotations,
+        })
+    return manifest
+
+
+def tool_schema_fingerprint(tools):
+    body = json.dumps(
+        _tool_schema_manifest(tools), ensure_ascii=False, sort_keys=True,
+        separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(body).hexdigest()
+
+
+def exact_lookup_result_shape_diagnostic():
+    synthetic = {
+        "status": "OK",
+        "result": {
+            "lookup_version": "EMH_EXACT_LOOKUP_V1",
+            "identifier": "SYNTHETIC_RESULT_SHAPE_SELF_CHECK",
+            "match_status": "FOUND",
+            "target": {"locator": "synthetic:result-shape"},
+        },
+    }
+    result = _exact_lookup_call_tool_result(synthetic)
+    text_body = json.loads(result.content[0].text)
+    deterministic = result.content[0].text == json.dumps(
+        synthetic, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return {
+        "exact_lookup": {
+            "text_content_mirror_enabled": True,
+            "structured_content_preserved": result.structuredContent == synthetic,
+            "deterministic_json": deterministic,
+            "same_body_source": text_body == result.structuredContent,
+            "synthetic_round_trip": (
+                "PASS" if text_body == result.structuredContent else "FAIL"),
+            "is_error_default": result.isError,
+            "server_can_prove_model_visibility": False,
+        },
+    }
+
+
+def mcp_result_shape_diagnostic():
+    diagnostics = exact_lookup_result_shape_diagnostic()
+    named_body = {
+        "status": "OK",
+        "result": {
+            "contract_version": "SYNTHETIC_RESULT_SHAPE_SELF_CHECK",
+            "selected_section": "GIT",
+            "authoritative": True,
+            "available_sections": list(_WRITE_CONTRACT_SECTIONS),
+        },
+    }
+    named_result = _write_contract_call_tool_result(named_body, "GIT")
+    named_text_body = json.loads(named_result.content[0].text)
+    full_body = copy.deepcopy(named_body)
+    full_body["result"]["selected_section"] = "FULL"
+    full_result = _write_contract_call_tool_result(full_body, "FULL")
+    full_text_body = json.loads(full_result.content[0].text)
+    recall_body = {
+        "status": "OK",
+        "project": {
+            "project_id": "project:synthetic-result-shape",
+            "title": "Synthetic Result Shape",
+        },
+        "canonical_revision": "journal:synthetic-result-shape",
+        "result": {
+            "intent": "CURRENT_CONTEXT",
+            "included": {
+                "memories": [{
+                    "entity_id": "MEM-SYNTHETIC-RESULT-SHAPE",
+                    "entity_type": "MEMORY",
+                    "status": "ACTIVE",
+                }],
+                "decisions": [],
+                "incidents": [],
+                "constraints": [],
+            },
+            "historical": {},
+            "excluded": {},
+            "budget_summary": {
+                "excluded_total": 0,
+                "excluded_by_reason": {},
+                "deep_history_available": True,
+                "retrieval_tools": ["emh_recall", "emh_explain"],
+            },
+        },
+    }
+    recall_result = _recall_call_tool_result(recall_body)
+    recall_text_body = json.loads(recall_result.content[0].text)
+    diagnostics["write_contract"] = {
+        "named_section_text_mirror_enabled": True,
+        "same_body_source": named_text_body == named_result.structuredContent,
+        "deterministic_json": named_result.content[0].text == _json_text(
+            named_body),
+        "synthetic_round_trip": (
+            "PASS" if named_text_body == named_result.structuredContent
+            else "FAIL"),
+        "full_section_text_mode": "COMPACT_SECTION_NAVIGATION",
+        "full_navigation_check": (
+            "PASS" if full_text_body.get("selected_section") == "FULL"
+            and full_text_body.get("structured_content_complete") is True
+            and full_text_body.get("text_compatibility_complete") is False
+            and full_text_body.get("default_section") == "INDEX"
+            else "FAIL"),
+        "server_can_prove_host_model_visibility": False,
+    }
+    diagnostics["recall"] = {
+        "bounded_model_visible_view_enabled": True,
+        "source_derived": True,
+        "max_text_bytes": _MODEL_VISIBLE_RECALL_MAX_UTF8_BYTES,
+        "silent_truncation": False,
+        "structured_content_preserved": (
+            recall_result.structuredContent == recall_body),
+        "synthetic_view_check": (
+            "PASS" if recall_text_body.get("compatibility_view_version")
+            == _MODEL_VISIBLE_RECALL_VIEW_VERSION
+            and recall_text_body.get("included", {}).get("memories", [{}])[0]
+            .get("entity_id") == "MEM-SYNTHETIC-RESULT-SHAPE"
+            else "FAIL"),
+        "server_can_prove_host_model_visibility": False,
+    }
+    return diagnostics
+
+
+class McpRuntimeDiagnostics:
+    """In-memory, payload-free counters for the current Gateway epoch."""
+
+    def __init__(self):
+        self.gateway_runtime_id = "MCP-RUNTIME-" + uuid.uuid4().hex
+        self.gateway_start_time = _utc_now()
+        self._lock = threading.Lock()
+        self._tool_count = 0
+        self._tool_names = []
+        self._tool_schema_fingerprint = None
+        self._tools_list_count = 0
+        self._last_tools_list_at = None
+        self._tool_call_count = 0
+        self._last_tool_call_at = None
+
+    def bind_tools(self, tools):
+        with self._lock:
+            self._tool_count = len(tools)
+            self._tool_names = sorted(tool.name for tool in tools)
+            self._tool_schema_fingerprint = tool_schema_fingerprint(tools)
+
+    def observe_tools_list(self):
+        with self._lock:
+            self._tools_list_count += 1
+            self._last_tools_list_at = _utc_now()
+
+    def observe_tool_call(self):
+        with self._lock:
+            self._tool_call_count += 1
+            self._last_tool_call_at = _utc_now()
+
+    def snapshot(self):
+        with self._lock:
+            return {
+                "gateway_runtime_id": self.gateway_runtime_id,
+                "gateway_start_time": self.gateway_start_time,
+                "tool_count": self._tool_count,
+                "tool_names": list(self._tool_names),
+                "tool_schema_fingerprint": self._tool_schema_fingerprint,
+                "tools_list_count_since_start": self._tools_list_count,
+                "last_tools_list_at": self._last_tools_list_at,
+                "tool_call_count_since_start": self._tool_call_count,
+                "last_tool_call_at": self._last_tool_call_at,
+                "counters_reset_on_gateway_restart": True,
+                "host_model_registry_status": "UNOBSERVABLE_FROM_EMH",
+            }
+
+
+def _single_copy_call_tool_result(body):
+    """Use the SDK-supported structured-only CallToolResult representation."""
+    return CallToolResult(content=[], structuredContent=body, isError=False)
+
+
+def _json_text(body):
+    return json.dumps(
+        body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _mirrored_call_tool_result(body):
+    return CallToolResult(
+        content=[TextContent(type="text", text=_json_text(body))],
+        structuredContent=body, isError=False)
+
+
+def _exact_lookup_call_tool_result(body):
+    """Mirror one exact-lookup body for structured and text-only clients."""
+    return _mirrored_call_tool_result(body)
+
+
+def _write_contract_call_tool_result(body, section):
+    """Expose one contract body without constructing a second contract."""
+    if section != "FULL" or body.get("status") != "OK":
+        return _mirrored_call_tool_result(body)
+    result = body.get("result") or {}
+    navigation = {
+        "selected_section": "FULL",
+        "structured_content_complete": True,
+        "text_compatibility_complete": False,
+        "default_section": "INDEX",
+        "available_sections": result.get("available_sections")
+        or list(_WRITE_CONTRACT_SECTIONS),
+        "next_action": (
+            "Read INDEX or the required named detail section from text-only "
+            "clients."),
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text=_json_text(navigation))],
+        structuredContent=body, isError=False)
+
+
+def _compact_model_visible_recall_item(item):
+    if not isinstance(item, dict):
+        return {}
+    compact = {
+        key: item.get(key) for key in (
+            "entity_id", "entity_type", "status", "memory_type",
+            "freshness_status", "authority_scope", "recall_semantic",
+            "locator", "severity",
+        ) if item.get(key) is not None
+    }
+    temporal = item.get("temporal")
+    if isinstance(temporal, dict):
+        compact["temporal"] = {
+            key: temporal.get(key) for key in (
+                "observed_at", "valid_from", "valid_to", "stale_since",
+                "decided_at", "effective_from", "effective_to",
+                "started_at", "detected_at", "resolved_at",
+            ) if temporal.get(key) is not None
+        }
+    identity = item.get("receipt_identity")
+    if isinstance(identity, dict):
+        compact["receipt_identity"] = {
+            key: identity.get(key) for key in (
+                "goal_id", "task_id", "receipt_type", "outcome",
+            ) if identity.get(key) is not None
+        }
+    return compact
+
+
+def _recall_budget_summary(result):
+    supplied = result.get("budget_summary") or {}
+    excluded_by_reason = supplied.get("excluded_by_reason")
+    if not isinstance(excluded_by_reason, dict):
+        excluded_by_reason = {}
+        for reason, value in sorted((result.get("excluded") or {}).items()):
+            if isinstance(value, dict):
+                excluded_by_reason[reason] = int(
+                    value.get("total_count") or 0)
+    excluded_total = supplied.get("excluded_total")
+    if excluded_total is None:
+        excluded_total = sum(excluded_by_reason.values())
+    retrieval_tools = supplied.get("retrieval_tools")
+    if not isinstance(retrieval_tools, list):
+        retrieval_tools = []
+    return {
+        "excluded_total": int(excluded_total or 0),
+        "excluded_by_reason": excluded_by_reason,
+        "deep_history_available": bool(
+            supplied.get("deep_history_available", bool(
+                result.get("historical")))),
+        "retrieval_tools": retrieval_tools,
+    }
+
+
+def _model_visible_recall_view(
+        body, max_utf8_bytes=_MODEL_VISIBLE_RECALL_MAX_UTF8_BYTES):
+    """Derive a bounded metadata view only from the sanitized Recall body."""
+    result = body.get("result") or {}
+    body_project = body.get("project") or {}
+    result_project = result.get("project") or {}
+    project = {
+        "project_id": body_project.get("project_id")
+        or result_project.get("project_id"),
+        "title": body_project.get("title") or result_project.get("title"),
+    }
+    included = result.get("included") or {}
+    source_items = {
+        bucket: list(included.get(bucket) or [])
+        for bucket in _RECALL_INCLUDED_BUCKETS
+    }
+    source_total = sum(len(items) for items in source_items.values())
+    primary_locators = list(result.get("primary_entity_locators") or [])
+    if source_total == 0 and primary_locators:
+        source_items["memories"] = primary_locators
+        source_total = sum(
+            int(value or 0) for value in
+            (result.get("primary_entity_counts") or {}).values())
+        if source_total == 0:
+            source_total = len(primary_locators) + int(
+                result.get("omitted_primary_locator_count") or 0)
+    intent = result.get("intent") or (result.get("scope") or {}).get("intent")
+    view = {
+        "compatibility_view_version": _MODEL_VISIBLE_RECALL_VIEW_VERSION,
+        "project": project,
+        "canonical_revision": body.get("canonical_revision")
+        or result.get("canonical_revision"),
+        "intent": intent,
+        "included": {bucket: [] for bucket in _RECALL_INCLUDED_BUCKETS},
+        "historical": {
+            "bounded_when_requested": bool(result.get("historical"))
+            or intent not in (None, "CURRENT_CONTEXT"),
+        },
+        "budget_summary": _recall_budget_summary(result),
+        "completeness": {
+            "complete": True,
+            "omitted_count": 0,
+            "omission_reason": None,
+            "narrowing_guidance": (
+                "Use a narrower query, intent, budget, or exact_lookup."),
+        },
+    }
+    retained = 0
+    budget_full = False
+    for bucket in _RECALL_INCLUDED_BUCKETS:
+        if budget_full:
+            break
+        for item in source_items[bucket]:
+            compact = _compact_model_visible_recall_item(item)
+            view["included"][bucket].append(compact)
+            retained += 1
+            view["completeness"]["omitted_count"] = source_total - retained
+            if len(_json_text(view).encode("utf-8")) > max_utf8_bytes:
+                view["included"][bucket].pop()
+                retained -= 1
+                budget_full = True
+                break
+    omitted = source_total - retained
+    omission_reason = None
+    if omitted:
+        omission_reason = (
+            "STRUCTURED_RECALL_WIRE_BOUND" if
+            result.get("reason_code") == "RECALL_RESPONSE_BOUND_EXCEEDED"
+            else "MODEL_VISIBLE_VIEW_UTF8_BUDGET")
+    view["completeness"].update({
+        "complete": omitted == 0,
+        "omitted_count": omitted,
+        "omission_reason": omission_reason,
+    })
+    while len(_json_text(view).encode("utf-8")) > max_utf8_bytes:
+        removed = False
+        for bucket in reversed(_RECALL_INCLUDED_BUCKETS):
+            if view["included"][bucket]:
+                view["included"][bucket].pop()
+                retained -= 1
+                omitted += 1
+                view["completeness"].update({
+                    "complete": False,
+                    "omitted_count": omitted,
+                    "omission_reason": "MODEL_VISIBLE_VIEW_UTF8_BUDGET",
+                })
+                removed = True
+                break
+        if not removed:
+            raise ValueError("RECALL_MODEL_VISIBLE_VIEW_BOUND_EXCEEDED")
+    return view
+
+
+def _recall_call_tool_result(body):
+    view = _model_visible_recall_view(body)
+    return CallToolResult(
+        content=[TextContent(type="text", text=_json_text(view))],
+        structuredContent=body, isError=False)
+
+
+def measure_actual_mcp_call_tool_result_chars(result):
+    """Measure the SDK JSON-RPC representation used by Streamable HTTP."""
+    if not isinstance(result, CallToolResult):
+        raise TypeError("CallToolResult is required for MCP wire measurement")
+    envelope = JSONRPCResponse(
+        jsonrpc="2.0", id=0,
+        result=result.model_dump(
+            by_alias=True, mode="json", exclude_none=True))
+    return len(envelope.model_dump_json(by_alias=True, exclude_none=True))
+
+
+def _bounded_single_copy_result(body, hard_limit, overflow_builder):
+    result = _single_copy_call_tool_result(body)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    bounded = overflow_builder(body)
+    result = _single_copy_call_tool_result(bounded)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    raise ValueError("MCP_WIRE_BOUND_EXCEEDED_AFTER_STRUCTURED_FALLBACK")
+
+
+def _bounded_exact_lookup_result(body, hard_limit, overflow_builder):
+    result = _exact_lookup_call_tool_result(body)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    bounded = overflow_builder(body)
+    result = _exact_lookup_call_tool_result(bounded)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    raise ValueError("MCP_WIRE_BOUND_EXCEEDED_AFTER_STRUCTURED_FALLBACK")
+
+
+def _bounded_write_contract_result(body, section, hard_limit, overflow_builder):
+    result = _write_contract_call_tool_result(body, section)
+    structured_size = measure_actual_mcp_call_tool_result_chars(
+        _single_copy_call_tool_result(body))
+    limit = (MAX_TOOL_STRING_CHARS
+             if structured_size <= hard_limit else hard_limit)
+    if measure_actual_mcp_call_tool_result_chars(result) <= limit:
+        return result
+    bounded = overflow_builder(body)
+    result = _write_contract_call_tool_result(bounded, section)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    raise ValueError("MCP_WIRE_BOUND_EXCEEDED_AFTER_STRUCTURED_FALLBACK")
+
+
+def _bounded_recall_result(body, hard_limit):
+    result = _recall_call_tool_result(body)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    bounded = _compact_recall_wire_body(body, hard_limit)
+    result = _recall_call_tool_result(bounded)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    bounded = _recall_wire_gap(bounded)
+    result = _recall_call_tool_result(bounded)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    raise ValueError("MCP_WIRE_BOUND_EXCEEDED_AFTER_STRUCTURED_FALLBACK")
+
+
+def _exact_lookup_wire_gap(body):
+    bounded = copy.deepcopy(body)
+    result = bounded.get("result") or {}
+    target = result.get("target") or {}
+    retained = {
+        key: target.get(key) for key in (
+            "locator", "receipt_id", "candidate_id", "task_id", "goal_id",
+            "candidate_status", "canonical_refs")
+        if target.get(key) is not None
+    }
+    retained["source_locator"] = target.get("locator")
+    omitted = [
+        key for key, value in target.items()
+        if key not in retained and value not in (None, [], {}, "")
+    ]
+    retained["omitted_field_count"] = len(omitted)
+    retained["omitted_payload"] = True
+    bounded["status"] = "EVIDENCE_GAP"
+    bounded["reason_code"] = "EXACT_LOOKUP_RESPONSE_BOUND_EXCEEDED"
+    bounded["evidence"] = []
+    bounded["warnings"] = [
+        "Exact lookup primary payload exceeded the actual MCP wire bound."]
+    bounded["result"] = {
+        "lookup_version": result.get("lookup_version"),
+        "identifier": result.get("identifier"),
+        "match_status": result.get("match_status"),
+        "identity_type": result.get("identity_type"),
+        "target": retained,
+        "related_locators": [],
+        "omitted_related_count": (
+            int(result.get("omitted_related_count") or 0)
+            + len(result.get("related_locators") or [])),
+        "reason_code": "EXACT_LOOKUP_RESPONSE_BOUND_EXCEEDED",
+    }
+    return bounded
+
+
+def _recall_wire_gap(body):
+    bounded = copy.deepcopy(body)
+    result = bounded.get("result") or {}
+    included = result.get("included") or {}
+    locators = []
+    counts = {}
+    for bucket in sorted(included):
+        items = included.get(bucket) or []
+        counts[bucket] = len(items)
+        for item in items:
+            locators.append({
+                "entity_id": item.get("entity_id"),
+                "entity_type": item.get("entity_type"),
+                "locator": item.get("locator") or (
+                    "canonical:%s" % item.get("entity_id")
+                    if item.get("entity_id") else None),
+            })
+    excluded = {}
+    for bucket, value in sorted((result.get("excluded") or {}).items()):
+        if isinstance(value, dict):
+            excluded[bucket] = {
+                "total_count": int(value.get("total_count") or 0),
+                "returned_ref_count": 0,
+                "omitted_count": int(value.get("total_count") or 0),
+            }
+    bounded["status"] = "EVIDENCE_GAP"
+    bounded["evidence"] = []
+    bounded["warnings"] = [
+        "Recall response exceeded the actual MCP wire bound."]
+    bounded["result"] = {
+        "status": "EVIDENCE_GAP",
+        "reason_code": "RECALL_RESPONSE_BOUND_EXCEEDED",
+        "project": result.get("project"),
+        "scope": result.get("scope"),
+        "canonical_revision": result.get("canonical_revision"),
+        "primary_entity_locators": locators[:128],
+        "primary_entity_counts": counts,
+        "omitted_primary_locator_count": max(0, len(locators) - 128),
+        "excluded": excluded,
+    }
+    bounded["reason_code"] = "RECALL_RESPONSE_BOUND_EXCEEDED"
+    return bounded
+
+
+def _compact_recall_wire_body(body, hard_limit):
+    bounded = copy.deepcopy(body)
+    result = bounded.get("result") or {}
+    excluded = result.get("excluded") or {}
+    for value in excluded.values():
+        if not isinstance(value, dict):
+            continue
+        total = int(value.get("total_count") or 0)
+        value["items"] = []
+        value["returned_ref_count"] = 0
+        value["omitted_count"] = total
+    candidate = _recall_call_tool_result(bounded)
+    if measure_actual_mcp_call_tool_result_chars(candidate) <= hard_limit:
+        return bounded
+
+    for field in ("why_excluded", "why_recalled", "diagnostics"):
+        if field in result:
+            result[field] = {"omitted": True}
+    bounded["evidence"] = []
+    bounded["warnings"] = []
+    candidate = _recall_call_tool_result(bounded)
+    if measure_actual_mcp_call_tool_result_chars(candidate) <= hard_limit:
+        return bounded
+    return _recall_wire_gap(bounded)
+
+
+def _write_contract_wire_gap(body):
+    bounded = copy.deepcopy(body)
+    result = bounded.get("result") or {}
+    bounded["status"] = "EVIDENCE_GAP"
+    bounded["reason_code"] = "WRITE_CONTRACT_RESPONSE_BOUND_EXCEEDED"
+    bounded["evidence"] = []
+    bounded["warnings"] = [
+        "Authoritative write contract exceeded the actual MCP wire bound."]
+    bounded["result"] = {
+        "contract_version": result.get("contract_version"),
+        "selected_section": result.get("selected_section"),
+        "authoritative": True,
+        "available_sections": result.get("available_sections") or [],
+        "result": "EVIDENCE_GAP",
+        "reason_code": "WRITE_CONTRACT_RESPONSE_BOUND_EXCEEDED",
+    }
+    return bounded
 
 
 def discovery_locator_path(*, environ=None, home_dir=None):
@@ -222,13 +833,17 @@ def _stamp_transport_actor(result, actor_id):
 
 
 def _access_failure(exc, actor_id=None):
+    result = {"reason_code": exc.code, "message": str(exc)}
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict):
+        result.update(details)
     return {
         "status": exc.code,
         "actor": (_transport_actor(actor_id) if actor_id is not None
                   else {"actor_id": None, "role": "UNAUTHENTICATED"}),
         "project": {}, "scope": {}, "canonical_revision": None,
         "evidence": [],
-        "result": {"reason_code": exc.code, "message": str(exc)},
+        "result": result,
         "warnings": [],
     }
 
@@ -253,7 +868,8 @@ def _sdk_actor(gateway, transport_bindings):
 
 
 def _authenticated_call(tool_name, gateway, ctx, invoke, *, project_id=None,
-                        require_membership=False, auth_mode=LEGACY_FIXED,
+                        require_membership=False, allow_sole_binding=False,
+                        invoke_with_project=False, auth_mode=LEGACY_FIXED,
                         transport_bindings=None):
     def call():
         actor_id = None
@@ -263,9 +879,27 @@ def _authenticated_call(tool_name, gateway, ctx, invoke, *, project_id=None,
                 actor_id = actor["actor_id"]
             else:
                 actor_id = _sdk_actor(gateway, transport_bindings)
+            access = None
             if require_membership:
-                gateway.require_project_access(actor_id, project_id)
-            return _stamp_transport_actor(invoke(actor_id), actor_id)
+                access = gateway.require_project_access(
+                    actor_id, project_id,
+                    allow_sole_binding=allow_sole_binding)
+            resolved_project_id = (
+                access["project_id"] if access is not None else project_id)
+            result = (invoke(actor_id, resolved_project_id)
+                      if invoke_with_project else invoke(actor_id))
+            result = _stamp_transport_actor(result, actor_id)
+            if isinstance(result, dict) and access is not None:
+                result["project_resolution"] = {
+                    "project_id": resolved_project_id,
+                    "resolution_method": access["resolution_method"],
+                    "binding_count": access["binding_count"],
+                }
+                if isinstance(result.get("project"), dict):
+                    result["project"] = dict(result["project"])
+                    result["project"]["access_resolution_method"] = \
+                        access["resolution_method"]
+            return result
         except GatewayError as exc:
             return _access_failure(exc, actor_id)
 
@@ -396,6 +1030,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     gateway = OrchestratorGateway(
         canonical_root_dir=canonical_root_dir, run_dir_path=run_dir_path,
         readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode)
+    runtime_diagnostics = McpRuntimeDiagnostics()
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=["127.0.0.1:%d" % port, "localhost:%d" % port,
@@ -443,11 +1078,27 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         auth=auth_settings, token_verifier=token_verifier)
 
     def authenticated_call(tool_name, ctx, invoke, *, project_id=None,
-                           require_membership=False):
+                           require_membership=False, allow_sole_binding=False,
+                           invoke_with_project=False):
         return _authenticated_call(
             tool_name, gateway, ctx, invoke, project_id=project_id,
-            require_membership=require_membership, auth_mode=auth_mode,
+            require_membership=require_membership,
+            allow_sole_binding=allow_sole_binding,
+            invoke_with_project=invoke_with_project, auth_mode=auth_mode,
             transport_bindings=transport_bindings)
+
+    def optional_transport_actor(ctx):
+        try:
+            request = ctx.request_context.request
+            authorization = request.headers.get("authorization", "")
+        except (AttributeError, ValueError):
+            authorization = ""
+        if not authorization:
+            return None
+        if auth_mode == LEGACY_FIXED:
+            return gateway.authenticate_actor(
+                _bearer_credential(ctx))["actor_id"]
+        return _sdk_actor(gateway, transport_bindings)
 
     @mcp.tool(
         name="emh_bootstrap", structured_output=True,
@@ -498,8 +1149,10 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                             project_id: str | None = None) -> dict[str, Any]:
         return authenticated_call(
             "emh_project_context", ctx,
-            lambda _actor: gateway.project_context(project_id),
-            project_id=project_id, require_membership=True)
+            lambda _actor, resolved_project_id: gateway.project_context(
+                resolved_project_id),
+            project_id=project_id, require_membership=True,
+            allow_sole_binding=True, invoke_with_project=True)
 
     @mcp.tool(
         name="emh_recall", structured_output=True,
@@ -512,13 +1165,19 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                    include_history: bool = False,
                    include_provenance: bool = False,
                    closed_room_ids: list[str] | None = None) -> dict[str, Any]:
-        return authenticated_call(
+        body = authenticated_call(
             "emh_recall", ctx,
-            lambda _actor: gateway.recall(
-                query=query, project_id=project_id, intent=intent, budget=budget,
+            lambda _actor, resolved_project_id: gateway.recall(
+                query=query, project_id=resolved_project_id, intent=intent,
+                budget=budget,
                 include_history=include_history, include_provenance=include_provenance,
                 closed_room_ids=closed_room_ids),
-            project_id=project_id, require_membership=True)
+            project_id=project_id, require_membership=True,
+            allow_sole_binding=True, invoke_with_project=True)
+        hard_limit = (DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS
+                      if budget == 8000
+                      else GENERAL_RECALL_MAX_SERIALIZED_CHARS)
+        return _bounded_recall_result(body, hard_limit)
 
     @mcp.tool(
         name="emh_explain", structured_output=True,
@@ -530,10 +1189,11 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                     closed_room_ids: list[str] | None = None) -> dict[str, Any]:
         return authenticated_call(
             "emh_explain", ctx,
-            lambda _actor: gateway.explain(
-                query=query, project_id=project_id, budget=budget,
+            lambda _actor, resolved_project_id: gateway.explain(
+                query=query, project_id=resolved_project_id, budget=budget,
                 closed_room_ids=closed_room_ids),
-            project_id=project_id, require_membership=True)
+            project_id=project_id, require_membership=True,
+            allow_sole_binding=True, invoke_with_project=True)
 
     @mcp.tool(
         name="emh_write_contract", structured_output=True,
@@ -543,15 +1203,20 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "requires no project or chat context."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
-    def emh_write_contract(ctx: Context) -> dict[str, Any]:
-        if auth_mode != LEGACY_FIXED:
-            return authenticated_call(
-                "emh_write_contract", ctx,
-                lambda actor: _stamp_transport_actor(
-                    gateway.write_contract(), actor))
-        return _observe_tool_call(
-            "emh_write_contract",
-            lambda: _stamp_transport_actor(gateway.write_contract(), None))
+    def emh_write_contract(
+            ctx: Context,
+            section: WriteContractSection = "INDEX") -> dict[str, Any]:
+        try:
+            actor_id = optional_transport_actor(ctx)
+            body = _observe_tool_call(
+                "emh_write_contract",
+                lambda: _stamp_transport_actor(
+                    gateway.write_contract(section), actor_id))
+        except GatewayError as exc:
+            body = _access_failure(exc)
+        return _bounded_write_contract_result(
+            body, section, _WRITE_CONTRACT_WIRE_LIMITS[section],
+            _write_contract_wire_gap)
 
     @mcp.tool(
         name="emh_memory_work", structured_output=True,
@@ -615,15 +1280,21 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "relations, authority, audit, failures, projection or policy."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
-    def emh_inspect(kind: str, ctx: Context, project_id: str | None = None,
+    def emh_inspect(kind: InspectKind, ctx: Context, project_id: str | None = None,
                     limit: int = 50,
                     identifier: str | None = None) -> dict[str, Any]:
-        return authenticated_call(
+        body = authenticated_call(
             "emh_inspect", ctx,
-            lambda actor: gateway.inspect(
-                kind=kind, project_id=project_id, limit=limit,
+            lambda actor, resolved_project_id: gateway.inspect(
+                kind=kind, project_id=resolved_project_id, limit=limit,
                 identifier=identifier, transport_actor=actor),
-            project_id=project_id, require_membership=True)
+            project_id=project_id, require_membership=True,
+            allow_sole_binding=True, invoke_with_project=True)
+        if kind == "exact_lookup":
+            return _bounded_exact_lookup_result(
+                body, EXACT_LOOKUP_MAX_SERIALIZED_CHARS,
+                _exact_lookup_wire_gap)
+        return body
 
     @mcp.tool(
         name="emh_health", structured_output=True,
@@ -632,10 +1303,46 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=True, openWorldHint=False))
     def emh_health(ctx: Context,
                    project_id: str | None = None) -> dict[str, Any]:
-        return authenticated_call(
+        body = authenticated_call(
             "emh_health", ctx,
-            lambda _actor: gateway.health(project_id),
-            project_id=project_id, require_membership=True)
+            lambda _actor, resolved_project_id: gateway.health(
+                resolved_project_id),
+            project_id=project_id, require_membership=True,
+            allow_sole_binding=True, invoke_with_project=True)
+        if isinstance(body, dict) and body.get("status") == "OK":
+            body["result"] = dict(body.get("result") or {})
+            body["result"]["mcp_runtime"] = runtime_diagnostics.snapshot()
+            body["result"]["mcp_result_shape"] = \
+                mcp_result_shape_diagnostic()
+            body["result"]["mcp_diagnostic_boundary"] = {
+                "server_result_shape_proven": True,
+                "tools_list_reaches_gateway_observable": True,
+                "host_tool_registration_observable": False,
+                "model_callable_tool_surface_observable": False,
+                "likely_boundary_when_tools_list_unseen": (
+                    "HOST_OR_CLIENT_ATTACHMENT"),
+                "request_arguments_recorded": False,
+                "credentials_recorded": False,
+                "raw_host_payload_recorded": False,
+            }
+        return body
+
+    runtime_diagnostics.bind_tools(mcp._tool_manager.list_tools())
+    mcp._emh_runtime_diagnostics = runtime_diagnostics
+
+    list_tools_handler = mcp._mcp_server.request_handlers[ListToolsRequest]
+    call_tool_handler = mcp._mcp_server.request_handlers[CallToolRequest]
+
+    async def observed_list_tools(req):
+        runtime_diagnostics.observe_tools_list()
+        return await list_tools_handler(req)
+
+    async def observed_call_tool(req):
+        runtime_diagnostics.observe_tool_call()
+        return await call_tool_handler(req)
+
+    mcp._mcp_server.request_handlers[ListToolsRequest] = observed_list_tools
+    mcp._mcp_server.request_handlers[CallToolRequest] = observed_call_tool
 
     return mcp, gateway
 

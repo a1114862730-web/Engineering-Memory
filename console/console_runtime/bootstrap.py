@@ -8,6 +8,24 @@ ENGINEERING_CONTEXT_NOT_READY = "ENGINEERING_CONTEXT_NOT_READY"
 _INCLUDED_BUCKETS = ("memories", "decisions", "incidents", "constraints")
 
 
+def excluded_bucket_count(bucket):
+    """Read compact Recall counts while preserving legacy list compatibility."""
+    if isinstance(bucket, dict):
+        for field in ("total_count", "count"):
+            value = bucket.get(field)
+            if isinstance(value, int) and not isinstance(value, bool) \
+                    and value >= 0:
+                return value
+        for field in ("items", "refs"):
+            value = bucket.get(field)
+            if isinstance(value, list):
+                return len(value)
+        return 0
+    if isinstance(bucket, list):
+        return len(bucket)
+    return 0
+
+
 def _not_ready(*, project_id=None, failed_step, reason, error=None,
                responses=()):
     revisions = sorted({
@@ -76,13 +94,13 @@ def _latest_decision(decisions, evidence_gaps):
 def _reconcile_latest_decision(recall_latest_decision, projection,
                                evidence_gaps):
     """Reconcile the consumer aggregate without changing either source."""
-    if recall_latest_decision is not None:
-        return recall_latest_decision, evidence_gaps
     projected = projection.get("latest_decision") \
         if isinstance(projection, dict) else None
     if (not isinstance(projected, dict)
             or projected.get("status") != "AVAILABLE"
             or projected.get("value") is None):
+        if recall_latest_decision is not None:
+            evidence_gaps.append("RECALL_DECISION_NOT_BOUND_TO_ACTIVE_GOAL")
         return None, evidence_gaps
     return projected["value"], [
         gap for gap in evidence_gaps if gap != "LATEST_DECISION_MISSING"
@@ -91,7 +109,17 @@ def _reconcile_latest_decision(recall_latest_decision, projection,
 
 def _ready_response(gateway, project_context, recall, projection):
     included = recall["result"]["included"]
-    active_constraints = list(included["constraints"])
+    active_constraints = [
+        {
+            "entity_id": item.get("entity_id"),
+            "entity_type": item.get("entity_type"),
+            "status": item.get("status"),
+            "locator": "%s:%s" % (
+                str(item.get("entity_type") or "entity").lower(),
+                item.get("entity_id") or "UNKNOWN"),
+        }
+        for item in included["constraints"][:8]
+    ]
     evidence_gaps = []
     warnings = []
     if not any(included[bucket] for bucket in _INCLUDED_BUCKETS):
@@ -110,9 +138,11 @@ def _ready_response(gateway, project_context, recall, projection):
 
     excluded = recall["result"].get("excluded") or {}
     for key in sorted(excluded):
-        count = len(excluded[key] or [])
+        count = excluded_bucket_count(excluded[key])
         if count:
-            evidence_gaps.append("RECALL_EXCLUDED_%s:%d" % (key.upper(), count))
+            if key != "budget":
+                evidence_gaps.append(
+                    "RECALL_EXCLUDED_%s:%d" % (key.upper(), count))
             warnings.append("Recall excluded %d %s item(s)." % (count, key))
     for body in (project_context, recall, projection):
         warnings.extend(body.get("warnings") or [])
@@ -134,12 +164,58 @@ def _ready_response(gateway, project_context, recall, projection):
         "constraints": list(included["constraints"]),
         "projection": projected["projection"],
     }
+    budget_summary = dict(recall["result"].get("budget_summary") or {})
+    if not budget_summary:
+        counts = {
+            key: excluded_bucket_count(value)
+            for key, value in sorted(excluded.items())
+        }
+        budget_summary = {
+            "excluded_total": sum(counts.values()),
+            "excluded_by_reason": counts,
+            "deep_history_available": True,
+            "retrieval_tools": ["emh_recall", "emh_explain"],
+        }
+    def navigation_field(name):
+        field = projected["projection"].get(name) or {}
+        source = field.get("source") or {}
+        return {
+            "value": field.get("value"),
+            "status": field.get("status"),
+            "reason": field.get("reason"),
+            "source_ref": source.get("locator"),
+        }
+
+    working_set = {
+        "L0_NAVIGATION": {
+            "project_id": project["project_id"],
+            "canonical_revision": project_context["canonical_revision"],
+            "active_goal": navigation_field("active_goal"),
+            "current_phase": navigation_field("current_phase"),
+            "next_action": navigation_field("next_action"),
+            "blockers": navigation_field("blockers"),
+        },
+        "L1_CURRENT_GOAL_WORKING_SET": {
+            "latest_decision": navigation_field("latest_decision"),
+            "included_counts": {
+                bucket: len(current_context[bucket])
+                for bucket in _INCLUDED_BUCKETS
+            },
+            "full_historical_claim_blobs_included": False,
+        },
+        "L2_DEEP_HISTORY": {
+            "included_by_default": False,
+            "retrieval_tools": ["emh_recall", "emh_explain"],
+        },
+    }
     return {
         "status": ENGINEERING_CONTEXT_READY,
         "project": project,
         "current_context": current_context,
         "active_constraints": active_constraints,
         "latest_decision": latest_decision,
+        "working_set": working_set,
+        "budget_summary": budget_summary,
         "canonical_revision": project_context["canonical_revision"],
         "evidence_gaps": list(dict.fromkeys(evidence_gaps)),
         "warnings": list(dict.fromkeys(warnings)),

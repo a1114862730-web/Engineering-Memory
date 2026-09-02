@@ -333,13 +333,21 @@ authentication: valid
 
 `SECRET_BLOCKED` 响应禁止包含命中原文、matched substring、credential/token、regex capture、secret value 或 path 原文值。它只指出安全结构位置与稳定规则标识。
 
-### 11.5 Secret Carrier 与 Reload
+### 11.5 Secret Carrier、Tool Schema 与 Reload
 
 `LOCAL_ENV_CARRIER` 适用于 local/self-hosted AI：config 只保存 env reference，Owner 注入 secret，AI 不读取值；若进程已启动，Client Adapter 可返回 `RELOAD_REQUIRED`。
 
 `HOST_UI_SECRET` 适用于 hosted AI / Host connector：Owner 通过可信 Host UI 或 connector secret mechanism 输入；EMH wire protocol 仍为 Authorization Bearer；credential 不得进入 prompt、config report 或 Git。本协议只定义该合同，不实现 ChatGPT Host UI 或 hosted secret adapter。
 
-Reload 闭集只有 `RELOAD_NOT_REQUIRED` 与 `RELOAD_REQUIRED`。具体操作 hint 由 Client Adapter 给出；EMH 不硬编码 DeepSeek、K3、Cursor、Claude 或其他 client 的 restart 命令。
+Reload 闭集只有 `RELOAD_NOT_REQUIRED` 与 `RELOAD_REQUIRED`。适用原因包括：secret 在 client 启动后注入、transport 配置变化，以及 server tool schema 变化但 client 未发生 live schema refresh。具体操作 hint 由 Client Adapter 给出；EMH 不硬编码 DeepSeek、K3、Cursor、Claude 或其他 client 的 restart 命令。
+
+**Fresh conversation != fresh MCP schema。** 当前 schema 的权威来源是 server 当前 `tools/list`，但 tool definition 可能由 client adapter 登记在每次 `tools/list`、transport connection、adapter/plugin instance、Host process 或 session 等不同作用域。新 conversation 只有在登记作用域就是 session，或 adapter 每个 session 都重新请求 `tools/list` 时，才足以刷新 schema；若登记在 adapter/plugin instance 或 Host process，且没有收到 `tools/list_changed` 或发生 transport reconnect，新 conversation 不是充分证据。
+
+AI 必须检查自身实际可见 schema，并与 server 当前 `tools/list` 比较；不一致时不得依据任务卡猜未声明参数，必须 fail closed，返回 `CLIENT_SCHEMA_REFRESH_REQUIRED` 和所需 refresh class。Owner 执行 adapter/Host reload 与 secret 注入边界；当 server raw schema 已证明正确时，client schema stale 不要求重启 Gateway，也不要求变更 credential。EMH 发布当前 `tools/list` 和机器可读 lifecycle 合同，但不声称新 conversation 必然刷新工具。
+
+机器合同的确定性决策为：server/client 都 current 或已收到 `tools/list_changed` 时 `RELOAD_NOT_REQUIRED`；可 reconnect 时 `MCP_TRANSPORT_RECONNECT`；stale process registry 时 `CLIENT_HOST_PROCESS_RELOAD`；静态 descriptor 时 `REGENERATE_OR_REFRESH_CLIENT_DESCRIPTOR`；server raw schema 本身 stale 时 `SERVER_SCHEMA_REPAIR`。最终验收必须比较 client-visible schema 与当前 server `tools/list`，不能以“已新建聊天”替代。
+
+为保持既有 MCP wire bound，显式选择 `FULL` 时返回兼容 onboarding 内容、reload reasons、核心 schema 判据和 `detail_section: ONBOARDING` 指针；`FULL` 是显式选择的完整合同 section，不是无参数默认值。无参数发现入口继续为 `INDEX`。完整 registration scopes、refresh triggers、职责、descriptor 示例与决策表由同一工具的权威 `ONBOARDING` section 返回。这是现有 section selector 的有界表达，不是第二份合同。
 
 ### 11.6 Client Adapter Descriptor
 
@@ -354,6 +362,10 @@ secret_carrier:
 reload_semantics:
 tool_namespace:
 self_discovery_hint:
+tool_schema_registration_scope:
+tool_schema_refresh_events:
+fresh_session_refreshes_tool_schema:
+server_schema_change_reload_semantics:
 ```
 
 DeepSeek Harness 首个真实样例：
@@ -364,9 +376,15 @@ emh_discovery_method: STANDARD_USER_CONFIG_EMH_LOCATOR
 mcp_transport: streamable-http
 config_layer: user-owned Cordis patch
 secret_carrier: LOCAL_ENV_CARRIER
-reload_semantics: RELOAD_REQUIRED when env injected after process start
+reload_semantics: RELOAD_REQUIRED when env injected after process start or server schema changes without a live refresh event
 tool_namespace: mcp__<serverName>__<tool>
 self_discovery_hint: read the standard per-user EMH locator
+tool_schema_registration_scope: HOST_PROCESS_OR_PLUGIN_INSTANCE
+tool_schema_refresh_events:
+  - TOOLS_LIST_CHANGED_NOTIFICATION
+  - MCP_TRANSPORT_RECONNECT
+fresh_session_refreshes_tool_schema: false
+server_schema_change_reload_semantics: RELOAD_REQUIRED_WHEN_NO_LIST_CHANGED_OR_RECONNECT_OCCURRED
 ```
 
 不得在 descriptor 中硬编码当前用户或仓库的绝对路径。
@@ -389,3 +407,29 @@ RESTORE ACCESS  → actor enable
 不同客户端的配置文件位置、UI 或 header 语法属于部署 adapter；Actor Registry、Binding、Project Resolution、Room Resolution、Receipt Gateway、WriteLoop 与 Canonical Pipeline保持同一 Core。本阶段具备未激活、无真实 backend 的 M1/M2 Resource Server assembly 与 principal binding 代码能力；不声明 production OAuth、Linux systemd、macOS launchd、跨平台 installer、RBAC、persistent Session 或 SaaS 已完成。
 
 ChatGPT compatibility 由 `WEB_CHATGPT` 作为普通 registered Actor + local credential + Project binding 保留；它不再是 MCP 协议本身的身份。现有 CLI Receipt path 不使用 MCP credential，但继续在共享 Receipt Gateway 校验 executor Actor registration 并复用同一 Project → Room → WriteLoop → Canonical 主路。
+
+## 12. Exact Lookup、Section Discovery 与身份标签
+
+已知稳定 identity 使用现有 `emh_inspect(kind="exact_lookup", identifier="...")`：
+`EFR-` 机械解析为 Receipt、`CAND-` 为 Candidate、`GOAL-` 为 Goal，其余只做
+exact `task_id` 比对。禁止 fuzzy、substring、embedding 与 FTS fallback；多份 exact
+Task/Receipt binding 返回 `AMBIGUOUS`，不得选择“最新”或“最相关”。响应保持完整结构化
+对象，主目标、locator、Receipt outcome/resulting_state、Candidate/Canonical binding
+位于主响应；related locators 有界并返回 omitted count。序列化上限为 32768 字符。
+
+`emh_inspect.kind` 与 `emh_write_contract.section` 都是 tools schema 中的 closed enum。
+Write Contract section 为 `FULL | INDEX | ONBOARDING | RECEIPT_FIRST |
+RECEIPT_PRODUCER | GIT | CANDIDATE | RELATION | SECURITY`；省略 section 等价于
+`INDEX`；`FULL` 只在显式选择时返回完整合同。未知值 fail closed 为
+`UNKNOWN_WRITE_CONTRACT_SECTION`。该工具是
+`CONTEXT_FREE_PUBLIC_READ`，无需认证；其 `UNAUTHENTICATED` access label 不是 Receipt
+executor 或 policy principal，也不表示先前认证失效。
+
+Receipt submit 响应分别标注 `authenticated_transport_actor`、`receipt_executor`、
+`policy_evaluation_principal` 与 `tool_access_context`。MCP policy principal 等于已认证
+transport Actor；Receipt executor 仍来自 Receipt 声明且不被改写。兼容字段 `actor`、
+`transport_actor`、`executor_actor` 与 `policy.actor` 保留，credential value 永不返回。
+
+Cross-AI continuity challenge 必须 non-secret，使用运行环境可用的 system-grade CSPRNG，
+最小熵 128 bits；合同实现中立，不指定 Web Crypto、Python `secrets`、Windows CNG 或
+任何必需 runtime API，也不新增 EMH RNG service。

@@ -8,6 +8,8 @@ import re
 import socket
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 import uvicorn
 
 from mcp import ClientSession
@@ -20,8 +22,10 @@ from console_runtime.mcp_server import (
     MAX_HTTP_BODY_BYTES,
     RequestSizeLimitMiddleware,
     build_mcp_server,
+    measure_actual_mcp_call_tool_result_chars,
 )
 from console_runtime.canonical import CanonicalSession
+from console_runtime.receipt_schema import normalize_receipt
 
 
 EXPECTED_TOOLS = {
@@ -255,6 +259,32 @@ def test_fastmcp_registers_exact_tool_contract(gateway_world):
         assert discovery.annotations.readOnlyHint is True
         assert discovery.annotations.idempotentHint is True
         assert discovery.annotations.openWorldHint is False
+
+    anyio.run(run)
+
+
+def test_inspect_and_write_contract_schemas_expose_closed_enums(gateway_world):
+    mcp, _gateway = _server(gateway_world)
+
+    async def run():
+        tools = {tool.name: tool for tool in await mcp.list_tools()}
+        inspect_enum = tools["emh_inspect"].inputSchema[
+            "properties"]["kind"]["enum"]
+        section = tools["emh_write_contract"].inputSchema[
+            "properties"]["section"]
+        assert set(inspect_enum) == {
+            "candidates", "receipt_candidate", "relation_operations",
+            "relations", "audit", "authority", "goal_current",
+            "goal_history", "goal_evidence", "failures", "projection",
+            "policy", "handoff_snapshots", "exact_lookup",
+        }
+        assert set(section["enum"]) == {
+            "FULL", "INDEX", "ONBOARDING", "RECEIPT_FIRST",
+            "RECEIPT_PRODUCER", "GIT", "CANDIDATE", "RELATION",
+            "SECURITY",
+        }
+        assert section["default"] == "INDEX"
+        assert len(tools) == 12
 
     anyio.run(run)
 
@@ -529,7 +559,7 @@ def test_mcp_tool_error_log_omits_exception_message(
     mcp, _gateway = _server(gateway_world)
     sentinel = "SUPER_SECRET_ERROR_MESSAGE_DO_NOT_LOG_482910"
 
-    def fail():
+    def fail(_section="FULL"):
         raise ValueError(sentinel)
 
     monkeypatch.setattr(_gateway, "write_contract", fail)
@@ -574,10 +604,20 @@ def test_real_mcp_client_lists_and_calls_over_streamable_http(gateway_world):
                         actual_tools = {tool.name for tool in tools.tools}
                         assert actual_tools == EXPECTED_TOOLS, \
                             "Streamable HTTP tool surface differs from the formal contract"
+                        visibility = {}
                         for name in sorted(EXPECTED_TOOLS):
                             result = await session.call_tool(
                                 name, READ_ONLY_TOOL_CALLS[name])
                             assert result.isError is False, name
+                            visibility[name] = {
+                                "structured_content_present": (
+                                    result.structuredContent is not None),
+                                "text_content_present": bool(result.content),
+                            }
+                            assert visibility[name] == {
+                                "structured_content_present": True,
+                                "text_content_present": True,
+                            }, name
                             body = result.structuredContent
                             if name == "emh_bootstrap":
                                 _assert_bootstrap_contract(body)
@@ -591,37 +631,27 @@ def test_real_mcp_client_lists_and_calls_over_streamable_http(gateway_world):
                                     == "EMH_MACHINE_CONTRACT"
                                 continue
                             if name == "emh_write_contract":
-                                onboarding = body["result"][
-                                    "generic_ai_onboarding"]
-                                assert onboarding["lifecycle"][0] == "EMH_LOCATE"
-                                assert onboarding["lifecycle"].index(
-                                    "AUTH_PROBE") < onboarding["lifecycle"].index(
-                                        "BOOTSTRAP")
-                                assert onboarding["auth_probe"][
-                                    "tools_list_establishes_authentication"] is False
-                                assert onboarding["receipt_producer_preflight"][
-                                    "machine_local_absolute_paths_allowed"] is False
-                                assert set(onboarding["secret_injection"]) == {
-                                    "LOCAL_ENV_CARRIER", "HOST_UI_SECRET"}
-                                assert onboarding["reload"]["vocabulary"] == [
-                                    "RELOAD_NOT_REQUIRED", "RELOAD_REQUIRED"]
-                                descriptor = onboarding[
-                                    "client_adapter_descriptor"]
-                                assert "emh_discovery_method" in descriptor["fields"]
-                                assert descriptor["form"] == \
-                                    "DOCUMENTED_DESCRIPTOR_NOT_CODE_REGISTRY"
+                                index = body["result"]
+                                assert index["selected_section"] == "INDEX"
+                                assert json.loads(result.content[0].text) == body
+                                assert index["primary_receipt_route"]["tool"] == \
+                                    "emh_submit_engineering_receipt"
+                                assert index["primary_receipt_route"][
+                                    "routine_boundary"][
+                                        "per_record_human_confirmation_required"] \
+                                    is False
                             assert body["status"] in ("OK", "EVIDENCE_GAP"), name
                             assert {
                                 "status", "actor", "project", "scope",
                                 "canonical_revision", "evidence", "result", "warnings",
                             }.issubset(body), name
-                            expected_actor = (
-                                {"actor_id": None, "role": "UNAUTHENTICATED"}
-                                if name == "emh_write_contract" else
-                                {"actor_id": "WEB_CHATGPT", "role": "MCP_CLIENT"})
+                            expected_actor = {
+                                "actor_id": "WEB_CHATGPT", "role": "MCP_CLIENT"}
                             assert body["actor"] == expected_actor
+                        return visibility
 
-    anyio.run(run)
+    visibility = anyio.run(run)
+    assert set(visibility) == EXPECTED_TOOLS
 
 
 def test_mcp_multi_actor_auth_and_transport_executor_separation(gateway_world):
@@ -860,9 +890,7 @@ def test_loopback_socket_fastmcp_client_lists_and_calls_all_tools(gateway_world)
                         "status", "actor", "project", "scope",
                         "canonical_revision", "evidence", "result", "warnings",
                     }.issubset(body), name
-                    expected_actor = (None if name == "emh_write_contract"
-                                      else "WEB_CHATGPT")
-                    assert body["actor"]["actor_id"] == expected_actor
+                    assert body["actor"]["actor_id"] == "WEB_CHATGPT"
 
                 ids = gateway_world["world"]["ids"]
                 prepared_call = await session.call_tool(
@@ -1099,3 +1127,597 @@ def test_loopback_socket_memory_write_e2e_and_fresh_recall(gateway_world):
             canon.get_entity(provenance_id)["content_hash"]
             for provenance_id in provenance_ids}
     assert actual_hashes == expected_hashes
+
+
+def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
+        gateway_world, monkeypatch):
+    mcp, gateway = _server(gateway_world)
+
+    def response_body(result, status="OK"):
+        return {
+            "status": status,
+            "actor": {"actor_id": None, "role": "UNAUTHENTICATED"},
+            "project": {"project_id": "project:sandbox-alpha"},
+            "scope": {"active_project_room_id":
+                      gateway_world["world"]["ids"]["active_room"]},
+            "canonical_revision": "journal:" + "a" * 64,
+            "evidence": [],
+            "result": result,
+            "warnings": [],
+        }
+
+    def exact_body(identifier, detail):
+        return response_body({
+            "lookup_version": "EMH_EXACT_LOOKUP_V1",
+            "identifier": identifier,
+            "match_status": "FOUND",
+            "identity_type": "RECEIPT",
+            "target": {
+                "locator": "receipt:%s" % identifier,
+                "receipt_id": identifier,
+                "candidate_id": "CAND-WIRE-LOOKUP",
+                "task_id": "TASK-WIRE-LOOKUP",
+                "goal_id": "GOAL-WIRE-LOOKUP",
+                "candidate_status": "APPROVED",
+                "canonical_refs": {"canonical_revision": "journal:wire"},
+                "outcome": {
+                    "result": "PASS",
+                    "resulting_state": {"detail": detail},
+                },
+            },
+            "related_locators": [],
+            "omitted_related_count": 0,
+        })
+
+    review_identifier = "EFR-WIRE-REVIEW-LARGE"
+    review_body = exact_body(review_identifier, "")
+    review_base_chars = len(json.dumps(
+        review_body, ensure_ascii=False, separators=(",", ":")))
+    review_body = exact_body(
+        review_identifier, "X" * (31684 - review_base_chars))
+    assert len(json.dumps(
+        review_body, ensure_ascii=False, separators=(",", ":"))) == 31684
+
+    exact_responses = {
+        "EFR-WIRE-SMALL": exact_body("EFR-WIRE-SMALL", "small"),
+        review_identifier: review_body,
+        "EFR-WIRE-OVERFLOW": exact_body("EFR-WIRE-OVERFLOW", "Y" * 40000),
+    }
+
+    def inspect(*, identifier=None, **_kwargs):
+        return exact_responses[identifier]
+
+    primary = {
+        "entity_id": "MEM-WIRE-PRIMARY",
+        "entity_type": "MEMORY",
+        "locator": "canonical:MEM-WIRE-PRIMARY",
+        "claim": "Primary included entity must remain selected.",
+    }
+
+    recall_call_count = 0
+
+    def recall(*, query, budget, **_kwargs):
+        nonlocal recall_call_count
+        recall_call_count += 1
+        excluded_items = [{
+            "entity_id": "MEM-EXCLUDED-%04d" % index,
+            "entity_type": "MEMORY",
+            "exclusion_reason": "BUDGET",
+            "locator": "canonical:MEM-EXCLUDED-%04d" % index,
+        } for index in range(32 if budget == 8000 else 1800)]
+        pack = {
+            "project": {"project_id": "project:sandbox-alpha"},
+            "scope": {"intent": "HISTORY"},
+            "canonical_revision": "journal:" + "b" * 64,
+            "intent": "HISTORY",
+            "included": {
+                "memories": [primary], "decisions": [],
+                "incidents": [], "constraints": [],
+            },
+            "excluded": {
+                "budget": {
+                    "items": excluded_items,
+                    "total_count": len(excluded_items),
+                    "returned_ref_count": len(excluded_items),
+                    "omitted_count": 0,
+                },
+            },
+            "why_excluded": {"BUDGET": len(excluded_items)},
+            "why_recalled": {"MEM-WIRE-PRIMARY": "PRIMARY_MATCH"},
+            "diagnostics": {
+                "query": query,
+                "detail": "R" * (18000 if budget == 8000 else 40000),
+            },
+        }
+        return response_body(pack)
+
+    monkeypatch.setattr(gateway, "inspect", inspect)
+    monkeypatch.setattr(gateway, "recall", recall)
+    app = mcp.streamable_http_app()
+
+    async def run():
+        wire_messages = []
+
+        async def capture_wire(response):
+            if response.headers.get("content-type", "").startswith(
+                    "application/json"):
+                raw = await response.aread()
+                try:
+                    payload = json.loads(raw)
+                except (TypeError, ValueError):
+                    return
+                result = payload.get("result") or {}
+                if result.get("structuredContent") is not None:
+                    wire_messages.append((payload, len(raw.decode("utf-8"))))
+
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:8790",
+                    headers=_auth_headers(),
+                    event_hooks={"response": [capture_wire]}) as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp",
+                        http_client=http) as streams:
+                    async with ClientSession(
+                            streams[0], streams[1]) as session:
+                        await session.initialize()
+                        exact = {}
+                        for identifier in exact_responses:
+                            exact[identifier] = await session.call_tool(
+                                "emh_inspect", {
+                                    "kind": "exact_lookup",
+                                    "project_id": "project:sandbox-alpha",
+                                    "identifier": identifier,
+                                })
+                        default_recall = await session.call_tool(
+                            "emh_recall", {
+                                "query": (
+                                    "WEB_CHATGPT_DISCOVER_DEEPSEEK_HANDOFF_"
+                                    "AND_CLOSE_ACCEPTANCE"),
+                                "project_id": "project:sandbox-alpha",
+                                "intent": "HISTORY",
+                                "budget": 8000,
+                            })
+                        general_recall = await session.call_tool(
+                            "emh_recall", {
+                                "query": "synthetic general wire bound",
+                                "project_id": "project:sandbox-alpha",
+                                "intent": "HISTORY",
+                                "budget": 16000,
+                            })
+                        contracts = {}
+                        for section in (
+                                "FULL", "INDEX", "ONBOARDING",
+                                "RECEIPT_FIRST", "RECEIPT_PRODUCER", "GIT",
+                                "CANDIDATE", "RELATION", "SECURITY"):
+                            contracts[section] = await session.call_tool(
+                                "emh_write_contract", {"section": section})
+                        invalid_contract = await session.call_tool(
+                            "emh_write_contract", {"section": "NOT_A_SECTION"})
+                        return (exact, default_recall, general_recall,
+                                contracts, invalid_contract, wire_messages)
+
+    (exact, default_recall, general_recall, contracts, invalid_contract,
+     wire_messages) = \
+        anyio.run(run)
+
+    def raw_wire_chars(predicate):
+        matches = []
+        for payload, chars in wire_messages:
+            structured = (payload.get("result") or {}).get(
+                "structuredContent") or {}
+            if predicate(structured):
+                matches.append(chars)
+        assert len(matches) == 1
+        return matches[0]
+
+    def raw_wire_result(predicate):
+        matches = []
+        for payload, _chars in wire_messages:
+            result = payload.get("result") or {}
+            structured = result.get("structuredContent") or {}
+            if predicate(structured):
+                matches.append(result)
+        assert len(matches) == 1
+        return matches[0]
+
+    for call in exact.values():
+        assert call.isError is False
+        assert call.structuredContent is not None
+        assert len(call.content) == 1
+        assert call.content[0].type == "text"
+        assert json.loads(call.content[0].text) == call.structuredContent
+
+    for call in (default_recall, general_recall, *contracts.values()):
+        assert call.isError is False
+        assert call.structuredContent is not None
+        assert len(call.content) == 1
+        assert call.content[0].type == "text"
+
+    for call in (default_recall, general_recall):
+        view = json.loads(call.content[0].text)
+        assert view["compatibility_view_version"] == \
+            "EMH_MODEL_VISIBLE_RECALL_VIEW_V1"
+        assert view["project"]["project_id"] == "project:sandbox-alpha"
+        assert view["canonical_revision"] == "journal:" + "a" * 64
+        assert view["intent"] == "HISTORY"
+        assert view["included"]["memories"][0]["entity_id"] == \
+            "MEM-WIRE-PRIMARY"
+        assert set(view["included"]) == {
+            "memories", "decisions", "incidents", "constraints"}
+        assert len(call.content[0].text.encode("utf-8")) <= 16384
+
+    for section, call in contracts.items():
+        rendered = json.loads(call.content[0].text)
+        if section == "FULL":
+            assert rendered == {
+                "available_sections": [
+                    "FULL", "INDEX", "ONBOARDING", "RECEIPT_FIRST",
+                    "RECEIPT_PRODUCER", "GIT", "CANDIDATE", "RELATION",
+                    "SECURITY",
+                ],
+                "default_section": "INDEX",
+                "next_action": (
+                    "Read INDEX or the required named detail section from "
+                    "text-only clients."),
+                "selected_section": "FULL",
+                "structured_content_complete": True,
+                "text_compatibility_complete": False,
+            }
+        else:
+            assert rendered == call.structuredContent
+
+    assert invalid_contract.isError is True
+    assert invalid_contract.content
+    assert invalid_contract.content[0].type == "text"
+    assert recall_call_count == 2
+
+    assert measure_actual_mcp_call_tool_result_chars(
+        exact["EFR-WIRE-SMALL"]) <= 32768
+    assert raw_wire_chars(lambda body: (body.get("result") or {}).get(
+        "identifier") == "EFR-WIRE-SMALL") <= 32768
+    assert exact["EFR-WIRE-SMALL"].structuredContent["status"] == "OK"
+    small_wire = raw_wire_result(lambda body: (body.get("result") or {}).get(
+        "identifier") == "EFR-WIRE-SMALL")
+    assert len(small_wire["content"]) == 1
+    assert small_wire["content"][0]["type"] == "text"
+    assert json.loads(small_wire["content"][0]["text"]) == \
+        small_wire["structuredContent"]
+    assert measure_actual_mcp_call_tool_result_chars(
+        exact[review_identifier]) <= 32768
+    assert raw_wire_chars(lambda body: (body.get("result") or {}).get(
+        "identifier") == review_identifier) <= 32768
+    assert exact[review_identifier].structuredContent["result"][
+        "match_status"] == "FOUND"
+    overflow = exact["EFR-WIRE-OVERFLOW"]
+    assert measure_actual_mcp_call_tool_result_chars(overflow) <= 32768
+    assert raw_wire_chars(lambda body: (body.get("result") or {}).get(
+        "identifier") == "EFR-WIRE-OVERFLOW") <= 32768
+    assert overflow.structuredContent["status"] == "EVIDENCE_GAP"
+    assert overflow.structuredContent["result"]["reason_code"] == \
+        "EXACT_LOOKUP_RESPONSE_BOUND_EXCEEDED"
+    assert overflow.structuredContent["result"]["target"][
+        "omitted_payload"] is True
+
+    assert measure_actual_mcp_call_tool_result_chars(default_recall) <= 32768
+    assert raw_wire_chars(lambda body: ((body.get("result") or {}).get(
+        "diagnostics") or {}).get("query", "").startswith(
+            "WEB_CHATGPT_DISCOVER")) <= 32768
+    assert default_recall.structuredContent["result"]["included"][
+        "memories"][0]["entity_id"] == "MEM-WIRE-PRIMARY"
+    assert measure_actual_mcp_call_tool_result_chars(general_recall) <= 65536
+    assert raw_wire_chars(lambda body: ((body.get("result") or {}).get(
+        "diagnostics") or {}).get("query") ==
+        "synthetic general wire bound") <= 65536
+    assert general_recall.structuredContent["result"]["included"][
+        "memories"][0]["entity_id"] == "MEM-WIRE-PRIMARY"
+
+    assert mcp_server_module._WRITE_CONTRACT_WIRE_LIMITS == {
+        "FULL": 24576,
+        "INDEX": 8192,
+        "ONBOARDING": 6144,
+        "RECEIPT_PRODUCER": 8192,
+        "GIT": 8192,
+        "RECEIPT_FIRST": 8192,
+        "CANDIDATE": 8192,
+        "RELATION": 8192,
+        "SECURITY": 8192,
+    }
+    for section, call in contracts.items():
+        assert call.structuredContent["status"] == "OK", section
+        structured_only = mcp_server_module._single_copy_call_tool_result(
+            call.structuredContent)
+        assert measure_actual_mcp_call_tool_result_chars(structured_only) \
+            <= mcp_server_module._WRITE_CONTRACT_WIRE_LIMITS[section], section
+        assert measure_actual_mcp_call_tool_result_chars(call) <= 32768, section
+        assert raw_wire_chars(lambda body, expected=section: (
+            body.get("result") or {}).get("selected_section") == expected) \
+            <= 32768, section
+
+
+@pytest.mark.parametrize("record_count", [300, 1000])
+def test_recall_model_visible_view_is_bounded_deterministic_and_safe(
+        record_count):
+    sentinel = "Bearer MODEL_VISIBLE_SECRET_SENTINEL_928374"
+    absolute_path = "C:\\Users\\Sensitive\\private.txt"
+    items = [{
+        "entity_id": "MEM-MODEL-VISIBLE-%04d" % index,
+        "entity_type": "MEMORY",
+        "status": "ACTIVE",
+        "memory_type": "FACT",
+        "freshness_status": "FRESH",
+        "authority_scope": "ROOM",
+        "claim": sentinel + absolute_path,
+    } for index in range(record_count)]
+    body = {
+        "status": "OK",
+        "project": {
+            "project_id": "project:sandbox-alpha",
+            "title": "Sandbox Alpha",
+        },
+        "canonical_revision": "journal:" + "d" * 64,
+        "result": {
+            "intent": "HISTORY",
+            "included": {
+                "memories": items,
+                "decisions": [],
+                "incidents": [],
+                "constraints": [],
+            },
+            "historical": {"memories": []},
+            "excluded": {},
+            "why_recalled": {"debug": sentinel},
+            "diagnostics": {
+                "Authorization": sentinel,
+                "Cookie": sentinel,
+                "path": absolute_path,
+                "stack": "private traceback",
+            },
+            "budget_summary": {
+                "excluded_total": 0,
+                "excluded_by_reason": {},
+                "deep_history_available": True,
+                "retrieval_tools": ["emh_recall", "emh_explain"],
+            },
+        },
+    }
+    first = mcp_server_module._recall_call_tool_result(body)
+    second = mcp_server_module._recall_call_tool_result(body)
+    assert first.structuredContent == body
+    assert first.content[0].text == second.content[0].text
+    assert len(first.content[0].text.encode("utf-8")) <= 16384
+    view = json.loads(first.content[0].text)
+    assert view["included"]["memories"][0]["entity_id"] == \
+        "MEM-MODEL-VISIBLE-0000"
+    assert view["completeness"]["complete"] is False
+    assert view["completeness"]["omitted_count"] > 0
+    assert view["completeness"]["omission_reason"] == \
+        "MODEL_VISIBLE_VIEW_UTF8_BUDGET"
+    assert "exact_lookup" in view["completeness"]["narrowing_guidance"]
+    rendered = first.content[0].text
+    assert sentinel not in rendered
+    assert absolute_path not in rendered
+    assert "Authorization" not in rendered
+    assert "Cookie" not in rendered
+    assert "traceback" not in rendered
+    bounded = mcp_server_module._bounded_recall_result(body, 65536)
+    assert measure_actual_mcp_call_tool_result_chars(bounded) <= 65536
+    bounded_view = json.loads(bounded.content[0].text)
+    assert bounded_view["completeness"]["omitted_count"] > 0
+    assert bounded_view["included"]["memories"][0]["entity_id"] == \
+        "MEM-MODEL-VISIBLE-0000"
+
+
+def test_write_contract_documentation_matches_index_default():
+    root = Path(__file__).resolve().parents[2]
+    frontdoor = (root / "docs" / "contracts" /
+                 "EMH_WRITE_FRONTDOOR_CONTRACT_V1.md").read_text(
+                     encoding="utf-8")
+    protocol = (root / "docs" / "contracts" /
+                "EMH_MCP_USAGE_PROTOCOL_V1.md").read_text(encoding="utf-8")
+    combined = frontdoor + "\n" + protocol
+    assert "无参数等价于 `INDEX`" in frontdoor
+    assert "省略 section 等价于\n`INDEX`" in protocol
+    assert "`FULL` 是显式选择的完整合同 section" in protocol
+    assert "无参数等价于 `FULL`" not in combined
+    assert "省略 section 等价于\n`FULL`" not in combined
+    assert "默认 `FULL`" not in combined
+
+
+def test_cli_context_reads_compact_and_legacy_excluded_counts(
+        monkeypatch, capsys):
+    compact = {
+        "project": {"project_id": "project:sandbox-alpha", "method": "explicit"},
+        "intent": "HISTORY",
+        "canonical_revision": "journal:" + "c" * 64,
+        "context_chars": 100,
+        "scope": {"rooms": [{"room_id": "ROOM-ACTIVE"}]},
+        "included": {
+            "memories": [], "decisions": [],
+            "incidents": [], "constraints": [],
+        },
+        "excluded": {
+            "stale": {"items": [], "total_count": 0,
+                      "returned_ref_count": 0, "omitted_count": 0},
+            "superseded": {"items": [{"entity_id": "MEM-OLD"}],
+                           "total_count": 1,
+                           "returned_ref_count": 1, "omitted_count": 0},
+            "closed_room": {"refs": [], "count": 0, "omitted_count": 0},
+            "wrong_project": [],
+            "budget": {"items": [{"entity_id": "MEM-REF"}],
+                       "total_count": 211,
+                       "returned_ref_count": 1, "omitted_count": 210},
+        },
+    }
+
+    class FakeRecallEngine:
+        def __init__(self, _root):
+            pass
+
+        def recall(self, _request):
+            return compact
+
+    monkeypatch.setattr(emh_cli, "RecallEngine", FakeRecallEngine)
+    args = SimpleNamespace(
+        query="wire consumer", intent="HISTORY", budget=8000,
+        history=False, provenance=False, project="project:sandbox-alpha",
+        detail=1)
+
+    assert emh_cli.cmd_context(args) == 0
+    output = capsys.readouterr().out
+    assert "excluded.budget: 211" in output
+    assert "excluded.superseded: 1" in output
+    assert "excluded.stale" not in output
+    assert "excluded.closed_room" not in output
+    assert "excluded.wrong_project" not in output
+    assert "excluded.budget: 4" not in output
+
+    compact["excluded"]["budget"] = [
+        {"entity_id": "MEM-A"}, {"entity_id": "MEM-B"}]
+    assert emh_cli.cmd_context(args) == 0
+    legacy_output = capsys.readouterr().out
+    assert "excluded.budget: 2" in legacy_output
+
+
+def test_optional_project_scope_auto_resolves_only_sole_enabled_binding(
+        gateway_world):
+    mcp, gateway = _server(gateway_world)
+    gateway.actors.register("UNBOUND_TEST", credential=UNBOUND_CREDENTIAL)
+    exact_receipt = json.loads(json.dumps(
+        READ_ONLY_TOOL_CALLS["emh_submit_engineering_receipt"]["receipt"]))
+    exact_receipt["task_id"] = "SOLE-BINDING-EXACT-LOOKUP"
+    normalized_exact, _digest = normalize_receipt(exact_receipt)
+    gateway.submit_engineering_receipt(exact_receipt)
+    exact_identifier = normalized_exact["receipt_id"]
+    app = mcp.streamable_http_app()
+
+    async def session_call(credential, calls):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1:8790",
+                headers=_auth_headers(credential)) as http:
+            async with streamable_http_client(
+                    "http://127.0.0.1:8790/mcp", http_client=http) as streams:
+                async with ClientSession(streams[0], streams[1]) as session:
+                    await session.initialize()
+                    bodies = []
+                    for name, arguments in calls:
+                        result = await session.call_tool(name, arguments)
+                        assert result.isError is False
+                        bodies.append(result.structuredContent)
+                    return bodies
+
+    async def run():
+        async with app.router.lifespan_context(app):
+            sole, exact = await session_call(WEB_CREDENTIAL, [
+                ("emh_project_context", {}),
+                ("emh_inspect", {
+                    "kind": "exact_lookup",
+                    "identifier": exact_identifier,
+                }),
+            ])
+            zero, = await session_call(
+                UNBOUND_CREDENTIAL, [("emh_health", {})])
+            gateway.actor_project_bindings.bind(
+                "WEB_CHATGPT", "project:sandbox-beta")
+            multi, explicit, isolated = await session_call(WEB_CREDENTIAL, [
+                ("emh_health", {}),
+                ("emh_health", {"project_id": "project:sandbox-alpha"}),
+                ("emh_inspect", {
+                    "kind": "exact_lookup",
+                    "project_id": "project:sandbox-beta",
+                    "identifier": exact_identifier,
+                }),
+            ])
+            return sole, exact, zero, multi, explicit, isolated
+
+    sole, exact, zero, multi, explicit, isolated = anyio.run(run)
+    assert sole["status"] == "OK"
+    assert sole["project"]["project_id"] == "project:sandbox-alpha"
+    assert sole["project_resolution"]["resolution_method"] == \
+        "SOLE_AUTHORIZED_ACTOR_BINDING"
+    assert exact["result"]["match_status"] == "FOUND"
+    assert exact["project_resolution"]["resolution_method"] == \
+        "SOLE_AUTHORIZED_ACTOR_BINDING"
+    assert zero["status"] == "PROJECT_CONTEXT_REQUIRED"
+    assert zero["result"]["binding_count"] == 0
+    assert zero["result"]["next_action"] == "PROJECT_DISCOVER_OR_OWNER_BIND"
+    assert multi["status"] == "PROJECT_CONTEXT_REQUIRED"
+    assert multi["result"]["binding_count"] == 2
+    assert multi["result"]["next_action"] == "PROVIDE_EXPLICIT_PROJECT_ID"
+    assert set(multi["result"]["authorized_project_ids"]) == {
+        "project:sandbox-alpha", "project:sandbox-beta"}
+    assert explicit["status"] == "OK"
+    assert explicit["project_resolution"]["resolution_method"] == \
+        "EXPLICIT_PROJECT_ID"
+    assert isolated["status"] == "PROJECT_NOT_FOUND"
+    assert exact_identifier not in json.dumps(isolated, ensure_ascii=False)
+
+
+def test_runtime_diagnostics_are_deterministic_sanitized_and_restart_scoped(
+        gateway_world):
+    mcp, _gateway = _server(gateway_world)
+    initial = mcp._emh_runtime_diagnostics.snapshot()
+    assert initial["tools_list_count_since_start"] == 0
+    assert initial["tool_call_count_since_start"] == 0
+    app = mcp.streamable_http_app()
+
+    async def run():
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:8790",
+                    headers=_auth_headers()) as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp",
+                        http_client=http) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+                        assert len(tools.tools) == 12
+                        health = await session.call_tool("emh_health", {})
+                        return health.structuredContent
+
+    health = anyio.run(run)
+    runtime = health["result"]["mcp_runtime"]
+    shapes = health["result"]["mcp_result_shape"]
+    shape = shapes["exact_lookup"]
+    assert runtime["tool_count"] == 12
+    assert runtime["tool_schema_fingerprint"] == \
+        initial["tool_schema_fingerprint"]
+    assert runtime["tools_list_count_since_start"] >= 1
+    assert runtime["tool_call_count_since_start"] >= 1
+    assert runtime["host_model_registry_status"] == "UNOBSERVABLE_FROM_EMH"
+    assert shape["synthetic_round_trip"] == "PASS"
+    assert shape["same_body_source"] is True
+    assert shape["structured_content_preserved"] is True
+    assert shapes["write_contract"] == {
+        "named_section_text_mirror_enabled": True,
+        "same_body_source": True,
+        "deterministic_json": True,
+        "synthetic_round_trip": "PASS",
+        "full_section_text_mode": "COMPACT_SECTION_NAVIGATION",
+        "full_navigation_check": "PASS",
+        "server_can_prove_host_model_visibility": False,
+    }
+    assert shapes["recall"] == {
+        "bounded_model_visible_view_enabled": True,
+        "source_derived": True,
+        "max_text_bytes": 16384,
+        "silent_truncation": False,
+        "structured_content_preserved": True,
+        "synthetic_view_check": "PASS",
+        "server_can_prove_host_model_visibility": False,
+    }
+    rendered = json.dumps(health, ensure_ascii=False, sort_keys=True)
+    assert WEB_CREDENTIAL not in rendered
+    assert "Authorization" not in rendered
+    assert "tool_arguments" not in rendered
+
+    restarted, _gateway = _server(gateway_world)
+    reset = restarted._emh_runtime_diagnostics.snapshot()
+    assert reset["gateway_runtime_id"] != initial["gateway_runtime_id"]
+    assert reset["tool_schema_fingerprint"] == initial["tool_schema_fingerprint"]
+    assert reset["tools_list_count_since_start"] == 0
+    assert reset["tool_call_count_since_start"] == 0

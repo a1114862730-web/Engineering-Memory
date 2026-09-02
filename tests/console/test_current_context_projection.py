@@ -179,6 +179,7 @@ def test_canonical_decision_has_priority_over_receipt_decision():
     canonical = {
         "entity_id": "DEC-CANONICAL",
         "entity_type": "DECISION",
+        "goal_id": "GOAL-APPROVED",
         "decision": "Canonical ruling",
     }
     result = _build(
@@ -189,10 +190,11 @@ def test_canonical_decision_has_priority_over_receipt_decision():
     assert selected["source"] == {
         "priority": 1,
         "type": "CANONICAL_DECISION",
-        "locator": "canonical:DEC-CANONICAL",
-        "entity_id": "DEC-CANONICAL",
-        "canonical_revision": REVISION,
-    }
+            "locator": "canonical:DEC-CANONICAL",
+            "entity_id": "DEC-CANONICAL",
+            "canonical_revision": REVISION,
+            "goal_id": "GOAL-APPROVED",
+        }
 
 
 def test_newer_committed_successor_replaces_older_current_action():
@@ -312,8 +314,12 @@ def test_only_exact_later_qualifying_task_completion_suppresses_action():
             assert selected["status"] == "EVIDENCE_GAP"
             assert selected["reason"] == "SOURCE_NEXT_ACTION_COMPLETED"
         else:
-            assert selected["value"] == {"action": "REVIEW_SUPPORT_PACKET"}
-            assert selected["status"] == "AVAILABLE"
+            if receipt_type == "CONSTRUCTION":
+                assert selected["value"] is None
+                assert selected["status"] == "EVIDENCE_GAP"
+            else:
+                assert selected["value"] == {"action": "REVIEW_SUPPORT_PACKET"}
+                assert selected["status"] == "AVAILABLE"
 
 
 def test_matching_completion_requires_approved_checkpoint_evidence():
@@ -741,3 +747,248 @@ def test_retrospective_explicit_current_blocker_remains_conditionally_eligible()
     assert projection["blockers"]["source"]["priority"] == 2
     assert projection["active_goal"]["value"] is None
     assert projection["next_action"]["value"] is None
+
+
+def test_newer_standing_policy_cannot_hijack_current_execution_anchor():
+    active = _chain_candidate(
+        "CAND-ACTIVE-BURNDOWN", "2026-09-02T06:43:00Z", "1")
+    policy = _chain_candidate(
+        "CAND-NEWER-STANDING-POLICY", "2026-09-02T06:49:00Z", "2")
+    receipts = {
+        active["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "1" * 32,
+            goal_id="GOAL-CROSS-AI",
+            task_id="FRICTION-BURNDOWN",
+            receipt_type="POLICY_RECONCILIATION",
+            outcome={"result": "PASS", "resulting_state": {
+                "git_closeout_deferred": True,
+                "current_phase": "FRICTION_BURNDOWN_SUPERPACKAGE",
+                "next_action": {"action": "RUN_TERMINAL_TESTS"},
+                "blockers": [],
+            }},
+            decisions=[{"decision": "Burn down current Goal friction."}],
+            next_actions=[], unresolved=[]),
+        policy["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "2" * 32,
+            goal_id="GOAL-LONG-TERM-POLICY",
+            task_id="STANDING-FEEDBACK-POLICY",
+            receipt_type="POLICY_RECONCILIATION",
+            outcome={"result": "PASS", "resulting_state": {
+                "status": "STANDING_POLICY_ESTABLISHED",
+            }},
+            decisions=[{"decision": "Standing policy must not become current."}],
+            next_actions=[{"action": "PERSIST_POLICY"}], unresolved=[]),
+    }
+
+    projection = _build([active, policy], receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-CROSS-AI"
+    assert projection["current_phase"]["value"] == \
+        "FRICTION_BURNDOWN_SUPERPACKAGE"
+    assert projection["next_action"]["value"] == {
+        "action": "RUN_TERMINAL_TESTS"}
+    assert projection["latest_decision"]["value"] == {
+        "decision": "Burn down current Goal friction."}
+    for field in ("current_phase", "next_action", "latest_decision"):
+        assert projection[field]["source"]["goal_id"] == "GOAL-CROSS-AI"
+
+
+def _phase_transition_chain(*, blockers_marker="omitted", unresolved=None):
+    older = _chain_candidate(
+        "CAND-OLDER-PHASE9", "2026-09-02T10:00:00Z", "1")
+    newer = _chain_candidate(
+        "CAND-NEWER-PHASE10", "2026-09-02T11:00:00Z", "2")
+    newer_state = {
+        "current_phase": "PHASE_10_WEB_CHATGPT_HOSTED_CLIENT_ACCEPTANCE",
+        "latest_decision": {
+            "answer": "YES", "meaning": "DeepSeek review passed"},
+        "next_action": {"action": (
+            "WEB_CHATGPT_PHASE_10_HOSTED_CLIENT_ACCEPTANCE_"
+            "UNDER_SAME_MASTER_CARD")},
+    }
+    if blockers_marker != "omitted":
+        newer_state["blockers"] = blockers_marker
+    receipts = {
+        older["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "1" * 32,
+            goal_id="GOAL-CROSS-AI",
+            task_id="PHASE-9",
+            receipt_type="CONSTRUCTION",
+            outcome={"result": "PASS", "resulting_state": {
+                "current_phase": "PHASE_9_REMEDIATION",
+                "latest_decision": {"answer": "PENDING"},
+                "next_action": {"action": "DEEPSEEK_TERMINAL_REVIEW"},
+                "blockers": [{
+                    "item": "DeepSeek terminal review is pending"}],
+            }},
+            next_actions=[], unresolved=[]),
+        newer["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "2" * 32,
+            goal_id="GOAL-CROSS-AI",
+            task_id="PHASE-10-TRANSITION",
+            receipt_type="READ_ONLY_REVIEW",
+            outcome={"result": "PASS", "resulting_state": newer_state},
+            next_actions=[], unresolved=(unresolved if unresolved is not None
+                                         else [])),
+    }
+    return older, newer, receipts
+
+
+def test_c5928_style_phase_transition_uses_same_receipt_unresolved_fallback():
+    newer_unresolved = [
+        {"item": "Phase 10 remains pending"},
+        {"item": "Git closeout remains pending"},
+    ]
+    older, newer, receipts = _phase_transition_chain(
+        unresolved=newer_unresolved)
+
+    projection = _build([older, newer], receipts)["projection"]
+
+    for field in ("current_phase", "latest_decision", "next_action"):
+        assert projection[field]["source"]["receipt_id"] == \
+            "EFR-" + "2" * 32
+    assert projection["blockers"]["value"] == newer_unresolved
+    assert projection["blockers"]["source"]["receipt_id"] == \
+        "EFR-" + "2" * 32
+    assert projection["blockers"]["source"]["type"] == \
+        "SAME_RECEIPT_UNRESOLVED_FALLBACK"
+
+
+def test_phase_transition_explicit_blockers_win_over_unresolved_fallback():
+    explicit = [{"item": "Hosted acceptance pending"}]
+    older, newer, receipts = _phase_transition_chain(
+        blockers_marker=explicit,
+        unresolved=[{"item": "Engineering note only"}])
+
+    blockers = _build([older, newer], receipts)["projection"]["blockers"]
+
+    assert blockers["value"] == explicit
+    assert blockers["source"]["receipt_id"] == "EFR-" + "2" * 32
+    assert blockers["source"]["locator"].endswith(
+        "/outcome/resulting_state/blockers")
+
+
+def test_phase_transition_explicit_empty_blockers_clear_current_blockers():
+    older, newer, receipts = _phase_transition_chain(
+        blockers_marker=[],
+        unresolved=[{"item": "Must not override explicit clear"}])
+
+    blockers = _build([older, newer], receipts)["projection"]["blockers"]
+
+    assert blockers["value"] == []
+    assert blockers["status"] == "AVAILABLE"
+    assert blockers["source"]["receipt_id"] == "EFR-" + "2" * 32
+
+
+def test_phase_transition_omitted_blockers_without_fallback_fail_closed():
+    older, newer, receipts = _phase_transition_chain(unresolved=[])
+
+    result = _build([older, newer], receipts)
+    blockers = result["projection"]["blockers"]
+
+    assert blockers["value"] is None
+    assert blockers["status"] == "EVIDENCE_GAP"
+    assert blockers["reason"] == "NAVIGATION_CHECKPOINT_FIELD_MISSING"
+    assert "BLOCKERS_NAVIGATION_CHECKPOINT_OMITTED" in \
+        result["evidence_gaps"]
+
+
+def test_newer_receipt_without_navigation_fields_does_not_hijack_bundle():
+    older, newer, receipts = _phase_transition_chain(
+        blockers_marker=[{"item": "Current blocker"}])
+    receipts[newer["candidate_id"]]["outcome"]["resulting_state"] = {
+        "status": "NON_NAVIGATION_EVIDENCE_ONLY"}
+    receipts[newer["candidate_id"]]["unresolved"] = []
+
+    projection = _build([older, newer], receipts)["projection"]
+
+    assert projection["current_phase"]["value"] == "PHASE_9_REMEDIATION"
+    assert projection["next_action"]["value"] == {
+        "action": "DEEPSEEK_TERMINAL_REVIEW"}
+    assert projection["blockers"]["value"] == [{
+        "item": "DeepSeek terminal review is pending"}]
+
+
+def test_observation_time_prevents_late_ingest_of_old_state_from_hijacking():
+    actually_newer = _chain_candidate(
+        "CAND-OBSERVED-NEWER", "2026-09-02T07:00:00Z", "1")
+    ingested_later_but_observed_older = _chain_candidate(
+        "CAND-INGESTED-LATER", "2026-09-02T08:00:00Z", "2")
+    receipts = {
+        actually_newer["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "1" * 32,
+            goal_id="GOAL-OBSERVED-NEW",
+            extensions={"observation": {
+                "observed_at": "2026-09-02T06:30:00Z",
+                "target": "runtime", "target_revision": "new",
+            }},
+            outcome={"result": "PASS", "resulting_state": {
+                "current_phase": "NEW_STATE"}},
+            next_actions=[], unresolved=[]),
+        ingested_later_but_observed_older["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "2" * 32,
+            goal_id="GOAL-OBSERVED-OLD",
+            extensions={"observation": {
+                "observed_at": "2026-09-02T05:30:00Z",
+                "target": "runtime", "target_revision": "old",
+            }},
+            outcome={"result": "PASS", "resulting_state": {
+                "current_phase": "OLD_STATE"}},
+            next_actions=[], unresolved=[]),
+    }
+
+    projection = _build(
+        [actually_newer, ingested_later_but_observed_older],
+        receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-OBSERVED-NEW"
+    assert projection["current_phase"]["value"] == "NEW_STATE"
+
+
+def test_scope_resume_phase_and_offset_timestamps_form_one_execution_anchor():
+    older_runtime = _chain_candidate(
+        "CAND-OLDER-RUNTIME", "2026-09-02T05:36:00Z", "1")
+    newer_scope = _chain_candidate(
+        "CAND-NEWER-SCOPE", "2026-09-02T08:18:00Z", "2")
+    receipts = {
+        older_runtime["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "1" * 32,
+            goal_id="GOAL-CROSS-AI",
+            task_id="OLD-RUNTIME-ACCEPTANCE",
+            receipt_type="RUNTIME_ACCEPTANCE",
+            extensions={"observation": {
+                "observed_at": "2026-09-02T13:34:00+08:00",
+                "target": "runtime", "target_revision": "old",
+            }},
+            outcome={"result": "PASS", "resulting_state": {
+                "next_action": "OLD_DEEPSEEK_REPLAY"}},
+            next_actions=[], unresolved=[]),
+        newer_scope["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "2" * 32,
+            goal_id="GOAL-CROSS-AI",
+            task_id="FRICTION-BURNDOWN-SUPERPACKAGE",
+            receipt_type="TASK_ADMISSION",
+            extensions={"observation": {
+                "observed_at": "2026-09-02T08:17:11.240Z",
+                "target": "task", "target_revision": "scope-amendment",
+            }},
+            outcome={"result": "PASS", "resulting_state": {
+                "resume_phase": 6,
+                "status": "SAME_TASK_PHASE_6_SCOPE_AMENDMENT_AUTHORIZED",
+            }},
+            decisions=[],
+            next_actions=[{"action": "RESUME_SAME_PACKAGE_PHASE_6"}],
+            unresolved=[]),
+    }
+
+    projection = _build(
+        [older_runtime, newer_scope], receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-CROSS-AI"
+    assert projection["current_phase"]["value"] == 6
+    assert projection["current_phase"]["source"]["locator"].endswith(
+        "/outcome/resulting_state/resume_phase")
+    assert projection["next_action"]["value"] == {
+        "action": "RESUME_SAME_PACKAGE_PHASE_6"}
+    assert projection["next_action"]["source"]["task_id"] == \
+        "FRICTION-BURNDOWN-SUPERPACKAGE"

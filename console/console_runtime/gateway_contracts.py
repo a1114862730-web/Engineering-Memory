@@ -22,11 +22,13 @@ _WINDOWS_PATH = re.compile(r"(?i)(?:^|[\s'\"])[a-z]:[\\/][^\s'\"]+")
 
 
 class GatewayError(ValueError):
-    def __init__(self, code, message, *, status="INVALID_REQUEST", warnings=None):
+    def __init__(self, code, message, *, status="INVALID_REQUEST", warnings=None,
+                 details=None):
         super().__init__(message)
         self.code = code
         self.status = status
         self.warnings = list(warnings or [])
+        self.details = dict(details or {})
 
 
 def validate_payload_shape(value, *, depth=0):

@@ -25,11 +25,47 @@ ENGINEERING_FACT_RECEIPT_V1
 
 `goal_id` 与 `task_id` 至少一个非空。`project_id` 只标识 Project；不得提交或推断 `room_id`。在完整 Receipt 路径中，`baseline.revision` 不可核实时使用 `null`，不能伪造；在 Producer 路径中，调用方不得提供 `baseline` 或 Git 机器字段。
 
+### Phase transition resulting state
+
+会改变当前导航的阶段迁移 Receipt 必须把以下四个字段放在同一
+`outcome.resulting_state`（或同一 `resulting_state.current_context`）中：
+
+```text
+current_phase, latest_decision, next_action, blockers
+```
+
+`blockers` 非空列表表示设置当前 blockers；`blockers: []` 表示显式清除；省略
+`blockers` 不得被解释为静默继承旧 checkpoint 的 blockers。旧格式兼容仅允许投影
+使用同一导航 Receipt 的非空顶层 `unresolved` 作为带明确来源的 fallback；同
+Receipt 没有该 fallback 时返回 `EVIDENCE_GAP`，不得跨 Receipt 回退。
+
+顶层 `unresolved` 仍是工程未解决事项记录，不是 `blockers` 的通用别名。新的阶段
+迁移 Receipt 应显式填写 `resulting_state.blockers`；兼容 fallback 只用于读取既有
+Receipt，不是继续省略该字段的 authoring 许可。持久全局约束继续放在
+`constraints`，不得伪装为当前 Goal blockers。
+
 ### meaningful friction 边界
 
 应记录改变工程路线或设计、暴露产品缺陷、导致 STOP/WARN/FAIL 或额外修复、重复出现且未来有复用价值、造成事实/版本/观察来源误判，或影响最终 closeout 的摩擦。
 
 单次普通 `rg` no-match、无影响的瞬时工具重试、展示性日志噪声，以及未改变工程状态的普通命令摩擦，默认不升格为 meaningful friction。该判断是交账指南，不是新的 machine gate；命令退出码本身也不能替代失败分类或工程判断。
+
+### Executor `FRICTION_FEEDBACK` 映射
+
+Executor 的标准交账报告始终包含 `FRICTION_FEEDBACK`；无条目时显式返回空数组。每项使用以下闭集分类，以便提交者区分产品债务、编排模板缺口、外部 Host/Client 边界和执行体自身错误：
+
+```yaml
+FRICTION_FEEDBACK:
+  - id:
+    layer: preflight | lookup | result_shape | context_payload | git_hygiene | contract | docs | runtime | host_client
+    observed:
+    severity: BLOCKER | REAL_FRICTION | PAPER_CUT
+    owner: EMH_PRODUCT | ORCHESTRATION_TEMPLATE | HOST_CLIENT_EXTERNAL | EXECUTOR_SELF_ERROR
+    disposition: FIXED_IN_SAME_PACKAGE | EXTERNALLY_UNCONTROLLABLE_BUT_DIAGNOSABLE | PROVEN_NOT_PRODUCT_DEFECT
+    suggestion:
+```
+
+`FRICTION_FEEDBACK` 是交账报告段，不是 `EMH_ENGINEERING_FACT_RECEIPT_V1` 的新顶层字段。提交者读取 live contract 后，把有意义的条目映射到 Receipt 的 `friction`，并按需要把机器事实分别放入 `facts`、`verification` 或 `unresolved`；不得复制成第二套互相漂移的 payload。反馈是证据，不自动扩大 allowlist、写权限、产品范围或 authority，也不能冒充施工结论。自身命令、参数或载体错误必须标为 `EXECUTOR_SELF_ERROR`；最终 PASS 不能成为省略反馈的理由。
 
 ## 2. Thin Receipt Producer 输入
 
@@ -185,3 +221,17 @@ outcome:
 ## 6. 首次运行准备边界
 
 首次真实运行只应提交工程事实，例如授权文件、实际测试结果、当前 outcome 与下一步 review。不得写入“EMH 成功”“系统完成”等架构或战略结论。本指南、模板和 helper 只完成准备；真实提交必须另获用户授权。
+
+## 7. Cross-AI Challenge 与迟发现摩擦
+
+Cross-AI continuity challenge 不是 secret。客户端按自身运行环境选择 system-grade
+CSPRNG，最小熵 128 bits；不得把 Web Crypto、Python `secrets`、Windows CNG 或任何
+特定 runtime API 写成跨 AI 的唯一实现要求，也不得为此请求新 EMH RNG 服务。
+
+Meaningful friction 若在原 Task/Executor Receipt 已提交并批准后才发现，不回写历史：
+
+- 在 Final Acceptance closeout Receipt 的 `friction`/事实中统一合并；或
+- 单独提交 `receipt_type: ENGINEERING_USAGE_FRICTION`。
+
+禁止修改 approved Receipt、修改 approved Candidate claim、静默省略或只留在聊天。
+最终验收必须检查迟发现摩擦已进入上述至少一条正式路线。

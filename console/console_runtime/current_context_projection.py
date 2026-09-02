@@ -6,6 +6,7 @@ Canonical, mutates Candidate lifecycle state, consumes chat text, or treats a
 Handoff Snapshot as fact.
 """
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ingestion.envelope import payload_to_bytes, validate_envelope
@@ -26,10 +27,14 @@ _PENDING_CANDIDATE_STATUSES = frozenset({
     "DETECTED", "PREPARED", "READY_FOR_REVIEW",
 })
 _CURRENTNESS_FIELDS = frozenset({"next_action", "blockers"})
+_NAVIGATION_ANCHOR_FIELDS = (
+    "current_phase", "latest_decision", "next_action",
+)
 _TASK_COMPLETION_RECEIPT_TYPES = frozenset({
     "TASK_COMPLETED", "READ_ONLY_REVIEW", "VERIFICATION",
 })
 _TASK_COMPLETION_RESULTS = frozenset({"PASS"})
+_POLICY_RECEIPT_TYPES = frozenset({"POLICY_RECONCILIATION"})
 
 
 def empty_projection(reason="DATA_MISSING"):
@@ -119,6 +124,10 @@ def _field_values(receipt, *, structured_only=False):
     for field in ("active_goal", "current_phase", "next_action", "blockers"):
         if field in state and state[field] is not None:
             values[field] = (state[field], state_prefix + "/" + field)
+    if ("current_phase" not in values
+            and state.get("resume_phase") is not None):
+        values["current_phase"] = (
+            state["resume_phase"], state_prefix + "/resume_phase")
 
     decision, decision_path = _explicit_receipt_decision(
         receipt, state, state_prefix,
@@ -135,6 +144,30 @@ def _field_values(receipt, *, structured_only=False):
         values["next_action"] = (receipt["next_actions"][0], "/next_actions/0")
     if "blockers" not in values and isinstance(receipt.get("unresolved"), list):
         values["blockers"] = (list(receipt["unresolved"]), "/unresolved")
+    return values
+
+
+def _policy_execution_anchor(receipt):
+    """Return true only for policy records that explicitly keep work active."""
+    state, _state_prefix = _exact_goal_state(receipt)
+    return bool(
+        state.get("active_goal")
+        or state.get("git_closeout_deferred") is True
+        or state.get("execution_active") is True
+    )
+
+
+def _source_field_values(receipt, *, structured_only=False):
+    values = _field_values(receipt, structured_only=structured_only)
+    receipt_type = _action_name(receipt.get("receipt_type"))
+    if (receipt_type in _POLICY_RECEIPT_TYPES
+            and not _policy_execution_anchor(receipt)):
+        # A standing policy remains relevant evidence, but it cannot become the
+        # active execution merely because its Receipt is newer.
+        values.pop("active_goal", None)
+    elif (receipt_type in _POLICY_RECEIPT_TYPES
+          and "active_goal" not in values and receipt.get("goal_id")):
+        values["active_goal"] = (receipt["goal_id"], "/goal_id")
     return values
 
 
@@ -168,6 +201,9 @@ def _source(candidate, receipt, *, priority, source_type, path):
         "candidate_status": candidate.get("status"),
         "checkpoint_id": refs.get("checkpoint_id"),
         "canonical_revision": refs.get("canonical_revision"),
+        "goal_id": receipt.get("goal_id"),
+        "task_id": receipt.get("task_id"),
+        "receipt_type": receipt.get("receipt_type"),
     }
 
 
@@ -175,6 +211,37 @@ def _candidate_timestamp(candidate):
     return (candidate.get("approved_at") or candidate.get("rejected_at")
             or candidate.get("prepared_at") or candidate.get("created_at")
             or "")
+
+
+def _normalized_timestamp(value):
+    """Return an RFC3339 value in UTC so offsets compare chronologically."""
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    source = value.strip()
+    try:
+        parsed = datetime.fromisoformat(
+            source[:-1] + "+00:00" if source.endswith("Z") else source)
+    except ValueError:
+        # Receipt and Candidate schemas already validate machine timestamps.
+        # Keeping an invalid value deterministic preserves fail-closed
+        # diagnostics without inventing a time.
+        return source
+    if parsed.tzinfo is None:
+        return source
+    return parsed.astimezone(timezone.utc).isoformat(
+        timespec="microseconds").replace("+00:00", "Z")
+
+
+def _source_timestamp(candidate, receipt):
+    observation = (receipt.get("extensions") or {}).get("observation") or {}
+    observed_at = observation.get("observed_at")
+    if isinstance(observed_at, str) and observed_at.strip():
+        return _normalized_timestamp(observed_at)
+    evidence = candidate.get("evidence") or {}
+    observation_time = evidence.get("observation_time")
+    if isinstance(observation_time, str) and observation_time.strip():
+        return _normalized_timestamp(observation_time)
+    return _normalized_timestamp(_candidate_timestamp(candidate))
 
 
 def _checkpoint_bound(candidate):
@@ -310,14 +377,14 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
                 "source_type": "APPROVED_RECEIPT_CHECKPOINT",
                 "candidate": candidate,
                 "receipt": receipt,
-                "values": _field_values(
+                "values": _source_field_values(
                     receipt, structured_only=conditional),
-                "timestamp": _candidate_timestamp(candidate),
+                "timestamp": _source_timestamp(candidate, receipt),
             })
             continue
 
         if status == "REJECTED":
-            historical = _field_values(
+            historical = _source_field_values(
                 receipt, structured_only=conditional)
             historical = {
                 field: historical[field]
@@ -330,11 +397,11 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
                     "candidate": candidate,
                     "receipt": receipt,
                     "values": historical,
-                    "timestamp": _candidate_timestamp(candidate),
+                    "timestamp": _source_timestamp(candidate, receipt),
                 })
             continue
 
-        structured = _field_values(receipt, structured_only=True)
+        structured = _source_field_values(receipt, structured_only=True)
         if structured:
             sources.append({
                 "priority": 3,
@@ -342,7 +409,7 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
                 "candidate": candidate,
                 "receipt": receipt,
                 "values": structured,
-                "timestamp": _candidate_timestamp(candidate),
+                "timestamp": _source_timestamp(candidate, receipt),
             })
         if not conditional:
             sources.append({
@@ -350,17 +417,27 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
                 "source_type": "RECEIPT_DERIVED_STATE",
                 "candidate": candidate,
                 "receipt": receipt,
-                "values": _field_values(receipt),
-                "timestamp": _candidate_timestamp(candidate),
+                "values": _source_field_values(receipt),
+                "timestamp": _source_timestamp(candidate, receipt),
             })
     return sources
 
 
-def _select_source(field, sources, evidence_gaps):
+def _source_goal(source):
+    active = source["values"].get("active_goal")
+    return active[0] if active is not None else source["receipt"].get("goal_id")
+
+
+def _select_source(field, sources, evidence_gaps, *, active_goal=None,
+                   anchor_timestamp=None, return_chosen=False):
     for priority in (2, 3, 4):
         eligible = [source for source in sources
                     if source["priority"] == priority
-                    and field in source["values"]]
+                    and field in source["values"]
+                    and (active_goal is None
+                         or _source_goal(source) == active_goal)
+                    and (anchor_timestamp is None
+                         or source["timestamp"] >= anchor_timestamp)]
         if not eligible:
             continue
         latest_at = max(source["timestamp"] for source in eligible)
@@ -378,7 +455,8 @@ def _select_source(field, sources, evidence_gaps):
             distinct.add(canonical_json(signature))
         if len(distinct) != 1:
             evidence_gaps.append("%s_SOURCE_CONFLICT" % field.upper())
-            return _gap("SOURCE_CONFLICT")
+            result = _gap("SOURCE_CONFLICT")
+            return (result, None) if return_chosen else result
         chosen = sorted(
             latest,
             key=lambda source: source["candidate"].get("candidate_id") or "")[0]
@@ -387,19 +465,52 @@ def _select_source(field, sources, evidence_gaps):
             chosen["candidate"], chosen["receipt"], priority=priority,
             source_type=chosen["source_type"], path=path)
         if field not in _CURRENTNESS_FIELDS:
-            return _available(value, source)
+            result = _available(value, source)
+            return (result, chosen) if return_chosen else result
         if _source_next_action_completed(chosen, sources):
             evidence_gaps.append(
                 "%s_SOURCE_NEXT_ACTION_COMPLETED" % field.upper())
-            return _gap("SOURCE_NEXT_ACTION_COMPLETED")
+            result = _gap("SOURCE_NEXT_ACTION_COMPLETED")
+            return (result, chosen) if return_chosen else result
         status, reason = _currentness(
             chosen["candidate"], field=field, value=value)
         if status == "AVAILABLE":
-            return _available(value, source)
-        return _historical(
+            result = _available(value, source)
+            return (result, chosen) if return_chosen else result
+        result = _historical(
             value, source, status=status, reason=reason)
+        return (result, chosen) if return_chosen else result
     evidence_gaps.append("%s_DATA_MISSING" % field.upper())
-    return _gap("DATA_MISSING")
+    result = _gap("DATA_MISSING")
+    return (result, None) if return_chosen else result
+
+
+def _select_navigation_blockers(navigation_source, sources, evidence_gaps):
+    """Project blockers from the same Receipt as a navigation checkpoint."""
+    selected = navigation_source["values"].get("blockers")
+    source_type = navigation_source["source_type"]
+    if selected is None:
+        unresolved = navigation_source["receipt"].get("unresolved")
+        if isinstance(unresolved, list) and unresolved:
+            selected = (list(unresolved), "/unresolved")
+            source_type = "SAME_RECEIPT_UNRESOLVED_FALLBACK"
+        else:
+            evidence_gaps.append("BLOCKERS_NAVIGATION_CHECKPOINT_OMITTED")
+            return _gap("NAVIGATION_CHECKPOINT_FIELD_MISSING")
+
+    value, path = selected
+    source = _source(
+        navigation_source["candidate"], navigation_source["receipt"],
+        priority=navigation_source["priority"], source_type=source_type,
+        path=path)
+    if _source_next_action_completed(navigation_source, sources):
+        evidence_gaps.append("BLOCKERS_SOURCE_NEXT_ACTION_COMPLETED")
+        return _gap("SOURCE_NEXT_ACTION_COMPLETED")
+    status, reason = _currentness(
+        navigation_source["candidate"], field="blockers", value=value)
+    if status == "AVAILABLE":
+        return _available(value, source)
+    return _historical(value, source, status=status, reason=reason)
 
 
 def build_current_context_projection(*, recall, project_id,
@@ -413,22 +524,64 @@ def build_current_context_projection(*, recall, project_id,
     sources = _candidate_sources(
         list(candidates), project_id, data_dir,
         receipt_loader or _load_candidate_receipt, evidence_gaps)
-    for field in FIELD_NAMES:
-        projection[field] = _select_source(field, sources, evidence_gaps)
+    active_goal, active_source = _select_source(
+        "active_goal", sources, evidence_gaps, return_chosen=True)
+    projection["active_goal"] = active_goal
+    active_goal_value = (active_goal.get("value")
+                         if active_goal.get("status") == "AVAILABLE" else None)
+    anchor_timestamp = (active_source.get("timestamp")
+                        if active_source is not None else None)
+    navigation_sources = {}
+    for field in _NAVIGATION_ANCHOR_FIELDS:
+        projection[field], navigation_sources[field] = _select_source(
+            field, sources, evidence_gaps, active_goal=active_goal_value,
+            anchor_timestamp=anchor_timestamp, return_chosen=True)
+
+    selected_navigation_sources = [
+        navigation_sources[field] for field in _NAVIGATION_ANCHOR_FIELDS
+        if navigation_sources[field] is not None
+    ]
+    navigation_receipts = {
+        source["receipt"].get("receipt_id")
+        for source in selected_navigation_sources
+    }
+    if (len(selected_navigation_sources) == len(_NAVIGATION_ANCHOR_FIELDS)
+            and len(navigation_receipts) == 1):
+        projection["blockers"] = _select_navigation_blockers(
+            selected_navigation_sources[0], sources, evidence_gaps)
+    else:
+        projection["blockers"] = _select_source(
+            "blockers", sources, evidence_gaps,
+            active_goal=active_goal_value,
+            anchor_timestamp=anchor_timestamp)
 
     if canonical_decision is not None:
         decision_id = canonical_decision.get("entity_id")
-        projection["latest_decision"] = _available(
-            canonical_decision,
-            {
-                "priority": 1,
-                "type": "CANONICAL_DECISION",
-                "locator": "canonical:%s" % (decision_id or "UNKNOWN"),
-                "entity_id": decision_id,
-                "canonical_revision": canonical_revision,
-            })
-        evidence_gaps = [gap for gap in evidence_gaps
-                         if gap != "LATEST_DECISION_DATA_MISSING"]
+        decision_goal = canonical_decision.get("goal_id")
+        if active_goal_value is not None and decision_goal == active_goal_value:
+            projection["latest_decision"] = _available(
+                canonical_decision,
+                {
+                    "priority": 1,
+                    "type": "CANONICAL_DECISION",
+                    "locator": "canonical:%s" % (decision_id or "UNKNOWN"),
+                    "entity_id": decision_id,
+                    "canonical_revision": canonical_revision,
+                    "goal_id": decision_goal,
+                })
+            evidence_gaps = [gap for gap in evidence_gaps
+                             if gap != "LATEST_DECISION_DATA_MISSING"]
+        else:
+            evidence_gaps.append(
+                "CANONICAL_DECISION_GOAL_MISMATCH_OR_UNBOUND")
+
+    unavailable = [field for field in FIELD_NAMES
+                   if projection[field]["status"] != "AVAILABLE"]
+    projection["status"] = (
+        "AVAILABLE" if not unavailable else "AMBIGUOUS_OR_UNAVAILABLE")
+    projection["reason"] = (None if not unavailable
+                            else "COHERENT_FIELDS_UNAVAILABLE")
+    projection["unavailable_fields"] = unavailable
 
     return {
         "projection": projection,

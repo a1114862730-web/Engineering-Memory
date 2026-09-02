@@ -203,11 +203,38 @@ mutation、authority change 与 high-impact Relation，不得以保护名义阻�
 一个没有当前聊天、没有仓库文件访问、只有 EMH tools 的新 Agent，必须能够仅从
 `tools/list` 与 `emh_write_contract` 回答：
 
+`generic_ai_onboarding.tool_schema_lifecycle` 把 client schema refresh 明确为机器合同：
+server 当前 `tools/list` 是 schema 单一事实源；登记作用域由 adapter 决定，可位于每次
+`tools/list`、transport connection、adapter/plugin instance、Host process 或 session。
+`fresh_conversation_proves_fresh_schema=false`；只有 session 级登记或每 session 重新拉取
+`tools/list` 时，新会话才足够。refresh trigger 闭集为 `TOOLS_LIST_CHANGED_NOTIFICATION`、
+`MCP_TRANSPORT_RECONNECT`、`CLIENT_ADAPTER_RELOAD` 与 `CLIENT_HOST_PROCESS_RELOAD`，验收
+必须比较 client-visible schema 与 server 当前 `tools/list`。
+
+`reload.reasons` 同时覆盖启动后 secret 注入、transport 配置变化和无 live refresh 的
+server schema 变化。`schema_refresh_decision` 确定性映射为：双方 current 或已收到
+`tools/list_changed` 时 `RELOAD_NOT_REQUIRED`；可 reconnect 时
+`MCP_TRANSPORT_RECONNECT`；process registry stale 时 `CLIENT_HOST_PROCESS_RELOAD`；静态
+descriptor 时 `REGENERATE_OR_REFRESH_CLIENT_DESCRIPTOR`；server raw schema stale 时
+`SERVER_SCHEMA_REPAIR`。client reload 是 Owner action；server raw schema 正确时，不要求
+Gateway restart 或 credential change。
+
+Descriptor 仍是 `DOCUMENTED_DESCRIPTOR_NOT_CODE_REGISTRY`，在既有字段后增加
+`tool_schema_registration_scope`、`tool_schema_refresh_events`、
+`fresh_session_refreshes_tool_schema` 与 `server_schema_change_reload_semantics`。DeepSeek
+Harness 示例只记录通用、已证明的 process/plugin 登记作用域与 notification/reconnect
+refresh 语义，不包含 PID、版本、绝对路径或当前用户信息，也不代表所有 client 行为。
+
+显式选择 `FULL` 时，为保持既有 32768-char MCP wire bound，保留兼容 onboarding 内容并返回
+reload reasons、核心 schema 判据及 `detail_section: ONBOARDING` 指针；完整 lifecycle、
+descriptor 与决策表位于同一权威工具的 `ONBOARDING` section，不形成第二份合同。
+
 1. 工程摩擦使用 `emh_submit_engineering_receipt`；
 2. Receipt request 的 required/optional/forbidden 字段是什么；
 3. Candidate action 的精确 wire name 与 request closed set 是什么；
 4. 普通 Receipt 如何从 `READY_FOR_REVIEW` 经 `EMH_MACHINE_CONTRACT` 晋升，以及 `MANUAL/high-impact` 何时停在 human boundary；
-5. 工具可见性、Agent 自报或测试通过都不等于 Canonical effect。
+5. 工具可见性、Agent 自报或测试通过都不等于 Canonical effect；
+6. fresh conversation 为什么不证明 fresh schema，以及 schema drift 对应哪一种 refresh action。
 
 任一答案仍依赖聊天人工解释时，本 Front Door 验收失败。
 
@@ -235,3 +262,22 @@ canonical_effect: NONE
 若未来获得 Receipt submission 授权，这两项只能经
 `emh_submit_engineering_receipt → Candidate → machine contract / policy` 进入受控流程；本文和
 `emh_write_contract` 的 repair record 本身不产生 Candidate、approve 或 Canonical write。
+
+## 10. Section Selector 与 Cross-AI Closeout
+
+`emh_write_contract(section=...)` 提供闭集 section：`FULL`、`INDEX`、`ONBOARDING`、
+`RECEIPT_FIRST`、`RECEIPT_PRODUCER`、`GIT`、`CANDIDATE`、`RELATION`、`SECURITY`。
+无参数等价于 `INDEX`，完整权威合同的既有键不删除；未知 section 返回 `REJECTED /
+UNKNOWN_WRITE_CONTRACT_SECTION`，不得模糊猜测。每个 section 都返回 contract version、
+selected section、`authoritative: true`、available sections 与 result。该入口是
+`CONTEXT_FREE_PUBLIC_READ`，access identity 不是 Receipt executor 或 policy principal。
+
+Cross-AI continuity challenge 是 non-secret；生成端必须使用 system-grade CSPRNG，最小
+熵 128 bits。合同不规定 Web Crypto、Python `secrets`、Windows CNG 或其他 runtime API，
+也不要求 EMH 提供 RNG API。
+
+若 approved Receipt/Candidate 之后才发现 meaningful friction，必须在 Final Acceptance
+closeout Receipt 中合并，或另交 `ENGINEERING_USAGE_FRICTION` Receipt。禁止修改已批准
+Receipt、修改已批准 Candidate claim、静默遗漏或只留在聊天。机器合同以
+`late_discovered_friction.consolidation_required=true`、历史 mutation forbidden 与两条
+allowed route 暴露同一规则。

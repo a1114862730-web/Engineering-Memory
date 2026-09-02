@@ -1,5 +1,6 @@
 """Protocol-independent Engineering Memory Hub Orchestrator Gateway."""
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -25,13 +26,17 @@ from .projects import (
     load_registry, project_directories, resolve_project,
 )
 from .recall import RecallEngine, RecallError
+from .recall import (
+    DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS,
+    GENERAL_RECALL_MAX_SERIALIZED_CHARS,
+)
 from .receipt_gateway import MACHINE_CONTRACT_APPROVER, ReceiptGateway
 from .relation_work import (RelationApprovalStale, RelationWork,
                             RelationWorkError, _room_scope)
 from .write_loop import ApprovalBindingError, WriteLoop, WriteLoopError
 from .write_frontdoor_contract import (
     CANDIDATE_REQUEST_FIELDS as _CANDIDATE_REQUEST_FIELDS,
-    WRITE_ACTIONS,
+    WRITE_ACTIONS, WRITE_CONTRACT_SECTIONS,
     build_write_frontdoor_contract,
 )
 
@@ -54,6 +59,15 @@ _METADATA_FIELDS = frozenset({
     "approval_note", "reason", "report_id", "source_revision",
     "source_filename", "attachment_type", "valid_from", "valid_to",
 })
+
+INSPECT_KINDS = (
+    "candidates", "receipt_candidate", "relation_operations", "relations",
+    "audit", "authority", "goal_current", "goal_history", "goal_evidence",
+    "failures", "projection", "policy", "handoff_snapshots", "exact_lookup",
+)
+EXACT_LOOKUP_VERSION = "EMH_EXACT_LOOKUP_V1"
+EXACT_LOOKUP_MAX_SERIALIZED_CHARS = 32768
+_EXACT_LOOKUP_RELATED_LIMIT = 64
 
 
 def _validate_closed_request(action, request, catalog):
@@ -111,10 +125,27 @@ class OrchestratorGateway:
     # ------------------------------------------------------------------
     # Read surface
     # ------------------------------------------------------------------
-    def write_contract(self):
-        return response(
-            status="OK", project={}, scope={}, canonical_revision=None,
-            result=build_write_frontdoor_contract())
+    def write_contract(self, section="INDEX"):
+        if section not in WRITE_CONTRACT_SECTIONS:
+            body = response(
+                status="REJECTED", project={}, scope={}, canonical_revision=None,
+                result={
+                    "result": "REJECTED",
+                    "reason_code": "UNKNOWN_WRITE_CONTRACT_SECTION",
+                    "selected_section": section,
+                    "available_sections": list(WRITE_CONTRACT_SECTIONS),
+                })
+        else:
+            body = response(
+                status="OK", project={}, scope={}, canonical_revision=None,
+                result=build_write_frontdoor_contract(section))
+        body["tool_access_context"] = {
+            "mode": "CONTEXT_FREE_PUBLIC_READ",
+            "authentication_required": False,
+            "identity_meaning": (
+                "This access label is not a Receipt executor or policy principal."),
+        }
+        return body
 
     def actor_context(self, actor_id):
         """Return one authenticated Actor's identity and current memberships."""
@@ -137,15 +168,41 @@ class OrchestratorGateway:
         except ActorRegistryError as exc:
             raise GatewayError(exc.code, str(exc)) from exc
 
-    def require_project_access(self, actor_id, project_id):
+    def require_project_access(self, actor_id, project_id, *,
+                               allow_sole_binding=False):
+        """Resolve and authorize one project without guessing across bindings."""
         actor = self.actors.show(actor_id)
         if not actor["registered"]:
             raise GatewayError("ACTOR_NOT_REGISTERED", "actor is not registered")
         if actor["onboarding_status"] != ENABLED:
             raise GatewayError("ACTOR_DISABLED", "actor is disabled")
         if project_id is None:
-            raise GatewayError(
-                "PROJECT_CONTEXT_REQUIRED", "explicit resolved project_id is required")
+            bindings = self.actor_project_bindings.list_for_actor(
+                actor["actor_id"])
+            project_ids = sorted({
+                item.get("project_id") for item in bindings
+                if isinstance(item.get("project_id"), str)
+            })
+            if not allow_sole_binding or len(project_ids) != 1:
+                details = {
+                    "actor_id": actor["actor_id"],
+                    "binding_count": len(project_ids),
+                    "next_action": (
+                        "PROJECT_DISCOVER_OR_OWNER_BIND"
+                        if not project_ids else "PROVIDE_EXPLICIT_PROJECT_ID"),
+                }
+                if len(project_ids) > 1:
+                    details["authorized_project_ids"] = project_ids[:32]
+                    details["omitted_project_id_count"] = max(
+                        0, len(project_ids) - 32)
+                raise GatewayError(
+                    "PROJECT_CONTEXT_REQUIRED",
+                    "project_id cannot be resolved from actor bindings",
+                    details=details)
+            project_id = project_ids[0]
+            resolution_method = "SOLE_AUTHORIZED_ACTOR_BINDING"
+        else:
+            resolution_method = "EXPLICIT_PROJECT_ID"
         try:
             with CanonicalSession(self.data_dir) as canon:
                 resolved = resolve_project(project_id, canonical=canon,
@@ -156,7 +213,15 @@ class OrchestratorGateway:
             raise GatewayError("PROJECT_NOT_FOUND", "project is not resolved")
         if not self.actor_project_bindings.check(actor["actor_id"], project_id):
             raise GatewayError("ACTOR_NOT_BOUND", "actor is not bound to project")
-        return {"actor": actor, "project": resolved, "membership": "BOUND"}
+        return {
+            "actor": actor,
+            "project": resolved,
+            "project_id": resolved["project_id"],
+            "membership": "BOUND",
+            "resolution_method": resolution_method,
+            "binding_count": len(
+                self.actor_project_bindings.list_for_actor(actor["actor_id"])),
+        }
 
     def bind_actor_project(self, actor_id, project_id):
         actor = self.actors.show(actor_id)
@@ -281,13 +346,29 @@ class OrchestratorGateway:
             evidence = self._pack_evidence(pack)
             status = "OK"
             if ((pack.get("explanation") or {}).get("evidence_status")
-                    == "EVIDENCE_GAP"):
+                    == "EVIDENCE_GAP" or pack.get("status") == "EVIDENCE_GAP"):
                 status = "EVIDENCE_GAP"
-            return response(
+            body = response(
                 status=status, project=pack.get("project"), scope=pack.get("scope"),
                 canonical_revision=pack.get("canonical_revision"),
                 evidence=evidence, result=sanitize_remote(pack),
                 warnings=list((pack.get("explanation") or {}).get("warnings") or []))
+            hard_limit = (DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS
+                          if budget == DEFAULT_RECALL_BUDGET
+                          else GENERAL_RECALL_MAX_SERIALIZED_CHARS)
+            if self._serialized_chars(body) > hard_limit:
+                # Gateway evidence repeats provenance already present in the
+                # Context Pack.  Remove that secondary duplicate first.
+                body["evidence"] = []
+            if self._serialized_chars(body) > hard_limit:
+                bounded = self.recall_engine._response_bound_gap(pack, hard_limit)
+                body = response(
+                    status="EVIDENCE_GAP", project=bounded.get("project"),
+                    scope=bounded.get("scope"),
+                    canonical_revision=bounded.get("canonical_revision"),
+                    evidence=[], result=sanitize_remote(bounded),
+                    warnings=["Recall response exceeded the structured hard bound."])
+            return body
         except Exception as exc:
             return self._error(exc, project_id=project_id)
 
@@ -320,7 +401,9 @@ class OrchestratorGateway:
         try:
             project, scope, snapshot, _result = self._context(project_id)
             limit = max(1, min(int(limit), 200))
-            if kind == "candidates":
+            if kind == "exact_lookup":
+                result = self._exact_lookup(project["project_id"], identifier)
+            elif kind == "candidates":
                 if identifier:
                     item = self.write_loop.store.get(identifier)
                     if item is not None and item.get("project_id") != project["project_id"]:
@@ -457,11 +540,236 @@ class OrchestratorGateway:
                                  "goal_current", "goal_history", "goal_evidence")
                              and isinstance(result, dict)
                              else "OK")
-            return response(status=result_status, project=project, scope=scope,
+            body = response(status=result_status, project=project, scope=scope,
                             canonical_revision=snapshot["revision"],
                             result=sanitize_remote(result))
+            if kind == "exact_lookup":
+                body = self._bound_exact_lookup_response(body)
+            return body
         except Exception as exc:
             return self._error(exc, project_id=project_id)
+
+    def _exact_lookup(self, project_id, identifier):
+        if (not isinstance(identifier, str) or not identifier
+                or identifier != identifier.strip() or len(identifier) > 256):
+            raise GatewayError(
+                "EXACT_IDENTIFIER_REQUIRED",
+                "exact_lookup requires one bounded stable identifier")
+        records = self.goal_ledger.projection_inputs(project_id)
+        receipts = {}
+        candidates = {}
+        for record in records:
+            receipt = record.get("receipt")
+            if isinstance(receipt, dict) and receipt.get("receipt_id"):
+                receipts[receipt["receipt_id"]] = receipt
+            candidate = record.get("candidate")
+            if isinstance(candidate, dict) and candidate.get("candidate_id"):
+                candidates[candidate["candidate_id"]] = candidate
+
+        if identifier.startswith("EFR-"):
+            identity_type = "RECEIPT"
+            receipt = receipts.get(identifier)
+            bound = [item for item in
+                     self.write_loop.store.by_receipt_id(identifier)
+                     if item.get("project_id") == project_id]
+            if receipt is None and not bound:
+                return self._exact_lookup_result(identifier, identity_type)
+            if len(bound) > 1:
+                locators = ["candidate:%s" % item["candidate_id"]
+                            for item in bound if item.get("candidate_id")]
+                return self._exact_lookup_result(
+                    identifier, identity_type, match_status="AMBIGUOUS",
+                    related_locators=locators)
+            candidate = bound[0] if bound else None
+            target = self._exact_receipt_target(receipt, candidate)
+            return self._exact_lookup_result(
+                identifier, identity_type, target=target,
+                related_locators=self._exact_related_locators(receipt, candidate))
+
+        if identifier.startswith("CAND-"):
+            identity_type = "CANDIDATE"
+            candidate = self.write_loop.store.get(identifier)
+            if candidate is None or candidate.get("project_id") != project_id:
+                return self._exact_lookup_result(identifier, identity_type)
+            receipt_id = (((candidate.get("intake_source") or {}).get("fetch")
+                           or {}).get("report_id"))
+            receipt = receipts.get(receipt_id)
+            target = self._exact_receipt_target(receipt, candidate)
+            target["locator"] = "candidate:%s" % identifier
+            return self._exact_lookup_result(
+                identifier, identity_type, target=target,
+                related_locators=self._exact_related_locators(receipt, candidate))
+
+        if identifier.startswith("GOAL-"):
+            identity_type = "GOAL"
+            evidence = self.goal_projection.goal_evidence(project_id, identifier)
+            if not isinstance(evidence, dict) or evidence.get("status") == "NOT_FOUND":
+                return self._exact_lookup_result(identifier, identity_type)
+            receipt_refs = list(evidence.get("receipt_refs") or [])
+            candidate_refs = list(evidence.get("candidate_refs") or [])
+            canonical_refs = list(evidence.get("canonical_revisions") or [])
+            target = {
+                "locator": "goal:%s" % identifier,
+                "receipt_id": None,
+                "candidate_id": None,
+                "task_id": None,
+                "goal_id": identifier,
+                "candidate_status": None,
+                "canonical_refs": canonical_refs[:_EXACT_LOOKUP_RELATED_LIMIT],
+                "executor": None,
+                "receipt_type": None,
+                "outcome": None,
+                "goal_projection": {
+                    "status": evidence.get("status"),
+                    "receipt_refs": receipt_refs[:_EXACT_LOOKUP_RELATED_LIMIT],
+                    "candidate_refs": candidate_refs[:_EXACT_LOOKUP_RELATED_LIMIT],
+                    "canonical_revisions": canonical_refs[:_EXACT_LOOKUP_RELATED_LIMIT],
+                    "evidence_gaps": list(evidence.get("evidence_gaps") or []),
+                },
+            }
+            related = receipt_refs + candidate_refs
+            return self._exact_lookup_result(
+                identifier, identity_type, target=target,
+                related_locators=related)
+
+        identity_type = "TASK"
+        matching_receipts = sorted(
+            (receipt for receipt in receipts.values()
+             if receipt.get("task_id") == identifier),
+            key=lambda item: item["receipt_id"])
+        if not matching_receipts:
+            return self._exact_lookup_result(identifier, identity_type)
+        if len(matching_receipts) > 1:
+            return self._exact_lookup_result(
+                identifier, identity_type, match_status="AMBIGUOUS",
+                related_locators=[
+                    "receipt:%s" % receipt["receipt_id"]
+                    for receipt in matching_receipts])
+        receipt = matching_receipts[0]
+        bound = [item for item in
+                 self.write_loop.store.by_receipt_id(receipt["receipt_id"])
+                 if item.get("project_id") == project_id]
+        if len(bound) > 1:
+            return self._exact_lookup_result(
+                identifier, identity_type, match_status="AMBIGUOUS",
+                related_locators=[
+                    "candidate:%s" % item["candidate_id"] for item in bound])
+        candidate = bound[0] if bound else None
+        return self._exact_lookup_result(
+            identifier, identity_type,
+            target=self._exact_receipt_target(receipt, candidate),
+            related_locators=self._exact_related_locators(receipt, candidate))
+
+    @staticmethod
+    def _exact_receipt_target(receipt, candidate):
+        receipt = receipt or {}
+        candidate = candidate or {}
+        receipt_id = receipt.get("receipt_id") or (
+            ((candidate.get("intake_source") or {}).get("fetch") or {}).get(
+                "report_id"))
+        canonical_refs = candidate.get("canonical_refs") or {}
+        return {
+            "locator": "receipt:%s" % receipt_id if receipt_id else None,
+            "receipt_id": receipt_id,
+            "candidate_id": candidate.get("candidate_id"),
+            "task_id": receipt.get("task_id"),
+            "goal_id": receipt.get("goal_id"),
+            "candidate_status": candidate.get("status"),
+            "canonical_refs": {
+                key: canonical_refs.get(key) for key in (
+                    "canonical_revision", "checkpoint_id", "memory_id",
+                    "provenance_id", "provenance_ids")
+                if canonical_refs.get(key) is not None
+            },
+            "executor": {
+                "actor": receipt.get("actor"),
+                "actor_role": receipt.get("actor_role"),
+            } if receipt else None,
+            "receipt_type": receipt.get("receipt_type"),
+            "outcome": receipt.get("outcome"),
+        }
+
+    @staticmethod
+    def _exact_related_locators(receipt, candidate):
+        locators = []
+        if receipt and receipt.get("receipt_id"):
+            locators.append("receipt:%s" % receipt["receipt_id"])
+        if candidate and candidate.get("candidate_id"):
+            locators.append("candidate:%s" % candidate["candidate_id"])
+        if receipt and receipt.get("task_id"):
+            locators.append("task:%s" % receipt["task_id"])
+        if receipt and receipt.get("goal_id"):
+            locators.append("goal:%s" % receipt["goal_id"])
+        return locators
+
+    @staticmethod
+    def _exact_lookup_result(identifier, identity_type, *, match_status=None,
+                             target=None, related_locators=None):
+        related = sorted(set(related_locators or []))
+        returned = related[:_EXACT_LOOKUP_RELATED_LIMIT]
+        return {
+            "lookup_version": EXACT_LOOKUP_VERSION,
+            "identifier": identifier,
+            "match_status": match_status or ("FOUND" if target else "NOT_FOUND"),
+            "identity_type": identity_type,
+            "target": target,
+            "related_locators": returned,
+            "omitted_related_count": len(related) - len(returned),
+        }
+
+    @staticmethod
+    def _serialized_chars(value):
+        return len(json.dumps(
+            value, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":")))
+
+    def _bound_exact_lookup_response(self, body):
+        result = body.get("result") or {}
+        related = result.get("related_locators") or []
+        while related and self._serialized_chars(body) > \
+                EXACT_LOOKUP_MAX_SERIALIZED_CHARS:
+            related.pop()
+            result["omitted_related_count"] = \
+                int(result.get("omitted_related_count") or 0) + 1
+        if self._serialized_chars(body) <= EXACT_LOOKUP_MAX_SERIALIZED_CHARS:
+            return body
+        target = result.get("target") or {}
+        outcome = target.get("outcome") or {}
+        target["outcome"] = {
+            "result": outcome.get("result"),
+            "resulting_state": {
+                "status": "EVIDENCE_GAP",
+                "reason_code": "EXACT_LOOKUP_RESPONSE_BOUND_EXCEEDED",
+                "locator": "%s#/outcome/resulting_state"
+                           % (target.get("locator") or "exact_lookup"),
+            },
+        }
+        body["status"] = "EVIDENCE_GAP"
+        body["warnings"] = ["Exact lookup secondary state exceeded response bound."]
+        if self._serialized_chars(body) <= EXACT_LOOKUP_MAX_SERIALIZED_CHARS:
+            return body
+        # Last-resort structured diagnostic retains the stable target and all
+        # identity bindings, while omitting only oversized secondary detail.
+        compact_target = {
+            key: target.get(key) for key in (
+                "locator", "receipt_id", "candidate_id", "task_id", "goal_id",
+                "candidate_status", "canonical_refs", "executor",
+                "receipt_type", "outcome")
+        }
+        body["result"] = {
+            "lookup_version": result.get("lookup_version"),
+            "identifier": result.get("identifier"),
+            "match_status": result.get("match_status"),
+            "identity_type": result.get("identity_type"),
+            "target": compact_target,
+            "related_locators": [],
+            "omitted_related_count": (
+                int(result.get("omitted_related_count") or 0)
+                + len(result.get("related_locators") or [])),
+            "reason_code": "EXACT_LOOKUP_RESPONSE_BOUND_EXCEEDED",
+        }
+        body["evidence"] = []
+        return body
 
     # ------------------------------------------------------------------
     # Candidate workflow

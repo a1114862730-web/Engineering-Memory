@@ -25,6 +25,7 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 8. Secret / credential 不得进入 material store / candidate payload / canonical。
 9. **ROUTINE_RECORD_PIPELINE_NON_BLOCKING**：Routine append-only engineering recording is a default authorized capability of EMH. Future authorization, confirmation, security, policy or governance mechanisms MUST NOT make per-record human approval a prerequisite for routine engineering memory ingestion. 普通工程记录默认可写；安全机制约束 destructive mutation、authority change 与 high-impact Relation，不得以保护名义阻断正常工程记忆流。
 10. **大 Goal 连续执行**：一个统一 Goal 可以在同一任务内按阶段执行，但 `Phase != Package Boundary`。只要目标、授权范围、架构与安全模型未改变，普通 friction、局部修复和有界验证应在包内消化并继续；只有真实边界才允许停止或另开任务。`1 个主包 + 1 次综合复核 + 必要时 1 个统一修复/收口包` 是推荐模式，不是硬性数量上限。
+11. **CONTINUOUS_FRICTION_FEEDBACK**：执行体在调查、施工、验证、复核或真实 Client 使用期间必须持续识别有复用价值的工程摩擦，并在最终返回中始终包含结构化 `FRICTION_FEEDBACK`；没有摩擦时显式返回 `FRICTION_FEEDBACK: []`。每项必须区分 `EMH_PRODUCT`、`ORCHESTRATION_TEMPLATE`、`HOST_CLIENT_EXTERNAL` 与 `EXECUTOR_SELF_ERROR`，并给出本包已修、外部不可控但可诊断，或机器证明非产品缺陷的处置。摩擦反馈是证据，不自动扩大 allowlist、写权限、产品范围或 Canonical authority，也不得因最终 PASS 而省略。
 
 ## ChatGPT 读启动
 

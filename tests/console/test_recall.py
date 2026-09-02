@@ -9,6 +9,7 @@ fixture 世界（project:sandbox-alpha）：
 - MEM-CL（CLOSED sandbox-beta room 内）
 - MEM-SECRET（secret pattern -> BLOCK）、MEM-CONF（CONFIDENTIAL）
 """
+import json
 import sys
 from pathlib import Path
 
@@ -19,7 +20,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
 
 from console_runtime.contracts import CONTEXT_PACK_CONTRACT_VERSION  # noqa: E402
 from console_runtime.projects import ProjectResolutionError  # noqa: E402
-from console_runtime.recall import RecallError  # noqa: E402
+from console_runtime.recall import (  # noqa: E402
+    DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS,
+    GENERAL_RECALL_MAX_SERIALIZED_CHARS,
+    RecallError,
+)
 
 from conftest import journal_snapshot  # noqa: E402
 
@@ -29,6 +34,8 @@ QUERY = "sandbox alpha 当前上下文"
 
 
 def _ids(items):
+    if isinstance(items, dict):
+        items = items.get("items") or []
     return {str(i.get("entity_id") or i.get("memory_id") or i.get("decision_id"))
             for i in items}
 
@@ -100,7 +107,7 @@ def test_R5_closed_detail_excluded(recall_engine, world):
     discoverable = {r["room_id"] for r in pack["scope"]["discoverable_closed_rooms"]}
     assert world["ids"]["closed_room"] in discoverable, \
         "CLOSED Room summary 必须可发现（Closed != Invisible）"
-    assert not pack["excluded"]["closed_room"], \
+    assert pack["excluded"]["closed_room"]["total_count"] == 0, \
         "scope 外 room detail 不应进入 FTS 候选（直接不可见）"
 
 
@@ -111,8 +118,8 @@ def test_R6_stale_default_excluded(recall_engine, world):
         "project_id": "project:sandbox-alpha"})
     incl_ids = _ids(pack["included"]["memories"])
     assert world["ids"]["mem_b"] not in incl_ids, "STALE memory 默认不得 included"
-    stale = _ids(pack["excluded"]["stale"])
-    assert world["ids"]["mem_b"] in stale, "STALE 命中实体必须显式进入 excluded.stale"
+    assert pack["excluded"]["stale"]["total_count"] >= 1
+    assert pack["excluded"]["stale"]["items"] == []
 
 
 def test_R7_superseded_default_excluded(recall_engine, world):
@@ -123,8 +130,8 @@ def test_R7_superseded_default_excluded(recall_engine, world):
     incl_decisions = _ids(pack["included"]["decisions"])
     assert world["ids"]["dec_a"] not in incl_decisions, \
         "SUPERSEDED decision 默认不得 included"
-    superseded = _ids(pack["excluded"]["superseded"])
-    assert world["ids"]["dec_a"] in superseded
+    assert pack["excluded"]["superseded"]["total_count"] >= 1
+    assert pack["excluded"]["superseded"]["items"] == []
     # mem_a（SUPERSEDED，未命中本查询）至少不得泄漏进 included
     assert world["ids"]["mem_a"] not in _ids(pack["included"]["memories"])
 
@@ -366,7 +373,7 @@ def test_exact_query_survives_l1_policy_pressure_and_overflow_is_reported(
     ]
     assert pack["budget_report"]["overflow"] is True
     assert pack["budget_report"]["overflow_count"] > 0
-    assert pack["excluded"]["budget"]
+    assert pack["excluded"]["budget"]["total_count"] > 0
     assert pack["context_chars"] <= 900
 
     why = recall_engine.recall({
@@ -378,3 +385,159 @@ def test_exact_query_survives_l1_policy_pressure_and_overflow_is_reported(
     assert why["budget_report"]["why_reserved_chars"] > 0
     assert why["explanation"]
     assert why["context_chars"] <= 2000
+
+
+def test_recall_large_exclusion_fixture_is_compact_deterministic_and_bounded(
+        recall_engine, world, monkeypatch):
+    room_id = world["ids"]["active_room"]
+    excluded_entities = [{
+        "memory_id": "MEM-OVERFLOW-%03d" % index,
+        "room_id": room_id,
+        "status": "ACTIVE",
+        "memory_type": "POLICY",
+        "claim": ("FULL_ENTITY_BODY_MUST_NOT_EGRESS_%03d_" % index)
+                 + ("x" * 4000),
+        "freshness_status": "FRESH",
+        "provenance_refs": ["PROV-UNRELATED-%03d" % index],
+    } for index in range(240)]
+    primary = {
+        "memory_id": "MEM-PRIMARY-EXACT",
+        "room_id": room_id,
+        "status": "ACTIVE",
+        "memory_type": "FACT",
+        "claim": "WEB_CHATGPT_DISCOVER_DEEPSEEK_HANDOFF_AND_CLOSE_ACCEPTANCE",
+        "freshness_status": "FRESH",
+        "provenance_refs": [],
+    }
+    monkeypatch.setattr(
+        recall_engine, "_l1_bootstrap",
+        lambda _canon, _project, _rooms, _superseded: {
+            "decisions": [], "constraints": excluded_entities,
+            "hard_invariants": [],
+        })
+    monkeypatch.setattr(
+        recall_engine, "_l2_relevant",
+        lambda _canon, _req, _rooms: {
+            "candidates": {
+                primary["memory_id"]: _fts_match(primary, "memories", 1)},
+            "index_state": "CURRENT",
+        })
+
+    request = {
+        "query": "WEB_CHATGPT_DISCOVER_DEEPSEEK_HANDOFF_AND_CLOSE_ACCEPTANCE",
+        "project_id": "project:sandbox-alpha",
+        "intent": "HISTORY",
+        "budget": 8000,
+    }
+    first = recall_engine.recall(request)
+    second = recall_engine.recall(request)
+    comparable_first = dict(first)
+    comparable_second = dict(second)
+    comparable_first.pop("generated_at", None)
+    comparable_second.pop("generated_at", None)
+    rendered = json.dumps(first, ensure_ascii=False, separators=(",", ":"))
+    legacy_full_entities_chars = len(json.dumps(
+        excluded_entities, ensure_ascii=False, separators=(",", ":")))
+    budget_excluded = first["excluded"]["budget"]
+
+    assert legacy_full_entities_chars > DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS
+    assert len(rendered) <= DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS
+    assert len(rendered) <= GENERAL_RECALL_MAX_SERIALIZED_CHARS
+    assert json.loads(rendered)["context_pack_contract_version"] \
+        == CONTEXT_PACK_CONTRACT_VERSION
+    assert comparable_first == comparable_second
+    assert primary["memory_id"] in _ids(first["included"]["memories"])
+    assert budget_excluded["total_count"] > budget_excluded["returned_ref_count"]
+    assert budget_excluded["omitted_count"] == (
+        budget_excluded["total_count"] - budget_excluded["returned_ref_count"])
+    assert all(set(item) == {
+        "entity_id", "entity_type", "exclusion_reason", "locator"}
+        for item in budget_excluded["items"])
+    assert "claim" not in budget_excluded["items"][0]
+    first_excluded_id = budget_excluded["items"][0]["entity_id"]
+    first_excluded_index = int(first_excluded_id.rsplit("-", 1)[1])
+    assert ("FULL_ENTITY_BODY_MUST_NOT_EGRESS_%03d_"
+            % first_excluded_index) not in rendered
+    assert first["why_excluded"]["budget"]["total_count"] == \
+        budget_excluded["total_count"]
+    assert "overflow_entity_ids" not in first["budget_report"]
+
+
+def test_recall_included_order_and_fts_semantics_are_characterized(
+        recall_engine):
+    request = {
+        "query": "retry budget",
+        "project_id": "project:sandbox-alpha",
+        "intent": "CURRENT_CONTEXT",
+        "budget": 8000,
+    }
+    first = recall_engine.recall(request)
+    second = recall_engine.recall(request)
+    for bucket in ("memories", "decisions", "incidents", "constraints"):
+        assert [item["entity_id"] for item in first["included"][bucket]] == [
+            item["entity_id"] for item in second["included"][bucket]]
+    for item in first["included"]["memories"]:
+        if "fts" in item:
+            assert set(item["fts"]) == {
+                "score", "rank", "excerpt", "query_source"}
+    assert first["intent"] == second["intent"] == "CURRENT_CONTEXT"
+
+
+def test_current_context_size_is_bounded_at_300_and_1000_history_records(
+        recall_engine, world, monkeypatch):
+    room_id = world["ids"]["active_room"]
+    primary = {
+        "memory_id": "MEM-CURRENT-GOAL-CHECKPOINT",
+        "room_id": room_id,
+        "status": "ACTIVE",
+        "memory_type": "FACT",
+        "claim": "CURRENT_GOAL_ONLY_RELEVANT_CHECKPOINT",
+        "freshness_status": "FRESH",
+        "provenance_refs": [],
+    }
+    rendered_sizes = []
+    excluded_totals = []
+    for count in (300, 1000):
+        history = [{
+            "memory_id": "MEM-DEEP-HISTORY-%04d" % index,
+            "room_id": room_id,
+            "status": "ACTIVE",
+            "memory_type": "FACT",
+            "claim": "DEEP_HISTORY_BODY_%04d_%s" % (index, "x" * 2000),
+            "freshness_status": "FRESH",
+            "provenance_refs": [],
+        } for index in range(count)]
+        monkeypatch.setattr(
+            recall_engine, "_l1_bootstrap",
+            lambda _canon, _project, _rooms, _superseded,
+            current=history: {
+                "decisions": [], "constraints": current,
+                "hard_invariants": [],
+            })
+        monkeypatch.setattr(
+            recall_engine, "_l2_relevant",
+            lambda _canon, _req, _rooms: {
+                "candidates": {
+                    primary["memory_id"]: _fts_match(primary, "memories", 1)},
+                "index_state": "CURRENT",
+            })
+        pack = recall_engine.recall({
+            "query": "CURRENT_GOAL_ONLY_RELEVANT_CHECKPOINT",
+            "project_id": "project:sandbox-alpha",
+            "intent": "CURRENT_CONTEXT",
+            "budget": 8000,
+        })
+        rendered = json.dumps(
+            pack, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":")).encode("utf-8")
+        rendered_sizes.append(len(rendered))
+        excluded_totals.append(pack["budget_summary"]["excluded_total"])
+        assert len(rendered) <= 16384
+        assert pack["excluded"]["budget"]["items"] == []
+        assert pack["budget_summary"]["deep_history_available"] is True
+        assert all("claim" not in item
+                   for items in pack["included"].values()
+                   for item in items)
+
+    assert excluded_totals[1] > excluded_totals[0]
+    assert rendered_sizes[1] - rendered_sizes[0] <= 256

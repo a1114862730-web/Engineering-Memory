@@ -1,3 +1,5 @@
+import json
+
 import anyio
 import httpx
 
@@ -10,13 +12,14 @@ from console_runtime.receipt_schema import normalize_receipt
 from console_runtime.write_frontdoor_contract import (
     CANDIDATE_REQUEST_FIELDS,
     WRITE_ACTIONS,
+    WRITE_CONTRACT_SECTIONS,
     WRITE_FRONTDOOR_CONTRACT_VERSION,
     build_write_frontdoor_contract,
 )
 
 
 def test_registry_is_closed_partitioned_and_receipt_first():
-    contract = build_write_frontdoor_contract()
+    contract = build_write_frontdoor_contract("FULL")
     assert contract["contract_version"] == WRITE_FRONTDOOR_CONTRACT_VERSION
     assert contract["intent_routes"]["record_engineering_result_or_friction"] == {
         "tool": "emh_submit_engineering_receipt",
@@ -39,18 +42,18 @@ def test_registry_is_closed_partitioned_and_receipt_first():
 
     for action, fields in CANDIDATE_REQUEST_FIELDS.items():
         exposed = contract["candidate_route"]["actions"][action]
-        assert set(exposed["allowed_fields"]) == set(fields)
         assert set(exposed["required_fields"]).isdisjoint(
             exposed["optional_fields"])
         assert set(exposed["required_fields"]) | set(exposed["optional_fields"]) \
             == set(fields)
         assert exposed["forbidden_fields"]["rule"] \
-            == "ALL_FIELDS_NOT_LISTED_IN_ALLOWED_FIELDS"
+            == "ALL_FIELDS_NOT_LISTED_IN_REQUIRED_OR_OPTIONAL_FIELDS"
 
 
 def test_receipt_example_is_valid_and_candidate_example_uses_allowed_fields():
-    contract = build_write_frontdoor_contract()
-    receipt = contract["receipt_first"]["request_shape"]["receipt"]
+    contract = build_write_frontdoor_contract("CANDIDATE")
+    receipt_contract = build_write_frontdoor_contract("FULL")
+    receipt = receipt_contract["receipt_first"]["request_shape"]["receipt"]
     normalized, digest = normalize_receipt(receipt)
     assert normalized["receipt_version"] == "EMH_ENGINEERING_FACT_RECEIPT_V1"
     assert normalized["receipt_id"].startswith("EFR-")
@@ -66,7 +69,7 @@ def test_receipt_example_is_valid_and_candidate_example_uses_allowed_fields():
 
 
 def test_fresh_agent_can_mechanically_discover_receipt_semantics():
-    semantics = build_write_frontdoor_contract()["receipt_first"][
+    semantics = build_write_frontdoor_contract("FULL")["receipt_first"][
         "receipt_semantics"]
     mapping = semantics["mapping"]
 
@@ -108,15 +111,9 @@ def test_fresh_agent_can_mechanically_discover_receipt_semantics():
 
 
 def test_observation_binding_contract_is_minimal_open_and_transport_bound():
-    binding = build_write_frontdoor_contract()["observation_binding"]
+    binding = build_write_frontdoor_contract("FULL")["observation_binding"]
 
     assert binding["source_of_truth"] == "receipt.extensions.observation"
-    assert binding["derived_recall_view"] == \
-        "claim header derived one-way by ReceiptGateway"
-    assert binding["existing_identity"] == {
-        "observer": "receipt.actor + provenance",
-        "captured_at": "provenance.captured_at",
-    }
     assert binding["extension"]["observed_at"]["type"] == \
         "RFC3339 timestamp"
     assert binding["extension"]["target_revision"] == {
@@ -124,23 +121,12 @@ def test_observation_binding_contract_is_minimal_open_and_transport_bound():
     assert set(binding["required_for"]) == {
         "RUNTIME_ACCEPTANCE", "INCIDENT_HISTORY",
         "ENGINEERING_USAGE_FRICTION", "VERIFICATION", "SELF_USAGE_TEST"}
-    assert {"CONSTRUCTION", "FIX", "GOAL_CLOSEOUT", "UNKNOWN_OR_UNMAPPED"} \
-        <= set(binding["not_required_for"])
-    assert binding["mcp_transport_identity"] == {
-        "actor": "WEB_CHATGPT",
-        "actor_role": "ORCHESTRATOR",
-        "mismatch": "ACTOR_IDENTITY_CONFLICT",
-        "rewrite": False,
-        "scope": "MCP_ONLY",
-    }
-    rules = "\n".join(binding["rules"])
-    assert "machine generated" in rules
-    assert "does not elevate authority" in rules
-    assert "unknown receipt types remain recordable" in rules
+    assert binding["identity_separation"]["separate"] is True
+    assert binding["authority_elevation"] is False
 
 
 def test_git_contract_exposes_shape_guard_states_and_machine_gate():
-    contract = build_write_frontdoor_contract()
+    contract = build_write_frontdoor_contract("GIT")
     git_contract = contract["git_contract"]
 
     shape = git_contract["shape"]
@@ -215,14 +201,11 @@ def test_git_contract_exposes_shape_guard_states_and_machine_gate():
 
 
 def test_lifecycle_and_security_do_not_grant_agent_canonical_authority():
-    contract = build_write_frontdoor_contract()
+    contract = build_write_frontdoor_contract("FULL")
     lifecycle = contract["lifecycle"]
     assert "DRAFT" not in lifecycle["candidate_statuses"]
     assert "CANONICAL" not in lifecycle["candidate_statuses"]
-    assert lifecycle["not_candidate_statuses"] == ["DRAFT", "CANONICAL"]
     assert "MACHINE_CONTRACT_APPROVAL" in lifecycle["receipt_flow"]
-    assert contract["discovery_sequence"][3]["boundary"] \
-        == "HUMAN_REVIEW_AND_DIGEST_BOUND_APPROVAL"
 
     boundaries = contract["security_boundaries"]
     assert boundaries["agent_is_canonical_writer"] is False
@@ -234,42 +217,126 @@ def test_lifecycle_and_security_do_not_grant_agent_canonical_authority():
     assert boundaries[
         "caller_confirm_or_public_digests_are_trusted_approval"] is False
     invariant = contract["architecture_invariants"]
-    assert "MUST NOT make per-record human approval" in invariant[
-        "ROUTINE_RECORD_PIPELINE_NON_BLOCKING"]
-    assert invariant["future_approval_systems_inside_routine_record_path"] \
-        is False
-    assert set(invariant["security_scope"]) == {
+    assert invariant["routine_record_pipeline_non_blocking"] is True
+    assert invariant["routine_per_record_human_confirmation_required"] is False
+    assert set(invariant["protected_high_impact_boundaries"]) == {
         "DESTRUCTIVE_MUTATION", "AUTHORITY_CHANGE", "HIGH_IMPACT_RELATION"}
-    repair = contract["repair_record"]
-    assert repair["authority"] == "NON_CANONICAL_IMPLEMENTATION_EVIDENCE"
-    assert repair["incident"]["id"] \
-        == "EMH_WRITE_FRONTDOOR_CONTRACT_DISCOVERY_FRICTION"
-    assert repair["decision"]["id"] \
-        == "EMH_EXTERNAL_TOOL_CONTRACT_VISIBILITY_POLICY"
-    assert repair["canonical_effect"] == "NONE"
-
-    global_route = contract["global_governance_route"]
-    assert global_route == {
-        "availability": "LOCAL_CLI_ONLY",
-        "command_option": "--submission-scope GLOBAL_GOVERNANCE",
-        "mcp_available": False,
-        "room_resolution": "CANONICAL_GLOBAL_ROOM",
-        "caller_may_select_room": False,
-        "authority_scope": "GLOBAL",
-        "requires_human_confirmation": True,
-        "machine_auto_promotion": False,
-        "canonical_effect_before_approval": "NONE",
-    }
-
 
 def test_gateway_contract_is_context_free_and_has_zero_runtime_revision():
     gateway = object.__new__(OrchestratorGateway)
-    body = gateway.write_contract()
+    body = gateway.write_contract("FULL")
     assert body["status"] == "OK"
     assert body["project"] == {}
     assert body["scope"] == {}
     assert body["canonical_revision"] is None
     assert body["result"]["tool_identity"]["requires_project_context"] is False
+    assert body["tool_access_context"] == {
+        "mode": "CONTEXT_FREE_PUBLIC_READ",
+        "authentication_required": False,
+        "identity_meaning": (
+            "This access label is not a Receipt executor or policy principal."),
+    }
+
+
+def test_sectioned_contract_is_closed_bounded_and_self_contained():
+    gateway = object.__new__(OrchestratorGateway)
+    default = gateway.write_contract()
+    explicit = gateway.write_contract("FULL")
+    assert default != explicit
+    assert set(default["result"]["available_sections"]) == \
+        set(WRITE_CONTRACT_SECTIONS)
+    assert default["result"]["selected_section"] == "INDEX"
+    assert default["result"]["authoritative"] is True
+    assert "primary_receipt_route" in default["result"]
+    assert "security_boundaries" in explicit["result"]
+
+    index = gateway.write_contract("INDEX")["result"]
+    producer = gateway.write_contract("RECEIPT_PRODUCER")["result"]
+    git = gateway.write_contract("GIT")["result"]
+    onboarding = gateway.write_contract("ONBOARDING")["result"]
+    sizes = {
+        name: len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+        for name, value in (
+            ("INDEX", index), ("RECEIPT_PRODUCER", producer),
+            ("GIT", git), ("ONBOARDING", onboarding))
+    }
+    assert sizes["INDEX"] <= 4096
+    assert sizes["RECEIPT_PRODUCER"] <= 8192
+    assert sizes["GIT"] <= 8192
+    assert sizes["ONBOARDING"] <= 6144
+    producer_contract = producer["receipt_producer"]
+    assert producer_contract["input_version"]
+    assert producer_contract["required_fields"]
+    assert producer_contract["optional_fields"]
+    assert producer_contract["machine_owned_fields"]
+    assert producer_contract["actor_roles"]
+    assert producer_contract["outcome_values"]
+    assert producer_contract["git_evidence_modes"]
+    assert producer_contract["failure"]
+    assert producer["identity_separation"][
+        "transport_actor_rewrites_executor"] is False
+    assert git["git_contract"]["guards"]["head_consistency"]
+    assert git["git_contract"]["nullability"]["read_only_reviewer"]
+    assert onboarding["generic_ai_onboarding"]["auth_probe"]
+    assert onboarding["generic_ai_onboarding"]["secret_injection"]
+    assert onboarding["generic_ai_onboarding"]["reload"]
+    full_size = len(json.dumps(
+        explicit["result"], ensure_ascii=False, separators=(",", ":")).encode())
+    assert full_size <= 24576
+
+    rejected = gateway.write_contract("NOT_A_SECTION")
+    assert rejected["status"] == "REJECTED"
+    assert rejected["result"]["result"] == "REJECTED"
+    assert rejected["result"]["reason_code"] == \
+        "UNKNOWN_WRITE_CONTRACT_SECTION"
+
+
+def test_onboarding_exposes_client_tool_schema_refresh_lifecycle():
+    onboarding = build_write_frontdoor_contract("ONBOARDING")[
+        "generic_ai_onboarding"]
+    assert onboarding["lifecycle"] == [
+        "EMH_LOCATE", "SELF_DISCOVER", "CAPABILITY_CHECK",
+        "ACTOR_RESOLVE_OR_REGISTER", "PROJECT_DISCOVER",
+        "PROJECT_BINDING", "TRANSPORT_CONFIG",
+        "SECRET_INJECTION_BOUNDARY", "RELOAD_IF_REQUIRED",
+        "AUTH_PROBE", "BOOTSTRAP", "WRITE_CONTRACT",
+        "REAL_ACCEPTANCE", "READY",
+    ]
+
+    reload_contract = onboarding["reload"]
+    assert reload_contract["reasons"] == [
+        "SECRET_INJECTED_AFTER_CLIENT_START",
+        "TRANSPORT_CONFIGURATION_CHANGED",
+        "SERVER_TOOL_SCHEMA_CHANGED_WITHOUT_LIVE_SCHEMA_REFRESH",
+    ]
+    assert reload_contract["detail_section"] == "ONBOARDING"
+
+    schema = onboarding["tool_schema_lifecycle"]
+    assert schema["source_of_truth"] == "CURRENT_MCP_SERVER_TOOLS_LIST"
+    assert schema["fresh_conversation_proves_fresh_schema"] is False
+    assert onboarding["diagnostic_boundary"]["server_cannot_observe"] == [
+        "HOST_TOOL_REGISTRATION", "MODEL_CALLABLE_TOOL_VISIBILITY"]
+
+
+def test_cross_ai_challenge_and_late_friction_are_machine_discoverable():
+    receipt_first = build_write_frontdoor_contract("RECEIPT_FIRST")[
+        "receipt_first"]
+    challenge = receipt_first["cross_ai_continuity_challenge"]
+    friction = receipt_first["late_discovered_friction"]
+    assert challenge == {
+        "secret": False,
+        "system_grade_csprng": True,
+        "minimum_entropy_bits": 128,
+        "implementation_neutral": True,
+        "required_runtime_api": None,
+    }
+    assert friction["consolidation_required"] is True
+    assert friction["historical_receipt_mutation"] == "FORBIDDEN"
+    assert friction["approved_candidate_claim_mutation"] == "FORBIDDEN"
+    assert friction["allowed_routes"] == [
+        "FINAL_ACCEPTANCE_RECEIPT",
+        "ENGINEERING_USAGE_FRICTION_RECEIPT",
+    ]
 
 
 def test_tools_list_makes_contract_first_and_receipt_first_discoverable(
@@ -293,10 +360,10 @@ def test_tools_list_makes_contract_first_and_receipt_first_discoverable(
             tools["emh_memory_work"].description
         assert "Primary write entry" in \
             tools["emh_submit_engineering_receipt"].description
-        assert tools["emh_write_contract"].inputSchema == {
-            "properties": {}, "title": "emh_write_contractArguments",
-            "type": "object",
-        }
+        contract_schema = tools["emh_write_contract"].inputSchema
+        assert contract_schema["properties"]["section"]["default"] == "INDEX"
+        assert set(contract_schema["properties"]["section"]["enum"]) == \
+            set(WRITE_CONTRACT_SECTIONS)
         receipt_schema = tools["emh_submit_engineering_receipt"].inputSchema
         assert set(receipt_schema["properties"]) == {"receipt"}
         assert "submission_scope" not in receipt_schema["properties"]
@@ -336,29 +403,15 @@ def test_fresh_mcp_only_agent_discovers_valid_receipt_without_chat(
                         body = call.structuredContent
                         assert body["status"] == "OK"
                         contract = body["result"]
-                        route = contract["intent_routes"][
-                            "record_engineering_result_or_friction"]
+                        route = contract["primary_receipt_route"]
                         assert route["tool"] == \
                             "emh_submit_engineering_receipt"
-                        receipt = contract["receipt_first"][
-                            "request_shape"]["receipt"]
-                        normalized, _digest = normalize_receipt(receipt)
-                        assert normalized["project_id"] == "project:example"
-                        assert contract["lifecycle"]["receipt_flow"][3] \
-                            == "READY_FOR_REVIEW"
-                        assert contract["security_boundaries"][
-                            "routine_receipt_machine_promotion"] is True
-                        assert contract["git_contract"][
-                            "guards"]["head_consistency"][
-                                "mismatch"]["git_verification_reason_code"] \
-                            == "GIT_HEAD_MISMATCH"
-                        assert contract["git_contract"][
-                            "routine_machine_contract"][
-                                "git_gate_required"] is True
-                        relation = contract["relation_confirmation_route"]
-                        assert relation["public_confirm_fields_issue_confirmation"] \
-                            is False
-                        assert set(relation["confirmation_properties"]) == {
-                            "OPERATION_BOUND", "ONE_SHOT", "TTL_BOUND", "AUDITABLE"}
+                        assert route["producer_input_discriminator"] == \
+                            "producer_input_version"
+                        assert route["required_fields"]
+                        assert route["routine_boundary"][
+                            "per_record_human_confirmation_required"] is False
+                        assert contract["git_evidence_overview"][
+                            "read_section_when_needed"] == "GIT"
 
     anyio.run(run)

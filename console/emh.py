@@ -19,6 +19,7 @@ if _WORKSPACE not in sys.path:
 
 from console_runtime.candidate_store import CandidateStore
 from console_runtime.bootstrap import (ENGINEERING_CONTEXT_READY,
+                                       excluded_bucket_count,
                                        restore_engineering_context)
 from console_runtime.canonical import CanonicalSession
 from console_runtime.contracts import DEFAULT_RECALL_BUDGET
@@ -232,8 +233,9 @@ def cmd_context(args):
             print("      %s  %s" % (item["entity_id"], (claim or "")[:110]))
     for bucket in ("stale", "superseded", "closed_room", "wrong_project", "budget"):
         items = pack["excluded"][bucket]
-        if items:
-            print("  excluded.%s: %d" % (bucket, len(items)))
+        count = excluded_bucket_count(items)
+        if count:
+            print("  excluded.%s: %d" % (bucket, count))
     return 0
 
 
