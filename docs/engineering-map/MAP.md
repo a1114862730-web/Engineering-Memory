@@ -1,11 +1,28 @@
 # EMH Engineering Map
 
-> `map_version: 1.1.0`
-> `source_head: 43e3b9b7e013d6892bf6d6b219515052800ab813`
+> `map_version: 1.2.0`
+> `source_head: d1e710d9b6a1f68188f42880f5519fac5f56190b`
 
 本地图是 Engineering Memory Hub 的长期导航层，不是事实层或状态层。它帮助人和 AI 找到项目入口、合同、实现与测试；它不得承载或推断当前 Goal、当前 Phase、Next Action、约束、队列数量或工作树状态。
 
 事实优先级保持不变：Canonical > Approved Receipt > Candidate > Engineering Map > 聊天或推测。当前状态必须通过 Bootstrap 与 Current Context Projection 恢复。
+
+## Project Directory
+
+`MAP.md` 的角色是 `HUMAN_READABLE_VIEW_OF_MAP_YAML`；`map.yaml` 是唯一机器导航源。先根据任务从 Project Directory 选择 Domain，再进入对应 Execution Locator；仅跨域任务跟随邻域，不默认加载全部详细地图。
+
+| Domain | 何时进入 | Primary map |
+| --- | --- | --- |
+| `mcp_front_door` | Project Discovery、Bootstrap、MCP Front Door | `execution_locator.mcp_front_door` |
+| `identity_access` | Actor、Project membership、transport authentication、AUTH support | `execution_locator.identity_access` |
+| `context_recovery` | Recall、Health、Current Context Projection | `execution_locator.context_recovery` |
+| `receipt_chain` | Receipt、Candidate、既有 Canonical promotion chain | `execution_locator.receipt_chain` |
+| `evidence_provenance` | Evidence store/set、binary-safe intake、provenance | `execution_locator.evidence_provenance` |
+| `goal_tree` | Goal lifecycle、Goal Tree、closed-Goal | `execution_locator.goal_tree` |
+| `connector_transport` | MCP Server、Resident、Tunnel、transport lifecycle | `execution_locator.connector_transport` |
+| `security_boundary` | Secret、authority、approval、human confirmation | `execution_locator.security_boundary` |
+| `contracts` | Contract interpretation 与 implementation tracing | `execution_locator.contracts` |
+| `tests` | Targeted verification 与正式 regression gate | `execution_locator.tests` |
 
 ## Project Asset Map
 
@@ -119,6 +136,7 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 | `docs/contracts/EMH_OPERATIONAL_GOAL_TRACKING_V1.md` | `goal_ledger.py`、`goal_projection.py`、`receipt_schema.py::_goal_node` | Goal Ledger 与只读 Goal Tree 投影；`EMH_GOAL_NODE_V1` 无 phase 字段 |
 | `docs/contracts/PROJECT_REGISTRY_V1.md` | `projects.py`、`OrchestratorGateway.project_discover` | fail-closed Project Discovery 与 Registry |
 | `docs/contracts/EMH_HUMAN_CONFIRMATION_BRIDGE_V1.md` | `relation_work.py::confirm_local` | operation-bound / one-shot / TTL-bound 人工确认 |
+| `docs/contracts/EMH_EVIDENCE_SET_V1.md` | `ingestion/evidence_set.py` | immutable Evidence Set validation 与 manifest binding |
 
 ## Execution Locator Index
 
@@ -127,8 +145,10 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 | Locator key | Area | 基础职责 |
 | --- | --- | --- |
 | `mcp_front_door` | MCP / Front Door | 项目身份解析、只读 Bootstrap 与 MCP 编排入口 |
+| `identity_access` | Identity / Access | Actor identity、Project membership、transport authentication 与 principal binding |
 | `context_recovery` | Context Recovery | Scoped Recall、健康检查与 fail-closed Current Context Projection |
 | `receipt_chain` | Receipt / Candidate / Canonical Write Chain | 只定位既有受控写链，不授予 Receipt、Candidate 或 Canonical 权限 |
+| `evidence_provenance` | Evidence / Provenance | Evidence storage、Evidence Set、binary-safe intake 与 provenance |
 | `goal_tree` | Goal / GoalTree | Append-only Goal Ledger、只读 Goal Tree 投影与 Goal Node 校验 |
 | `connector_transport` | Connector / Transport / Resident | MCP 工具暴露、编排处理器及 transport / resident 层导航 |
 | `security_boundary` | Security / Authority Boundary | 机器执行的授权、安全、审批与人工确认边界导航 |
@@ -182,6 +202,8 @@ pytest 清单，避免 unittest 静默跳过普通测试函数。
 | FRICTION-005 | Receipt Git Evidence Semantic Collision | RECEIPT_GIT_EVIDENCE_SEMANTIC_COLLISION | ADDRESSED_BY_FIELD_SEMANTIC_SEPARATION | `docs/contracts/ENGINEERING_FACT_RECEIPT_FIELD_GUIDE_V1.md` |
 | FRICTION-006 | Secret-blocked Submission Classification Gap | SECRET_BLOCKED_SUBMISSION_CLASSIFICATION_GAP | ADDRESSED_BY_STRUCTURED_SECRET_CLASSIFICATION | `receipt_chain.secret_gate` |
 | FRICTION-007 | Pytest Package Shadowing And Import Entry Gap | PYTEST_PACKAGE_SHADOWING_AND_IMPORT_ENTRY_GAP | ADDRESSED_BY_TEST_IMPORT_TOPOLOGY_ALIGNMENT | `tools/run_tests.ps1`、`tests/ingestion/` |
+| FRICTION-008 | Areas And Execution Locator Drift | AREAS_VS_EXECUTION_LOCATOR_DRIFT | ADDRESSED_BY_DIRECTORY_AND_MAP_SET_INVARIANT | `project_directory`、`areas`、`execution_locator` |
+| FRICTION-010 | AUTH-3 Support Evidence Navigation Gap | AUTH3_SUPPORT_EVIDENCE_NO_NAVIGATION_ENTRY | ADDRESSED_BY_IDENTITY_ACCESS_DOMAIN | `execution_locator.identity_access` |
 
 ## 使用与刷新纪律
 

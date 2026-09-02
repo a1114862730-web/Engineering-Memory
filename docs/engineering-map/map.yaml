@@ -1,6 +1,6 @@
 {
-  "map_version": "1.1.0",
-  "source_head": "43e3b9b7e013d6892bf6d6b219515052800ab813",
+  "map_version": "1.2.0",
+  "source_head": "d1e710d9b6a1f68188f42880f5519fac5f56190b",
   "source_scope": "repository paths verified against the source_head provenance anchor and the generation worktree",
   "authority": "NAVIGATION_ONLY",
   "project": {
@@ -11,10 +11,103 @@
     "bootstrap_contract": "docs/EMH_BOOTSTRAP_V1.md",
     "human_map": "docs/engineering-map/MAP.md"
   },
+  "navigation_rule": {
+    "strategy": "TASK_TARGET_FIRST",
+    "first_hop": "PROJECT_DIRECTORY",
+    "detailed_maps_loaded_by_default": false,
+    "multi_map": "ONLY_WHEN_TASK_IS_CROSS_DOMAIN"
+  },
+  "project_directory": [
+    {
+      "domain_id": "mcp_front_door",
+      "domain_name": "MCP / Front Door",
+      "purpose": "Resolve project identity and enter the read-only Bootstrap and MCP orchestration surface.",
+      "when_to_use": "Start with project discovery, Bootstrap or MCP front-door tasks.",
+      "primary_map": "execution_locator.mcp_front_door",
+      "neighboring_domains": ["context_recovery", "identity_access"]
+    },
+    {
+      "domain_id": "identity_access",
+      "domain_name": "Identity / Access",
+      "purpose": "Navigate Actor identity, project membership, transport authentication and principal binding.",
+      "when_to_use": "Use for Actor, Cross-AI, authentication, membership or AUTH support investigation tasks.",
+      "primary_map": "execution_locator.identity_access",
+      "neighboring_domains": ["connector_transport", "mcp_front_door"]
+    },
+    {
+      "domain_id": "context_recovery",
+      "domain_name": "Context Recovery",
+      "purpose": "Recover scoped current context and fail-closed projection fields.",
+      "when_to_use": "Use for Recall, health, Bootstrap projection or Current Context tasks.",
+      "primary_map": "execution_locator.context_recovery",
+      "neighboring_domains": ["mcp_front_door", "goal_tree"]
+    },
+    {
+      "domain_id": "receipt_chain",
+      "domain_name": "Receipt / Candidate / Canonical Write Chain",
+      "purpose": "Navigate the existing Receipt validation, Gateway, Candidate and Canonical promotion chain.",
+      "when_to_use": "Use for Receipt production, rejection, Candidate lifecycle or approved write-path tasks.",
+      "primary_map": "execution_locator.receipt_chain",
+      "neighboring_domains": ["contracts", "security_boundary", "evidence_provenance"]
+    },
+    {
+      "domain_id": "evidence_provenance",
+      "domain_name": "Evidence / Provenance",
+      "purpose": "Navigate evidence storage, evidence sets, binary-safe intake and provenance checks.",
+      "when_to_use": "Use for evidence material, evidence-set, binary adapter, provenance or history-intake tasks.",
+      "primary_map": "execution_locator.evidence_provenance",
+      "neighboring_domains": ["receipt_chain"]
+    },
+    {
+      "domain_id": "goal_tree",
+      "domain_name": "Goal / GoalTree",
+      "purpose": "Navigate Goal Ledger, Goal Tree projection and Goal Node validation.",
+      "when_to_use": "Use for Goal lifecycle, Goal Tree, closed-Goal or task-chain tasks.",
+      "primary_map": "execution_locator.goal_tree",
+      "neighboring_domains": ["context_recovery", "receipt_chain"]
+    },
+    {
+      "domain_id": "connector_transport",
+      "domain_name": "Connector / Transport / Resident",
+      "purpose": "Navigate MCP Server, resident runtime, tunnel and transport lifecycle surfaces.",
+      "when_to_use": "Use for Connector, MCP transport, resident activation, tunnel or server-lifecycle tasks.",
+      "primary_map": "execution_locator.connector_transport",
+      "neighboring_domains": ["identity_access", "mcp_front_door"]
+    },
+    {
+      "domain_id": "security_boundary",
+      "domain_name": "Security / Authority Boundary",
+      "purpose": "Navigate secret, approval, authority and high-impact confirmation boundaries.",
+      "when_to_use": "Use when a task crosses a security, authority, secret or human-confirmation gate.",
+      "primary_map": "execution_locator.security_boundary",
+      "neighboring_domains": ["receipt_chain", "contracts"]
+    },
+    {
+      "domain_id": "contracts",
+      "domain_name": "Contract Layer",
+      "purpose": "Locate the human and machine contracts that constrain project behavior.",
+      "when_to_use": "Use for contract interpretation, protocol validation or contract-to-implementation tracing.",
+      "primary_map": "execution_locator.contracts",
+      "neighboring_domains": ["receipt_chain", "security_boundary", "evidence_provenance"]
+    },
+    {
+      "domain_id": "tests",
+      "domain_name": "Verification",
+      "purpose": "Locate targeted verification and the official regression gate.",
+      "when_to_use": "Use to select test entry points or verify changes in another domain.",
+      "primary_map": "execution_locator.tests",
+      "neighboring_domains": []
+    }
+  ],
   "areas": {
     "mcp_front_door": "Read entry, project resolution, policy-aware orchestration and Bootstrap",
+    "identity_access": "Actor identity, project membership, transport authentication and principal binding",
     "context_recovery": "Scoped recall, health inspection and fail-closed current-context projection",
     "receipt_chain": "Receipt validation, Gateway binding, Candidate lifecycle and existing Canonical write paths",
+    "evidence_provenance": "Evidence storage, evidence sets, binary-safe intake and provenance",
+    "goal_tree": "Goal Ledger, Goal Tree projection and Goal Node validation",
+    "connector_transport": "MCP Server, resident runtime, tunnel and transport lifecycle",
+    "security_boundary": "Secret, approval, authority and high-impact confirmation boundaries",
     "contracts": "Human and machine contracts that constrain the read and write fronts",
     "tests": "Official gate plus domain-specific verification entry points"
   },
@@ -41,7 +134,31 @@
         "tests/mcp/test_mcp_protocol.py",
         "tests/mcp/test_recall_gateway.py"
       ],
-      "responsibility": "Expose read entry points, resolve explicit project identity and orchestrate the read-only Bootstrap chain."
+      "responsibility": "Expose read entry points, resolve explicit project identity and orchestrate the read-only Bootstrap chain.",
+      "when_to_use": "Use for project discovery, Bootstrap or MCP front-door tasks.",
+      "cross_domain_links": ["context_recovery", "identity_access"]
+    },
+    "identity_access": {
+      "area": "Identity / Access",
+      "entry_files": [
+        "console/console_runtime/actor_registry.py",
+        "console/console_runtime/actor_project_bindings.py",
+        "console/console_runtime/transport_auth.py",
+        "console/console_runtime/transport_principal_bindings.py"
+      ],
+      "related_files": [
+        "docs/support/openai/auth3/"
+      ],
+      "contracts": [
+        "docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md"
+      ],
+      "tests": [
+        "tests/mcp/test_transport_auth.py",
+        "tests/mcp/test_mcp_protocol.py"
+      ],
+      "responsibility": "Navigate Actor identity, Actor-to-Project membership, transport authentication, principal binding and Cross-AI/Auth support evidence. Actor registry and project bindings are identity and membership records, not IAM roles or an action-permission matrix. AUTH-3 is an external Support investigation path, not the default internal construction entry.",
+      "when_to_use": "Use for Actor, Cross-AI, authentication, project membership, transport-principal or AUTH support tasks.",
+      "cross_domain_links": ["connector_transport", "mcp_front_door"]
     },
     "context_recovery": {
       "area": "Context Recovery",
@@ -64,7 +181,9 @@
         "tests/console/test_current_context_projection.py",
         "tests/mcp/test_recall_gateway.py"
       ],
-      "responsibility": "Recover scoped CURRENT_CONTEXT and present projection fields without allowing map data to fill evidence gaps."
+      "responsibility": "Recover scoped CURRENT_CONTEXT and present projection fields without allowing map data to fill evidence gaps.",
+      "when_to_use": "Use for Recall, health, Bootstrap projection or Current Context tasks.",
+      "cross_domain_links": ["mcp_front_door", "goal_tree"]
     },
     "receipt_chain": {
       "area": "Receipt / Candidate / Canonical Write Chain",
@@ -89,6 +208,7 @@
       "entry_files": [
         "console/emh.py",
         "console/console_runtime/actor_registry.py",
+        "console/console_runtime/receipt_producer.py",
         "console/console_runtime/receipt_gateway.py",
         "console/console_runtime/receipt_schema.py",
         "console/console_runtime/write_loop.py",
@@ -112,6 +232,7 @@
       ],
       "tests": [
         "tests/console/test_receipt_validate_cli.py",
+        "tests/console/test_receipt_producer.py",
         "tests/console/test_receipt_gateway.py",
         "tests/console/test_receipt_flow_validation.py",
         "tests/console/test_write_loop.py",
@@ -120,7 +241,33 @@
         "tests/ingestion/test_full_chain.py",
         "tests/contracts/test_receipt_contract.py"
       ],
-      "responsibility": "Locate the identity-only registered AI Partner registry, expose the side-effect-free Receipt validation command, bind submitted Receipts, create review Candidates and use only the two existing approval-gated Canonical commit paths. The registry is not IAM, not a permanent role table, and not an action-permission matrix."
+      "responsibility": "Locate the identity-only registered AI Partner registry, expose the side-effect-free Receipt validation command, bind submitted Receipts, create review Candidates and use only the two existing approval-gated Canonical commit paths. The registry is not IAM, not a permanent role table, and not an action-permission matrix.",
+      "when_to_use": "Use for Receipt production, validation or rejection, Candidate lifecycle and approved Canonical promotion tasks.",
+      "cross_domain_links": ["contracts", "security_boundary", "evidence_provenance"]
+    },
+    "evidence_provenance": {
+      "area": "Evidence / Provenance",
+      "entry_files": [
+        "ingestion/evidence_store.py",
+        "ingestion/evidence_set.py",
+        "ingestion/adapters/binary_file.py",
+        "ingestion/provenance_check.py"
+      ],
+      "related_files": [
+        "canonical-main/evidence"
+      ],
+      "contracts": [
+        "docs/contracts/EMH_EVIDENCE_SET_V1.md",
+        "docs/contracts/EMH_HISTORY_MIGRATION_INTAKE_PREFLIGHT_V1.md"
+      ],
+      "tests": [
+        "tests/ingestion/test_evidence_set.py",
+        "tests/ingestion/test_evidence_store.py",
+        "tests/ingestion/test_binary_file_adapter.py"
+      ],
+      "responsibility": "Navigate evidence storage, immutable evidence sets, binary-safe evidence intake, provenance checks and bounded history material.",
+      "when_to_use": "Use for evidence material, evidence-set, binary adapter, provenance or history-intake tasks.",
+      "cross_domain_links": ["receipt_chain"]
     },
     "goal_tree": {
       "area": "Goal / GoalTree",
@@ -142,7 +289,9 @@
         "tests/goal_ledger/test_goal_tree_projection.py",
         "tests/mcp/test_goal_tree_inspect.py"
       ],
-      "responsibility": "Append-only Goal Ledger, read-only Goal Tree projection and EMH_GOAL_NODE_V1 validation. EMH_GOAL_NODE_V1 has no phase field."
+      "responsibility": "Append-only Goal Ledger, read-only Goal Tree projection and EMH_GOAL_NODE_V1 validation. EMH_GOAL_NODE_V1 has no phase field.",
+      "when_to_use": "Use for Goal lifecycle, Goal Tree projection, closed-Goal or task-chain tasks.",
+      "cross_domain_links": ["context_recovery", "receipt_chain"]
     },
     "connector_transport": {
       "area": "Connector / Transport / Resident",
@@ -154,6 +303,9 @@
         "console/console_runtime/api.py"
       ],
       "related_files": [
+        "console/console_runtime/transport_auth.py",
+        "console/console_runtime/transport_principal_bindings.py",
+        "console/console_runtime/actor_project_bindings.py",
         "console/console_runtime/security.py",
         "console/console_runtime/paths.py",
         "console/start_emh_console.ps1",
@@ -166,7 +318,9 @@
       "tests": [
         "tests/mcp/test_mcp_protocol.py"
       ],
-      "responsibility": "Separate MCP tool exposure, orchestrator handlers, domain capability implementation and transport/resident layers. The ChatGPT Connector is a client/transport surface, not the EMH durable-memory core."
+      "responsibility": "Separate MCP tool exposure, orchestrator handlers, domain capability implementation and transport/resident layers. The ChatGPT Connector is a client/transport surface, not the EMH durable-memory core.",
+      "when_to_use": "Use for Connector, MCP transport, resident activation, tunnel or server-lifecycle tasks.",
+      "cross_domain_links": ["identity_access", "mcp_front_door"]
     },
     "security_boundary": {
       "area": "Security / Authority Boundary",
@@ -192,7 +346,9 @@
         "tests/console/test_receipt_gateway.py",
         "tests/mcp/test_gateway_contracts_policy.py"
       ],
-      "responsibility": "Navigation index for machine-enforced authority boundaries including Agent != Canonical Writer, machine-fact verification, secret zero-footprint, routine machine promotion and high-impact human confirmation."
+      "responsibility": "Navigation index for machine-enforced authority boundaries including Agent != Canonical Writer, machine-fact verification, secret zero-footprint, routine machine promotion and high-impact human confirmation.",
+      "when_to_use": "Use when a task crosses a security, authority, secret or human-confirmation boundary.",
+      "cross_domain_links": ["receipt_chain", "contracts"]
     },
     "contracts": {
       "area": "Contract Layer",
@@ -208,6 +364,7 @@
       ],
       "contracts": [
         "docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md",
+        "docs/contracts/EMH_EVIDENCE_SET_V1.md",
         "docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md",
         "docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md"
       ],
@@ -216,7 +373,9 @@
         "tests/mcp/test_write_frontdoor_contract.py",
         "tests/mcp/test_gateway_contracts_policy.py"
       ],
-      "responsibility": "Define human-readable and machine-readable rules; tool exposure does not grant mutation authority."
+      "responsibility": "Define human-readable and machine-readable rules; tool exposure does not grant mutation authority.",
+      "when_to_use": "Use for contract interpretation, protocol validation or contract-to-implementation tracing.",
+      "cross_domain_links": ["receipt_chain", "security_boundary", "evidence_provenance"]
     },
     "tests": {
       "area": "Verification",
@@ -247,7 +406,9 @@
         "structured_secret_pytest_entry": "python -m pytest tests/ingestion/test_structured_secret_classification.py -q -p no:cacheprovider",
         "collection_failure_locator": "FRICTION-007"
       },
-      "responsibility": "Run targeted evidence where appropriate and the official full suite before product-level acceptance."
+      "responsibility": "Run targeted evidence where appropriate and the official full suite before product-level acceptance.",
+      "when_to_use": "Use to select targeted verification or the official regression entry for another domain.",
+      "cross_domain_links": []
     }
   },
   "friction_registry": {
@@ -274,6 +435,18 @@
       "type": "PYTEST_PACKAGE_SHADOWING_AND_IMPORT_ENTRY_GAP",
       "status": "ADDRESSED_BY_TEST_IMPORT_TOPOLOGY_ALIGNMENT",
       "locator": "tools/run_tests.ps1; tests/ingestion"
+    },
+    "FRICTION-008": {
+      "name": "Areas And Execution Locator Drift",
+      "type": "AREAS_VS_EXECUTION_LOCATOR_DRIFT",
+      "status": "ADDRESSED_BY_DIRECTORY_AND_MAP_SET_INVARIANT",
+      "locator": "project_directory; areas; execution_locator"
+    },
+    "FRICTION-010": {
+      "name": "AUTH-3 Support Evidence Navigation Gap",
+      "type": "AUTH3_SUPPORT_EVIDENCE_NO_NAVIGATION_ENTRY",
+      "status": "ADDRESSED_BY_IDENTITY_ACCESS_DOMAIN",
+      "locator": "execution_locator.identity_access"
     }
   },
   "test_entry": {

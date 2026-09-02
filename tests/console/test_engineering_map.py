@@ -7,6 +7,18 @@ ROOT = Path(__file__).resolve().parents[2]
 MAP_PATH = ROOT / "docs" / "engineering-map" / "map.yaml"
 HUMAN_MAP_PATH = ROOT / "docs" / "engineering-map" / "MAP.md"
 AGENTS_PATH = ROOT / "AGENTS.md"
+EXPECTED_LOCATOR_KEYS = {
+    "mcp_front_door",
+    "identity_access",
+    "context_recovery",
+    "receipt_chain",
+    "evidence_provenance",
+    "goal_tree",
+    "connector_transport",
+    "security_boundary",
+    "contracts",
+    "tests",
+}
 
 
 def _load_map():
@@ -98,16 +110,7 @@ def test_front_door_and_machine_map_use_the_same_bootstrap_entry():
 def test_execution_locator_has_required_areas_and_existing_paths():
     data = _load_map()
     locator = data["execution_locator"]
-    assert set(locator) == {
-        "mcp_front_door",
-        "context_recovery",
-        "receipt_chain",
-        "goal_tree",
-        "connector_transport",
-        "security_boundary",
-        "contracts",
-        "tests",
-    }
+    assert set(locator) == EXPECTED_LOCATOR_KEYS
 
     assert "console/console_runtime/goal_ledger.py" in (
         locator["goal_tree"]["entry_files"])
@@ -115,6 +118,10 @@ def test_execution_locator_has_required_areas_and_existing_paths():
         locator["goal_tree"]["entry_files"])
     assert "console/console_runtime/actor_registry.py" in (
         locator["receipt_chain"]["entry_files"])
+    assert "console/console_runtime/receipt_producer.py" in (
+        locator["receipt_chain"]["entry_files"])
+    assert "tests/console/test_receipt_producer.py" in (
+        locator["receipt_chain"]["tests"])
     assert "console/console_runtime/mcp_server.py" in (
         locator["connector_transport"]["entry_files"])
     assert "console/console_runtime/policy.py" in (
@@ -130,9 +137,66 @@ def test_execution_locator_has_required_areas_and_existing_paths():
         assert area["contracts"]
         assert area["tests"]
         assert area["responsibility"]
+        assert area["when_to_use"]
+        assert isinstance(area["cross_domain_links"], list)
         for field in ("entry_files", "related_files", "contracts", "tests"):
             for relative_path in area[field]:
                 assert (ROOT / relative_path).exists(), relative_path
+
+
+def test_project_directory_areas_and_locators_have_exact_set_invariant():
+    data = _load_map()
+    directory = data["project_directory"]
+    directory_ids = [item["domain_id"] for item in directory]
+    directory_set = set(directory_ids)
+    area_set = set(data["areas"])
+    locator_set = set(data["execution_locator"])
+
+    assert len(directory_ids) == 10
+    assert len(directory_set) == 10
+    assert len(area_set) == 10
+    assert len(locator_set) == 10
+    assert directory_set == area_set == locator_set == EXPECTED_LOCATOR_KEYS
+
+    allowed_directory_fields = {
+        "domain_id",
+        "domain_name",
+        "purpose",
+        "when_to_use",
+        "primary_map",
+        "neighboring_domains",
+    }
+    for item in directory:
+        assert set(item) == allowed_directory_fields
+        prefix, domain_id = item["primary_map"].split(".", 1)
+        assert prefix == "execution_locator"
+        assert domain_id in locator_set
+        assert set(item["neighboring_domains"]) <= locator_set
+
+    serialized_directory = json.dumps(directory, ensure_ascii=False)
+    for detail_marker in (".py", "tests/", "docs/", "::"):
+        assert detail_marker not in serialized_directory
+
+
+def test_every_cross_domain_link_resolves_without_self_links():
+    locator = _load_map()["execution_locator"]
+    locator_keys = set(locator)
+
+    for domain_id, domain_map in locator.items():
+        links = domain_map["cross_domain_links"]
+        assert len(links) == len(set(links))
+        assert domain_id not in links
+        assert set(links) <= locator_keys
+
+
+def test_navigation_rule_is_task_target_first():
+    rule = _load_map()["navigation_rule"]
+    assert rule == {
+        "strategy": "TASK_TARGET_FIRST",
+        "first_hop": "PROJECT_DIRECTORY",
+        "detailed_maps_loaded_by_default": False,
+        "multi_map": "ONLY_WHEN_TASK_IS_CROSS_DOMAIN",
+    }
 
 
 def test_test_entry_and_forbidden_map_are_complete():
