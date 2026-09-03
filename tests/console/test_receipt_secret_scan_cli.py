@@ -34,7 +34,7 @@ def _receipt():
         "next_actions": [],
         "constraints": [],
         "evidence": [{
-            "path": r"D:\Engineering-Memory\docs\proof.md",
+            "path": "docs/proof.md",
             "kind": "LOCAL_PATH",
         }],
         "git": {"before": None, "after": None},
