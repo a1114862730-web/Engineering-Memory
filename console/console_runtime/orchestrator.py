@@ -23,7 +23,7 @@ from .paths import canonical_root, readmodel_dir, run_dir
 from .policy import PolicyEngine
 from .projects import (
     ProjectResolutionError, detect_project_from_query, known_projects,
-    load_registry, project_directories, resolve_project,
+    load_registry, resolve_project,
 )
 from .recall import RecallEngine, RecallError
 from .recall import (
@@ -863,11 +863,11 @@ class OrchestratorGateway:
     # ------------------------------------------------------------------
     def submit_engineering_receipt(self, receipt, *, transport="MCP",
                                    submission_scope="PROJECT",
-                                   transport_actor=None):
+                                   transport_actor=None, working_dir=None):
         """One external Receipt entry; never directly appends Journal events."""
         body = self.receipts.submit(
             receipt, transport=transport, submission_scope=submission_scope,
-            transport_actor=transport_actor)
+            transport_actor=transport_actor, working_dir=working_dir)
         if transport_actor is not None:
             body["transport_actor"] = {
                 "actor_id": transport_actor, "role": "MCP_CLIENT"}
@@ -1252,28 +1252,12 @@ class OrchestratorGateway:
                 canon.close()
 
     def _resolve_workspace_project(self, working_dir, canon, candidates):
-        candidate_path = os.path.normcase(str(Path(working_dir).resolve()))
-        matches = []
-        for project in candidates:
-            project_id = project.get("project_id")
-            for root in project_directories(
-                    project_id, run_dir_path=str(self.run_dir)):
-                normalized_root = os.path.normcase(str(Path(root).resolve()))
-                boundary = normalized_root.rstrip("\\/") + os.sep
-                if (candidate_path == normalized_root
-                        or candidate_path.startswith(boundary)):
-                    matches.append((len(normalized_root), project_id))
-        if not matches:
-            raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
-        longest = max(length for length, _project_id in matches)
-        project_ids = sorted({project_id for length, project_id in matches
-                              if length == longest})
-        if len(project_ids) != 1:
-            raise ProjectResolutionError(
-                "PROJECT_CONTEXT_REQUIRED: working directory 命中多个项目")
         resolved = resolve_project(
-            project_ids[0], canonical=canon, run_dir_path=str(self.run_dir))
-        resolved["method"] = "project_registry"
+            working_dir=working_dir, canonical=canon,
+            run_dir_path=str(self.run_dir))
+        known_ids = {item.get("project_id") for item in candidates}
+        if resolved["project_id"] not in known_ids:
+            raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
         return resolved
 
     def _known_projects(self, canon):

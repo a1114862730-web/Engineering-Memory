@@ -1492,6 +1492,91 @@ def test_git_machine_conflict_is_explicit_and_precedes_candidate_write(
     assert receipt_world["gateway"].write_loop.store.all() == []
 
 
+def test_gateway_independently_verifies_selected_worktree_and_rejects_switch(
+        receipt_world, tmp_path):
+    repo = tmp_path / "registered-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email",
+                    "receipt@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name",
+                    "Receipt Test"], check=True)
+    (repo / "evidence.txt").write_text("machine fact", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "evidence.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "fixture"],
+                   check=True)
+    selected = tmp_path / "selected"
+    switched = tmp_path / "switched"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "selected",
+         str(selected), "HEAD"], check=True)
+    subprocess.run(
+        ["git", "-C", str(selected), "commit", "--allow-empty", "-q", "-m",
+         "selected head"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "switched",
+         str(switched), "HEAD"], check=True)
+    subprocess.run(
+        ["git", "-C", str(switched), "commit", "--allow-empty", "-q", "-m",
+         "switched head"], check=True)
+    selected_head = subprocess.run(
+        ["git", "-C", str(selected), "rev-parse", "HEAD"], check=True,
+        capture_output=True, text=True).stdout.strip()
+    switched_head = subprocess.run(
+        ["git", "-C", str(switched), "rev-parse", "HEAD"], check=True,
+        capture_output=True, text=True).stdout.strip()
+    assert selected_head != switched_head
+    registry = {
+        "registry_version": "EMH_PROJECT_REGISTRY_V1",
+        "projects": {"project:sandbox-alpha": {
+            "title": "Sandbox Alpha", "directories": [str(repo)]}},
+    }
+    (receipt_world["run"] / "project-registry.json").write_text(
+        json.dumps(registry), encoding="utf-8")
+    gateway = receipt_world["gateway"]
+
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "SELECTED-WORKTREE-VERIFIED"
+    receipt["git"] = {"before": None, "after": {"head": selected_head}}
+    accepted = gateway.submit_engineering_receipt(
+        receipt, working_dir=str(selected))
+    assert accepted["ingestion_status"] == "ACCEPTED"
+    assert accepted["git_verification"] == {
+        "status": "VERIFIED", "machine_checked": True,
+        "head": selected_head.lower(),
+    }
+
+    switched_receipt = make_receipt(gateway)
+    switched_receipt["task_id"] = "SELECTED-WORKTREE-SWITCH-ATTACK"
+    switched_receipt["git"] = {
+        "before": None, "after": {"head": selected_head}}
+    before_candidates = len(gateway.write_loop.store.all())
+    switched_result = gateway.submit_engineering_receipt(
+        switched_receipt, working_dir=str(switched))
+    assert switched_result["ingestion_status"] == "CONFLICT"
+    assert switched_result["git_verification"]["reason_code"] == \
+        "GIT_HEAD_MISMATCH"
+    assert switched_result["git_verification"]["actual_head"] == \
+        switched_head.lower()
+    assert len(gateway.write_loop.store.all()) == before_candidates
+
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    subprocess.run(["git", "init", "-q", str(foreign)], check=True)
+    foreign_receipt = make_receipt(gateway)
+    foreign_receipt["task_id"] = "SELECTED-WORKTREE-FOREIGN-ATTACK"
+    foreign_receipt["git"] = {
+        "before": None, "after": {"head": selected_head}}
+    foreign_result = gateway.submit_engineering_receipt(
+        foreign_receipt, working_dir=str(foreign))
+    assert foreign_result["ingestion_status"] == "CONFLICT"
+    assert foreign_result["git_verification"] == {
+        "status": "CONFLICT", "machine_checked": False,
+        "reason_code": "PROJECT_WORKTREE_INVALID",
+    }
+    assert len(gateway.write_loop.store.all()) == before_candidates
+
+
 def test_historical_git_evidence_without_submission_guard_is_recorded(
         receipt_world, tmp_path):
     repo = tmp_path / "historical-repo"

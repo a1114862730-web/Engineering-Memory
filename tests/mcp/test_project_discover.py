@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 
 import pytest
 
@@ -115,3 +117,81 @@ def test_p7_zero_argument_project_context_remains_fail_closed(discovery_world):
     body = discovery_world["gateway"].project_context()
     assert body["status"] == "ERROR"
     assert body["result"]["error_code"] == "ProjectResolutionError"
+
+
+def _replace_registry_with_repo(discovery_world, repo):
+    registry = {
+        "registry_version": "EMH_PROJECT_REGISTRY_V1",
+        "projects": {ENGINEERING_PROJECT_ID: {
+            "title": "Engineering Memory", "directories": [str(repo)]}},
+    }
+    (discovery_world["run_dir"] / "project-registry.json").write_text(
+        json.dumps(registry), encoding="utf-8")
+
+
+def _git_repo(tmp_path, name="repo"):
+    repo = tmp_path / name
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email",
+         "project@example.invalid"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Project Test"],
+        check=True)
+    (repo / "tracked.txt").write_text("fixture\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "tracked.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "fixture"],
+        check=True)
+    return repo
+
+
+def test_p8_linked_and_detached_worktrees_resolve_by_repository_identity(
+        discovery_world, tmp_path):
+    repo = _git_repo(tmp_path)
+    linked = tmp_path / "linked"
+    detached = tmp_path / "detached"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "linked",
+         str(linked), "HEAD"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-q", "--detach",
+         str(detached), "HEAD"], check=True)
+    _replace_registry_with_repo(discovery_world, repo)
+
+    primary = discovery_world["gateway"].project_discover(
+        working_dir=str(repo))
+    selected = discovery_world["gateway"].project_discover(
+        working_dir=str(linked).replace("\\", "/"))
+    detached_result = discovery_world["gateway"].project_discover(
+        working_dir=str(detached).lower())
+
+    assert primary["status"] == selected["status"] == \
+        detached_result["status"] == "OK"
+    assert primary["result"]["resolution_method"] == "project_registry"
+    assert selected["result"]["resolution_method"] == \
+        "project_repository_identity"
+    assert detached_result["result"]["resolution_method"] == \
+        "project_repository_identity"
+
+
+def test_p9_foreign_nested_removed_and_stale_worktrees_fail_closed(
+        discovery_world, tmp_path):
+    repo = _git_repo(tmp_path, "registered")
+    foreign = _git_repo(tmp_path, "foreign")
+    nested = repo / "nested-foreign"
+    nested.mkdir()
+    subprocess.run(["git", "init", "-q", str(nested)], check=True)
+    stale = tmp_path / "stale-linked"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "stale",
+         str(stale), "HEAD"], check=True)
+    shutil.rmtree(stale)
+    _replace_registry_with_repo(discovery_world, repo)
+
+    for path in (foreign, nested, stale, tmp_path / "removed"):
+        body = discovery_world["gateway"].project_discover(
+            working_dir=str(path))
+        assert body["status"] == "PROJECT_CONTEXT_REQUIRED"
+        assert body["result"]["resolution_status"] == "NOT_FOUND"

@@ -20,8 +20,9 @@ from .goal_ledger import GoalLedgerStore
 from .handoff_snapshot import HandoffSnapshotStore
 from .projects import (SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
                        SUBMISSION_SCOPE_PROJECT, SUBMISSION_SCOPES,
-                       ProjectResolutionError, project_directories,
+                       ProjectResolutionError,
                        resolve_global_governance_binding, resolve_project)
+from .projects import validate_project_worktree
 from .receipt_schema import ReceiptValidationError, normalize_receipt
 from .write_loop import WriteLoopError
 
@@ -81,7 +82,7 @@ class ReceiptGateway:
 
     def submit(self, raw_receipt, *, transport="MCP",
                submission_scope=SUBMISSION_SCOPE_PROJECT,
-               transport_actor=None):
+               transport_actor=None, working_dir=None):
         if submission_scope not in SUBMISSION_SCOPES:
             body = self._base(
                 transport_status=TRANSPORT_OK,
@@ -203,7 +204,8 @@ class ReceiptGateway:
             }
             return body
 
-        git_verification = self._verify_git(receipt, project["project_id"])
+        git_verification = self._verify_git(
+            receipt, project["project_id"], working_dir=working_dir)
         if git_verification["status"] == "CONFLICT":
             body = self._audited_no_write(
                 receipt, digest, project, scope, before,
@@ -582,15 +584,19 @@ class ReceiptGateway:
                     % (type(append_error).__name__,
                        type(rebuild_error).__name__)]
 
-    def _verify_git(self, receipt, project_id):
+    def _verify_git(self, receipt, project_id, *, working_dir=None):
         block = receipt.get("git") or {}
         before, after = block.get("before"), block.get("after")
         if before is None and after is None:
             return {"status": "NOT_APPLICABLE", "machine_checked": False}
-        roots = [Path(path) for path in project_directories(
-            project_id, run_dir_path=self.run_dir)
-                 if Path(path).is_dir() and (Path(path) / ".git").exists()]
-        if len(roots) != 1:
+        try:
+            binding = validate_project_worktree(
+                project_id, working_dir=working_dir,
+                run_dir_path=self.run_dir)
+        except ProjectResolutionError:
+            if working_dir is not None:
+                return {"status": "CONFLICT", "machine_checked": False,
+                        "reason_code": "PROJECT_WORKTREE_INVALID"}
             return {"status": "EVIDENCE_GAP", "machine_checked": False,
                     "reason_code": "PROJECT_GIT_ROOT_NOT_UNIQUE"}
         claimed_head = after.get("head") if isinstance(after, dict) else None
@@ -599,7 +605,7 @@ class ReceiptGateway:
                     "reason_code": "GIT_AFTER_HEAD_REQUIRED"}
         try:
             proc = subprocess.run(
-                ["git", "-C", str(roots[0]), "rev-parse", "HEAD"],
+                ["git", "-C", str(binding["root"]), "rev-parse", "HEAD"],
                 capture_output=True, text=True, timeout=10, check=False)
         except (OSError, subprocess.SubprocessError):
             return {"status": "EVIDENCE_GAP", "machine_checked": False,
