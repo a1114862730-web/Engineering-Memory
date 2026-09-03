@@ -413,9 +413,22 @@ ChatGPT compatibility 由 `WEB_CHATGPT` 作为普通 registered Actor + local cr
 已知稳定 identity 使用现有 `emh_inspect(kind="exact_lookup", identifier="...")`：
 `EFR-` 机械解析为 Receipt、`CAND-` 为 Candidate、`GOAL-` 为 Goal，其余只做
 exact `task_id` 比对。禁止 fuzzy、substring、embedding 与 FTS fallback；多份 exact
-Task/Receipt binding 返回 `AMBIGUOUS`，不得选择“最新”或“最相关”。响应保持完整结构化
-对象，主目标、locator、Receipt outcome/resulting_state、Candidate/Canonical binding
-位于主响应；related locators 有界并返回 omitted count。序列化上限为 32768 字符。
+Task/Receipt binding 返回 `AMBIGUOUS`，不得选择“最新”或“最相关”。短 Goal 在完整表示
+可进入最终 MCP wire bound 时保持既有数组 shape；长 Goal 返回 exact identity、
+`history_summary`、有界数组前缀及每个数组的 sibling `*_omitted_count`。数组不得改成
+`{returned, omitted_count}` 对象。`limit` 是每个 Goal 历史集合的请求上限，最终实际
+MCP envelope 可以进一步缩小返回前缀，但必须同步增加 omission count，禁止静默省略。
+
+已确认 `FOUND / GOAL` 只因表示过大而裁剪时，顶层保持 `status=OK`，并返回
+`result.bounded=true` 与 `result.reason_code=EXACT_LOOKUP_RESPONSE_BOUNDED`；表示不完整
+不等于事实证据缺失。最终 32768 字符硬门由 MCP Server 对实际 `CallToolResult` JSON-RPC
+envelope 测量，Orchestrator 的集合预裁剪不构成最终 wire 证明。响应优先保留 exact
+identity、Goal locator、history summary、omission counts 与 deep-history guidance。
+
+`exact_lookup` 只提供 exact identity、有界摘要与可继续钻取的 locator。完整深历史继续
+使用 `emh_inspect(kind="goal_evidence", identifier=<exact goal_id>)` 或
+`emh_recall(intent="HISTORY", ...)`；本合同不声明 `goal_evidence` 已具备相同 wire bound。
+非 Goal 的 Receipt、Candidate、Task、`NOT_FOUND` 与 `AMBIGUOUS` fail-closed 语义不变。
 
 `emh_inspect.kind` 与 `emh_write_contract.section` 都是 tools schema 中的 closed enum。
 Write Contract section 为 `FULL | INDEX | ONBOARDING | RECEIPT_FIRST |

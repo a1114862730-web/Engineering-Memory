@@ -68,6 +68,19 @@ INSPECT_KINDS = (
 EXACT_LOOKUP_VERSION = "EMH_EXACT_LOOKUP_V1"
 EXACT_LOOKUP_MAX_SERIALIZED_CHARS = 32768
 _EXACT_LOOKUP_RELATED_LIMIT = 64
+_EXACT_LOOKUP_DEEP_HISTORY_GUIDANCE = (
+    "Use goal_evidence or recall HISTORY with the exact goal_id for deep "
+    "history.")
+
+
+class _ProjectionInputSnapshot:
+    """Expose one already-materialized Goal Ledger snapshot to a projection."""
+
+    def __init__(self, records):
+        self.records = records
+
+    def projection_inputs(self, _project_id=None):
+        return self.records
 
 
 def _validate_closed_request(action, request, catalog):
@@ -402,7 +415,8 @@ class OrchestratorGateway:
             project, scope, snapshot, _result = self._context(project_id)
             limit = max(1, min(int(limit), 200))
             if kind == "exact_lookup":
-                result = self._exact_lookup(project["project_id"], identifier)
+                result = self._exact_lookup(
+                    project["project_id"], identifier, limit=limit)
             elif kind == "candidates":
                 if identifier:
                     item = self.write_loop.store.get(identifier)
@@ -549,13 +563,20 @@ class OrchestratorGateway:
         except Exception as exc:
             return self._error(exc, project_id=project_id)
 
-    def _exact_lookup(self, project_id, identifier):
+    def _exact_lookup(self, project_id, identifier, limit=50):
         if (not isinstance(identifier, str) or not identifier
                 or identifier != identifier.strip() or len(identifier) > 256):
             raise GatewayError(
                 "EXACT_IDENTIFIER_REQUIRED",
                 "exact_lookup requires one bounded stable identifier")
         records = self.goal_ledger.projection_inputs(project_id)
+        if identifier.startswith("GOAL-"):
+            evidence = GoalTreeProjection(
+                _ProjectionInputSnapshot(records)).goal_evidence(
+                    project_id, identifier)
+            return self._exact_goal_lookup_result(
+                identifier, evidence, limit=limit)
+
         receipts = {}
         candidates = {}
         for record in records:
@@ -599,38 +620,6 @@ class OrchestratorGateway:
             return self._exact_lookup_result(
                 identifier, identity_type, target=target,
                 related_locators=self._exact_related_locators(receipt, candidate))
-
-        if identifier.startswith("GOAL-"):
-            identity_type = "GOAL"
-            evidence = self.goal_projection.goal_evidence(project_id, identifier)
-            if not isinstance(evidence, dict) or evidence.get("status") == "NOT_FOUND":
-                return self._exact_lookup_result(identifier, identity_type)
-            receipt_refs = list(evidence.get("receipt_refs") or [])
-            candidate_refs = list(evidence.get("candidate_refs") or [])
-            canonical_refs = list(evidence.get("canonical_revisions") or [])
-            target = {
-                "locator": "goal:%s" % identifier,
-                "receipt_id": None,
-                "candidate_id": None,
-                "task_id": None,
-                "goal_id": identifier,
-                "candidate_status": None,
-                "canonical_refs": canonical_refs[:_EXACT_LOOKUP_RELATED_LIMIT],
-                "executor": None,
-                "receipt_type": None,
-                "outcome": None,
-                "goal_projection": {
-                    "status": evidence.get("status"),
-                    "receipt_refs": receipt_refs[:_EXACT_LOOKUP_RELATED_LIMIT],
-                    "candidate_refs": candidate_refs[:_EXACT_LOOKUP_RELATED_LIMIT],
-                    "canonical_revisions": canonical_refs[:_EXACT_LOOKUP_RELATED_LIMIT],
-                    "evidence_gaps": list(evidence.get("evidence_gaps") or []),
-                },
-            }
-            related = receipt_refs + candidate_refs
-            return self._exact_lookup_result(
-                identifier, identity_type, target=target,
-                related_locators=related)
 
         identity_type = "TASK"
         matching_receipts = sorted(
@@ -702,11 +691,101 @@ class OrchestratorGateway:
             locators.append("goal:%s" % receipt["goal_id"])
         return locators
 
+    @classmethod
+    def _exact_goal_lookup_result(cls, identifier, evidence, *, limit):
+        identity_type = "GOAL"
+        if (not isinstance(evidence, dict)
+                or evidence.get("status") == "NOT_FOUND"):
+            return cls._exact_lookup_result(identifier, identity_type)
+
+        receipt_refs = sorted(set(evidence.get("receipt_refs") or []))
+        candidate_refs = sorted(set(evidence.get("candidate_refs") or []))
+        canonical_refs = sorted(set(
+            evidence.get("canonical_revisions") or []))
+        evidence_gaps = sorted(set(evidence.get("evidence_gaps") or []))
+        target = {
+            "locator": "goal:%s" % identifier,
+            "receipt_id": None,
+            "candidate_id": None,
+            "task_id": None,
+            "goal_id": identifier,
+            "candidate_status": None,
+            "canonical_refs": canonical_refs[:limit],
+            "executor": None,
+            "receipt_type": None,
+            "outcome": None,
+            "goal_projection": {
+                "status": evidence.get("status"),
+                "receipt_refs": receipt_refs[:limit],
+                "candidate_refs": candidate_refs[:limit],
+                "canonical_revisions": canonical_refs[:limit],
+                "evidence_gaps": evidence_gaps[:limit],
+            },
+        }
+        result = cls._exact_lookup_result(
+            identifier, identity_type, target=target,
+            related_locators=receipt_refs + candidate_refs,
+            related_limit=limit, type_balanced=True)
+        projection = target["goal_projection"]
+        collection_totals = {
+            "canonical_refs": len(canonical_refs),
+            "receipt_refs": len(receipt_refs),
+            "candidate_refs": len(candidate_refs),
+            "canonical_revisions": len(canonical_refs),
+            "evidence_gaps": len(evidence_gaps),
+        }
+        bounded = result["omitted_related_count"] > 0 or any(
+            total > limit for total in collection_totals.values())
+        if not bounded:
+            return result
+
+        result.update({
+            "bounded": True,
+            "reason_code": "EXACT_LOOKUP_RESPONSE_BOUNDED",
+            "deep_history_guidance": _EXACT_LOOKUP_DEEP_HISTORY_GUIDANCE,
+        })
+        target["history_summary"] = {
+            "receipt_count": len(receipt_refs),
+            "candidate_count": len(candidate_refs),
+            "canonical_revision_count": len(canonical_refs),
+        }
+        target["canonical_refs_omitted_count"] = (
+            len(canonical_refs) - len(target["canonical_refs"]))
+        for field, total in (
+                ("receipt_refs", len(receipt_refs)),
+                ("candidate_refs", len(candidate_refs)),
+                ("canonical_revisions", len(canonical_refs)),
+                ("evidence_gaps", len(evidence_gaps))):
+            projection["%s_omitted_count" % field] = (
+                total - len(projection[field]))
+        return result
+
     @staticmethod
-    def _exact_lookup_result(identifier, identity_type, *, match_status=None,
-                             target=None, related_locators=None):
-        related = sorted(set(related_locators or []))
-        returned = related[:_EXACT_LOOKUP_RELATED_LIMIT]
+    def _type_balanced_related_locators(related_locators):
+        unique = sorted(set(related_locators or []))
+        receipts = [item for item in unique if item.startswith("receipt:")]
+        candidates = [item for item in unique if item.startswith("candidate:")]
+        others = [item for item in unique if item not in receipts
+                  and item not in candidates]
+        balanced = []
+        width = max(len(receipts), len(candidates))
+        for index in range(width):
+            if index < len(receipts):
+                balanced.append(receipts[index])
+            if index < len(candidates):
+                balanced.append(candidates[index])
+        return balanced + others
+
+    @classmethod
+    def _exact_lookup_result(cls, identifier, identity_type, *,
+                             match_status=None, target=None,
+                             related_locators=None,
+                             related_limit=_EXACT_LOOKUP_RELATED_LIMIT,
+                             type_balanced=False):
+        related = (cls._type_balanced_related_locators(related_locators)
+                   if type_balanced else
+                   sorted(set(related_locators or [])))
+        returned = related[:related_limit]
         return {
             "lookup_version": EXACT_LOOKUP_VERSION,
             "identifier": identifier,
@@ -725,6 +804,14 @@ class OrchestratorGateway:
 
     def _bound_exact_lookup_response(self, body):
         result = body.get("result") or {}
+        if (result.get("identity_type") == "GOAL"
+                and result.get("match_status") == "FOUND"):
+            if result.get("bounded"):
+                body["status"] = "OK"
+                body["warnings"] = [
+                    "Exact Goal identity is complete; history collections are "
+                    "bounded. " + _EXACT_LOOKUP_DEEP_HISTORY_GUIDANCE]
+            return body
         related = result.get("related_locators") or []
         while related and self._serialized_chars(body) > \
                 EXACT_LOOKUP_MAX_SERIALIZED_CHARS:

@@ -527,14 +527,134 @@ def _bounded_single_copy_result(body, hard_limit, overflow_builder):
 
 
 def _bounded_exact_lookup_result(body, hard_limit, overflow_builder):
-    result = _exact_lookup_call_tool_result(body)
+    prepared = body
+    if (_is_found_goal_lookup(body)
+            and (body.get("result") or {}).get("bounded")):
+        prepared = _goal_bounded_prefix_view(body)
+    result = _exact_lookup_call_tool_result(prepared)
     if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
         return result
+    if _is_found_goal_lookup(prepared):
+        bounded = _compact_goal_exact_lookup_wire_body(prepared, hard_limit)
+        result = _exact_lookup_call_tool_result(bounded)
+        if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+            return result
     bounded = overflow_builder(body)
     result = _exact_lookup_call_tool_result(bounded)
     if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
         return result
     raise ValueError("MCP_WIRE_BOUND_EXCEEDED_AFTER_STRUCTURED_FALLBACK")
+
+
+def _is_found_goal_lookup(body):
+    result = body.get("result") or {}
+    return (result.get("identity_type") == "GOAL"
+            and result.get("match_status") == "FOUND")
+
+
+def _goal_collection_total(container, field):
+    return (len(container.get(field) or [])
+            + int(container.get("%s_omitted_count" % field) or 0))
+
+
+def _ensure_goal_bounded_metadata(body):
+    bounded = copy.deepcopy(body)
+    result = bounded.get("result") or {}
+    target = result.get("target") or {}
+    projection = target.get("goal_projection") or {}
+    summary = target.get("history_summary") or {
+        "receipt_count": _goal_collection_total(projection, "receipt_refs"),
+        "candidate_count": _goal_collection_total(
+            projection, "candidate_refs"),
+        "canonical_revision_count": _goal_collection_total(
+            projection, "canonical_revisions"),
+    }
+    target["history_summary"] = summary
+    target["canonical_refs_omitted_count"] = max(
+        int(target.get("canonical_refs_omitted_count") or 0),
+        int(summary.get("canonical_revision_count") or 0)
+        - len(target.get("canonical_refs") or []))
+    for field, total in (
+            ("receipt_refs", summary.get("receipt_count")),
+            ("candidate_refs", summary.get("candidate_count")),
+            ("canonical_revisions", summary.get(
+                "canonical_revision_count")),
+            ("evidence_gaps", _goal_collection_total(
+                projection, "evidence_gaps"))):
+        projection["%s_omitted_count" % field] = max(
+            int(projection.get("%s_omitted_count" % field) or 0),
+            int(total or 0) - len(projection.get(field) or []))
+    target["goal_projection"] = projection
+    result.update({
+        "target": target,
+        "bounded": True,
+        "reason_code": "EXACT_LOOKUP_RESPONSE_BOUNDED",
+        "deep_history_guidance": (
+            "Use goal_evidence or recall HISTORY with the exact goal_id for "
+            "deep history."),
+    })
+    bounded["status"] = "OK"
+    bounded.pop("reason_code", None)
+    bounded["warnings"] = [
+        "Exact Goal identity is complete; history collections were reduced "
+        "to the actual MCP wire bound."]
+    return bounded
+
+
+def _truncate_goal_collection(container, field, maximum):
+    values = container.get(field) or []
+    if len(values) <= maximum:
+        return
+    removed = len(values) - maximum
+    del values[maximum:]
+    omitted_field = ("omitted_related_count" if
+                     field == "related_locators" else
+                     "%s_omitted_count" % field)
+    container[omitted_field] = int(
+        container.get(omitted_field) or 0) + removed
+
+
+def _goal_bounded_prefix_view(body):
+    bounded = _ensure_goal_bounded_metadata(body)
+    result = bounded["result"]
+    target = result["target"]
+    projection = target["goal_projection"]
+    _truncate_goal_collection(target, "canonical_refs", 5)
+    for field in (
+            "receipt_refs", "candidate_refs", "canonical_revisions",
+            "evidence_gaps"):
+        _truncate_goal_collection(projection, field, 10)
+    _truncate_goal_collection(result, "related_locators", 20)
+    return bounded
+
+
+def _compact_goal_exact_lookup_wire_body(body, hard_limit):
+    bounded = _goal_bounded_prefix_view(body)
+    result = bounded["result"]
+    target = result["target"]
+    projection = target["goal_projection"]
+    collections = (
+        (target, "canonical_refs"),
+        (projection, "evidence_gaps"),
+        (projection, "canonical_revisions"),
+        (projection, "candidate_refs"),
+        (projection, "receipt_refs"),
+        (result, "related_locators"),
+    )
+    for container, field in collections:
+        values = container.get(field) or []
+        minimum = 2 if field == "related_locators" and len(values) >= 2 else 0
+        while len(values) > minimum:
+            candidate = _exact_lookup_call_tool_result(bounded)
+            if measure_actual_mcp_call_tool_result_chars(candidate) <= hard_limit:
+                return bounded
+            values.pop()
+            omitted_field = ("omitted_related_count" if
+                             field == "related_locators" else
+                             "%s_omitted_count" % field)
+            container[omitted_field] = int(
+                container.get(omitted_field) or 0) + 1
+    return _exact_lookup_wire_gap(bounded)
 
 
 def _bounded_write_contract_result(body, section, hard_limit, overflow_builder):
@@ -568,6 +688,38 @@ def _bounded_recall_result(body, hard_limit):
 
 
 def _exact_lookup_wire_gap(body):
+    if _is_found_goal_lookup(body):
+        bounded = _ensure_goal_bounded_metadata(body)
+        result = bounded["result"]
+        target = result["target"]
+        projection = target.get("goal_projection") or {}
+        summary = target["history_summary"]
+        gap_total = _goal_collection_total(projection, "evidence_gaps")
+        target["canonical_refs"] = []
+        target["canonical_refs_omitted_count"] = int(
+            summary.get("canonical_revision_count") or 0)
+        target["goal_projection"] = {
+            "status": projection.get("status"),
+            "receipt_refs": [],
+            "receipt_refs_omitted_count": int(
+                summary.get("receipt_count") or 0),
+            "candidate_refs": [],
+            "candidate_refs_omitted_count": int(
+                summary.get("candidate_count") or 0),
+            "canonical_revisions": [],
+            "canonical_revisions_omitted_count": int(
+                summary.get("canonical_revision_count") or 0),
+            "evidence_gaps": [],
+            "evidence_gaps_omitted_count": gap_total,
+        }
+        result["omitted_related_count"] = (
+            int(result.get("omitted_related_count") or 0)
+            + len(result.get("related_locators") or []))
+        result["related_locators"] = []
+        bounded["warnings"] = [
+            "Exact Goal identity is complete; use the retained locator and "
+            "deep-history guidance to continue retrieval."]
+        return bounded
     bounded = copy.deepcopy(body)
     result = bounded.get("result") or {}
     target = result.get("target") or {}

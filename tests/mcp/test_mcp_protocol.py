@@ -1183,6 +1183,37 @@ def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
         review_identifier: review_body,
         "EFR-WIRE-OVERFLOW": exact_body("EFR-WIRE-OVERFLOW", "Y" * 40000),
     }
+    long_goal_id = "GOAL-WIRE-LONG-LIFECYCLE"
+    receipt_refs = [
+        "receipt:EFR-%032X" % (index + 1) for index in range(120)]
+    candidate_refs = [
+        "candidate:CAND-WIRE-LONG-%04d" % index for index in range(120)]
+    canonical_revisions = [
+        "journal:%064x" % (index + 1) for index in range(120)]
+    related_locators = [
+        locator for pair in zip(receipt_refs, candidate_refs) for locator in pair]
+    exact_responses[long_goal_id] = response_body({
+        "lookup_version": "EMH_EXACT_LOOKUP_V1",
+        "identifier": long_goal_id,
+        "match_status": "FOUND",
+        "identity_type": "GOAL",
+        "target": {
+            "locator": "goal:%s" % long_goal_id,
+            "goal_id": long_goal_id,
+            "canonical_refs": list(canonical_revisions),
+            "goal_projection": {
+                "status": "OK",
+                "receipt_refs": list(receipt_refs),
+                "candidate_refs": list(candidate_refs),
+                "canonical_revisions": list(canonical_revisions),
+                "evidence_gaps": [
+                    "SYNTHETIC_WIRE_GAP_%04d" % index
+                    for index in range(120)],
+            },
+        },
+        "related_locators": related_locators,
+        "omitted_related_count": 0,
+    })
 
     def inspect(*, identifier=None, **_kwargs):
         return exact_responses[identifier]
@@ -1400,6 +1431,42 @@ def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
     assert overflow.structuredContent["result"]["target"][
         "omitted_payload"] is True
 
+    long_goal = exact[long_goal_id]
+    long_body = long_goal.structuredContent
+    long_result = long_body["result"]
+    long_target = long_result["target"]
+    long_projection = long_target["goal_projection"]
+    assert measure_actual_mcp_call_tool_result_chars(long_goal) <= 32768
+    assert raw_wire_chars(lambda body: (body.get("result") or {}).get(
+        "identifier") == long_goal_id) <= 32768
+    assert long_body["status"] == "OK"
+    assert long_result["match_status"] == "FOUND"
+    assert long_result["bounded"] is True
+    assert long_result["reason_code"] == "EXACT_LOOKUP_RESPONSE_BOUNDED"
+    assert long_target["locator"] == "goal:%s" % long_goal_id
+    assert long_target["goal_id"] == long_goal_id
+    assert long_target["history_summary"] == {
+        "receipt_count": 120,
+        "candidate_count": 120,
+        "canonical_revision_count": 120,
+    }
+    for container, field, total in (
+            (long_target, "canonical_refs", 120),
+            (long_projection, "receipt_refs", 120),
+            (long_projection, "candidate_refs", 120),
+            (long_projection, "canonical_revisions", 120),
+            (long_projection, "evidence_gaps", 120)):
+        assert (len(container[field])
+                + container["%s_omitted_count" % field]) == total
+    assert (len(long_result["related_locators"])
+            + long_result["omitted_related_count"]) == 240
+    if len(long_result["related_locators"]) >= 2:
+        assert any(item.startswith("receipt:")
+                   for item in long_result["related_locators"])
+        assert any(item.startswith("candidate:")
+                   for item in long_result["related_locators"])
+    assert "EVIDENCE_GAP" not in long_body["status"]
+
     assert measure_actual_mcp_call_tool_result_chars(default_recall) <= 32768
     assert raw_wire_chars(lambda body: ((body.get("result") or {}).get(
         "diagnostics") or {}).get("query", "").startswith(
@@ -1434,6 +1501,86 @@ def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
         assert raw_wire_chars(lambda body, expected=section: (
             body.get("result") or {}).get("selected_section") == expected) \
             <= 32768, section
+
+
+def test_long_goal_exact_lookup_uses_actual_mcp_envelope_as_final_bound():
+    goal_id = "GOAL-DIRECT-WIRE-LONG-LIFECYCLE"
+    receipt_refs = [
+        "receipt:EFR-%032X" % (index + 1) for index in range(120)]
+    candidate_refs = [
+        "candidate:CAND-DIRECT-LONG-%04d" % index for index in range(120)]
+    canonical_revisions = [
+        "journal:%064x" % (index + 1) for index in range(120)]
+    body = {
+        "status": "OK",
+        "project": {"project_id": "project:sandbox-alpha"},
+        "scope": {},
+        "canonical_revision": "journal:" + "a" * 64,
+        "evidence": [],
+        "warnings": [],
+        "result": {
+            "lookup_version": "EMH_EXACT_LOOKUP_V1",
+            "identifier": goal_id,
+            "match_status": "FOUND",
+            "identity_type": "GOAL",
+            "target": {
+                "locator": "goal:%s" % goal_id,
+                "goal_id": goal_id,
+                "canonical_refs": list(canonical_revisions),
+                "goal_projection": {
+                    "status": "OK",
+                    "receipt_refs": list(receipt_refs),
+                    "candidate_refs": list(candidate_refs),
+                    "canonical_revisions": list(canonical_revisions),
+                    "evidence_gaps": [
+                        "SYNTHETIC_DIRECT_GAP_%04d" % index
+                        for index in range(120)],
+                },
+            },
+            "related_locators": [
+                locator for pair in zip(receipt_refs, candidate_refs)
+                for locator in pair],
+            "omitted_related_count": 0,
+        },
+    }
+
+    call = mcp_server_module._bounded_exact_lookup_result(
+        body, 32768, mcp_server_module._exact_lookup_wire_gap)
+    bounded = call.structuredContent
+    result = bounded["result"]
+    target = result["target"]
+    projection = target["goal_projection"]
+
+    assert measure_actual_mcp_call_tool_result_chars(call) <= 32768
+    assert bounded["status"] == "OK"
+    assert result["match_status"] == "FOUND"
+    assert result["bounded"] is True
+    assert result["reason_code"] == "EXACT_LOOKUP_RESPONSE_BOUNDED"
+    assert target["locator"] == "goal:%s" % goal_id
+    assert target["history_summary"] == {
+        "receipt_count": 120,
+        "candidate_count": 120,
+        "canonical_revision_count": 120,
+    }
+    for container, field, total in (
+            (target, "canonical_refs", 120),
+            (projection, "receipt_refs", 120),
+            (projection, "candidate_refs", 120),
+            (projection, "canonical_revisions", 120),
+            (projection, "evidence_gaps", 120)):
+        assert (len(container[field])
+                + container["%s_omitted_count" % field]) == total
+    assert not (len(target["canonical_refs"]) == 120
+                and len(projection["canonical_revisions"]) == 120)
+    assert len(target["canonical_refs"]) <= 5
+    for field in (
+            "receipt_refs", "candidate_refs", "canonical_revisions",
+            "evidence_gaps"):
+        assert len(projection[field]) <= 10
+    assert len(result["related_locators"]) <= 20
+    assert projection["evidence_gaps_omitted_count"] > 0
+    assert (len(result["related_locators"])
+            + result["omitted_related_count"]) == 240
 
 
 @pytest.mark.parametrize("record_count", [300, 1000])

@@ -1,7 +1,7 @@
 # EMH Engineering Map
 
-> `map_version: 1.3.0`
-> `source_head: 0e588589f24a05a4829457990b3fc3b7f280fb4b`
+> `map_version: 1.4.0`
+> `source_head: e30bbb778f5956b864a6dda532a49d0e0f0cb8bd`
 
 本地图是 Engineering Memory Hub 的长期导航层，不是事实层或状态层。它帮助人和 AI 找到项目入口、合同、实现与测试；它不得承载或推断当前 Goal、当前 Phase、Next Action、约束、队列数量或工作树状态。
 
@@ -137,6 +137,7 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 | Goal Tracking 合同 | `goal_ledger.py` | append-only、可重建的非 Canonical ledger |
 | `docs/contracts/EMH_OPERATIONAL_GOAL_TRACKING_V1.md` | `goal_ledger.py`、`goal_projection.py`、`receipt_schema.py::_goal_node` | Goal Ledger 与只读 Goal Tree 投影；`EMH_GOAL_NODE_V1` 无 phase 字段 |
 | `docs/contracts/PROJECT_REGISTRY_V1.md` | `projects.py`、`OrchestratorGateway.project_discover` | fail-closed Project Discovery 与 Registry |
+| Exact Goal lookup response bound | `orchestrator.py::_exact_lookup`、`mcp_server.py::_bounded_exact_lookup_result` | exact identity、bounded history summary、omission counts 与实际 MCP envelope 硬门 |
 | `docs/contracts/EMH_HUMAN_CONFIRMATION_BRIDGE_V1.md` | `relation_work.py::confirm_local` | operation-bound / one-shot / TTL-bound 人工确认 |
 | `docs/contracts/EMH_EVIDENCE_SET_V1.md` | `ingestion/evidence_set.py` | immutable Evidence Set validation 与 manifest binding |
 
@@ -146,7 +147,7 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 
 | Locator key | Area | 基础职责 |
 | --- | --- | --- |
-| `mcp_front_door` | MCP / Front Door | 项目身份解析、只读 Bootstrap 与 MCP 编排入口 |
+| `mcp_front_door` | MCP / Front Door | 项目身份解析、只读 Bootstrap、MCP 编排与 exact Goal bounded response 入口 |
 | `identity_access` | Identity / Access | Actor identity、Project membership、transport authentication 与 principal binding |
 | `context_recovery` | Context Recovery | Scoped Recall、显式 Mainline Navigation、`lane_state` 与有界 parallel lane 的 fail-closed Current Context Projection |
 | `receipt_chain` | Receipt / Candidate / Canonical Write Chain | 只定位既有受控写链，不授予 Receipt、Candidate 或 Canonical 权限 |
@@ -161,6 +162,11 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 submit entry、统一 classifier、structured classifier、冻结规则、audit sanitizer、
 durable audit、聚焦测试与本地 safe diagnostic。该 locator 只用于导航，不表示真实
 Receipt 已提交，也不表示 Fresh Window 已通过。
+
+`mcp_front_door.exact_lookup_response_bound` 是 exact Goal bounded response 的固定导航
+入口，定位一次性 Goal snapshot 聚合、最终实际 MCP envelope 测量、合同与两组回归测试。
+它只负责 exact lookup；`goal_evidence` 与 Recall HISTORY 的深历史 wire bound 不在该
+capability anchor 内。
 
 ### Test Import Topology
 

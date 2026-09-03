@@ -1,6 +1,6 @@
 {
-  "map_version": "1.3.0",
-  "source_head": "0e588589f24a05a4829457990b3fc3b7f280fb4b",
+  "map_version": "1.4.0",
+  "source_head": "e30bbb778f5956b864a6dda532a49d0e0f0cb8bd",
   "source_scope": "repository paths verified against the source_head provenance anchor and the generation worktree",
   "authority": "NAVIGATION_ONLY",
   "project": {
@@ -114,6 +114,18 @@
   "execution_locator": {
     "mcp_front_door": {
       "area": "MCP / Front Door",
+      "exact_lookup_response_bound": {
+        "implementation": [
+          "console/console_runtime/orchestrator.py::OrchestratorGateway._exact_lookup",
+          "console/console_runtime/mcp_server.py::_bounded_exact_lookup_result"
+        ],
+        "contract": "docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md",
+        "tests": [
+          "tests/mcp/test_goal_tree_inspect.py",
+          "tests/mcp/test_mcp_protocol.py"
+        ],
+        "semantics": "Exact Goal identity plus bounded history summary and drill-down locators; actual CallToolResult envelope is the final wire-bound authority."
+      },
       "entry_files": [
         "console/console_runtime/mcp_server.py",
         "console/console_runtime/bootstrap.py",
@@ -135,7 +147,7 @@
         "tests/mcp/test_mcp_protocol.py",
         "tests/mcp/test_recall_gateway.py"
       ],
-      "responsibility": "Expose read entry points, resolve explicit project identity and orchestrate the read-only Bootstrap chain.",
+      "responsibility": "Expose read entry points, resolve explicit project identity, orchestrate the read-only Bootstrap chain, and keep exact Goal identity available through bounded MCP responses.",
       "when_to_use": "Use for project discovery, Bootstrap or MCP front-door tasks.",
       "cross_domain_links": ["context_recovery", "identity_access"]
     },

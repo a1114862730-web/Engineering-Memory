@@ -1,10 +1,12 @@
 import json
+import random
 
 from conftest import journal_snapshot
 
 from console_runtime.orchestrator import (
     EXACT_LOOKUP_MAX_SERIALIZED_CHARS, INSPECT_KINDS,
 )
+import console_runtime.orchestrator as orchestrator_module
 
 
 class StubGoalProjection:
@@ -53,6 +55,45 @@ class StubGoalProjection:
             "provenance_refs": [],
             "evidence_gaps": [],
         }
+
+
+def _goal_records(goal_id, count):
+    records = []
+    for index in range(count):
+        receipt_id = "EFR-%032X" % (index + 1)
+        candidate_id = "CAND-LONG-GOAL-%04d" % index
+        receipt_ref = "receipt:%s" % receipt_id
+        candidate_ref = "candidate:%s" % candidate_id
+        revision = "journal:%064x" % (index + 1)
+        receipt = {
+            "receipt_id": receipt_id,
+            "project_id": "project:sandbox-alpha",
+            "goal_id": goal_id,
+            "task_id": "TASK-LONG-GOAL-%04d" % index,
+            "outcome": {"result": "PASS", "resulting_state": {}},
+        }
+        candidate = {
+            "candidate_id": candidate_id,
+            "project_id": "project:sandbox-alpha",
+            "status": "APPROVED",
+            "canonical_refs": {"canonical_revision": revision},
+            "intake_source": {"fetch": {"report_id": receipt_id}},
+        }
+        records.append({
+            "event": {
+                "event_id": "GLE-LONG-GOAL-%04d" % index,
+                "goal_id": goal_id,
+                "project_id": "project:sandbox-alpha",
+                "event_type": "CANDIDATE_APPROVED",
+                "timestamp": "2026-09-03T00:00:00.000Z",
+                "receipt_ref": receipt_ref,
+                "candidate_ref": candidate_ref,
+                "canonical_revision": revision,
+            },
+            "receipt": receipt,
+            "candidate": candidate,
+        })
+    return records
 
 
 def test_goal_inspect_kinds_are_read_only_and_deterministic(gateway_world):
@@ -189,18 +230,143 @@ def test_exact_lookup_is_deterministic_bounded_and_has_no_fuzzy_fallback(
         identifier="EXACT-ONE")["result"]["match_status"] == "NOT_FOUND"
 
 
-def test_exact_goal_lookup_reuses_goal_projection(gateway_world):
+def test_exact_goal_lookup_preserves_short_shape_and_materializes_once(
+        gateway_world, monkeypatch):
     gateway = gateway_world["gateway"]
-    gateway.goal_projection = StubGoalProjection()
+    records = _goal_records("GOAL-STUB-ROOT", 1)
+    materializations = 0
+
+    def projection_inputs(_project_id):
+        nonlocal materializations
+        materializations += 1
+        return records
+
+    monkeypatch.setattr(
+        gateway.goal_ledger, "projection_inputs", projection_inputs)
     body = gateway.inspect(
         kind="exact_lookup", project_id="project:sandbox-alpha",
         identifier="GOAL-STUB-ROOT")
 
+    assert materializations == 1
+    assert body["status"] == "OK"
     assert body["result"]["match_status"] == "FOUND"
     assert body["result"]["identity_type"] == "GOAL"
     assert body["result"]["target"]["goal_projection"]["receipt_refs"] == [
-        "receipt:EFR-" + "A" * 32]
+        "receipt:EFR-" + "0" * 31 + "1"]
+    assert "bounded" not in body["result"]
+    assert "history_summary" not in body["result"]["target"]
     assert "exact_lookup" in INSPECT_KINDS
+
+
+def test_long_goal_exact_lookup_is_bounded_balanced_and_deterministic(
+        gateway_world, monkeypatch):
+    gateway = gateway_world["gateway"]
+    goal_id = "GOAL-HIGH-FIDELITY-LONG-LIFECYCLE"
+    records = _goal_records(goal_id, 120)
+    materializations = 0
+
+    def projection_inputs(_project_id):
+        nonlocal materializations
+        materializations += 1
+        return records
+
+    monkeypatch.setattr(
+        gateway.goal_ledger, "projection_inputs", projection_inputs)
+    limit_5 = gateway.inspect(
+        kind="exact_lookup", project_id="project:sandbox-alpha",
+        identifier=goal_id, limit=5)
+    assert materializations == 1
+    limit_10 = gateway.inspect(
+        kind="exact_lookup", project_id="project:sandbox-alpha",
+        identifier=goal_id, limit=10)
+    assert materializations == 2
+    limit_200 = gateway.inspect(
+        kind="exact_lookup", project_id="project:sandbox-alpha",
+        identifier=goal_id, limit=200)
+    assert materializations == 3
+
+    for body in (limit_5, limit_10, limit_200):
+        result = body["result"]
+        target = result["target"]
+        projection = target["goal_projection"]
+        assert body["status"] == "OK"
+        assert result["match_status"] == "FOUND"
+        assert result["identity_type"] == "GOAL"
+        assert result["bounded"] is True
+        assert result["reason_code"] == "EXACT_LOOKUP_RESPONSE_BOUNDED"
+        assert target["history_summary"] == {
+            "receipt_count": 120,
+            "candidate_count": 120,
+            "canonical_revision_count": 120,
+        }
+        for container, field, total in (
+                (target, "canonical_refs", 120),
+                (projection, "receipt_refs", 120),
+                (projection, "candidate_refs", 120),
+                (projection, "canonical_revisions", 120),
+                (projection, "evidence_gaps", 1)):
+            assert (len(container[field])
+                    + container["%s_omitted_count" % field]) == total
+        assert (len(result["related_locators"])
+                + result["omitted_related_count"]) == 240
+
+    projection_5 = limit_5["result"]["target"]["goal_projection"]
+    projection_10 = limit_10["result"]["target"]["goal_projection"]
+    for field in ("receipt_refs", "candidate_refs", "canonical_revisions"):
+        assert len(projection_5[field]) <= 5
+        assert len(projection_10[field]) <= 10
+        assert projection_10[field][:len(projection_5[field])] == \
+            projection_5[field]
+    related_5 = limit_5["result"]["related_locators"]
+    assert len(related_5) == 5
+    assert any(item.startswith("receipt:") for item in related_5)
+    assert any(item.startswith("candidate:") for item in related_5)
+    assert limit_10["result"]["related_locators"][:5] == related_5
+    assert len(limit_200["result"]["related_locators"]) <= 200
+
+    shuffled = list(records)
+    random.Random(20260903).shuffle(shuffled)
+    monkeypatch.setattr(
+        gateway.goal_ledger, "projection_inputs", lambda _project_id: shuffled)
+    shuffled_5 = gateway.inspect(
+        kind="exact_lookup", project_id="project:sandbox-alpha",
+        identifier=goal_id, limit=5)
+    assert shuffled_5 == limit_5
+
+
+def test_goal_exact_lookup_bounds_large_evidence_gap_collection(
+        gateway_world, monkeypatch):
+    gateway = gateway_world["gateway"]
+    goal_id = "GOAL-MANY-EVIDENCE-GAPS"
+    records = _goal_records(goal_id, 1)
+    materializations = 0
+    original = orchestrator_module.GoalTreeProjection.goal_evidence
+
+    def projection_inputs(_project_id):
+        nonlocal materializations
+        materializations += 1
+        return records
+
+    def goal_evidence(self, project_id, identifier):
+        evidence = original(self, project_id, identifier)
+        evidence["evidence_gaps"] = [
+            "SYNTHETIC_GAP_%04d" % index for index in range(120)]
+        return evidence
+
+    monkeypatch.setattr(
+        gateway.goal_ledger, "projection_inputs", projection_inputs)
+    monkeypatch.setattr(
+        orchestrator_module.GoalTreeProjection, "goal_evidence", goal_evidence)
+    body = gateway.inspect(
+        kind="exact_lookup", project_id="project:sandbox-alpha",
+        identifier=goal_id, limit=5)
+
+    projection = body["result"]["target"]["goal_projection"]
+    assert materializations == 1
+    assert len(projection["evidence_gaps"]) == 5
+    assert projection["evidence_gaps_omitted_count"] == 115
+    assert (len(projection["evidence_gaps"])
+            + projection["evidence_gaps_omitted_count"]) == 120
 
 
 def test_exact_lookup_oversized_resulting_state_returns_valid_bounded_gap(
