@@ -1,9 +1,14 @@
 import json
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
+from console.console_runtime.projects import (
+    ProjectResolutionError,
+    resolve_project,
+)
 from ingestion.pipeline import IngestionPipeline
 from readmodel_fixture_world import T0, make_room
 from runtime.engine import JournalEngine
@@ -195,3 +200,20 @@ def test_p9_foreign_nested_removed_and_stale_worktrees_fail_closed(
             working_dir=str(path))
         assert body["status"] == "PROJECT_CONTEXT_REQUIRED"
         assert body["result"]["resolution_status"] == "NOT_FOUND"
+
+
+@pytest.mark.parametrize("working_dir", [0, [], {}, Path("worktree"), "", "   "])
+def test_p10_invalid_working_directory_has_controlled_error(
+        discovery_world, working_dir):
+    with pytest.raises(ProjectResolutionError, match="^WORKING_DIRECTORY_INVALID$"):
+        resolve_project(
+            working_dir=working_dir,
+            run_dir_path=discovery_world["run_dir"])
+
+
+def test_p11_none_working_directory_keeps_context_required_behavior(
+        discovery_world):
+    with pytest.raises(ProjectResolutionError, match="PROJECT_CONTEXT_REQUIRED"):
+        resolve_project(
+            working_dir=None,
+            run_dir_path=discovery_world["run_dir"])
