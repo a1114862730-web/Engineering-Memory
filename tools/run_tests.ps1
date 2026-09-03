@@ -71,7 +71,7 @@ try {
                 Sort-Object Name | ForEach-Object FullName
         )
         Invoke-CheckedPython -Arguments (@(
-            "-m", "pytest", "-p", "no:cacheprovider"
+            "-m", "pytest", "--import-mode=importlib", "-p", "no:cacheprovider"
         ) + $pytestFiles)
         Invoke-CheckedPython -Arguments @("tests/schema/validate_schema_v0_1.py")
         Invoke-CheckedPython -Arguments @("tests/goal0/validate.py")
