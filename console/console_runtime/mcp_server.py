@@ -88,7 +88,7 @@ WriteContractSection = Literal[
 ]
 
 _WRITE_CONTRACT_WIRE_LIMITS = {
-    "FULL": 24576,
+    "FULL": MAX_TOOL_STRING_CHARS,
     "INDEX": 8192,
     "ONBOARDING": 6144,
     "RECEIPT_PRODUCER": 8192,

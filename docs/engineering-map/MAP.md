@@ -1,7 +1,7 @@
 # EMH Engineering Map
 
-> `map_version: 1.4.0`
-> `source_head: e30bbb778f5956b864a6dda532a49d0e0f0cb8bd`
+> `map_version: 1.4.1`
+> `source_head: 332e1390a4e2112637be14ceaf9f418d4bd2c73f`
 
 本地图是 Engineering Memory Hub 的长期导航层，不是事实层或状态层。它帮助人和 AI 找到项目入口、合同、实现与测试；它不得承载或推断当前 Goal、当前 Phase、Next Action、约束、队列数量或工作树状态。
 
@@ -147,7 +147,7 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 
 | Locator key | Area | 基础职责 |
 | --- | --- | --- |
-| `mcp_front_door` | MCP / Front Door | 项目身份解析、只读 Bootstrap、MCP 编排与 exact Goal bounded response 入口 |
+| `mcp_front_door` | MCP / Front Door | 项目身份解析、只读 Bootstrap、MCP 编排、exact Goal 与 Write Contract bounded response 入口 |
 | `identity_access` | Identity / Access | Actor identity、Project membership、transport authentication 与 principal binding |
 | `context_recovery` | Context Recovery | Scoped Recall、显式 Mainline Navigation、`lane_state` 与有界 parallel lane 的 fail-closed Current Context Projection |
 | `receipt_chain` | Receipt / Candidate / Canonical Write Chain | 只定位既有受控写链，不授予 Receipt、Candidate 或 Canonical 权限 |
@@ -167,6 +167,10 @@ Receipt 已提交，也不表示 Fresh Window 已通过。
 入口，定位一次性 Goal snapshot 聚合、最终实际 MCP envelope 测量、合同与两组回归测试。
 它只负责 exact lookup；`goal_evidence` 与 Recall HISTORY 的深历史 wire bound 不在该
 capability anchor 内。
+
+`mcp_front_door.write_contract_response_bound` 定位 Write Contract 的最终实际 MCP
+`CallToolResult` 测量、合同与回归测试。`FULL` 绑定正式 `MAX_TOOL_STRING_CHARS` hard
+bound；focused section 继续保留各自的产品预算。
 
 ### Test Import Topology
 

@@ -280,9 +280,8 @@ def test_sectioned_contract_is_closed_bounded_and_self_contained():
     assert onboarding["generic_ai_onboarding"]["auth_probe"]
     assert onboarding["generic_ai_onboarding"]["secret_injection"]
     assert onboarding["generic_ai_onboarding"]["reload"]
-    full_size = len(json.dumps(
-        explicit["result"], ensure_ascii=False, separators=(",", ":")).encode())
-    assert full_size <= 24576
+    assert explicit["result"]["selected_section"] == "FULL"
+    assert explicit["result"]["authoritative"] is True
 
     rejected = gateway.write_contract("NOT_A_SECTION")
     assert rejected["status"] == "REJECTED"

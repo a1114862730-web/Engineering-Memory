@@ -250,9 +250,12 @@ Descriptor 仍是 `DOCUMENTED_DESCRIPTOR_NOT_CODE_REGISTRY`，在既有字段后
 Harness 示例只记录通用、已证明的 process/plugin 登记作用域与 notification/reconnect
 refresh 语义，不包含 PID、版本、绝对路径或当前用户信息，也不代表所有 client 行为。
 
-显式选择 `FULL` 时，为保持既有 32768-char MCP wire bound，保留兼容 onboarding 内容并返回
+显式选择 `FULL` 时，为保持既有 32768-char MCP wire hard bound，保留兼容 onboarding 内容并返回
 reload reasons、核心 schema 判据及 `detail_section: ONBOARDING` 指针；完整 lifecycle、
 descriptor 与决策表位于同一权威工具的 `ONBOARDING` section，不形成第二份合同。
+`FULL` 的正式 runtime hard bound 是实际 MCP `CallToolResult` wire 不超过 32768 字符；
+24576 不是 `FULL` 的正式合同限制。`INDEX`、`RECEIPT_FIRST`、`GIT` 等 focused section
+继续保留各自的产品预算，不能由 `FULL` 的 hard bound 替代。
 
 1. 工程摩擦使用 `emh_submit_engineering_receipt`；
 2. Receipt request 的 required/optional/forbidden 字段是什么；

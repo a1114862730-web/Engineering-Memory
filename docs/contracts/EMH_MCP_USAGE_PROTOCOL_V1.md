@@ -438,6 +438,11 @@ RECEIPT_PRODUCER | GIT | CANDIDATE | RELATION | SECURITY`；省略 section 等�
 `CONTEXT_FREE_PUBLIC_READ`，无需认证；其 `UNAUTHENTICATED` access label 不是 Receipt
 executor 或 policy principal，也不表示先前认证失效。
 
+`FULL` 的正式 runtime hard bound 是实际 MCP `CallToolResult` wire 不超过 32768 字符；
+24576 不是 `FULL` 的正式合同限制，也不得提前把仍处于正式 wire 能力范围内的完整合同
+降级为 `WRITE_CONTRACT_RESPONSE_BOUND_EXCEEDED`。其他 focused section 继续使用各自的
+产品预算。MCP 全局 32768 字符 hard bound 不变。
+
 Receipt submit 响应分别标注 `authenticated_transport_actor`、`receipt_executor`、
 `policy_evaluation_principal` 与 `tool_access_context`。MCP policy principal 等于已认证
 transport Actor；Receipt executor 仍来自 Receipt 声明且不被改写。兼容字段 `actor`、

@@ -1481,7 +1481,7 @@ def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
         "memories"][0]["entity_id"] == "MEM-WIRE-PRIMARY"
 
     assert mcp_server_module._WRITE_CONTRACT_WIRE_LIMITS == {
-        "FULL": 24576,
+        "FULL": mcp_server_module.MAX_TOOL_STRING_CHARS,
         "INDEX": 8192,
         "ONBOARDING": 6144,
         "RECEIPT_PRODUCER": 8192,
@@ -1501,6 +1501,47 @@ def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
         assert raw_wire_chars(lambda body, expected=section: (
             body.get("result") or {}).get("selected_section") == expected) \
             <= 32768, section
+
+    full_call = contracts["FULL"]
+    full_result_chars = len(json.dumps(
+        full_call.structuredContent["result"], ensure_ascii=False,
+        separators=(",", ":")).encode())
+    assert full_result_chars > 24576
+    assert measure_actual_mcp_call_tool_result_chars(full_call) \
+        <= mcp_server_module.MAX_TOOL_STRING_CHARS
+    assert full_call.structuredContent.get("reason_code") is None
+    assert full_call.structuredContent["result"].get("reason_code") != \
+        "WRITE_CONTRACT_RESPONSE_BOUND_EXCEEDED"
+
+
+def test_full_write_contract_still_fails_safe_above_formal_wire_bound():
+    body = {
+        "status": "OK",
+        "actor": {"actor_id": None, "role": "UNAUTHENTICATED"},
+        "project": {},
+        "scope": {},
+        "canonical_revision": None,
+        "evidence": [],
+        "result": {
+            "contract_version": "EMH_WRITE_FRONTDOOR_CONTRACT_V1",
+            "selected_section": "FULL",
+            "authoritative": True,
+            "available_sections": list(
+                mcp_server_module._WRITE_CONTRACT_SECTIONS),
+            "oversized_detail": "X" * 40000,
+        },
+        "warnings": [],
+    }
+
+    call = mcp_server_module._bounded_write_contract_result(
+        body, "FULL", mcp_server_module._WRITE_CONTRACT_WIRE_LIMITS["FULL"],
+        mcp_server_module._write_contract_wire_gap)
+
+    assert call.structuredContent["status"] == "EVIDENCE_GAP"
+    assert call.structuredContent["reason_code"] == \
+        "WRITE_CONTRACT_RESPONSE_BOUND_EXCEEDED"
+    assert measure_actual_mcp_call_tool_result_chars(call) \
+        <= mcp_server_module.MAX_TOOL_STRING_CHARS
 
 
 def test_long_goal_exact_lookup_uses_actual_mcp_envelope_as_final_bound():

@@ -1,6 +1,6 @@
 {
-  "map_version": "1.4.0",
-  "source_head": "e30bbb778f5956b864a6dda532a49d0e0f0cb8bd",
+  "map_version": "1.4.1",
+  "source_head": "332e1390a4e2112637be14ceaf9f418d4bd2c73f",
   "source_scope": "repository paths verified against the source_head provenance anchor and the generation worktree",
   "authority": "NAVIGATION_ONLY",
   "project": {
@@ -125,6 +125,18 @@
           "tests/mcp/test_mcp_protocol.py"
         ],
         "semantics": "Exact Goal identity plus bounded history summary and drill-down locators; actual CallToolResult envelope is the final wire-bound authority."
+      },
+      "write_contract_response_bound": {
+        "implementation": [
+          "console/console_runtime/mcp_server.py::_bounded_write_contract_result",
+          "console/console_runtime/mcp_server.py::_WRITE_CONTRACT_WIRE_LIMITS"
+        ],
+        "contract": "docs/contracts/EMH_WRITE_FRONTDOOR_CONTRACT_V1.md",
+        "tests": [
+          "tests/mcp/test_write_frontdoor_contract.py",
+          "tests/mcp/test_mcp_protocol.py"
+        ],
+        "semantics": "FULL uses the formal MAX_TOOL_STRING_CHARS MCP wire hard bound; focused sections retain their section-specific product budgets."
       },
       "entry_files": [
         "console/console_runtime/mcp_server.py",
