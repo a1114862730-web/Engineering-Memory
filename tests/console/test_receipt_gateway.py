@@ -97,6 +97,15 @@ def journal_bytes(root):
     }
 
 
+def readmodel_memory_entry(readmodel_root, memory_id):
+    for path in Path(readmodel_root).rglob("memories.json"):
+        document = json.loads(path.read_text(encoding="utf-8"))
+        for entry in document.get("entries") or []:
+            if entry.get("entity_id") == memory_id:
+                return entry
+    return None
+
+
 def bootstrap_inputs(decisions=()):
     revision = "journal:" + "a" * 64
     project_context = {
@@ -284,6 +293,49 @@ def test_submit_binds_project_and_machine_contract_commits_once(receipt_world):
     assert second["candidate_id"] == first["candidate_id"]
     assert len(gateway.write_loop.store.all()) == 1
     assert second["ingestion_status"] == "ACCEPTED"
+    assert journal_bytes(receipt_world["root"]) == after
+
+
+def test_downstream_failure_reports_partial_canonical_effect_truthfully(
+        receipt_world, monkeypatch):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "DOWNSTREAM-PARTIAL-PERSISTENCE"
+    before = journal_bytes(receipt_world["root"])
+
+    def fail_downstream(_self, _events, _checkpoint):
+        raise RuntimeError("simulated downstream projection failure")
+
+    monkeypatch.setattr(IngestionPipeline, "_run_downstream", fail_downstream)
+
+    first = gateway.submit_engineering_receipt(receipt)
+
+    assert first["ingestion_status"] == "CONFLICT"
+    assert first["candidate_status"] == "FAILED"
+    assert first["canonical_effect"] == "UNKNOWN_REQUIRES_RECONCILIATION"
+    assert first["canonical_revision"] != receipt["baseline"]["revision"]
+    assert first["handoff_snapshot"]["canonical_effect"] \
+        == "UNKNOWN_REQUIRES_RECONCILIATION"
+    assert not any("Goal ledger" in warning for warning in first["warnings"])
+    candidate = gateway.write_loop.store.get(first["candidate_id"])
+    report = candidate["commit_report"]
+    assert report["status"] == "DOWNSTREAM_PROJECTION_FAILED"
+    assert report["journal_effects"] == {
+        "events_appended": 2,
+        "new_event_ids": report["journal_effects"]["new_event_ids"],
+        "sequence_delta": 2,
+        "checkpoint_created": True,
+    }
+    assert len(report["journal_effects"]["new_event_ids"]) == 2
+    after = journal_bytes(receipt_world["root"])
+    assert after != before
+
+    replayed = gateway.submit_engineering_receipt(receipt)
+
+    assert replayed["idempotent_replay"] is True
+    assert replayed["ingestion_status"] == "CONFLICT"
+    assert replayed["canonical_effect"] == "UNKNOWN_REQUIRES_RECONCILIATION"
+    assert replayed["candidate_id"] == first["candidate_id"]
     assert journal_bytes(receipt_world["root"]) == after
 
 
@@ -1581,6 +1633,29 @@ def test_derived_windows_cli_representation_reaches_machine_commit(receipt_world
     assert result["canonical_effect"] == "CANONICAL_COMMITTED"
     assert len(gateway.write_loop.store.all()) == 1
     assert journal_bytes(receipt_world["root"]) != before
+    candidate = gateway.write_loop.store.get(result["candidate_id"])
+    entry = readmodel_memory_entry(
+        receipt_world["readmodel"], candidate["canonical_refs"]["memory_id"])
+    assert entry["publish_status"] == "EMITTED"
+
+
+def test_quoted_full_receipt_claim_survives_nested_json_projection(receipt_world):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    receipt["task_id"] = "QUOTED-FULL-READMODEL"
+    receipt["facts"] = [{
+        "fact": 'Hosted emh_write_contract(section="FULL") returned OK.',
+    }]
+
+    result = gateway.submit_engineering_receipt(receipt)
+
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert result["canonical_effect"] == "CANONICAL_COMMITTED"
+    candidate = gateway.write_loop.store.get(result["candidate_id"])
+    entry = readmodel_memory_entry(
+        receipt_world["readmodel"], candidate["canonical_refs"]["memory_id"])
+    assert entry["publish_status"] == "EMITTED"
+    assert r'\"FULL\"' in entry["fields"]["claim"]
 
 
 def test_unexpected_exception_after_intent_has_outcome_and_reraises(

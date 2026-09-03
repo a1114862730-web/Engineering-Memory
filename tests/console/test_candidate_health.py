@@ -1,7 +1,10 @@
+import json
+
 from console import emh
 from console_runtime.health import (
     STALE_CANDIDATE_AGE_SECONDS,
     candidate_health,
+    readmodel_health,
 )
 
 
@@ -71,3 +74,36 @@ def test_emh_status_displays_candidate_health(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "candidate_health: total_pending=2 stale_candidates=1" in output
     assert "oldest_pending : CAND-OLD age_seconds=604801" in output
+
+
+def test_readmodel_health_requires_manifest_revision_convergence(tmp_path):
+    expected = "journal:" + "a" * 64
+    stale = "journal:" + "b" * 64
+    missing = tmp_path / "missing"
+    assert readmodel_health(
+        missing, expected_canonical_revision=expected)["status"] == "MISSING"
+
+    output = tmp_path / "readmodel"
+    (output / "catalog").mkdir(parents=True)
+    (output / "catalog" / "catalog.json").write_text(
+        json.dumps({"rooms": []}), encoding="utf-8")
+    manifest = output / "manifest.json"
+    manifest.write_text(json.dumps({
+        "build_status": "READY",
+        "canonical_revision": expected,
+    }), encoding="utf-8")
+
+    matching = readmodel_health(
+        output, expected_canonical_revision=expected)
+    assert matching["status"] == "OK"
+    assert matching["canonical_revision"] == expected
+
+    manifest.write_text(json.dumps({
+        "build_status": "READY",
+        "canonical_revision": stale,
+    }), encoding="utf-8")
+    divergent = readmodel_health(
+        output, expected_canonical_revision=expected)
+    assert divergent["status"] == "STALE"
+    assert divergent["canonical_revision"] == stale
+    assert divergent["expected_canonical_revision"] == expected

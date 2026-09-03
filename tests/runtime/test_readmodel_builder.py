@@ -40,9 +40,13 @@ from runtime.readmodel_builder import (
     BUILDER_VERSION,
     BuildInvalidError,
     BuildNotPublishableError,
+    ENGINEERING_RECEIPT_MARKER,
     FRONTDOOR_MARKER,
+    HIGH_RISK_SECRET_PATTERNS,
     READMODEL_SCHEMA_VERSION,
     ReadModelBuilder,
+    _scan_content,
+    _scan_output_content,
 )
 from runtime.sqlite_projection import SQLiteProjection
 from tests.runtime.readmodel_fixture_world import (
@@ -123,6 +127,22 @@ class ReadModelBuilderTest(unittest.TestCase):
 
     def corpus_text(self, result):
         return "\n".join(result["files"].values())
+
+    def append_memory(self, claim):
+        memory_id = "MEM-" + ulid()
+        memory = make_memory(
+            memory_id, self.ids["active_room"], claim,
+            provenance_refs=[self.ids["prov_a"]])
+        event = self.eng.append_event(
+            event_id=new_event_id(), event_type="ENTITY_CREATED",
+            producer="INGESTOR", payload={
+                "entity_type": "MEMORY", "entity_id": memory_id,
+                "entity": memory,
+            })
+        checkpoint = self.eng.create_checkpoint()
+        self.proj.apply_event(event)
+        self.proj.bind_checkpoint(checkpoint)
+        return memory_id
 
     # ======================================================================
     # Build B1-B4
@@ -526,6 +546,140 @@ class ReadModelBuilderTest(unittest.TestCase):
                                  "%s 包含 %s 的完整 canonical_json dump" % (path, row["entity_id"]))
         # 没有 extensions 泄漏（OMIT 字段整体缺席）
         self.assertNotIn("fixture_note", self.corpus_text(result))
+
+    def test_S5_receipt_claim_json_escapes_are_scanned_semantically(self):
+        resulting_state = {
+            "blockers": [{"item": 'section="FULL" is a legal value'}],
+        }
+        nested = {
+            "fact": 'nested {"quoted":"FULL"} and benign \\a\\ text',
+        }
+        claim = "\n".join((
+            ENGINEERING_RECEIPT_MARKER,
+            "resulting_state=" + json.dumps(
+                resulting_state, ensure_ascii=False, separators=(",", ":")),
+            "facts:",
+            "- " + json.dumps(
+                nested, ensure_ascii=False, separators=(",", ":")),
+        ))
+        memory_id = self.append_memory(claim)
+
+        result = self.build(commit=False)
+
+        entry = self.entry_by_id(
+            result, self.ids["active_room"], "MEMORY", memory_id)
+        self.assertEqual(entry["publish_status"], "EMITTED")
+        self.assertEqual(entry["fields"]["claim"], claim)
+
+        for value in (
+                {"benign_key": "benign value"},
+                {'quoted "benign" key': r"benign \a\ value"},
+                {1: "non-string keys stay outside the JSON public boundary"}):
+            high, _ = _scan_content(value)
+            self.assertFalse(high)
+
+    def test_S6a_unc_dict_keys_are_blocked_across_semantic_layers(self):
+        unc_key = r"\\server\share"
+        nested = {"outer": {unc_key: "nested"}}
+        claim = "\n".join((
+            ENGINEERING_RECEIPT_MARKER,
+            "facts:",
+            "- " + json.dumps(
+                {unc_key: "claim-key"}, separators=(",", ":")),
+        ))
+
+        for value in ({unc_key: "raw"}, nested, {"claim": claim}):
+            high, _ = _scan_content(value)
+            self.assertIn(HIGH_RISK_SECRET_PATTERNS[7].pattern, high)
+
+        json_content = json.dumps(
+            {unc_key: "escaped-key"}, separators=(",", ":"))
+        high, _ = _scan_output_content(
+            "rooms/test/memories.json", json_content)
+        self.assertIn(HIGH_RISK_SECRET_PATTERNS[7].pattern, high)
+        high, _ = _scan_output_content(
+            "catalog/knowledge-map.jsonl", json_content + "\n")
+        self.assertIn(HIGH_RISK_SECRET_PATTERNS[7].pattern, high)
+
+    def test_S6b_unc_key_blocks_builder_entity_and_claim_end_to_end(self):
+        unc_key = r"\\server\share"
+        memory_id = "MEM-" + ulid()
+        memory = make_memory(
+            memory_id, self.ids["active_room"], "benign claim",
+            provenance_refs=[self.ids["prov_a"]])
+        memory["extensions"] = {"metadata": {unc_key: "present"}}
+        event = self.eng.append_event(
+            event_id=new_event_id(), event_type="ENTITY_CREATED",
+            producer="INGESTOR", payload={
+                "entity_type": "MEMORY", "entity_id": memory_id,
+                "entity": memory,
+            })
+        self.proj.apply_event(event)
+        claim = "\n".join((
+            ENGINEERING_RECEIPT_MARKER,
+            "facts:",
+            "- " + json.dumps(
+                {unc_key: "claim-key"}, separators=(",", ":")),
+        ))
+        claim_memory_id = self.append_memory(claim)
+
+        result = self.build(commit=False)
+
+        for blocked_id in (memory_id, claim_memory_id):
+            entry = self.entry_by_id(
+                result, self.ids["active_room"], "MEMORY", blocked_id)
+            self.assertEqual(
+                entry["publish_status"], "READMODEL_PUBLISH_BLOCKED")
+            self.assertEqual(entry["publish_reason"], "secret_pattern_hit")
+
+    def test_S6_true_unc_remains_blocked_across_semantic_layers(self):
+        claims = [
+            r"\\Server\Share\file.txt",
+            "\n".join((
+                ENGINEERING_RECEIPT_MARKER,
+                "facts:",
+                "- " + json.dumps(
+                    {"fact": r"\\server\share\nested.txt"},
+                    separators=(",", ":")),
+            )),
+            "\n".join((
+                ENGINEERING_RECEIPT_MARKER,
+                "facts:",
+                "- " + json.dumps({
+                    "fact": json.dumps(
+                        {"path": r"\\SERVER\Share\deep.txt"},
+                        separators=(",", ":")),
+                }, separators=(",", ":")),
+            )),
+        ]
+        memory_ids = [self.append_memory(claim) for claim in claims]
+
+        result = self.build(commit=False)
+
+        for memory_id in memory_ids:
+            entry = self.entry_by_id(
+                result, self.ids["active_room"], "MEMORY", memory_id)
+            self.assertEqual(
+                entry["publish_status"], "READMODEL_PUBLISH_BLOCKED")
+            self.assertEqual(entry["publish_reason"], "secret_pattern_hit")
+        high, _ = _scan_output_content(
+            "rooms/test/memories.json",
+            json.dumps({"value": r"\\server\share"}))
+        self.assertIn(HIGH_RISK_SECRET_PATTERNS[7].pattern, high)
+
+    def test_S7_malformed_structured_claim_falls_back_to_raw_scan(self):
+        malformed = "\n".join((
+            ENGINEERING_RECEIPT_MARKER,
+            "facts:",
+            r'- {"\\server\share":"malformed"',
+        ))
+
+        high, _ = _scan_content({"claim": malformed})
+
+        self.assertIn(HIGH_RISK_SECRET_PATTERNS[7].pattern, high)
+        with self.assertRaises(BuildInvalidError):
+            _scan_output_content(
+                "rooms/test/memories.json", '{"value":"unterminated}')
 
     # ======================================================================
     # Determinism T1-T4

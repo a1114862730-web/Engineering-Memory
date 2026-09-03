@@ -196,6 +196,38 @@ def test_atomic_rebuild_is_semantically_identical(tmp_path):
     assert not list(run_root.glob(".goal-ledger.jsonl.*.tmp"))
 
 
+def test_rebuild_preserves_historical_receipt_for_failed_candidate(tmp_path):
+    receipt = _receipt()
+    candidate = _candidate(receipt, status="FAILED")
+    candidate["commit_report"] = {
+        "status": "DOWNSTREAM_PROJECTION_FAILED",
+        "journal_effects": {
+            "events_appended": 2,
+            "sequence_delta": 2,
+            "checkpoint_created": True,
+        },
+    }
+    canonical_root = tmp_path / "canonical"
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    _save_receipt_envelope(canonical_root, receipt, candidate)
+    (run_root / "candidates.jsonl").write_text(
+        canonical_json(candidate) + "\n", encoding="utf-8", newline="")
+    store = GoalLedgerStore(run_root, canonical_root)
+    historical = store.emit(
+        "RECEIPT_ACCEPTED", candidate=candidate, receipt=receipt)
+
+    first = store.rebuild()
+    second = store.rebuild()
+
+    assert first == second == [historical]
+    assert [row["event_type"] for row in first] == ["RECEIPT_ACCEPTED"]
+    assert all("candidate_ref" not in row for row in first)
+    assert candidate["prepared_at"]
+    assert candidate["review_packet_digest"]
+    assert candidate["status"] == "FAILED"
+
+
 def test_ledger_write_has_no_candidate_canonical_or_approval_effect(tmp_path):
     receipt = _receipt()
     candidate = _candidate(receipt)

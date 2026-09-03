@@ -70,7 +70,9 @@ def build_health(canonical_root_dir=None, run_dir_path=None,
             report["fts"] = canon.fts.health()
         except Exception as exc:
             report["fts"] = {"health": "ERROR", "error": repr(exc)}
-    report["read_model"] = readmodel_health(rm_dir)
+    report["read_model"] = readmodel_health(
+        rm_dir,
+        expected_canonical_revision=report["canonical"]["revision"])
     candidates = store.all()
     if project_id is not None:
         candidates = [candidate for candidate in candidates
@@ -153,8 +155,8 @@ def self_entity_count(canon):
     return counts
 
 
-def readmodel_health(rm_dir):
-    """Read Model 输出目录健康：目录/清单/catalog 存在 + 条目计数。"""
+def readmodel_health(rm_dir, expected_canonical_revision=None):
+    """派生 Read Model 健康：结构完整且 revision 与 Canonical 一致才是 OK。"""
     if not rm_dir.exists():
         return {"status": "MISSING", "path": str(rm_dir)}
     manifest = rm_dir / "manifest.json"
@@ -163,12 +165,30 @@ def readmodel_health(rm_dir):
         return {"status": "PARTIAL", "path": str(rm_dir),
                 "manifest": manifest.exists(), "catalog": catalog.exists()}
     try:
+        manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
         catalog_data = json.loads(catalog.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {"status": "CORRUPT", "path": str(rm_dir)}
+    if (not isinstance(manifest_data, dict)
+            or manifest_data.get("build_status") != "READY"
+            or not isinstance(manifest_data.get("canonical_revision"), str)):
+        return {"status": "CORRUPT", "path": str(rm_dir)}
     rooms = catalog_data.get("rooms") if isinstance(catalog_data, dict) else None
-    return {"status": "OK", "path": str(rm_dir),
-            "room_count": len(rooms) if isinstance(rooms, list) else 0}
+    if not isinstance(rooms, list):
+        return {"status": "CORRUPT", "path": str(rm_dir)}
+    projected_revision = manifest_data["canonical_revision"]
+    result = {
+        "status": "OK", "path": str(rm_dir),
+        "room_count": len(rooms),
+        "canonical_revision": projected_revision,
+    }
+    if (expected_canonical_revision is not None
+            and projected_revision != expected_canonical_revision):
+        result.update({
+            "status": "STALE",
+            "expected_canonical_revision": expected_canonical_revision,
+        })
+    return result
 
 
 def ingestion_audit(data_dir, allowed_room_ids=None):

@@ -55,6 +55,7 @@ READMODEL_SCHEMA_VERSION = "0.1"
 BUILDER_VERSION = "0.1.0"
 DEFAULT_OUTPUT_DIRNAME = "generated-v0.1"
 FRONTDOOR_MARKER = "EMH_FRONTDOOR_V1"
+ENGINEERING_RECEIPT_MARKER = "ENGINEERING_FACT_RECEIPT_V1"
 
 BUILD_STATUS_READY = "READY"
 BUILD_STATUS_BUILDING = "BUILDING"
@@ -221,22 +222,79 @@ def _scan_text(text):
     return high, kw
 
 
+def _scan_engineering_receipt_claim(text, high, kw):
+    """按语义扫描 ReceiptGateway._claim() 的确定性结构化摘要。
+
+    claim 中的 ``resulting_state=<JCS>`` 与 ``- <JCS>`` 是 serialized
+    structured facts，而不是原始文本。先还原 JSON semantic values，避免 JSON
+    escape representation 被 UNC pattern 误判；任何无法解析的片段仍按原始文本
+    fail-closed 扫描。
+    """
+    lines = text.splitlines()
+    if not lines or lines[0] != ENGINEERING_RECEIPT_MARKER:
+        return False
+    for line in lines[1:]:
+        encoded = None
+        if line.startswith("- "):
+            encoded = line[2:]
+        elif "=" in line:
+            encoded = line.split("=", 1)[1]
+        if encoded and encoded[0] in "{[\"":
+            try:
+                semantic = json.loads(encoded)
+            except json.JSONDecodeError:
+                semantic = None
+            else:
+                _scan_content(semantic, high, kw)
+                continue
+        hits, keywords = _scan_text(line)
+        high.update(hits)
+        kw.update(keywords)
+    return True
+
+
 def _scan_content(value, high=None, kw=None):
     """递归扫描实体所有字符串内容（含 extensions 等未发布字段——BLOCK 判定必须基于
     完整 canonical 内容，而不是已白名单化后的子集）。"""
     high = set() if high is None else high
     kw = set() if kw is None else kw
     if isinstance(value, str):
-        h, k = _scan_text(value)
-        high.update(h)
-        kw.update(k)
+        if not _scan_engineering_receipt_claim(value, high, kw):
+            h, k = _scan_text(value)
+            high.update(h)
+            kw.update(k)
     elif isinstance(value, list):
         for item in value:
             _scan_content(item, high, kw)
     elif isinstance(value, dict):
-        for item in value.values():
+        for key, item in value.items():
+            _scan_content(key, high, kw)
             _scan_content(item, high, kw)
     return high, kw
+
+
+def _scan_output_content(path, content):
+    """扫描 Read Model 输出的逻辑内容，而不是 JSON escape representation。"""
+    if path.endswith(".json"):
+        try:
+            return _scan_content(json.loads(content))
+        except json.JSONDecodeError as exc:
+            raise BuildInvalidError(
+                "READ MODEL INVALID: 输出文件 %s 不是有效 JSON" % path) from exc
+    if path.endswith(".jsonl"):
+        high, kw = set(), set()
+        for line_number, line in enumerate(content.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise BuildInvalidError(
+                    "READ MODEL INVALID: 输出文件 %s 第 %d 行不是有效 JSON"
+                    % (path, line_number)) from exc
+            _scan_content(value, high, kw)
+        return high, kw
+    return _scan_text(content)
 
 
 def _room_slug(room_id):
@@ -1125,9 +1183,10 @@ class ReadModelBuilder:
                 if summary["detail_pointer"] not in files:
                     raise BuildInvalidError("READ MODEL INVALID: 实体指针不可解析 %s"
                                             % summary["detail_pointer"])
-        # 全量文本二次扫描（纵深防御）：高风险 pattern 命中 -> INVALID
+        # 全量输出二次扫描（纵深防御）：JSON/JSONL 按 semantic values 扫描，
+        # 其余文本按原始内容扫描；高风险 pattern 命中 -> INVALID。
         for path, content in files.items():
-            high, _ = _scan_text(content)
+            high, _ = _scan_output_content(path, content)
             if high:
                 raise BuildInvalidError(
                     "READ MODEL INVALID: 输出文件 %s 命中高风险 pattern %s"

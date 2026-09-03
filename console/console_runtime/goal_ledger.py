@@ -259,7 +259,9 @@ class GoalLedgerStore:
             if receipt is None:
                 continue
             event_types = ["RECEIPT_ACCEPTED"]
-            if (candidate.get("prepared_at")
+            if (candidate.get("status") in (
+                    "READY_FOR_REVIEW", "APPROVED", "REJECTED")
+                    and candidate.get("prepared_at")
                     and candidate.get("review_packet_digest")):
                 event_types.append("CANDIDATE_READY")
             if candidate.get("status") == "APPROVED":

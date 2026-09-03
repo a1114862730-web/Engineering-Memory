@@ -48,6 +48,16 @@ _OBSERVATION_FIELDS = frozenset({
 _RFC3339_TIMESTAMP = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 _MAX_OBSERVATION_TARGET_CHARS = 1024
+_INCOMPLETE_INGESTION_STATUSES = frozenset({
+    "PARTIALLY_COMMITTED",
+    "COMMITTED_UNCHECKPOINTED",
+    "DOWNSTREAM_PROJECTION_FAILED",
+})
+
+
+def _candidate_incomplete(candidate):
+    report = (candidate or {}).get("commit_report") or {}
+    return report.get("status") in _INCOMPLETE_INGESTION_STATUSES
 
 
 class ReceiptGateway:
@@ -155,9 +165,7 @@ class ReceiptGateway:
                 ingestion_status = INGESTION_ACCEPTED
                 reason_code = "HISTORICAL_INGESTION_REPLAY"
                 effect = "EXISTING_HISTORICAL_INGESTION"
-            elif historical_status in (
-                    "PARTIALLY_COMMITTED", "COMMITTED_UNCHECKPOINTED",
-                    "DOWNSTREAM_PROJECTION_FAILED"):
+            elif historical_status in _INCOMPLETE_INGESTION_STATUSES:
                 ingestion_status = INGESTION_CONFLICT
                 reason_code = "HISTORICAL_INGESTION_INCOMPLETE"
                 effect = "UNKNOWN_REQUIRES_RECONCILIATION"
@@ -291,6 +299,12 @@ class ReceiptGateway:
                         reason = "MACHINE_CONTRACT_COMMITTED"
                         canonical_effect = "CANONICAL_COMMITTED"
                         approved_by = MACHINE_CONTRACT_APPROVER
+                    elif _candidate_incomplete(promoted):
+                        # Journal/checkpoint persistence precedes downstream
+                        # projection. Never report NONE after durable effects.
+                        status = INGESTION_CONFLICT
+                        reason = "CONTROLLED_APPROVE_REJECTED"
+                        canonical_effect = "UNKNOWN_REQUIRES_RECONCILIATION"
                     else:
                         status = INGESTION_REJECTED
                         reason = "CONTROLLED_APPROVE_REJECTED"
@@ -307,7 +321,9 @@ class ReceiptGateway:
                 canonical_effect=canonical_effect)
             ledger_candidate = self.write_loop.store.get(candidate["candidate_id"])
             ledger_warnings = []
-            if prepared.get("status") == "READY_FOR_REVIEW":
+            if (prepared.get("status") == "READY_FOR_REVIEW"
+                    and ledger_candidate.get("status") in (
+                        "READY_FOR_REVIEW", "APPROVED")):
                 ledger_events = ["RECEIPT_ACCEPTED", "CANDIDATE_READY"]
                 if ledger_candidate.get("status") == "APPROVED":
                     ledger_events.append("CANDIDATE_APPROVED")
@@ -499,10 +515,13 @@ class ReceiptGateway:
                     body, receipt, transport_actor, transport, None)
             except (WriteLoopError, ValueError):
                 candidate = self.write_loop.store.get(candidate["candidate_id"])
-        status = (INGESTION_ACCEPTED if candidate.get("status") == "APPROVED"
+        incomplete = _candidate_incomplete(candidate)
+        status = (INGESTION_CONFLICT if incomplete
+                  else INGESTION_ACCEPTED if candidate.get("status") == "APPROVED"
                   else INGESTION_REVIEW if candidate.get("status") == "READY_FOR_REVIEW"
                   else INGESTION_REJECTED)
-        effect = ("EXISTING_CANONICAL" if status == INGESTION_ACCEPTED
+        effect = ("UNKNOWN_REQUIRES_RECONCILIATION" if incomplete
+                  else "EXISTING_CANONICAL" if status == INGESTION_ACCEPTED
                   else "NONE_PENDING_HUMAN_REVIEW" if status == INGESTION_REVIEW
                   else "NONE")
         body = self._base(
@@ -515,11 +534,12 @@ class ReceiptGateway:
             receipt=receipt, receipt_digest=digest,
             candidate_id=candidate["candidate_id"],
             canonical_revision=snapshot["revision"], canonical_effect=effect)
-        ledger_events = ["RECEIPT_ACCEPTED"]
-        if candidate.get("prepared_at") and candidate.get("review_packet_digest"):
-            ledger_events.append("CANDIDATE_READY")
-        body["warnings"].extend(self._emit_goal_ledger(
-            candidate, receipt, tuple(ledger_events)))
+        if not incomplete:
+            ledger_events = ["RECEIPT_ACCEPTED"]
+            if candidate.get("prepared_at") and candidate.get("review_packet_digest"):
+                ledger_events.append("CANDIDATE_READY")
+            body["warnings"].extend(self._emit_goal_ledger(
+                candidate, receipt, tuple(ledger_events)))
         replay_policy = self._bind_policy_actor(
             self.policy.evaluate("receipt.submit", scope=scope),
             transport_actor)
