@@ -92,6 +92,31 @@ Receipt 是 closed envelope：任何未列入 `required_fields` 或 `optional_fi
 `REVIEW_REQUIRED` 表示 `MANUAL`、证据不完整或 high-impact 边界，
 `canonical_effect=NONE_PENDING_HUMAN_REVIEW`。
 
+### 3.1 Current Context 导航语义
+
+`MAINLINE_NAVIGATION` 是唯一显式改变项目 Primary Mainline 的 Receipt semantic。
+它必须在 `outcome.resulting_state` 中同时提供：
+
+```yaml
+active_goal: GOAL-...
+lane_state: ACTIONABLE | EXTERNAL_WAIT | INTERNAL_BLOCKED
+current_phase: ...
+latest_decision: ...
+next_action: ...
+blockers: []
+```
+
+`lane_state` 只能来自上述显式字段；不得从 blocker class、friction owner、Goal 名称
+或自由文本推断。存在有效、已批准且 Canonical checkpoint-bound 的
+`MAINLINE_NAVIGATION` 后，普通 Receipt 只记录自身工程事实，不能再通过 `/goal_id`
+回退覆盖主线。只有不存在有效显式 Anchor 时，历史 `/goal_id` 选择规则才作为 legacy
+fallback 保留。
+
+Current Context 可读取键闭集为 `active_goal`、`current_phase`、`latest_decision`、
+`next_action`、`blockers`、`lane_state`；Bootstrap 另外投影有界
+`parallel_lanes`。自创 `resulting_state` 键不会获得投影语义。并行 lane 仅从未 closeout
+Goal 的最新显式 `lane_state` checkpoint 派生，不做历史回填、优先级、评分或调度。
+
 ## 4. Candidate Action Registry
 
 Wire action 使用不带 namespace 的精确字符串：

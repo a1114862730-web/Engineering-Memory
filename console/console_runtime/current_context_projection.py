@@ -13,7 +13,7 @@ from ingestion.envelope import payload_to_bytes, validate_envelope
 from ingestion.receipt import load_envelope
 from runtime.jcs import canonical_json
 
-from .contracts import receipt_semantic_profile
+from .contracts import CURRENT_CONTEXT_LANE_STATES, receipt_semantic_profile
 from .goal_projection import approved_closeout_candidate
 from .receipt_schema import normalize_receipt
 
@@ -35,6 +35,8 @@ _TASK_COMPLETION_RECEIPT_TYPES = frozenset({
 })
 _TASK_COMPLETION_RESULTS = frozenset({"PASS"})
 _POLICY_RECEIPT_TYPES = frozenset({"POLICY_RECONCILIATION"})
+_MAINLINE_NAVIGATION_RECEIPT_TYPE = "MAINLINE_NAVIGATION"
+_LANE_STATES = frozenset(CURRENT_CONTEXT_LANE_STATES)
 
 
 def empty_projection(reason="DATA_MISSING"):
@@ -50,6 +52,7 @@ def empty_projection(reason="DATA_MISSING"):
             }
             for field in FIELD_NAMES
         },
+        "parallel_lanes": [],
     }
 
 
@@ -121,7 +124,9 @@ def _field_values(receipt, *, structured_only=False):
     state, state_prefix = _exact_goal_state(receipt)
     values = {}
 
-    for field in ("active_goal", "current_phase", "next_action", "blockers"):
+    for field in (
+            "active_goal", "lane_state", "current_phase", "next_action",
+            "blockers"):
         if field in state and state[field] is not None:
             values[field] = (state[field], state_prefix + "/" + field)
     if ("current_phase" not in values
@@ -160,6 +165,13 @@ def _policy_execution_anchor(receipt):
 def _source_field_values(receipt, *, structured_only=False):
     values = _field_values(receipt, structured_only=structured_only)
     receipt_type = _action_name(receipt.get("receipt_type"))
+    state, _state_prefix = _exact_goal_state(receipt)
+    if (receipt_type != _MAINLINE_NAVIGATION_RECEIPT_TYPE
+            and state.get("lane_state") is not None
+            and "active_goal" not in state):
+        # New lane-only facts never inherit the legacy /goal_id mainline
+        # fallback.  Historical Receipts without lane_state retain it.
+        values.pop("active_goal", None)
     if (receipt_type in _POLICY_RECEIPT_TYPES
             and not _policy_execution_anchor(receipt)):
         # A standing policy remains relevant evidence, but it cannot become the
@@ -242,6 +254,17 @@ def _source_timestamp(candidate, receipt):
     if isinstance(observation_time, str) and observation_time.strip():
         return _normalized_timestamp(observation_time)
     return _normalized_timestamp(_candidate_timestamp(candidate))
+
+
+def _valid_rfc3339_utc_comparable(value):
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        parsed = datetime.fromisoformat(
+            value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
 
 
 def _checkpoint_bound(candidate):
@@ -364,6 +387,11 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
             # terminal for the complete same-Goal chain.  No reopen semantic
             # exists, so later operational Receipts cannot revive that Goal.
             continue
+        receipt_type = _action_name(receipt.get("receipt_type"))
+        state, _state_prefix = _exact_goal_state(receipt)
+        if (receipt_type == _MAINLINE_NAVIGATION_RECEIPT_TYPE
+                and state.get("active_goal") in closed_goal_ids):
+            continue
         conditional = eligibility == "CONDITIONAL"
 
         if status == "APPROVED":
@@ -421,6 +449,113 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
                 "timestamp": _source_timestamp(candidate, receipt),
             })
     return sources
+
+
+def _valid_mainline_anchor(source):
+    required = {
+        "active_goal", "lane_state", "current_phase", "latest_decision",
+        "next_action", "blockers",
+    }
+    values = source["values"]
+    return bool(
+        _action_name(source["receipt"].get("receipt_type"))
+        == _MAINLINE_NAVIGATION_RECEIPT_TYPE
+        and source["candidate"].get("status") == "APPROVED"
+        and _checkpoint_bound(source["candidate"])
+        and required.issubset(values)
+        and values["lane_state"][0] in _LANE_STATES
+        and _valid_rfc3339_utc_comparable(source["timestamp"])
+    )
+
+
+def _explicit_mainline_source(sources, evidence_gaps):
+    anchors = []
+    for source in sources:
+        if _valid_mainline_anchor(source):
+            anchors.append(source)
+    if not anchors:
+        return None, None, False
+    latest_at = max(source["timestamp"] for source in anchors)
+    latest = [source for source in anchors
+              if source["timestamp"] == latest_at]
+    goals = {
+        canonical_json(source["values"]["active_goal"][0])
+        for source in latest
+    }
+    if len(goals) != 1:
+        evidence_gaps.append("ACTIVE_GOAL_SOURCE_CONFLICT")
+        return _gap("SOURCE_CONFLICT"), None, True
+    chosen = sorted(
+        latest,
+        key=lambda source: source["candidate"].get("candidate_id") or "")[0]
+    value, path = chosen["values"]["active_goal"]
+    return _available(
+        value,
+        _source(
+            chosen["candidate"], chosen["receipt"],
+            priority=chosen["priority"],
+            source_type="EXPLICIT_MAINLINE_NAVIGATION", path=path,
+        )), chosen, True
+
+
+def _parallel_lanes(sources, primary_goal, evidence_gaps):
+    by_goal = {}
+    for source in sources:
+        if (source["candidate"].get("status") != "APPROVED"
+                or not _checkpoint_bound(source["candidate"])
+                or "lane_state" not in source["values"]
+                or not _valid_rfc3339_utc_comparable(source["timestamp"])
+                or (_action_name(source["receipt"].get("receipt_type"))
+                    == _MAINLINE_NAVIGATION_RECEIPT_TYPE
+                    and not _valid_mainline_anchor(source))):
+            continue
+        lane_state = source["values"]["lane_state"][0]
+        goal_id = source["receipt"].get("goal_id")
+        if not goal_id or goal_id == primary_goal or lane_state not in _LANE_STATES:
+            continue
+        by_goal.setdefault(goal_id, []).append(source)
+
+    lanes = []
+    for goal_id in sorted(by_goal):
+        goal_sources = by_goal[goal_id]
+        latest_at = max(source["timestamp"] for source in goal_sources)
+        latest = [source for source in goal_sources
+                  if source["timestamp"] == latest_at]
+        signatures = set()
+        for source in latest:
+            signatures.add(canonical_json({
+                field: (source["values"][field][0]
+                        if field in source["values"] else None)
+                for field in (
+                    "lane_state", "current_phase", "next_action", "blockers")
+            }))
+        if len(signatures) != 1:
+            evidence_gaps.append(
+                "PARALLEL_LANE_SOURCE_CONFLICT:%s" % goal_id)
+            continue
+        chosen = sorted(
+            latest,
+            key=lambda source: source["candidate"].get("candidate_id") or "")[0]
+        values = chosen["values"]
+        lane_state, lane_path = values["lane_state"]
+
+        def lane_value(field):
+            selected = values.get(field)
+            return selected[0] if selected is not None else None
+
+        lanes.append({
+            "goal_id": goal_id,
+            "lane_state": lane_state,
+            "current_phase": lane_value("current_phase"),
+            "next_action": lane_value("next_action"),
+            "blockers": lane_value("blockers"),
+            "source_ref": _source(
+                chosen["candidate"], chosen["receipt"],
+                priority=chosen["priority"],
+                source_type=chosen["source_type"], path=lane_path,
+            )["locator"],
+        })
+    return lanes
 
 
 def _source_goal(source):
@@ -524,18 +659,39 @@ def build_current_context_projection(*, recall, project_id,
     sources = _candidate_sources(
         list(candidates), project_id, data_dir,
         receipt_loader or _load_candidate_receipt, evidence_gaps)
-    active_goal, active_source = _select_source(
-        "active_goal", sources, evidence_gaps, return_chosen=True)
+    active_goal, active_source, explicit_anchor_present = \
+        _explicit_mainline_source(sources, evidence_gaps)
+    if not explicit_anchor_present:
+        legacy_sources = [
+            source for source in sources
+            if (_action_name(source["receipt"].get("receipt_type"))
+                != _MAINLINE_NAVIGATION_RECEIPT_TYPE)
+        ]
+        active_goal, active_source = _select_source(
+            "active_goal", legacy_sources, evidence_gaps, return_chosen=True)
+    navigation_candidate_sources = [
+        source for source in sources
+        if (_action_name(source["receipt"].get("receipt_type"))
+            != _MAINLINE_NAVIGATION_RECEIPT_TYPE
+            or _valid_mainline_anchor(source))
+    ]
     projection["active_goal"] = active_goal
     active_goal_value = (active_goal.get("value")
                          if active_goal.get("status") == "AVAILABLE" else None)
     anchor_timestamp = (active_source.get("timestamp")
                         if active_source is not None else None)
     navigation_sources = {}
-    for field in _NAVIGATION_ANCHOR_FIELDS:
-        projection[field], navigation_sources[field] = _select_source(
-            field, sources, evidence_gaps, active_goal=active_goal_value,
-            anchor_timestamp=anchor_timestamp, return_chosen=True)
+    if explicit_anchor_present and active_source is None:
+        for field in _NAVIGATION_ANCHOR_FIELDS:
+            projection[field] = _gap("SOURCE_CONFLICT")
+            navigation_sources[field] = None
+        projection["blockers"] = _gap("SOURCE_CONFLICT")
+    else:
+        for field in _NAVIGATION_ANCHOR_FIELDS:
+            projection[field], navigation_sources[field] = _select_source(
+                field, navigation_candidate_sources, evidence_gaps,
+                active_goal=active_goal_value,
+                anchor_timestamp=anchor_timestamp, return_chosen=True)
 
     selected_navigation_sources = [
         navigation_sources[field] for field in _NAVIGATION_ANCHOR_FIELDS
@@ -545,15 +701,21 @@ def build_current_context_projection(*, recall, project_id,
         source["receipt"].get("receipt_id")
         for source in selected_navigation_sources
     }
-    if (len(selected_navigation_sources) == len(_NAVIGATION_ANCHOR_FIELDS)
+    if explicit_anchor_present and active_source is None:
+        pass
+    elif (len(selected_navigation_sources) == len(_NAVIGATION_ANCHOR_FIELDS)
             and len(navigation_receipts) == 1):
         projection["blockers"] = _select_navigation_blockers(
-            selected_navigation_sources[0], sources, evidence_gaps)
+            selected_navigation_sources[0], navigation_candidate_sources,
+            evidence_gaps)
     else:
         projection["blockers"] = _select_source(
-            "blockers", sources, evidence_gaps,
+            "blockers", navigation_candidate_sources, evidence_gaps,
             active_goal=active_goal_value,
             anchor_timestamp=anchor_timestamp)
+
+    projection["parallel_lanes"] = _parallel_lanes(
+        sources, active_goal_value, evidence_gaps)
 
     if canonical_decision is not None:
         decision_id = canonical_decision.get("entity_id")

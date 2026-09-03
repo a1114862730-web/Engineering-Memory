@@ -65,14 +65,39 @@ ReceiptSemanticProfile = namedtuple(
         "candidate_type", "claim_domain", "canonical_entity_type",
         "canonical_memory_type", "recall_intents",
         "current_context_eligibility", "retrospective",
-        "true_goal_closeout",
+        "true_goal_closeout", "current_context_effect",
+        "required_resulting_state_fields",
     ),
+)
+
+CURRENT_CONTEXT_LANE_STATES = (
+    "ACTIONABLE",
+    "EXTERNAL_WAIT",
+    "INTERNAL_BLOCKED",
+)
+MAINLINE_NAVIGATION_REQUIRED_FIELDS = (
+    "active_goal",
+    "lane_state",
+    "current_phase",
+    "latest_decision",
+    "next_action",
+    "blockers",
+)
+CURRENT_CONTEXT_PROJECTION_READABLE_FIELDS = (
+    "active_goal",
+    "current_phase",
+    "latest_decision",
+    "next_action",
+    "blockers",
+    "parallel_lanes",
 )
 
 
 def _receipt_profile(candidate_type, claim_domain, recall_intents, *,
                      current_context_eligibility, retrospective,
-                     true_goal_closeout=False):
+                     true_goal_closeout=False,
+                     current_context_effect="ENGINEERING_FACT_ONLY",
+                     required_resulting_state_fields=()):
     return ReceiptSemanticProfile(
         candidate_type=candidate_type,
         claim_domain=claim_domain,
@@ -82,12 +107,20 @@ def _receipt_profile(candidate_type, claim_domain, recall_intents, *,
         current_context_eligibility=current_context_eligibility,
         retrospective=bool(retrospective),
         true_goal_closeout=bool(true_goal_closeout),
+        current_context_effect=current_context_effect,
+        required_resulting_state_fields=tuple(
+            required_resulting_state_fields),
     )
 
 
 _CURRENT_ENGINEERING = _receipt_profile(
     "EXPLICIT_REMEMBER", "INTERPRETATION", ("CURRENT_CONTEXT", "HISTORY"),
     current_context_eligibility="DIRECT", retrospective=False)
+_MAINLINE_NAVIGATION = _receipt_profile(
+    "EXPLICIT_REMEMBER", "INTERPRETATION", ("CURRENT_CONTEXT", "HISTORY"),
+    current_context_eligibility="DIRECT", retrospective=False,
+    current_context_effect="EXPLICIT_PRIMARY_MAINLINE",
+    required_resulting_state_fields=MAINLINE_NAVIGATION_REQUIRED_FIELDS)
 _HISTORICAL_ENGINEERING = _receipt_profile(
     "EXPLICIT_REMEMBER", "INTERPRETATION", ("HISTORY", "EVIDENCE"),
     current_context_eligibility="CONDITIONAL", retrospective=True)
@@ -109,6 +142,9 @@ _TRUE_GOAL_CLOSEOUT = _receipt_profile(
     true_goal_closeout=True)
 
 RECEIPT_SEMANTIC_PROFILES = {
+    # This is the sole explicit authority for selecting the project mainline.
+    "MAINLINE_NAVIGATION": _MAINLINE_NAVIGATION,
+
     # Active construction records may supply explicit current goal state.
     "CONSTRUCTION": _CURRENT_ENGINEERING,
     "FIX": _CURRENT_ENGINEERING,
@@ -197,6 +233,9 @@ def receipt_semantic_contract(profile):
         "current_context_force_include": False,
         "history_or_retrospective": profile.retrospective,
         "true_goal_closeout": profile.true_goal_closeout,
+        "current_context_effect": profile.current_context_effect,
+        "required_resulting_state_fields": list(
+            profile.required_resulting_state_fields),
     }
 
 # Candidate 必填字段（EMH_MEMORY_CANDIDATE_V1 最小契约；缺省值由 store 填充）

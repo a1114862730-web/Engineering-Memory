@@ -1216,6 +1216,92 @@ def test_live_receipt_chain_closeout_cuts_off_current_context_goal(receipt_world
         "action": "GOAL-B-ACTION"}
 
 
+def test_live_bootstrap_projects_explicit_mainline_and_bounded_parallel_lanes(
+        receipt_world):
+    gateway = receipt_world["gateway"]
+    main_goal = "GOAL-PHASE4-MAINLINE"
+    mainline = make_receipt(gateway, **{
+        "goal_id": main_goal,
+        "task_id": "DECLARE-PHASE4-MAINLINE",
+        "receipt_type": "MAINLINE_NAVIGATION",
+        "outcome": {"result": "PASS", "resulting_state": {
+            "active_goal": main_goal,
+            "lane_state": "ACTIONABLE",
+            "current_phase": "PHASE_4",
+            "latest_decision": "CONTINUE_PHASE_4",
+            "next_action": "IMPLEMENT_WS1",
+            "blockers": [],
+        }},
+        "next_actions": [],
+        "unresolved": [],
+        "extensions": {"observation": observation(
+            "2026-09-03T01:00:00Z", "phase4-mainline", target="goal")},
+    })
+    submitted = gateway.submit_engineering_receipt(mainline)
+    assert submitted["candidate_status"] == "APPROVED"
+
+    for index, lane_state in enumerate((
+            "EXTERNAL_WAIT", "ACTIONABLE", "INTERNAL_BLOCKED"), 1):
+        lane_goal = "GOAL-PARALLEL-%d" % index
+        lane = make_receipt(gateway, **{
+            "goal_id": lane_goal,
+            "task_id": "RECORD-LANE-%d" % index,
+            "receipt_type": "TASK_COMPLETED",
+            "outcome": {"result": "PASS", "resulting_state": {
+                "lane_state": lane_state,
+                "current_phase": "LANE-PHASE-%d" % index,
+                "latest_decision": "LANE-DECISION-%d" % index,
+                "next_action": "LANE-ACTION-%d" % index,
+                "blockers": (["WAIT-%d" % index]
+                             if lane_state != "ACTIONABLE" else []),
+            }},
+            "facts": [{"large_historical_blob": "x" * 2000}],
+            "next_actions": [],
+            "unresolved": [],
+            "extensions": {"observation": observation(
+                "2026-09-03T0%d:00:00Z" % (index + 1),
+                "lane-%d" % index, target="goal")},
+        })
+        lane_result = gateway.submit_engineering_receipt(lane)
+        assert lane_result["candidate_status"] == "APPROVED"
+
+    context = restore_engineering_context(gateway, "project:sandbox-alpha")
+    projection = context["current_context"]["projection"]
+    lanes = projection["parallel_lanes"]
+
+    assert context["status"] == "ENGINEERING_CONTEXT_READY"
+    assert projection["active_goal"]["value"] == main_goal
+    assert [lane["lane_state"] for lane in lanes] == [
+        "EXTERNAL_WAIT", "ACTIONABLE", "INTERNAL_BLOCKED",
+    ]
+    assert context["working_set"]["L0_NAVIGATION"][
+        "parallel_lanes"] == lanes
+    assert all(set(lane) == {
+        "goal_id", "lane_state", "current_phase", "next_action", "blockers",
+        "source_ref",
+    } for lane in lanes)
+    assert "large_historical_blob" not in json.dumps(lanes)
+    assert context["working_set"]["L1_CURRENT_GOAL_WORKING_SET"][
+        "full_historical_claim_blobs_included"] is False
+
+    ordinary = make_receipt(gateway, **{
+        "goal_id": "GOAL-PARALLEL-1",
+        "task_id": "ORDINARY-FIX-MUST-NOT-HIJACK",
+        "receipt_type": "FIX",
+        "outcome": {"result": "PASS", "resulting_state": {
+            "current_phase": "AUTH3-REPLIED",
+        }},
+        "extensions": {"observation": observation(
+            "2026-09-03T10:00:00Z", "ordinary-fix", target="goal")},
+    })
+    gateway.submit_engineering_receipt(ordinary)
+
+    after_ordinary = restore_engineering_context(
+        gateway, "project:sandbox-alpha")
+    assert after_ordinary["current_context"]["projection"]["active_goal"][
+        "value"] == main_goal
+
+
 def test_manual_mode_retains_routine_receipt_confirmation_boundary(receipt_world):
     gateway = OrchestratorGateway(
         canonical_root_dir=str(receipt_world["root"]),

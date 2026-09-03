@@ -79,6 +79,7 @@ def test_empty_projection_is_complete_and_fail_closed():
             "source": None,
             "reason": "READ_CHAIN_NOT_READY",
         }
+    assert projection["parallel_lanes"] == []
 
 
 def test_approved_checkpoint_receipt_preserves_current_action_and_blockers():
@@ -992,3 +993,259 @@ def test_scope_resume_phase_and_offset_timestamps_form_one_execution_anchor():
         "action": "RESUME_SAME_PACKAGE_PHASE_6"}
     assert projection["next_action"]["source"]["task_id"] == \
         "FRICTION-BURNDOWN-SUPERPACKAGE"
+
+
+def _lane_state(*, active_goal=None, lane_state="ACTIONABLE",
+                phase="PHASE-4", decision="CONTINUE", action="BUILD",
+                blockers=None):
+    state = {
+        "lane_state": lane_state,
+        "current_phase": phase,
+        "latest_decision": decision,
+        "next_action": action,
+        "blockers": [] if blockers is None else blockers,
+    }
+    if active_goal is not None:
+        state["active_goal"] = active_goal
+    return state
+
+
+def _lane_case_receipt(marker, goal_id, receipt_type, state):
+    return _receipt(
+        receipt_id="EFR-" + marker * 32,
+        goal_id=goal_id,
+        receipt_type=receipt_type,
+        outcome={"result": "PASS", "resulting_state": state},
+        decisions=[], next_actions=[], unresolved=[])
+
+
+def test_explicit_mainline_and_external_wait_parallel_lane():
+    main = _chain_candidate("CAND-MAINLINE", "2026-09-03T01:00:00Z", "1")
+    wait = _chain_candidate("CAND-AUTH3-WAIT", "2026-09-03T02:00:00Z", "2")
+    receipts = {
+        main["candidate_id"]: _lane_case_receipt(
+            "1", "GOAL-PHASE4", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-PHASE4")),
+        wait["candidate_id"]: _lane_case_receipt(
+            "2", "GOAL-AUTH3", "TASK_COMPLETED",
+            _lane_state(
+                lane_state="EXTERNAL_WAIT", phase="AUTH_3_WAITING",
+                decision="WAIT_FOR_OPENAI", action="WAIT_FOR_OPENAI",
+                blockers=["OpenAI review pending"])),
+    }
+
+    projection = _build([main, wait], receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-PHASE4"
+    assert projection["active_goal"]["source"]["type"] == \
+        "EXPLICIT_MAINLINE_NAVIGATION"
+    assert projection["parallel_lanes"] == [{
+        "goal_id": "GOAL-AUTH3",
+        "lane_state": "EXTERNAL_WAIT",
+        "current_phase": "AUTH_3_WAITING",
+        "next_action": "WAIT_FOR_OPENAI",
+        "blockers": ["OpenAI review pending"],
+        "source_ref": (
+            "receipt:EFR-" + "2" * 32
+            + "#/outcome/resulting_state/lane_state"),
+    }]
+
+
+def test_lane_only_external_wait_does_not_promote_itself_without_anchor():
+    wait = _chain_candidate("CAND-LANE-ONLY", "2026-09-03T02:00:00Z", "3")
+    receipt = _lane_case_receipt(
+        "3", "GOAL-AUTH3", "CONSTRUCTION",
+        _lane_state(lane_state="EXTERNAL_WAIT"))
+
+    projection = _build(
+        [wait], {wait["candidate_id"]: receipt})["projection"]
+
+    assert projection["active_goal"]["status"] == "EVIDENCE_GAP"
+    assert projection["parallel_lanes"][0]["goal_id"] == "GOAL-AUTH3"
+
+
+def test_legacy_direct_goal_fallback_is_unchanged_without_new_lane_state():
+    legacy = _chain_candidate("CAND-LEGACY", "2026-09-03T02:00:00Z", "4")
+    receipt = _receipt(
+        receipt_id="EFR-" + "4" * 32,
+        goal_id="GOAL-LEGACY", receipt_type="CONSTRUCTION")
+
+    projection = _build(
+        [legacy], {legacy["candidate_id"]: receipt})["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-LEGACY"
+    assert projection["parallel_lanes"] == []
+
+
+def test_later_ordinary_direct_receipt_cannot_hijack_explicit_mainline():
+    main = _chain_candidate("CAND-MAIN", "2026-09-03T01:00:00Z", "5")
+    later = _chain_candidate("CAND-LATER-FIX", "2026-09-03T03:00:00Z", "6")
+    receipts = {
+        main["candidate_id"]: _lane_case_receipt(
+            "5", "GOAL-PHASE4", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-PHASE4")),
+        later["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "6" * 32,
+            goal_id="GOAL-AUTH3", receipt_type="FIX",
+            outcome={"result": "PASS", "resulting_state": {
+                "current_phase": "AUTH3-REPLIED",
+            }}),
+    }
+
+    projection = _build([later, main], receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-PHASE4"
+
+
+def test_parallel_lane_becomes_actionable_without_becoming_primary():
+    main = _chain_candidate("CAND-MAIN-STABLE", "2026-09-03T01:00:00Z", "7")
+    waiting = _chain_candidate("CAND-WAITING", "2026-09-03T02:00:00Z", "8")
+    actionable = _chain_candidate(
+        "CAND-ACTIONABLE", "2026-09-03T03:00:00Z", "9")
+    receipts = {
+        main["candidate_id"]: _lane_case_receipt(
+            "7", "GOAL-PHASE4", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-PHASE4")),
+        waiting["candidate_id"]: _lane_case_receipt(
+            "8", "GOAL-AUTH3", "TASK_COMPLETED",
+            _lane_state(lane_state="EXTERNAL_WAIT")),
+        actionable["candidate_id"]: _lane_case_receipt(
+            "9", "GOAL-AUTH3", "TASK_COMPLETED",
+            _lane_state(
+                lane_state="ACTIONABLE", phase="AUTH3-REPLIED",
+                action="REVIEW_OPENAI_REPLY")),
+    }
+
+    projection = _build(
+        [actionable, main, waiting], receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-PHASE4"
+    assert projection["parallel_lanes"][0]["lane_state"] == "ACTIONABLE"
+    assert projection["parallel_lanes"][0]["current_phase"] == "AUTH3-REPLIED"
+
+
+def test_closed_goal_is_suppressed_before_parallel_lane_derivation():
+    main = _chain_candidate("CAND-MAIN-OPEN", "2026-09-03T01:00:00Z", "A")
+    lane = _chain_candidate("CAND-LANE-CLOSED", "2026-09-03T02:00:00Z", "B")
+    closeout = _chain_candidate(
+        "CAND-CLOSEOUT", "2026-09-03T03:00:00Z", "C")
+    closeout.update({
+        "candidate_type": "TASK_CLOSEOUT",
+        "evidence": {"source_revision": "EFR-" + "C" * 32},
+    })
+    receipts = {
+        main["candidate_id"]: _lane_case_receipt(
+            "A", "GOAL-PHASE4", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-PHASE4")),
+        lane["candidate_id"]: _lane_case_receipt(
+            "B", "GOAL-CLOSED", "TASK_COMPLETED",
+            _lane_state(lane_state="EXTERNAL_WAIT")),
+        closeout["candidate_id"]: _receipt(
+            receipt_id="EFR-" + "C" * 32,
+            goal_id="GOAL-CLOSED", receipt_type="GOAL_CLOSEOUT",
+            outcome={"result": "PASS", "resulting_state": {
+                "status": "CLOSED"}}),
+    }
+
+    projection = _build([lane, closeout, main], receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-PHASE4"
+    assert projection["parallel_lanes"] == []
+
+
+def test_equal_timestamp_mainline_conflict_fails_closed_independent_of_order():
+    first = _chain_candidate("CAND-ANCHOR-A", "2026-09-03T04:00:00Z", "D")
+    second = _chain_candidate("CAND-ANCHOR-B", "2026-09-03T04:00:00Z", "E")
+    receipts = {
+        first["candidate_id"]: _lane_case_receipt(
+            "D", "GOAL-A", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-A")),
+        second["candidate_id"]: _lane_case_receipt(
+            "E", "GOAL-B", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-B")),
+    }
+
+    for candidates in ([first, second], [second, first]):
+        result = _build(candidates, receipts)
+        assert result["projection"]["active_goal"] == {
+            "value": None,
+            "status": "EVIDENCE_GAP",
+            "source": None,
+            "reason": "SOURCE_CONFLICT",
+        }
+        assert "ACTIVE_GOAL_SOURCE_CONFLICT" in result["evidence_gaps"]
+
+
+def test_internal_blocked_primary_is_preserved_until_new_mainline_anchor():
+    main = _chain_candidate("CAND-PRIMARY", "2026-09-03T01:00:00Z", "F")
+    blocked = _chain_candidate("CAND-BLOCKED", "2026-09-03T02:00:00Z", "0")
+    other = _chain_candidate("CAND-OTHER", "2026-09-03T03:00:00Z", "1")
+    receipts = {
+        main["candidate_id"]: _lane_case_receipt(
+            "F", "GOAL-PHASE4", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-PHASE4")),
+        blocked["candidate_id"]: _lane_case_receipt(
+            "0", "GOAL-PHASE4", "CONSTRUCTION",
+            _lane_state(
+                lane_state="INTERNAL_BLOCKED", phase="PHASE4-BLOCKED",
+                action="RESOLVE_INTERNAL_BLOCKER",
+                blockers=["Internal blocker"])),
+        other["candidate_id"]: _lane_case_receipt(
+            "1", "GOAL-OTHER", "CONSTRUCTION",
+            _lane_state(lane_state="ACTIONABLE", phase="OTHER")),
+    }
+
+    projection = _build([other, blocked, main], receipts)["projection"]
+
+    assert projection["active_goal"]["value"] == "GOAL-PHASE4"
+    assert projection["current_phase"]["value"] == "PHASE4-BLOCKED"
+    assert projection["blockers"]["value"] == ["Internal blocker"]
+    assert projection["parallel_lanes"][0]["goal_id"] == "GOAL-OTHER"
+
+
+def test_lane_state_is_not_inferred_from_blocker_text_or_owner():
+    candidate = _chain_candidate(
+        "CAND-NO-LANE-INFERENCE", "2026-09-03T02:00:00Z", "2")
+    receipt = _receipt(
+        receipt_id="EFR-" + "2" * 32,
+        goal_id="GOAL-HOST", receipt_type="CONSTRUCTION",
+        outcome={"result": "PASS", "resulting_state": {
+            "current_phase": "WAITING",
+            "blockers": [{"owner": "HOST_CLIENT_EXTERNAL"}],
+        }})
+
+    projection = _build(
+        [candidate], {candidate["candidate_id"]: receipt})["projection"]
+
+    assert projection["parallel_lanes"] == []
+
+
+def test_parallel_lanes_are_bounded_navigation_only_and_linear_per_lane():
+    main = _chain_candidate("CAND-BOUND-MAIN", "2026-09-03T01:00:00Z", "3")
+    candidates = [main]
+    receipts = {
+        main["candidate_id"]: _lane_case_receipt(
+            "3", "GOAL-MAIN", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-MAIN")),
+    }
+    for index, marker in enumerate("456", 1):
+        candidate = _chain_candidate(
+            "CAND-LANE-%d" % index,
+            "2026-09-03T0%d:00:00Z" % (index + 1), marker)
+        candidates.append(candidate)
+        receipt = _lane_case_receipt(
+            marker, "GOAL-LANE-%d" % index, "TASK_COMPLETED",
+            _lane_state(lane_state="EXTERNAL_WAIT", phase="WAIT-%d" % index))
+        receipt["facts"] = [{"large": "x" * 10000}]
+        receipt["history"] = ["must never be projected"]
+        receipts[candidate["candidate_id"]] = receipt
+
+    lanes = _build(candidates, receipts)["projection"]["parallel_lanes"]
+
+    assert len(lanes) == 3
+    assert all(set(lane) == {
+        "goal_id", "lane_state", "current_phase", "next_action", "blockers",
+        "source_ref",
+    } for lane in lanes)
+    assert "large" not in repr(lanes)
+    assert "history" not in repr(lanes)

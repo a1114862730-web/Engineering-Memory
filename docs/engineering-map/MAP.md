@@ -1,7 +1,7 @@
 # EMH Engineering Map
 
-> `map_version: 1.2.0`
-> `source_head: d1e710d9b6a1f68188f42880f5519fac5f56190b`
+> `map_version: 1.3.0`
+> `source_head: 0e588589f24a05a4829457990b3fc3b7f280fb4b`
 
 本地图是 Engineering Memory Hub 的长期导航层，不是事实层或状态层。它帮助人和 AI 找到项目入口、合同、实现与测试；它不得承载或推断当前 Goal、当前 Phase、Next Action、约束、队列数量或工作树状态。
 
@@ -55,6 +55,8 @@ MCP / CLI
 ```
 
 Bootstrap 恢复当前状态；地图只提供 `engineering_map_pointer`，不得把整张地图塞入 Current Context，也不得用地图填补 `EVIDENCE_GAP`。
+
+Current Context 使用显式 `MAINLINE_NAVIGATION` 选择 Primary Mainline；仅在没有有效显式 Anchor 时保留 legacy `/goal_id` fallback。`lane_state` 闭集为 `ACTIONABLE`、`EXTERNAL_WAIT`、`INTERNAL_BLOCKED`，只读取显式字段。Bootstrap additive 投影有界 `parallel_lanes`，不回填历史 lane，也不引入 priority、score 或 scheduler。
 
 写入链：
 
@@ -146,7 +148,7 @@ Canonical 只由既有 `IngestionPipeline` 事实路径或既有 `RelationWork` 
 | --- | --- | --- |
 | `mcp_front_door` | MCP / Front Door | 项目身份解析、只读 Bootstrap 与 MCP 编排入口 |
 | `identity_access` | Identity / Access | Actor identity、Project membership、transport authentication 与 principal binding |
-| `context_recovery` | Context Recovery | Scoped Recall、健康检查与 fail-closed Current Context Projection |
+| `context_recovery` | Context Recovery | Scoped Recall、显式 Mainline Navigation、`lane_state` 与有界 parallel lane 的 fail-closed Current Context Projection |
 | `receipt_chain` | Receipt / Candidate / Canonical Write Chain | 只定位既有受控写链，不授予 Receipt、Candidate 或 Canonical 权限 |
 | `evidence_provenance` | Evidence / Provenance | Evidence storage、Evidence Set、binary-safe intake 与 provenance |
 | `goal_tree` | Goal / GoalTree | Append-only Goal Ledger、只读 Goal Tree 投影与 Goal Node 校验 |

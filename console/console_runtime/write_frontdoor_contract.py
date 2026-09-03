@@ -9,7 +9,10 @@ public discovery surface and closed-field validation cannot drift.
 from .contracts import (
     CANDIDATE_STATUSES,
     CANDIDATE_TYPES,
+    CURRENT_CONTEXT_LANE_STATES,
+    CURRENT_CONTEXT_PROJECTION_READABLE_FIELDS,
     LEGACY_RECEIPT_SEMANTIC_OVERRIDES,
+    MAINLINE_NAVIGATION_REQUIRED_FIELDS,
     RECEIPT_SEMANTIC_PROFILES,
     RECEIPT_SEMANTIC_PROFILE_VERSION,
     UNKNOWN_RECEIPT_SEMANTIC_PROFILE,
@@ -232,6 +235,40 @@ def _receipt_semantics_contract():
                 "For known mapped non-closeout receipt types, FAILED, BLOCKED "
                 "and EVIDENCE_GAP outcomes map to INCIDENT. Unknown types stay "
                 "on the neutral fallback."),
+        },
+        "current_context_navigation": {
+            "explicit_mainline_receipt_type": "MAINLINE_NAVIGATION",
+            "mainline_change_authority": (
+                "ONLY_VALID_EXPLICIT_MAINLINE_NAVIGATION"),
+            "required_resulting_state_fields": list(
+                MAINLINE_NAVIGATION_REQUIRED_FIELDS),
+            "lane_state": {
+                "source_path": "outcome.resulting_state.lane_state",
+                "allowed_values": list(CURRENT_CONTEXT_LANE_STATES),
+                "explicit_only": True,
+                "inference_forbidden_from": [
+                    "blocker_class", "friction_owner", "goal_id",
+                    "goal_name", "free_text",
+                ],
+            },
+            "selection_precedence": [
+                "EXPLICIT_MAINLINE_NAVIGATION",
+                "LEGACY_SELECTION_FALLBACK_WHEN_NO_VALID_EXPLICIT_ANCHOR",
+            ],
+            "ordinary_receipt_effect": (
+                "ENGINEERING_FACT_ONLY_NO_EXPLICIT_MAINLINE_OVERRIDE"),
+            "legacy_direct_goal_id_fallback": {
+                "allowed_when_no_explicit_mainline_anchor": True,
+                "allowed_to_override_explicit_anchor": False,
+            },
+            "projection_readable_fields": list(
+                CURRENT_CONTEXT_PROJECTION_READABLE_FIELDS),
+            "parallel_lane_fields": [
+                "goal_id", "lane_state", "current_phase", "next_action",
+                "blockers", "source_ref",
+            ],
+            "historical_lane_backfill": False,
+            "scheduler_or_priority_semantics": False,
         },
         "read_time_compatibility": {
             entity_id: {
@@ -812,6 +849,14 @@ def _field_semantics():
             "domain": "SUBMISSION_TIME_GIT_HEAD_GUARD",
             "example": "<git commit SHA>",
         },
+        "outcome.resulting_state": {
+            "current_context_readable_keys": list(
+                CURRENT_CONTEXT_PROJECTION_READABLE_FIELDS[:-1])
+                + ["lane_state"],
+            "unknown_keys_change_current_context": False,
+            "navigation_contract": (
+                "receipt_semantics.current_context_navigation"),
+        },
         "producer_input_machine_owned": [
             "baseline.revision", "git.before", "git.after",
         ],
@@ -835,6 +880,8 @@ def _compact_receipt_semantics():
         "known_receipt_types": sorted(semantics["mapping"]),
         "unknown_fallback": semantics["unknown_fallback"],
         "rules": semantics["rules"],
+        "current_context_navigation": semantics[
+            "current_context_navigation"],
         "full_mapping_section": "FULL",
     }
 

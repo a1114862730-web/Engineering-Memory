@@ -194,6 +194,8 @@ def _ready_response(gateway, project_context, recall, projection):
             "current_phase": navigation_field("current_phase"),
             "next_action": navigation_field("next_action"),
             "blockers": navigation_field("blockers"),
+            "parallel_lanes": list(
+                projected["projection"].get("parallel_lanes") or []),
         },
         "L1_CURRENT_GOAL_WORKING_SET": {
             "latest_decision": navigation_field("latest_decision"),
