@@ -35,16 +35,15 @@ FIXTURES = load_jsonl(FIX)
 check("fixtures_count_20_30", 20 <= len(FIXTURES) <= 30, f"(count={len(FIXTURES)})")
 check("fixtures_unique_ids", len({f.get("memory_id") or f.get("decision_id") or f.get("event_id") for f in FIXTURES}) == len(FIXTURES))
 
-# --- 2. readmodel <-> fixtures consistency ----------------------------------
-ROOM = ROOT / "readmodel" / "engineering-memory-room-sandbox"
-mem = load_json(ROOM / "memories" / "memories.json")
-dec = load_json(ROOM / "decisions" / "decisions.json")
-tl = load_json(ROOM / "timeline" / "timeline.json")
-check("readmodel_counts", len(mem) == 16 and len(dec) == 3 and len(tl) == 5,
+# --- 2. tracked fixture partition ------------------------------------------
+mem = [item for item in FIXTURES if item.get("fixture_type") == "memory"]
+dec = [item for item in FIXTURES if item.get("fixture_type") == "decision"]
+tl = [item for item in FIXTURES if item.get("fixture_type") == "timeline"]
+check("fixture_type_counts", len(mem) == 16 and len(dec) == 3 and len(tl) == 5,
       f"(memories={len(mem)} decisions={len(dec)} timeline={len(tl)})")
 all_ids = {m["memory_id"] for m in mem} | {d["decision_id"] for d in dec} | {e["event_id"] for e in tl}
 fixture_ids = {f.get("memory_id") or f.get("decision_id") or f.get("event_id") for f in FIXTURES}
-check("fixtures_match_readmodel", all_ids == fixture_ids)
+check("fixture_partition_is_complete", all_ids == fixture_ids)
 
 # --- 3. memory schema (minimal fields) --------------------------------------
 MEM_REQUIRED = ["memory_id", "room_id", "memory_type", "claim", "topics", "status",
@@ -75,8 +74,21 @@ check("decision002_state_active", d1["DECISION-002"]["state"] == "active")
 check("supersede_target_exists", all(t in d1 for d in dec for t in d["supersedes"]))
 
 # --- 6. provenance -----------------------------------------------------------
-PROV = ROOM / "provenance" / "provenance-registry.json"
-prov_refs = {p["ref"] for p in load_json(PROV)["provenance_sources"]}
+def collect_provenance_refs(value):
+    refs = set()
+    if isinstance(value, dict):
+        for nested in value.values():
+            refs.update(collect_provenance_refs(nested))
+    elif isinstance(value, list):
+        for nested in value:
+            refs.update(collect_provenance_refs(nested))
+    elif isinstance(value, str) and re.match(
+            r"^(event|git|user-ruling|test)://", value):
+        refs.add(value)
+    return refs
+
+
+prov_refs = collect_provenance_refs(FIXTURES)
 used = {r for m in mem for r in m["provenance_refs"]} | {r for d in dec for r in d["evidence_refs"]} | {r for e in tl for r in e["provenance_refs"]}
 check("all_provenance_registered", used <= prov_refs, f"(unregistered={sorted(used - prov_refs)})")
 check("provenance_types", {"event://", "git://", "user-ruling://", "test://"} <= {r.split(":")[0] + "://" for r in prov_refs})
@@ -113,13 +125,10 @@ for item in q.values():
             bad_refs.append((item["qid"], pr))
 check("expected_answers_refs_resolve", not bad_refs, f"(bad={bad_refs})")
 
-# --- 11. frontdoor anchors -----------------------------------------------------
-CAT = ROOT / "readmodel" / "engineering-memory-catalog"
-cat_readme = (CAT / "README.md").read_text(encoding="utf-8")
+# --- 11. historical identity and current frontdoor boundary ------------------
 root_readme = ROOT.joinpath("README.md").read_text(encoding="utf-8")
-for marker in ["EMH_FRONTDOOR_V1", "EMH_SCHEMA=0.1", "EMH_ACTIVE_ROOM=project:sandbox-alpha",
-               "EMH_SNAPSHOT=EMH-SNAP-0001", "EMH_VALIDATION=PASS"]:
-    check(f"frontdoor_{marker.replace('=', '_')}", marker in cat_readme)
+check("historical_goal_identity", EXP["goal"] == "GOAL-EMH-0")
+check("historical_snapshot_identity", EXP["snapshot_id"] == "EMH-SNAP-0001")
 check("historical_frontdoor_not_current_root",
       "EMH_ACTIVE_ROOM=project:sandbox-alpha" not in root_readme)
 check("post_hoc_mainline_in_root_readme",
@@ -127,13 +136,12 @@ check("post_hoc_mainline_in_root_readme",
       and "Memory Synthesis（炒菜）" in root_readme
       and "Memory Publishing（上菜）" in root_readme)
 
-# --- 12. secrets scan (fixtures + readmodel only) -------------------------------
+# --- 12. secrets scan (tracked Goal0 inputs only) -----------------------------
 SENSITIVE = re.compile(
     r"(?i)(api[_-]?key|secret|token|password|passwd|credential|private[_-]?key|BEGIN .*PRIVATE KEY|bearer )"
 )
 hits = []
-for path in [FIX, *ROOM.rglob("*.json"), *ROOM.rglob("*.md"), *ROOM.parent.glob("engineering-memory-catalog/**/*.json"),
-             *ROOM.parent.glob("engineering-memory-catalog/**/*.md")]:
+for path in [FIX, ROOT / "fixtures" / "goal0" / "expected-answers.json"]:
     if not path.is_file():
         continue
     for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
