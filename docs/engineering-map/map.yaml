@@ -204,7 +204,7 @@
       "tests": [
         "tests/console/test_recall.py",
         "tests/console/test_current_context_projection.py",
-        "tests/console/test_write_frontdoor_contract.py",
+        "tests/console/test_console_write_frontdoor_contract.py",
         "tests/mcp/test_recall_gateway.py"
       ],
       "current_context_model": {
