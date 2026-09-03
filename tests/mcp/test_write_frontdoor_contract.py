@@ -273,6 +273,15 @@ def test_sectioned_contract_is_closed_bounded_and_self_contained():
     assert producer_contract["outcome_values"]
     assert producer_contract["git_evidence_modes"]
     assert producer_contract["failure"]
+    assert "working_dir" in producer_contract["optional_fields"]
+    assert producer_contract["working_dir_semantics"] == {
+        "required": False,
+        "role": "LOCATOR_ONLY",
+        "normalization": "CONCRETE_GIT_WORKTREE_ROOT",
+        "membership_authority": "REGISTERED_PROJECT_REPOSITORY_IDENTITY",
+        "gateway_revalidation": True,
+        "requires_git_evidence_mode": "CURRENT_PROJECT_STATE",
+    }
     assert producer["identity_separation"][
         "transport_actor_rewrites_executor"] is False
     assert git["git_contract"]["guards"]["head_consistency"]

@@ -10,6 +10,7 @@
 """
 import json
 import os
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -112,16 +113,52 @@ def resolve_project(project_id=None, working_dir=None, canonical=None,
         return _verified(project_id, "explicit_project_id", canonical)
 
     if working_dir is not None:
-        wd = str(Path(working_dir).resolve())
-        for prefix, pid in PROJECT_DIR_MAP.items():
-            if wd == prefix or wd.startswith(prefix + os.sep) or wd.startswith(prefix + "/"):
-                return _verified(pid, "working_directory_map", canonical)
+        matches = []
+        project_ids = {
+            *PROJECT_DIR_MAP.values(), *load_registry(run_dir_path).keys()}
+        for pid in sorted(project_ids):
+            try:
+                binding = validate_project_worktree(
+                    pid, working_dir=working_dir,
+                    run_dir_path=run_dir_path)
+            except ProjectResolutionError:
+                continue
+            matches.append((pid, binding["resolution_method"]))
+        if len(matches) == 1:
+            return _verified(matches[0][0], matches[0][1], canonical)
+        if len(matches) > 1:
+            raise ProjectResolutionError(
+                "%s: working directory matches multiple registered "
+                "repositories" % PROJECT_CONTEXT_REQUIRED)
+        # Preserve registered non-Git workspace discovery.  A registered Git
+        # root never falls back to path-prefix authority, so a nested foreign
+        # repository or invalid linked worktree still fails closed.
+        wd = _normalized_path(working_dir)
+        prefix_matches = []
         registry = load_registry(run_dir_path)
-        for pid, entry in registry.items():
-            for d in entry.get("directories", []):
-                abs_d = str(Path(d).resolve())
-                if wd == abs_d or wd.startswith(abs_d + os.sep):
-                    return _verified(pid, "project_registry", canonical)
+        for pid in sorted(project_ids):
+            for directory in project_directories(pid, run_dir_path):
+                root = Path(directory).resolve()
+                if (root / ".git").exists():
+                    continue
+                normalized_root = _normalized_path(root)
+                boundary = normalized_root.rstrip("\\/") + os.sep
+                if wd == normalized_root or wd.startswith(boundary):
+                    registry_dirs = registry.get(pid, {}).get("directories") or []
+                    method = ("project_registry" if directory in registry_dirs
+                              else "working_directory_map")
+                    prefix_matches.append(
+                        (len(normalized_root), pid, method))
+        if prefix_matches:
+            longest = max(item[0] for item in prefix_matches)
+            winners = {(pid, method) for length, pid, method in prefix_matches
+                       if length == longest}
+            if len({pid for pid, _method in winners}) == 1:
+                pid, method = sorted(winners)[0]
+                return _verified(pid, method, canonical)
+            raise ProjectResolutionError(
+                "%s: working directory matches multiple registered "
+                "directories" % PROJECT_CONTEXT_REQUIRED)
 
     raise ProjectResolutionError(
         "%s: 无法机械解析项目（显式 project_id 或已知目录映射均不可用）"
@@ -148,6 +185,137 @@ def project_directories(project_id, run_dir_path=None):
         if isinstance(directory, str) and directory:
             roots.add(directory)
     return sorted(roots, key=str.casefold)
+
+
+def _normalized_path(path):
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def _git(path, *args):
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), *args], check=False,
+            capture_output=True, text=True, shell=False, timeout=10,
+            encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ProjectResolutionError("GIT_WORKTREE_PROBE_UNAVAILABLE") from exc
+    if result.returncode != 0:
+        raise ProjectResolutionError("GIT_WORKTREE_PROBE_FAILED")
+    return result.stdout.strip()
+
+
+def _registered_repository(project_id, run_dir_path=None):
+    roots_by_path = {}
+    for directory in project_directories(project_id, run_dir_path):
+        path = Path(directory).resolve()
+        if not path.is_dir() or not (path / ".git").exists():
+            continue
+        try:
+            top = Path(_git(path, "rev-parse", "--show-toplevel")).resolve()
+            common = Path(_git(
+                path, "rev-parse", "--path-format=absolute",
+                "--git-common-dir")).resolve()
+        except ProjectResolutionError:
+            continue
+        if _normalized_path(top) != _normalized_path(path):
+            continue
+        roots_by_path[_normalized_path(top)] = {
+            "root": top, "common_dir": common}
+    roots = list(roots_by_path.values())
+    if not roots:
+        raise ProjectResolutionError("PROJECT_GIT_ROOT_UNAVAILABLE")
+    common_dirs = {_normalized_path(item["common_dir"]) for item in roots}
+    if len(common_dirs) != 1:
+        raise ProjectResolutionError("PROJECT_REPOSITORY_IDENTITY_AMBIGUOUS")
+    return roots, roots[0]["common_dir"]
+
+
+def _worktree_entries(repository_root):
+    output = _git(repository_root, "-c", "core.quotePath=false",
+                  "worktree", "list", "--porcelain")
+    entries = []
+    entry = None
+    for line in output.splitlines() + [""]:
+        if not line:
+            if entry is not None:
+                entries.append(entry)
+                entry = None
+            continue
+        if line.startswith("worktree "):
+            if entry is not None:
+                entries.append(entry)
+            entry = {"path": line[len("worktree "):], "prunable": False}
+        elif entry is not None and (
+                line == "prunable" or line.startswith("prunable ")):
+            entry["prunable"] = True
+    return entries
+
+
+def validate_project_worktree(project_id, *, working_dir=None,
+                              run_dir_path=None):
+    """Resolve one concrete worktree through registered repository identity.
+
+    The caller path is only a locator.  Membership comes from the registered
+    Project root, equal Git common-dir identity, and the repository's live
+    ``git worktree list`` entry.  No worktree lifecycle state is persisted.
+    """
+    registered, registered_common = _registered_repository(
+        project_id, run_dir_path)
+    if working_dir is None:
+        if len(registered) != 1:
+            raise ProjectResolutionError("PROJECT_GIT_ROOT_NOT_UNIQUE")
+        candidate = registered[0]["root"]
+    else:
+        if not isinstance(working_dir, str) or not working_dir.strip():
+            raise ProjectResolutionError("WORKING_DIRECTORY_INVALID")
+        locator = Path(working_dir).resolve()
+        if not locator.is_dir():
+            raise ProjectResolutionError("WORKING_DIRECTORY_NOT_FOUND")
+        candidate = Path(_git(
+            locator, "rev-parse", "--show-toplevel")).resolve()
+        try:
+            locator.relative_to(candidate)
+        except ValueError as exc:
+            raise ProjectResolutionError(
+                "WORKING_DIRECTORY_OUTSIDE_WORKTREE") from exc
+
+    selected_common = Path(_git(
+        candidate, "rev-parse", "--path-format=absolute",
+        "--git-common-dir")).resolve()
+    if _normalized_path(selected_common) != _normalized_path(registered_common):
+        raise ProjectResolutionError("PROJECT_REPOSITORY_IDENTITY_MISMATCH")
+
+    entries = _worktree_entries(registered[0]["root"])
+    selected_key = _normalized_path(candidate)
+    matches = [entry for entry in entries
+               if _normalized_path(entry["path"]) == selected_key]
+    if len(matches) != 1:
+        raise ProjectResolutionError("GIT_WORKTREE_MEMBERSHIP_NOT_PROVEN")
+    if matches[0]["prunable"]:
+        raise ProjectResolutionError("GIT_WORKTREE_PRUNABLE")
+    if _git(candidate, "rev-parse", "--is-inside-work-tree").lower() != "true":
+        raise ProjectResolutionError("GIT_WORKTREE_INVALID")
+
+    registered_keys = {
+        _normalized_path(item["root"]) for item in registered}
+    if selected_key in registered_keys:
+        registry_entry = load_registry(run_dir_path).get(project_id) or {}
+        registry_keys = {
+            _normalized_path(path)
+            for path in registry_entry.get("directories") or []
+            if isinstance(path, str) and path
+        }
+        method = ("project_registry" if selected_key in registry_keys
+                  else "working_directory_map")
+    else:
+        method = "project_repository_identity"
+    return {
+        "project_id": project_id,
+        "root": candidate,
+        "common_dir": selected_common,
+        "registered_root": registered[0]["root"],
+        "resolution_method": method,
+    }
 
 
 def detect_project_from_query(query):

@@ -113,11 +113,12 @@ class FakeGateway:
                 "canonical_revision": self.revision}
 
     def submit_engineering_receipt(self, receipt, *, transport,
-                                   transport_actor=None):
+                                   transport_actor=None, working_dir=None):
         self.submissions.append({
             "receipt": receipt,
             "transport": transport,
             "transport_actor": transport_actor,
+            "working_dir": working_dir,
         })
         return dict(self.submission_result)
 
@@ -284,6 +285,50 @@ def test_current_project_state_separates_canonical_and_git_machine_facts(
     assert receipt["git"]["after"]["status_porcelain"] == ["?? dirty.txt"]
 
 
+def test_selected_worktree_supplies_head_status_and_frozen_submit_locator(
+        tmp_path, git_repo):
+    linked = tmp_path / "selected-linked"
+    subprocess.run(
+        ["git", "-C", str(git_repo), "worktree", "add", "-q", "-b",
+         "selected-proof", str(linked), "HEAD"], check=True)
+    subprocess.run(
+        ["git", "-C", str(linked), "commit", "--allow-empty", "-q", "-m",
+         "selected proof"], check=True)
+    (linked / "selected-dirty.txt").write_text("dirty\n", encoding="utf-8")
+    gateway = compiler_gateway(tmp_path, git_repo)
+    source = producer_input(
+        git_evidence_mode="CURRENT_PROJECT_STATE",
+        working_dir=str(linked / "."))
+
+    receipt, _digest = ReceiptInputCompiler(gateway).compile(source)
+    result = submit_receipt_input(
+        gateway, source, transport="MCP", transport_actor="WEB_CHATGPT")
+    primary_head = subprocess.run(
+        ["git", "-C", str(git_repo), "rev-parse", "HEAD"], check=True,
+        capture_output=True, text=True).stdout.strip()
+    selected_head = subprocess.run(
+        ["git", "-C", str(linked), "rev-parse", "HEAD"], check=True,
+        capture_output=True, text=True).stdout.strip()
+
+    assert selected_head != primary_head
+    assert receipt["git"]["after"] == {
+        "head": selected_head,
+        "status_porcelain": ["?? selected-dirty.txt"],
+    }
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert gateway.submissions[-1]["working_dir"] == str(linked.resolve())
+
+
+def test_working_dir_requires_current_project_state(tmp_path):
+    gateway = compiler_gateway(tmp_path)
+    with pytest.raises(ReceiptProducerError) as caught:
+        ReceiptInputCompiler(gateway).compile(producer_input(
+            working_dir=str(tmp_path)))
+    assert caught.value.code == "WORKING_DIRECTORY_REQUIRES_GIT_EVIDENCE"
+    assert caught.value.field_path == "working_dir"
+    assert gateway.context_calls == 0
+
+
 @pytest.mark.parametrize("field", sorted(MACHINE_OWNED_FIELDS))
 def test_caller_machine_owned_fields_are_rejected(tmp_path, field):
     gateway = compiler_gateway(tmp_path)
@@ -330,7 +375,7 @@ def test_dispatch_is_explicit_fail_closed_and_preserves_full_route(tmp_path):
     assert full_result["ingestion_status"] == "ACCEPTED"
     assert gateway.submissions[0] == {
         "receipt": full, "transport": "MCP",
-        "transport_actor": "WEB_CHATGPT"}
+        "transport_actor": "WEB_CHATGPT", "working_dir": None}
     assert ambiguous["reason_code"] == "AMBIGUOUS_INPUT_DISCRIMINATOR"
     assert missing["reason_code"] == "INPUT_DISCRIMINATOR_REQUIRED"
     assert unknown_version["reason_code"] == "UNKNOWN_PRODUCER_VERSION"

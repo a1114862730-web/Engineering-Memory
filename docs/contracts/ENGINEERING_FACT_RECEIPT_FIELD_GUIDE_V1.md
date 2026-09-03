@@ -85,7 +85,7 @@ receipt_type, outcome, facts, decisions, friction, verification,
 unresolved, next_actions, constraints, evidence, git_evidence_mode
 ```
 
-可选字段只有 `baseline_starting_state` 与 `extensions`。`executor` 只允许 `actor` 与 `actor_role`；`actor_role` 继续使用完整 Receipt 的正式枚举。Transport Actor 来自 authenticated MCP context，既不覆盖 `executor`，也不能由 `executor` 自报取得访问权限。
+可选字段只有 `baseline_starting_state`、`extensions` 与 `working_dir`。`executor` 只允许 `actor` 与 `actor_role`；`actor_role` 继续使用完整 Receipt 的正式枚举。Transport Actor 来自 authenticated MCP context，既不覆盖 `executor`，也不能由 `executor` 自报取得访问权限。
 
 调用方不得提供以下机器字段：
 
@@ -97,7 +97,9 @@ candidate_id, checkpoint_id, transport_actor, room_id, canonical_room_id
 Producer 每次调用都从当前 Project Canonical 读取 fresh revision，并写入 `baseline.revision`。`git_evidence_mode` 只有两个值：
 
 - `NOT_APPLICABLE` → `git.before=null` 且 `git.after=null`；
-- `CURRENT_PROJECT_STATE` → 通过 Project Registry 解析唯一注册 Git root，再读取当前 HEAD 和完整 porcelain-v1 到 `git.after`。
+- `CURRENT_PROJECT_STATE` → 未提供 `working_dir` 时保持原有唯一注册 Git root 行为；提供时先把它解析为 concrete worktree root，再以 Project Registry 绑定的 registered repository identity、相同 Git common-dir 和 live `git worktree list` membership 验证，最后从该 worktree 读取当前 HEAD 和完整 porcelain-v1 到 `git.after`。
+
+`working_dir` 是可选 locator，不是 Project authority，也不授予任意 filesystem path Git 身份。它只可与 `CURRENT_PROJECT_STATE` 一起使用。Producer 先验证并冻结 concrete worktree root；Gateway 在提交时独立重做相同 membership 验证后才比较 HEAD。foreign repository、nested foreign repository、removed/stale/prunable worktree、ambiguous registered repository identity 或 HEAD/path 偷换均 fail closed。Git common-dir 只证明 registered Project repository membership，不取代 Project Registry。
 
 Producer 不读取长报告、不从 prose 推断事实、不改写或删减事实、不实现第二套 secret scanner / baseline guard / Git guard，也不自动重试真实并发冲突。编译结果在本次 Gateway submit 期间不可变。Producer 自身拒绝发生在 Candidate 创建前，返回的安全诊断只包含 `field_path` 与 `rule_id`，`candidate_id=null`、`canonical_effect=NONE`。
 
@@ -127,6 +129,7 @@ constraints:
   - constraint: NO_DIRECT_CANONICAL_WRITE
 evidence: []
 git_evidence_mode: CURRENT_PROJECT_STATE
+working_dir: D:\Engineering-Memory-wt-selected-binding
 baseline_starting_state: {}
 ```
 

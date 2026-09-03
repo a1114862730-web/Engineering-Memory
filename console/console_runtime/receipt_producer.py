@@ -12,7 +12,8 @@ from pathlib import Path
 from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
                                    classify_structured_source)
 from .actor_registry import interpret_actor
-from .projects import project_directories
+from .projects import (ProjectResolutionError,
+                       validate_project_worktree)
 from .receipt_schema import ReceiptValidationError, normalize_receipt
 
 
@@ -33,7 +34,7 @@ PRODUCER_REQUIRED_FIELDS = frozenset({
     "executor", "receipt_type", "outcome", "git_evidence_mode", *_SECTIONS,
 })
 PRODUCER_OPTIONAL_FIELDS = frozenset({
-    "baseline_starting_state", "extensions",
+    "baseline_starting_state", "extensions", "working_dir",
 })
 MACHINE_OWNED_FIELDS = frozenset({
     "receipt_version", "receipt_id", "baseline", "git",
@@ -169,6 +170,21 @@ class ReceiptInputCompiler:
             raise ReceiptProducerError(
                 "INVALID_GIT_EVIDENCE_MODE", "unsupported Git evidence mode",
                 field_path="git_evidence_mode", rule_id="GIT_EVIDENCE_MODE_ENUM")
+        working_dir = raw_input.get("working_dir")
+        if working_dir is not None:
+            if (not isinstance(working_dir, str) or not working_dir.strip()
+                    or len(working_dir) > 4096):
+                raise ReceiptProducerError(
+                    "INVALID_WORKING_DIRECTORY",
+                    "working_dir must be bounded non-empty text",
+                    field_path="working_dir",
+                    rule_id="WORKING_DIRECTORY_LOCATOR")
+            if mode != "CURRENT_PROJECT_STATE":
+                raise ReceiptProducerError(
+                    "WORKING_DIRECTORY_REQUIRES_GIT_EVIDENCE",
+                    "working_dir requires CURRENT_PROJECT_STATE",
+                    field_path="working_dir",
+                    rule_id="WORKING_DIRECTORY_GIT_EVIDENCE_REQUIRED")
         starting_state = raw_input.get("baseline_starting_state", {})
         if not isinstance(starting_state, dict):
             raise ReceiptProducerError(
@@ -198,20 +214,21 @@ class ReceiptInputCompiler:
                 rule_id="FRESH_PROJECT_CANONICAL_REVISION_REQUIRED")
         return revision
 
-    def _git_root(self, project_id):
-        roots = sorted({
-            Path(path).resolve()
-            for path in project_directories(
-                project_id, run_dir_path=str(self.gateway.run_dir))
-            if Path(path).is_dir() and (Path(path) / ".git").exists()
-        }, key=lambda path: str(path).casefold())
-        if len(roots) != 1:
+    def _git_root(self, project_id, working_dir=None):
+        try:
+            binding = validate_project_worktree(
+                project_id, working_dir=working_dir,
+                run_dir_path=str(self.gateway.run_dir))
+        except ProjectResolutionError as exc:
             raise ReceiptProducerError(
-                "PROJECT_GIT_ROOT_UNAVAILABLE",
-                "exactly one registered Git root is required",
-                stage="MACHINE_FACT_RESOLUTION", field_path="project_id",
-                rule_id="UNIQUE_REGISTERED_GIT_ROOT_REQUIRED")
-        return roots[0]
+                ("PROJECT_GIT_ROOT_UNAVAILABLE" if working_dir is None
+                 else "PROJECT_WORKTREE_INVALID"),
+                "registered Project worktree could not be validated",
+                stage="MACHINE_FACT_RESOLUTION",
+                field_path=("project_id" if working_dir is None
+                            else "working_dir"),
+                rule_id="REGISTERED_PROJECT_WORKTREE_REQUIRED") from exc
+        return binding["root"]
 
     @staticmethod
     def _git(root, *args):
@@ -232,23 +249,23 @@ class ReceiptInputCompiler:
                 rule_id="GIT_MACHINE_PROBE_REQUIRED")
         return result.stdout
 
-    def _git_block(self, project_id, mode):
+    def _git_block(self, project_id, mode, working_dir=None):
         if mode == "NOT_APPLICABLE":
-            return {"before": None, "after": None}
-        root = self._git_root(project_id)
+            return {"before": None, "after": None}, None
+        root = self._git_root(project_id, working_dir)
         head = self._git(root, "rev-parse", "HEAD").strip()
         status = self._git(
             root, "status", "--porcelain=v1", "--untracked-files=all")
         return {
             "before": None,
             "after": {"head": head, "status_porcelain": status.splitlines()},
-        }
+        }, str(root)
 
-    def compile(self, raw_input):
-        source = self._parse(raw_input)
+    def _compile(self, source):
         project_id = source["project_id"]
         revision = self._canonical_revision(project_id)
-        git_block = self._git_block(project_id, source["git_evidence_mode"])
+        git_block, selected_root = self._git_block(
+            project_id, source["git_evidence_mode"], source.get("working_dir"))
         executor = source["executor"]
         receipt = {
             "receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
@@ -276,7 +293,15 @@ class ReceiptInputCompiler:
                 stage="PRE_INTAKE_VALIDATION",
                 field_path=_schema_field_path(exc.code),
                 rule_id=exc.code) from exc
-        return _freeze(normalized), digest
+        return _freeze(normalized), digest, selected_root
+
+    def compile(self, raw_input):
+        receipt, digest, _selected_root = self._compile(self._parse(raw_input))
+        return receipt, digest
+
+    def compile_for_submit(self, raw_input):
+        """Freeze Receipt and normalized worktree selection from one parse."""
+        return self._compile(self._parse(raw_input))
 
 
 def submit_receipt_input(gateway, raw_input, *, transport="MCP",
@@ -301,11 +326,13 @@ def submit_receipt_input(gateway, raw_input, *, transport="MCP",
             "INPUT_DISCRIMINATOR_REQUIRED", "input discriminator is missing",
             field_path=None, rule_id="INPUT_DISCRIMINATOR_REQUIRED"))
     try:
-        compiled, _digest = ReceiptInputCompiler(gateway).compile(raw_input)
+        compiled, _digest, selected_root = \
+            ReceiptInputCompiler(gateway).compile_for_submit(raw_input)
     except ReceiptProducerError as exc:
         return _producer_failure(exc)
     result = gateway.submit_engineering_receipt(
-        compiled, transport=transport, transport_actor=transport_actor)
+        compiled, transport=transport, transport_actor=transport_actor,
+        working_dir=selected_root)
     if (isinstance(result, dict)
             and result.get("ingestion_status") == "REJECTED"
             and result.get("candidate_id") is None
