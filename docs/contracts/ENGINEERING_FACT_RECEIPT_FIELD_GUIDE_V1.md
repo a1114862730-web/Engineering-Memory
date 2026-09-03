@@ -142,9 +142,12 @@ baseline_starting_state: {}
 | 设计或历史记录没有当前 Git guard 权威 | 使用现有合法空表达 `git: {before: null, after: null}` |
 | 当前 HEAD 是多少 | 只有提交者在提交时重新执行机器探测后才能声明 |
 
-`git.after.head=X` 的精确含义是：Gateway 必须在提交时从 Project Registry 解析唯一
-Git 根，并确认当前 `HEAD == X`。旧 commit 即使真实存在，也不能表示“事实发生时
-HEAD 曾是 X”；它若与当前 HEAD 不同，继续放在 `git.after.head` 必须得到
+`git.after.head=X` 的精确含义是：未提供 `working_dir` 时，Gateway 必须在提交时从
+Project Registry 解析唯一注册的 primary Git 根；提供 `working_dir` 时，Producer
+选择并冻结经验证的 registered-project worktree，Gateway 再独立复验同一个 concrete
+worktree。`X` 是这个 selected validated worktree 在提交时的 `HEAD`，并且必须满足
+`HEAD == X`。caller path 本身没有 authority。旧 commit 即使真实存在，也不能表示
+“事实发生时 HEAD 曾是 X”；它若与当前 HEAD 不同，继续放在 `git.after.head` 必须得到
 `GIT_HEAD_MISMATCH → CONFLICT`。
 
 历史 commit 进入 `evidence[]` 不会自动成为当前 Git guard，也不授予 Candidate、
