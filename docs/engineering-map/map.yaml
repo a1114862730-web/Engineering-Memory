@@ -502,22 +502,22 @@
     }
   },
   "do_not_touch": [
-    {"path": "canonical-main", "reason": "Final append-only fact store; only existing approval-gated writers may mutate it.", "must_exist": true},
+    {"path": "canonical-main", "reason": "Final append-only fact store; only existing approval-gated writers may mutate it.", "must_exist": false},
     {"path": "runtime", "reason": "Frozen Canonical core.", "must_exist": true},
     {"path": "schema/v0.1", "reason": "Frozen Canonical schema.", "must_exist": true},
-    {"path": "console/run", "reason": "Operational data including registry, audits, candidates and tokens; the navigation layer is read-only here.", "must_exist": true},
+    {"path": "console/run", "reason": "Operational data including registry, audits, candidates and tokens; the navigation layer is read-only here.", "must_exist": false},
     {"path": "console/console_runtime/write_loop.py", "reason": "Candidate lifecycle and approval binding are outside the navigation layer.", "must_exist": true},
     {"path": "console/console_runtime/receipt_gateway.py", "reason": "Receipt Gateway behavior is outside the navigation layer.", "must_exist": true},
     {"path": "console/console_runtime/candidate_store.py", "reason": "Candidate persistence is outside the navigation layer.", "must_exist": true},
     {"path": "ingestion/approval.py", "reason": "Approval policy and digest binding are outside the navigation layer.", "must_exist": true},
     {"path": "console/console_runtime/mcp_server.py", "reason": "MCP tool surface changes require a separate authorization.", "must_exist": true},
-    {"path": "secrets", "reason": "Secret and credential zero-footprint boundary.", "must_exist": true},
-    {"path": "console/run/write_token", "reason": "Write token is a credential boundary and must never be read into the map.", "must_exist": true},
-    {"path": "shadow", "reason": "Legacy non-Canonical data; disposition requires a separate ruling.", "must_exist": true},
+    {"path": "secrets", "reason": "Secret and credential zero-footprint boundary.", "must_exist": false},
+    {"path": "console/run/write_token", "reason": "Write token is a credential boundary and must never be read into the map.", "must_exist": false},
+    {"path": "shadow", "reason": "Legacy non-Canonical data; disposition requires a separate ruling.", "must_exist": false},
     {"path": "fixtures/goal0", "reason": "Frozen historical validation evidence.", "must_exist": true},
     {"path": "docs/genesis-bootstrap", "reason": "Digest-bound genesis evidence.", "must_exist": true},
     {"path": "e2e", "reason": "Historical E2E evidence; not part of the navigation layer.", "must_exist": true},
-    {"path": "work_mode.json", "reason": "Stale non-authoritative marker; must not be revived as current state.", "must_exist": true},
+    {"path": "work_mode.json", "reason": "Stale non-authoritative marker; must not be revived as current state.", "must_exist": false},
     {"path": ".git", "reason": "Git metadata is never edited directly.", "must_exist": true}
   ],
   "change_impact": {

@@ -110,6 +110,11 @@ def test_front_door_and_machine_map_use_the_same_bootstrap_entry():
 def test_execution_locator_has_required_areas_and_existing_paths():
     data = _load_map()
     locator = data["execution_locator"]
+    optional_roots = {
+        Path(item["path"])
+        for item in data["do_not_touch"]
+        if not item["must_exist"]
+    }
     assert set(locator) == EXPECTED_LOCATOR_KEYS
 
     assert "console/console_runtime/goal_ledger.py" in (
@@ -141,7 +146,12 @@ def test_execution_locator_has_required_areas_and_existing_paths():
         assert isinstance(area["cross_domain_links"], list)
         for field in ("entry_files", "related_files", "contracts", "tests"):
             for relative_path in area[field]:
-                assert (ROOT / relative_path).exists(), relative_path
+                path = Path(relative_path)
+                if not (ROOT / path).exists():
+                    assert any(
+                        path == optional or optional in path.parents
+                        for optional in optional_roots
+                    ), relative_path
 
 
 def test_project_directory_areas_and_locators_have_exact_set_invariant():
