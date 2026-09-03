@@ -433,7 +433,9 @@ identity、Goal locator、history summary、omission counts 与 deep-history gui
 shape，超界响应保留 exact Goal locator、确定性数组前缀及 sibling `*_omitted_count`，并以
 `result.bounded=true`、`DEEP_HISTORY_RESPONSE_BOUNDED` 明示表示缩减。只有连 identity、
 counts 与 locator 都无法在硬门内保留时，才 fail closed 为
-`DEEP_HISTORY_RESPONSE_BOUND_EXCEEDED` / `EVIDENCE_GAP`，禁止静默截断。
+`DEEP_HISTORY_RESPONSE_BOUND_EXCEEDED` / `EVIDENCE_GAP`；此时 identity 使用有界 locator
+或稳定 SHA-256，非核心 residual metadata 只保留有界值或以 sibling `*_omitted=true` 与
+`*_sha256` 明示省略，最终 fallback 本身仍须满足实际 wire hard bound，禁止静默截断。
 非 Goal 的 Receipt、Candidate、Task、`NOT_FOUND` 与 `AMBIGUOUS` fail-closed 语义不变。
 
 `emh_inspect.kind` 与 `emh_write_contract.section` 都是 tools schema 中的 closed enum。

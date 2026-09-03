@@ -1175,6 +1175,286 @@ def test_deep_history_bound_preserves_short_body_and_fails_closed():
     assert json.loads(extreme_result.content[0].text) == extreme_body
 
 
+@pytest.mark.parametrize(
+    "source_tree, expected_count, expected_omitted",
+    [
+        (None, 1, 0),
+        ({"goal_id": "GOAL-TREE-MATRIX", "children": []}, 1, 0),
+        ({
+            "goal_id": "GOAL-TREE-MATRIX",
+            "children": [
+                {"goal_id": "GOAL-TREE-CHILD-%d" % index, "children": []}
+                for index in range(4)
+            ],
+        }, 5, 4),
+    ],
+)
+def test_deep_history_bounded_tree_metadata_is_consistent(
+        source_tree, expected_count, expected_omitted):
+    body = {
+        "status": "OK",
+        "actor": {"actor_id": "DEEPSEEK", "role": "INVESTIGATOR"},
+        "project": {"project_id": "project:sandbox-alpha"},
+        "scope": {"active_project_room_id": "ROOM-SANDBOX"},
+        "canonical_revision": "journal:" + "a" * 64,
+        "evidence": [],
+        "result": {
+            "status": "OK",
+            "root_goal_id": "GOAL-TREE-MATRIX",
+            "root_lifecycle": "ACTIVE",
+            "tree": source_tree,
+            "nodes": [{
+                "goal_id": "GOAL-TREE-MATRIX",
+                "detail": "N" * 40000,
+            }],
+            "evidence_gaps": [],
+            "structure_errors": [],
+        },
+        "warnings": [],
+    }
+
+    first = mcp_server_module._bounded_deep_history_result(
+        body, "goal_history", 32768)
+    second = mcp_server_module._bounded_deep_history_result(
+        body, "goal_history", 32768)
+    result = first.structuredContent["result"]
+
+    assert measure_actual_mcp_call_tool_result_chars(first) <= 32768
+    assert first.model_dump(mode="json") == second.model_dump(mode="json")
+    assert result["tree"] == {
+        "goal_id": "GOAL-TREE-MATRIX", "children": []}
+    assert result["tree_node_count"] == expected_count
+    assert result["tree_nodes_omitted_count"] == expected_omitted
+    assert (1 + result["tree_nodes_omitted_count"]
+            == result["tree_node_count"])
+
+
+@pytest.mark.parametrize(
+    "case, kind",
+    [
+        ("oversized_goal_id", "goal_evidence"),
+        ("oversized_root_goal_id", "goal_history"),
+        ("oversized_root_lifecycle", "goal_history"),
+        ("oversized_parentage", "goal_evidence"),
+        ("oversized_status", "goal_history"),
+        ("several_pathological_fields", "goal_history"),
+        ("escaped_unicode_controls", "goal_evidence"),
+    ],
+)
+def test_deep_history_gap_fallback_bounds_pathological_metadata(case, kind):
+    identifier_field = (
+        "root_goal_id" if kind == "goal_history" else "goal_id")
+    result = {
+        "status": "OK",
+        identifier_field: "GOAL-GAP-MATRIX",
+        "nodes": [],
+        "evidence_gaps": [],
+        "structure_errors": [],
+    }
+    if kind == "goal_history":
+        result.update({
+            "root_lifecycle": "ACTIVE",
+            "tree": {"goal_id": "GOAL-GAP-MATRIX", "children": []},
+        })
+    else:
+        result["parentage"] = "RECORDED"
+        for field in mcp_server_module._GOAL_EVIDENCE_COLLECTIONS:
+            result.setdefault(field, [])
+    body = {
+        "status": "OK",
+        "actor": {"actor_id": "DEEPSEEK", "role": "INVESTIGATOR"},
+        "project": {"project_id": "project:sandbox-alpha"},
+        "scope": {"active_project_room_id": "ROOM-SANDBOX"},
+        "canonical_revision": "journal:" + "a" * 64,
+        "evidence": [],
+        "result": result,
+        "warnings": [],
+    }
+    canary = "PATHOLOGICAL_%s_DO_NOT_LEAK" % case.upper()
+    payload = canary + "Q" * 40000
+    if case == "oversized_goal_id" or case == "oversized_root_goal_id":
+        result[identifier_field] = payload
+    elif case == "oversized_root_lifecycle":
+        result["root_lifecycle"] = payload
+    elif case == "oversized_parentage":
+        result["parentage"] = payload
+    elif case == "oversized_status":
+        body["status"] = payload
+        result["status"] = payload
+    elif case == "several_pathological_fields":
+        body.update({
+            "actor": {"actor_id": payload},
+            "project": {"project_id": payload},
+            "scope": {"active_project_room_id": payload},
+            "canonical_revision": payload,
+        })
+        result.update({"status": payload, "root_lifecycle": payload})
+    else:
+        payload = canary + ("\\\"\n\u0000雪" * 8000)
+        result["parentage"] = payload
+
+    first = mcp_server_module._bounded_deep_history_result(
+        body, kind, 32768)
+    second = mcp_server_module._bounded_deep_history_result(
+        body, kind, 32768)
+    gap = first.structuredContent
+    rendered = json.dumps(gap, ensure_ascii=False, sort_keys=True)
+
+    assert measure_actual_mcp_call_tool_result_chars(first) <= 32768
+    assert first.model_dump(mode="json") == second.model_dump(mode="json")
+    assert gap["status"] == "EVIDENCE_GAP"
+    assert gap["reason_code"] == "DEEP_HISTORY_RESPONSE_BOUND_EXCEEDED"
+    assert gap["result"]["status"] == "EVIDENCE_GAP"
+    assert gap["result"]["bounded"] is True
+    assert canary not in rendered
+    assert payload not in rendered
+    assert "_omitted" in rendered
+    assert "sha256" in rendered
+    assert json.loads(first.content[0].text) == gap
+
+
+def test_deep_history_gap_extreme_identifier_keeps_tree_counts_consistent():
+    identifier = "ROOT_CANARY_DO_NOT_LEAK" + "R" * 40000
+    body = {
+        "status": "OK",
+        "result": {
+            "status": "OK",
+            "root_goal_id": identifier,
+            "root_lifecycle": "ACTIVE",
+            "tree": {"goal_id": identifier, "children": []},
+            "nodes": [],
+            "evidence_gaps": [],
+            "structure_errors": [],
+        },
+    }
+
+    call = mcp_server_module._bounded_deep_history_result(
+        body, "goal_history", 32768)
+    result = call.structuredContent["result"]
+    rendered = json.dumps(call.structuredContent, ensure_ascii=False)
+
+    assert result["tree"] is None
+    assert result["tree_node_count"] == 1
+    assert result["tree_nodes_omitted_count"] == 1
+    assert result["goal_identifier_omitted"] is True
+    assert len(result["goal_identifier_sha256"]) == 64
+    assert identifier not in rendered
+
+
+def test_loopback_streamable_http_deep_history_pathological_gap_is_bounded(
+        gateway_world, monkeypatch):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    mcp, gateway = _server(gateway_world, port=port)
+    canary = "LOOPBACK_PATHOLOGICAL_METADATA_DO_NOT_LEAK"
+    payload = canary + "W" * 40000
+
+    def inspect(*, kind=None, identifier=None, **_kwargs):
+        common = {
+            "status": "OK",
+            "actor": {"actor_id": "DEEPSEEK", "role": "INVESTIGATOR"},
+            "project": {"project_id": "project:sandbox-alpha"},
+            "scope": {"active_project_room_id":
+                      gateway_world["world"]["ids"]["active_room"]},
+            "canonical_revision": "journal:" + "a" * 64,
+            "evidence": [],
+            "warnings": [],
+        }
+        if kind == "goal_history":
+            common["result"] = {
+                "status": "OK",
+                "root_goal_id": identifier,
+                "root_lifecycle": payload,
+                "tree": None,
+                "nodes": [],
+                "evidence_gaps": [],
+                "structure_errors": [],
+            }
+        else:
+            common["result"] = {
+                "status": "OK",
+                "goal_id": identifier,
+                "parentage": payload,
+                "receipt_refs": [],
+                "candidate_refs": [],
+                "canonical_revisions": [],
+                "handoff_refs": [],
+                "provenance_refs": [],
+                "evidence_gaps": [],
+                "structure_errors": [],
+            }
+        return common
+
+    monkeypatch.setattr(gateway, "inspect", inspect)
+    app = RequestSizeLimitMiddleware(mcp.streamable_http_app())
+    server = uvicorn.Server(uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_config=None,
+        log_level="critical", access_log=False))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        server.should_exit = True
+        thread.join(timeout=5)
+        pytest.fail("loopback MCP server did not become ready")
+
+    async def run():
+        wire_chars = []
+
+        async def capture_wire(response):
+            if response.headers.get("content-type", "").startswith(
+                    "application/json"):
+                raw = await response.aread()
+                try:
+                    payload_body = json.loads(raw)
+                except (TypeError, ValueError):
+                    return
+                structured = (payload_body.get("result") or {}).get(
+                    "structuredContent") or {}
+                if structured.get("status") == "EVIDENCE_GAP":
+                    wire_chars.append(len(raw.decode("utf-8")))
+
+        endpoint = "http://127.0.0.1:%d/mcp" % port
+        async with httpx.AsyncClient(
+                headers=_auth_headers(),
+                event_hooks={"response": [capture_wire]}) as http:
+            async with streamable_http_client(
+                    endpoint, http_client=http) as streams:
+                async with ClientSession(streams[0], streams[1]) as session:
+                    await session.initialize()
+                    calls = []
+                    for kind in ("goal_history", "goal_evidence"):
+                        calls.append(await session.call_tool(
+                            "emh_inspect", {
+                                "kind": kind,
+                                "project_id": "project:sandbox-alpha",
+                                "identifier": "GOAL-LOOPBACK-GAP",
+                            }))
+                    return calls, wire_chars
+
+    try:
+        calls, wire_chars = anyio.run(run)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert len(wire_chars) == 2
+    assert all(chars <= 32768 for chars in wire_chars)
+    for call in calls:
+        rendered = json.dumps(call.structuredContent, ensure_ascii=False)
+        assert call.isError is False
+        assert call.structuredContent["status"] == "EVIDENCE_GAP"
+        assert measure_actual_mcp_call_tool_result_chars(call) <= 32768
+        assert canary not in rendered
+
+
 def test_actual_asgi_wire_bounds_for_inspect_recall_and_write_contract(
         gateway_world, monkeypatch):
     mcp, gateway = _server(gateway_world)

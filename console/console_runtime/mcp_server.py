@@ -119,6 +119,7 @@ _GOAL_NODE_COLLECTIONS = (
     "receipt_refs", "candidate_refs", "canonical_revisions",
     "handoff_refs", "provenance_refs",
 )
+_DEEP_HISTORY_GAP_METADATA_MAX_CHARS = 512
 
 _TOOL_CALL_LOGGER = logging.getLogger("emh.mcp")
 _SAFE_RESULT_STATUS = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -575,6 +576,21 @@ def _tree_node_count(tree):
     return count
 
 
+def _retain_deep_history_gap_metadata(container, field, value):
+    """Retain small metadata or replace it with an explicit stable digest."""
+    if value is None:
+        container[field] = None
+        return
+    serialized = _json_text(value)
+    if len(serialized) <= _DEEP_HISTORY_GAP_METADATA_MAX_CHARS:
+        container[field] = copy.deepcopy(value)
+        return
+    container[field] = None
+    container["%s_sha256" % field] = hashlib.sha256(
+        serialized.encode("utf-8")).hexdigest()
+    container["%s_omitted" % field] = True
+
+
 def _mark_deep_history_bounded(body, kind):
     bounded = copy.deepcopy(body)
     result = bounded.get("result") or {}
@@ -591,6 +607,7 @@ def _mark_deep_history_bounded(body, kind):
             result.get("nodes_omitted_count") or 0)
         tree_count = (_tree_node_count(result.get("tree"))
                       + int(result.get("tree_nodes_omitted_count") or 0))
+        tree_count = max(1, tree_count)
         result["tree_node_count"] = tree_count
         result["tree"] = {
             "goal_id": result.get("root_goal_id"), "children": []}
@@ -648,7 +665,6 @@ def _deep_history_wire_gap(body, kind):
                            and len(identifier_text) <= 512 else None)
     result = {
         "status": "EVIDENCE_GAP",
-        "original_status": original.get("status"),
         "reason_code": "DEEP_HISTORY_RESPONSE_BOUND_EXCEEDED",
         "bounded": True,
         "source_locator": (
@@ -658,15 +674,21 @@ def _deep_history_wire_gap(body, kind):
         result["goal_identifier_sha256"] = hashlib.sha256(
             identifier_text.encode("utf-8")).hexdigest()
         result["goal_identifier_omitted"] = True
+    _retain_deep_history_gap_metadata(
+        result, "original_status", original.get("status"))
     if kind == "goal_history":
+        source_tree_count = (
+            _tree_node_count(original.get("tree"))
+            + int(original.get("tree_nodes_omitted_count") or 0))
+        gap_tree = ({"goal_id": retained_identifier, "children": []}
+                    if retained_identifier else None)
         result.update({
             "root_goal_id": retained_identifier,
-            "root_lifecycle": original.get("root_lifecycle"),
-            "tree": ({"goal_id": retained_identifier, "children": []}
-                     if retained_identifier else None),
-            "tree_node_count": (
-                _tree_node_count(original.get("tree"))
-                + int(original.get("tree_nodes_omitted_count") or 0)),
+            "tree": gap_tree,
+            "tree_node_count": max(1, source_tree_count)
+            if gap_tree else source_tree_count,
+            "tree_nodes_omitted_count": max(0, source_tree_count - 1)
+            if gap_tree else source_tree_count,
             "nodes": [],
             "nodes_omitted_count": _goal_collection_total(
                 original, "nodes"),
@@ -677,21 +699,20 @@ def _deep_history_wire_gap(body, kind):
             "structure_errors_omitted_count": _goal_collection_total(
                 original, "structure_errors"),
         })
+        _retain_deep_history_gap_metadata(
+            result, "root_lifecycle", original.get("root_lifecycle"))
     else:
         result.update({
             "goal_id": retained_identifier,
-            "parentage": original.get("parentage"),
         })
+        _retain_deep_history_gap_metadata(
+            result, "parentage", original.get("parentage"))
         for field in _GOAL_EVIDENCE_COLLECTIONS:
             result[field] = []
             result["%s_omitted_count" % field] = _goal_collection_total(
                 original, field)
-    return {
+    gap = {
         "status": "EVIDENCE_GAP",
-        "actor": body.get("actor"),
-        "project": body.get("project"),
-        "scope": body.get("scope"),
-        "canonical_revision": body.get("canonical_revision"),
         "evidence": [],
         "result": result,
         "warnings": [
@@ -699,6 +720,9 @@ def _deep_history_wire_gap(body, kind):
             "identity, counts and continuation locator were retained."],
         "reason_code": "DEEP_HISTORY_RESPONSE_BOUND_EXCEEDED",
     }
+    for field in ("actor", "project", "scope", "canonical_revision"):
+        _retain_deep_history_gap_metadata(gap, field, body.get(field))
+    return gap
 
 
 def _bounded_deep_history_result(body, kind, hard_limit):
