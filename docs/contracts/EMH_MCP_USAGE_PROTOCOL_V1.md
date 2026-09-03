@@ -425,9 +425,15 @@ MCP envelope 可以进一步缩小返回前缀，但必须同步增加 omission 
 envelope 测量，Orchestrator 的集合预裁剪不构成最终 wire 证明。响应优先保留 exact
 identity、Goal locator、history summary、omission counts 与 deep-history guidance。
 
-`exact_lookup` 只提供 exact identity、有界摘要与可继续钻取的 locator。完整深历史继续
-使用 `emh_inspect(kind="goal_evidence", identifier=<exact goal_id>)` 或
-`emh_recall(intent="HISTORY", ...)`；本合同不声明 `goal_evidence` 已具备相同 wire bound。
+`exact_lookup` 只提供 exact identity、有界摘要与可继续钻取的 locator。深历史继续使用
+`emh_inspect(kind="goal_history", identifier=<exact root_goal_id>)`、
+`emh_inspect(kind="goal_evidence", identifier=<exact goal_id>)` 或
+`emh_recall(intent="HISTORY", ...)`。`goal_history` 与 `goal_evidence` 的最终 32768 字符
+硬门同样由 MCP Server 对实际 `CallToolResult` JSON-RPC envelope 测量；短响应保持原始
+shape，超界响应保留 exact Goal locator、确定性数组前缀及 sibling `*_omitted_count`，并以
+`result.bounded=true`、`DEEP_HISTORY_RESPONSE_BOUNDED` 明示表示缩减。只有连 identity、
+counts 与 locator 都无法在硬门内保留时，才 fail closed 为
+`DEEP_HISTORY_RESPONSE_BOUND_EXCEEDED` / `EVIDENCE_GAP`，禁止静默截断。
 非 Goal 的 Receipt、Candidate、Task、`NOT_FOUND` 与 `AMBIGUOUS` fail-closed 语义不变。
 
 `emh_inspect.kind` 与 `emh_write_contract.section` 都是 tools schema 中的 closed enum。

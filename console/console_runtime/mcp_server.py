@@ -107,6 +107,18 @@ _MODEL_VISIBLE_RECALL_MAX_UTF8_BYTES = 16384
 _RECALL_INCLUDED_BUCKETS = (
     "memories", "decisions", "incidents", "constraints",
 )
+_DEEP_HISTORY_INSPECT_KINDS = frozenset({
+    "goal_history", "goal_evidence",
+})
+_GOAL_EVIDENCE_COLLECTIONS = (
+    "receipt_refs", "candidate_refs", "canonical_revisions",
+    "handoff_refs", "provenance_refs", "evidence_gaps",
+    "structure_errors",
+)
+_GOAL_NODE_COLLECTIONS = (
+    "receipt_refs", "candidate_refs", "canonical_revisions",
+    "handoff_refs", "provenance_refs",
+)
 
 _TOOL_CALL_LOGGER = logging.getLogger("emh.mcp")
 _SAFE_RESULT_STATUS = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -544,6 +556,164 @@ def _bounded_exact_lookup_result(body, hard_limit, overflow_builder):
     if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
         return result
     raise ValueError("MCP_WIRE_BOUND_EXCEEDED_AFTER_STRUCTURED_FALLBACK")
+
+
+def _tree_node_count(tree):
+    if not isinstance(tree, dict):
+        return 0
+    count = 0
+    pending = [tree]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        count += 1
+        pending.extend(item for item in (node.get("children") or [])
+                       if isinstance(item, dict))
+    return count
+
+
+def _mark_deep_history_bounded(body, kind):
+    bounded = copy.deepcopy(body)
+    result = bounded.get("result") or {}
+    identifier = result.get("root_goal_id") or result.get("goal_id")
+    result.update({
+        "bounded": True,
+        "reason_code": "DEEP_HISTORY_RESPONSE_BOUNDED",
+        "source_locator": ("goal:%s" % identifier
+                           if isinstance(identifier, str) else None),
+    })
+    if kind == "goal_history":
+        nodes = result.get("nodes") or []
+        result["nodes_omitted_count"] = int(
+            result.get("nodes_omitted_count") or 0)
+        tree_count = (_tree_node_count(result.get("tree"))
+                      + int(result.get("tree_nodes_omitted_count") or 0))
+        result["tree_node_count"] = tree_count
+        result["tree"] = {
+            "goal_id": result.get("root_goal_id"), "children": []}
+        result["tree_nodes_omitted_count"] = max(0, tree_count - 1)
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            for field in _GOAL_NODE_COLLECTIONS:
+                _truncate_goal_collection(node, field, 2)
+        for field in ("evidence_gaps", "structure_errors"):
+            _truncate_goal_collection(result, field, 32)
+    else:
+        for field in _GOAL_EVIDENCE_COLLECTIONS:
+            _truncate_goal_collection(result, field, 64)
+    bounded["result"] = result
+    bounded["warnings"] = list(bounded.get("warnings") or []) + [
+        "Deep Goal history was reduced to the actual MCP wire bound; "
+        "omitted counts and the exact Goal locator are retained."]
+    return bounded
+
+
+def _compact_deep_history_wire_body(body, kind, hard_limit):
+    bounded = _mark_deep_history_bounded(body, kind)
+    result = bounded["result"]
+    candidate = _mirrored_call_tool_result(bounded)
+    if measure_actual_mcp_call_tool_result_chars(candidate) <= hard_limit:
+        return bounded
+
+    if kind == "goal_history":
+        collections = [
+            (result, "structure_errors"),
+            (result, "evidence_gaps"),
+            (result, "nodes"),
+        ]
+    else:
+        collections = [
+            (result, field) for field in reversed(_GOAL_EVIDENCE_COLLECTIONS)]
+    for container, field in collections:
+        values = container.get(field) or []
+        while values:
+            if measure_actual_mcp_call_tool_result_chars(
+                    _mirrored_call_tool_result(bounded)) <= hard_limit:
+                return bounded
+            values.pop()
+            container["%s_omitted_count" % field] = int(
+                container.get("%s_omitted_count" % field) or 0) + 1
+    return bounded
+
+
+def _deep_history_wire_gap(body, kind):
+    original = body.get("result") or {}
+    identifier = original.get("root_goal_id") or original.get("goal_id")
+    identifier_text = identifier if isinstance(identifier, str) else None
+    retained_identifier = (identifier_text if identifier_text is not None
+                           and len(identifier_text) <= 512 else None)
+    result = {
+        "status": "EVIDENCE_GAP",
+        "original_status": original.get("status"),
+        "reason_code": "DEEP_HISTORY_RESPONSE_BOUND_EXCEEDED",
+        "bounded": True,
+        "source_locator": (
+            "goal:%s" % retained_identifier if retained_identifier else None),
+    }
+    if identifier_text and retained_identifier is None:
+        result["goal_identifier_sha256"] = hashlib.sha256(
+            identifier_text.encode("utf-8")).hexdigest()
+        result["goal_identifier_omitted"] = True
+    if kind == "goal_history":
+        result.update({
+            "root_goal_id": retained_identifier,
+            "root_lifecycle": original.get("root_lifecycle"),
+            "tree": ({"goal_id": retained_identifier, "children": []}
+                     if retained_identifier else None),
+            "tree_node_count": (
+                _tree_node_count(original.get("tree"))
+                + int(original.get("tree_nodes_omitted_count") or 0)),
+            "nodes": [],
+            "nodes_omitted_count": _goal_collection_total(
+                original, "nodes"),
+            "evidence_gaps": [],
+            "evidence_gaps_omitted_count": _goal_collection_total(
+                original, "evidence_gaps"),
+            "structure_errors": [],
+            "structure_errors_omitted_count": _goal_collection_total(
+                original, "structure_errors"),
+        })
+    else:
+        result.update({
+            "goal_id": retained_identifier,
+            "parentage": original.get("parentage"),
+        })
+        for field in _GOAL_EVIDENCE_COLLECTIONS:
+            result[field] = []
+            result["%s_omitted_count" % field] = _goal_collection_total(
+                original, field)
+    return {
+        "status": "EVIDENCE_GAP",
+        "actor": body.get("actor"),
+        "project": body.get("project"),
+        "scope": body.get("scope"),
+        "canonical_revision": body.get("canonical_revision"),
+        "evidence": [],
+        "result": result,
+        "warnings": [
+            "Deep Goal history exceeded the actual MCP wire bound; only "
+            "identity, counts and continuation locator were retained."],
+        "reason_code": "DEEP_HISTORY_RESPONSE_BOUND_EXCEEDED",
+    }
+
+
+def _bounded_deep_history_result(body, kind, hard_limit):
+    result = _mirrored_call_tool_result(body)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    bounded = _compact_deep_history_wire_body(body, kind, hard_limit)
+    result = _mirrored_call_tool_result(bounded)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    bounded = _deep_history_wire_gap(body, kind)
+    result = _mirrored_call_tool_result(bounded)
+    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+        return result
+    raise ValueError("DEEP_HISTORY_MCP_WIRE_BOUND_EXCEEDED_AFTER_FALLBACK")
 
 
 def _is_found_goal_lookup(body):
@@ -1446,6 +1616,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             return _bounded_exact_lookup_result(
                 body, EXACT_LOOKUP_MAX_SERIALIZED_CHARS,
                 _exact_lookup_wire_gap)
+        if kind in _DEEP_HISTORY_INSPECT_KINDS:
+            return _bounded_deep_history_result(
+                body, kind, EXACT_LOOKUP_MAX_SERIALIZED_CHARS)
         return body
 
     @mcp.tool(

@@ -1129,7 +1129,53 @@ def test_loopback_socket_memory_write_e2e_and_fresh_recall(gateway_world):
     assert actual_hashes == expected_hashes
 
 
-def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
+def test_deep_history_bound_preserves_short_body_and_fails_closed():
+    short = {
+        "status": "OK",
+        "actor": {"actor_id": "DEEPSEEK", "role": "INVESTIGATOR"},
+        "project": {"project_id": "project:sandbox-alpha"},
+        "scope": {"active_project_room_id": "ROOM-SANDBOX"},
+        "canonical_revision": "journal:" + "a" * 64,
+        "evidence": [],
+        "result": {
+            "status": "OK",
+            "project_id": "project:sandbox-alpha",
+            "goal_id": "GOAL-SHORT-HISTORY",
+            "parentage": "RECORDED",
+            "receipt_refs": ["receipt:EFR-ONE"],
+            "candidate_refs": [],
+            "canonical_revisions": [],
+            "handoff_refs": [],
+            "provenance_refs": [],
+            "evidence_gaps": [],
+            "structure_errors": [],
+        },
+        "warnings": [],
+    }
+    original = json.loads(json.dumps(short))
+    short_result = mcp_server_module._bounded_deep_history_result(
+        short, "goal_evidence", 32768)
+    assert short_result.structuredContent == original
+    assert json.loads(short_result.content[0].text) == original
+    assert "bounded" not in short_result.structuredContent["result"]
+    assert short == original
+
+    extreme = json.loads(json.dumps(short))
+    extreme["result"]["goal_id"] = "G" * 40000
+    extreme_result = mcp_server_module._bounded_deep_history_result(
+        extreme, "goal_evidence", 32768)
+    extreme_body = extreme_result.structuredContent
+    assert measure_actual_mcp_call_tool_result_chars(extreme_result) <= 32768
+    assert extreme_body["status"] == "EVIDENCE_GAP"
+    assert extreme_body["reason_code"] == \
+        "DEEP_HISTORY_RESPONSE_BOUND_EXCEEDED"
+    assert extreme_body["result"]["goal_identifier_omitted"] is True
+    assert len(extreme_body["result"]["goal_identifier_sha256"]) == 64
+    assert extreme_body["result"]["source_locator"] is None
+    assert json.loads(extreme_result.content[0].text) == extreme_body
+
+
+def test_actual_asgi_wire_bounds_for_inspect_recall_and_write_contract(
         gateway_world, monkeypatch):
     mcp, gateway = _server(gateway_world)
 
@@ -1215,7 +1261,58 @@ def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
         "omitted_related_count": 0,
     })
 
-    def inspect(*, identifier=None, **_kwargs):
+    history_goal_id = "GOAL-WIRE-DEEP-HISTORY"
+    history_nodes = [{
+        "goal_id": "%s-%04d" % (history_goal_id, index),
+        "root_goal_id": history_goal_id,
+        "parent_goal_id": history_goal_id if index else None,
+        "relation_type": "CHILD" if index else "ROOT",
+        "parentage": "RECORDED",
+        "lifecycle_status": "COMPLETED",
+        "result_status": "PASS",
+        "receipt_refs": ["receipt:EFR-%032X" % (index + 1)],
+        "candidate_refs": ["candidate:CAND-WIRE-HISTORY-%04d" % index],
+        "canonical_revisions": ["journal:%064x" % (index + 1)],
+        "handoff_refs": [],
+        "provenance_refs": [],
+    } for index in range(240)]
+    deep_history_responses = {
+        "goal_history": response_body({
+            "status": "OK",
+            "project_id": "project:sandbox-alpha",
+            "root_goal_id": history_goal_id,
+            "root_lifecycle": "COMPLETED",
+            "tree": {
+                "goal_id": history_goal_id,
+                "children": [{"goal_id": item["goal_id"], "children": []}
+                             for item in history_nodes[1:]],
+            },
+            "nodes": history_nodes,
+            "evidence_gaps": [],
+            "structure_errors": [],
+        }),
+        "goal_evidence": response_body({
+            "status": "OK",
+            "project_id": "project:sandbox-alpha",
+            "goal_id": history_goal_id,
+            "parentage": "RECORDED",
+            "receipt_refs": [
+                "receipt:EFR-%032X" % (index + 1) for index in range(360)],
+            "candidate_refs": [
+                "candidate:CAND-WIRE-EVIDENCE-%04d" % index
+                for index in range(360)],
+            "canonical_revisions": [
+                "journal:%064x" % (index + 1) for index in range(360)],
+            "handoff_refs": [],
+            "provenance_refs": [],
+            "evidence_gaps": [],
+            "structure_errors": [],
+        }),
+    }
+
+    def inspect(*, kind=None, identifier=None, **_kwargs):
+        if kind in deep_history_responses:
+            return deep_history_responses[kind]
         return exact_responses[identifier]
 
     primary = {
@@ -1301,6 +1398,14 @@ def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
                                     "project_id": "project:sandbox-alpha",
                                     "identifier": identifier,
                                 })
+                        deep_history = {}
+                        for kind in ("goal_history", "goal_evidence"):
+                            deep_history[kind] = await session.call_tool(
+                                "emh_inspect", {
+                                    "kind": kind,
+                                    "project_id": "project:sandbox-alpha",
+                                    "identifier": history_goal_id,
+                                })
                         default_recall = await session.call_tool(
                             "emh_recall", {
                                 "query": (
@@ -1326,11 +1431,12 @@ def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
                                 "emh_write_contract", {"section": section})
                         invalid_contract = await session.call_tool(
                             "emh_write_contract", {"section": "NOT_A_SECTION"})
-                        return (exact, default_recall, general_recall,
+                        return (exact, deep_history, default_recall,
+                                general_recall,
                                 contracts, invalid_contract, wire_messages)
 
-    (exact, default_recall, general_recall, contracts, invalid_contract,
-     wire_messages) = \
+    (exact, deep_history, default_recall, general_recall, contracts,
+     invalid_contract, wire_messages) = \
         anyio.run(run)
 
     def raw_wire_chars(predicate):
@@ -1360,7 +1466,8 @@ def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
         assert call.content[0].type == "text"
         assert json.loads(call.content[0].text) == call.structuredContent
 
-    for call in (default_recall, general_recall, *contracts.values()):
+    for call in (*deep_history.values(), default_recall, general_recall,
+                 *contracts.values()):
         assert call.isError is False
         assert call.structuredContent is not None
         assert len(call.content) == 1
@@ -1466,6 +1573,31 @@ def test_actual_asgi_wire_bounds_for_lookup_recall_and_write_contract(
         assert any(item.startswith("candidate:")
                    for item in long_result["related_locators"])
     assert "EVIDENCE_GAP" not in long_body["status"]
+
+    history = deep_history["goal_history"]
+    history_result = history.structuredContent["result"]
+    assert json.loads(history.content[0].text) == history.structuredContent
+    assert measure_actual_mcp_call_tool_result_chars(history) <= 32768
+    assert raw_wire_chars(lambda body: (body.get("result") or {}).get(
+        "root_goal_id") == history_goal_id) <= 32768
+    assert history_result["status"] == "OK"
+    assert history_result["bounded"] is True
+    assert (len(history_result["nodes"])
+            + history_result["nodes_omitted_count"]) == 240
+
+    evidence = deep_history["goal_evidence"]
+    evidence_result = evidence.structuredContent["result"]
+    assert json.loads(evidence.content[0].text) == evidence.structuredContent
+    assert measure_actual_mcp_call_tool_result_chars(evidence) <= 32768
+    assert raw_wire_chars(lambda body: (
+        (body.get("result") or {}).get("goal_id") == history_goal_id
+        and "receipt_refs" in (body.get("result") or {}))) <= 32768
+    assert evidence_result["status"] == "OK"
+    assert evidence_result["bounded"] is True
+    for field in (
+            "receipt_refs", "candidate_refs", "canonical_revisions"):
+        assert (len(evidence_result[field])
+                + evidence_result["%s_omitted_count" % field]) == 360
 
     assert measure_actual_mcp_call_tool_result_chars(default_recall) <= 32768
     assert raw_wire_chars(lambda body: ((body.get("result") or {}).get(
