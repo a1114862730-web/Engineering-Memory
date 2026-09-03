@@ -113,6 +113,8 @@ def resolve_project(project_id=None, working_dir=None, canonical=None,
         return _verified(project_id, "explicit_project_id", canonical)
 
     if working_dir is not None:
+        if not isinstance(working_dir, str) or not working_dir.strip():
+            raise ProjectResolutionError("WORKING_DIRECTORY_INVALID")
         matches = []
         project_ids = {
             *PROJECT_DIR_MAP.values(), *load_registry(run_dir_path).keys()}
