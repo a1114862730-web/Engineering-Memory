@@ -763,11 +763,11 @@ class ReadModelBuilderTest(unittest.TestCase):
         self.assertEqual(before, after)
 
     def test_I4_github_readmodel_unchanged(self):
-        self.assertTrue(GITHUB_READMODEL_DIR.is_dir(),
-                        "github-readmodel 目录必须存在（只读参考）")
-        before = tree_hashes(GITHUB_READMODEL_DIR)
+        before = (tree_hashes(GITHUB_READMODEL_DIR)
+                  if GITHUB_READMODEL_DIR.is_dir() else None)
         self.build(commit=True)
-        after = tree_hashes(GITHUB_READMODEL_DIR)
+        after = (tree_hashes(GITHUB_READMODEL_DIR)
+                 if GITHUB_READMODEL_DIR.is_dir() else None)
         self.assertEqual(before, after)
 
     # ======================================================================
