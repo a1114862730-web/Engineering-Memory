@@ -84,28 +84,25 @@ def test_concurrent_independent_receipts_wait_for_canonical_writer(
     gateway = receipt_world["gateway"]
     receipts = [
         make_receipt(
-            gateway, goal_id="GOAL-CONCURRENT-LANE-A",
-            task_id="CONCURRENT-LANE-A"),
-        make_receipt(
-            gateway, goal_id="GOAL-CONCURRENT-LANE-B",
-            task_id="CONCURRENT-LANE-B"),
+            gateway, goal_id="GOAL-CONCURRENT-LANE-%s" % lane,
+            task_id="CONCURRENT-LANE-%s" % lane)
+        for lane in "ABCD"
     ]
-    assert receipts[0]["baseline"]["revision"] == \
-        receipts[1]["baseline"]["revision"]
-    barrier = threading.Barrier(2)
+    assert len({receipt["baseline"]["revision"]
+                for receipt in receipts}) == 1
+    barrier = threading.Barrier(4)
 
     def submit(receipt):
         barrier.wait()
         return gateway.submit_engineering_receipt(receipt, transport="CLI")
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    with ThreadPoolExecutor(max_workers=4) as executor:
         results = list(executor.map(submit, receipts))
 
-    assert [result["ingestion_status"] for result in results] == [
-        "ACCEPTED", "ACCEPTED"]
-    assert [result["reason_code"] for result in results] == [
-        "MACHINE_CONTRACT_COMMITTED", "MACHINE_CONTRACT_COMMITTED"]
-    assert len({result["candidate_id"] for result in results}) == 2
+    assert {result["ingestion_status"] for result in results} == {"ACCEPTED"}
+    assert {result["reason_code"] for result in results} == {
+        "MACHINE_CONTRACT_COMMITTED"}
+    assert len({result["candidate_id"] for result in results}) == 4
     candidates = [
         gateway.write_loop.store.get(result["candidate_id"])
         for result in results

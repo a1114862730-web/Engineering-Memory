@@ -54,7 +54,11 @@ ACTOR_PREFIX = "ingestion:"
 # boundary together.  Preserve that authority model, but wait for a bounded
 # interval instead of turning ordinary local contention into a failed
 # Candidate.  The engine still reloads Canonical only after owning the lock.
-_CANONICAL_WRITER_WAIT_SECONDS = 10.0
+# A full local commit includes checkpoint and downstream projection publication
+# while the frozen Canonical writer lock is held.  The four-write field trial
+# observed a single valid owner holding that interval for more than ten seconds,
+# so queued local writers need a larger (still bounded) acquisition window.
+_CANONICAL_WRITER_WAIT_SECONDS = 60.0
 _CANONICAL_WRITER_POLL_SECONDS = 0.01
 
 # G3：批准与 review packet 绑定失败（阻断态，不入 registry；zero canonical append）
