@@ -24,7 +24,7 @@ from console_runtime.projects import (  # noqa: E402
     GLOBAL_GOVERNANCE_RESOLUTION_METHOD, ResolvedRoomBinding,
     resolve_global_governance_binding)
 from console_runtime.write_loop import (  # noqa: E402
-    ApprovalBindingError, WriteLoopError)
+    ApprovalBindingError, WriteLoopError, _ControlledGlobalAdmissionState)
 
 from conftest import journal_snapshot  # noqa: E402
 
@@ -191,6 +191,42 @@ def test_C2_system_resolved_global_binding_prepares_without_canonical_write(
     prepared = loop.prepare(candidate["candidate_id"])
     assert prepared["status"] == "READY_FOR_REVIEW", prepared
     assert journal_snapshot(world["data_dir"]) == before
+
+
+def test_C2_global_admission_view_is_copy_on_read():
+    room = {
+        "room_id": "ROOM-GLOBAL",
+        "room_type": "GLOBAL",
+        "status": "ALWAYS",
+        "project_id": None,
+        "authority_scope": "GLOBAL",
+    }
+
+    class SharedState:
+        def get(self, _entity_id):
+            return "ROOM", room
+
+    binding = ResolvedRoomBinding(
+        project_id="project:sandbox-alpha", room_id="ROOM-GLOBAL",
+        authority_scope="GLOBAL",
+        resolution_method=GLOBAL_GOVERNANCE_RESOLUTION_METHOD)
+    view = _ControlledGlobalAdmissionState(SharedState(), binding)
+
+    first = view.get("ROOM-GLOBAL")
+    second = view.get("ROOM-GLOBAL")
+
+    assert room == {
+        "room_id": "ROOM-GLOBAL",
+        "room_type": "GLOBAL",
+        "status": "ALWAYS",
+        "project_id": None,
+        "authority_scope": "GLOBAL",
+    }
+    assert first == second
+    assert first[1]["room_type"] == "PROJECT"
+    assert first[1]["status"] == "ACTIVE"
+    assert first[1]["project_id"] == "project:sandbox-alpha"
+    assert first[1]["authority_scope"] == "GLOBAL"
 
 
 def test_C2_global_binding_rejects_forged_non_global_room(loop, world):

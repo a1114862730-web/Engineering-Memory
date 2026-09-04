@@ -116,6 +116,7 @@ class _ControlledGlobalAdmissionState:
         # read-only admission view maps the already verified GLOBAL target to
         # the router's ACTIVE PROJECT shape; the normalized entity retains the
         # canonical Room id and GLOBAL authority_scope.
+        room = dict(room)
         room["room_type"] = "PROJECT"
         room["status"] = "ACTIVE"
         room["project_id"] = self._binding.project_id
