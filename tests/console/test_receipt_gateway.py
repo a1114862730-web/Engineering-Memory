@@ -1,6 +1,8 @@
 import json
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -75,6 +77,44 @@ def make_receipt(gateway, **changes):
     }
     value.update(changes)
     return value
+
+
+def test_concurrent_independent_receipts_wait_for_canonical_writer(
+        receipt_world):
+    gateway = receipt_world["gateway"]
+    receipts = [
+        make_receipt(
+            gateway, goal_id="GOAL-CONCURRENT-LANE-A",
+            task_id="CONCURRENT-LANE-A"),
+        make_receipt(
+            gateway, goal_id="GOAL-CONCURRENT-LANE-B",
+            task_id="CONCURRENT-LANE-B"),
+    ]
+    assert receipts[0]["baseline"]["revision"] == \
+        receipts[1]["baseline"]["revision"]
+    barrier = threading.Barrier(2)
+
+    def submit(receipt):
+        barrier.wait()
+        return gateway.submit_engineering_receipt(receipt, transport="CLI")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(submit, receipts))
+
+    assert [result["ingestion_status"] for result in results] == [
+        "ACCEPTED", "ACCEPTED"]
+    assert [result["reason_code"] for result in results] == [
+        "MACHINE_CONTRACT_COMMITTED", "MACHINE_CONTRACT_COMMITTED"]
+    assert len({result["candidate_id"] for result in results}) == 2
+    candidates = [
+        gateway.write_loop.store.get(result["candidate_id"])
+        for result in results
+    ]
+    assert {candidate["status"] for candidate in candidates} == {"APPROVED"}
+    assert {
+        candidate["canonical_refs"]["canonical_revision"]
+        for candidate in candidates
+    } == {result["canonical_revision"] for result in results}
 
 
 def observation(observed_at, target_revision, *, target="runtime:emh-mcp-gateway"):

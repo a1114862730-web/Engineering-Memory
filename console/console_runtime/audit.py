@@ -2,17 +2,19 @@
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from runtime.ids import ulid
 from runtime.jcs import canonical_json, jcs_sha256_hex
-from runtime.writer_lock import WriterLock
+from runtime.writer_lock import WriterAlreadyActiveError, WriterLock
 
 from .candidate_store import now_iso
 from .gateway_contracts import ACTOR, opaque_local_reference, sanitize_remote
 
 
 AUDIT_SCHEMA_VERSION = "EMH_GATEWAY_AUDIT_V1"
+_LOCK_TIMEOUT_SECONDS = 10.0
 _SENSITIVE_KEYS = (
     "token", "secret", "password", "credential", "cookie", "authorization",
     "source_text", "source_bytes", "payload", "envelope",
@@ -41,7 +43,18 @@ class GatewayAudit:
     def __init__(self, run_dir):
         self.root = Path(run_dir) / "gateway-audit"
         self.path = self.root / "receipts.jsonl"
-        self._lock = WriterLock(str(self.root))
+
+    def _acquire_process_lock(self):
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            lock = WriterLock(str(self.root))
+            try:
+                lock.acquire(writer_id="gateway-audit-%d" % os.getpid())
+                return lock
+            except WriterAlreadyActiveError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
 
     def record(self, *, action, project, scope, input_reference, policy,
                canonical_before, canonical_after, result, metadata=None,
@@ -63,14 +76,14 @@ class GatewayAudit:
         }
         receipt["receipt_digest"] = jcs_sha256_hex(receipt)
         self.root.mkdir(parents=True, exist_ok=True)
-        self._lock.acquire(writer_id="gateway-audit-%d" % os.getpid())
+        lock = self._acquire_process_lock()
         try:
             with self.path.open("a", encoding="utf-8", newline="") as handle:
                 handle.write(canonical_json(receipt) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
         finally:
-            self._lock.release()
+            lock.release()
         phase = (receipt.get("metadata") or {}).get("audit_phase")
         return {
             "audit_id": receipt["audit_id"],

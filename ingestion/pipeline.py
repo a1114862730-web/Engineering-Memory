@@ -20,6 +20,7 @@ sensitivity（SECRET_BLOCKED -> zero canonical append）-> normalize（CANDIDATE
 """
 import os
 import sys
+import time
 from pathlib import Path
 
 from runtime.engine import JournalEngine
@@ -27,6 +28,7 @@ from runtime.fts5_discovery import Fts5DiscoveryIndex
 from runtime.ids import new_event_id
 from runtime.readmodel_builder import ReadModelBuilder
 from runtime.sqlite_projection import SQLiteProjection
+from runtime.writer_lock import WriterAlreadyActiveError
 
 from .approval import (build_review_packet, candidate_digest,
                        review_packet_digest)
@@ -47,6 +49,13 @@ from .sensitivity import (SECRET_BLOCKED, SensitivityClassifier,
 
 PRODUCER = "INGESTOR"  # journal event producer（ingestion 管道是 journal 生产者）
 ACTOR_PREFIX = "ingestion:"
+
+# Concurrent Gateway requests may reach the frozen Canonical single-writer
+# boundary together.  Preserve that authority model, but wait for a bounded
+# interval instead of turning ordinary local contention into a failed
+# Candidate.  The engine still reloads Canonical only after owning the lock.
+_CANONICAL_WRITER_WAIT_SECONDS = 10.0
+_CANONICAL_WRITER_POLL_SECONDS = 0.01
 
 # G3：批准与 review packet 绑定失败（阻断态，不入 registry；zero canonical append）
 STATUS_APPROVAL_STALE = "APPROVAL_STALE"
@@ -605,8 +614,7 @@ class IngestionPipeline:
         env = prep["envelope"]
         ingestion_id = env["ingestion_id"]
         result = prep["normalize"]
-        eng = JournalEngine(self.data_dir)
-        eng.open()  # 写模式：机械获取 single-writer 所有权
+        eng = self._open_write_engine()
         new_events = []
         checkpoint = None
         downstream = None
@@ -651,6 +659,21 @@ class IngestionPipeline:
                               STATUS_COMMITTED_CHECKPOINTED, errors,
                               downstream=downstream, approval_note=approval_note,
                               approval=approval, evidence=evidence)
+
+    def _open_write_engine(self):
+        """Acquire frozen Canonical writer ownership with a bounded wait."""
+        deadline = time.monotonic() + _CANONICAL_WRITER_WAIT_SECONDS
+        while True:
+            eng = JournalEngine(self.data_dir)
+            try:
+                eng.open()
+                return eng
+            except WriterAlreadyActiveError:
+                eng.close()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(_CANONICAL_WRITER_POLL_SECONDS, remaining))
 
     def _run_downstream(self, new_events, checkpoint):
         """SQLite Projection + FTS5 + Read Model（journal/checkpoint 已提交）。
