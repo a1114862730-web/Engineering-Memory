@@ -717,7 +717,9 @@ class IngestionPipeline:
                     "bytes_written_reason": "EVIDENCE_GAP",
                 }
             phase = "downstream"
-            downstream = self._run_downstream(new_events, checkpoint)
+            downstream = self._run_downstream(
+                new_events, checkpoint,
+                validated_journal_events=eng.journal.events)
             if telemetry is not None:
                 downstream_telemetry = downstream.pop("telemetry", None) or {}
                 telemetry["timing_ms"].update(
@@ -777,7 +779,8 @@ class IngestionPipeline:
                 time.sleep(sleep_for)
                 waited_ms += (time.perf_counter() - attempt_started) * 1000.0
 
-    def _run_downstream(self, new_events, checkpoint):
+    def _run_downstream(self, new_events, checkpoint,
+                        validated_journal_events=None):
         """SQLite Projection + FTS5 + Read Model（journal/checkpoint 已提交）。
 
         Projection 推进以 checkpoint 为目标：从 journal 重放投影缺失的事件
@@ -796,7 +799,9 @@ class IngestionPipeline:
                 }
             stage_started = time.perf_counter()
             proj.create()
-            missing, scan = self._missing_projection_events(proj, checkpoint)
+            missing, scan = self._missing_projection_events(
+                proj, checkpoint,
+                validated_journal_events=validated_journal_events)
             for ev in missing:
                 proj.apply_event(ev)
             proj.bind_checkpoint(checkpoint)
@@ -862,7 +867,8 @@ class IngestionPipeline:
                 fts.close()
             proj.close()
 
-    def _missing_projection_events(self, proj, checkpoint):
+    def _missing_projection_events(self, proj, checkpoint,
+                                   validated_journal_events=None):
         """投影推进目标 = checkpoint：返回投影缺失的 journal 事件（seq 升序）。
 
         read-only journal 重放（不抢 writer 锁）；投影已包含的事件不重复 apply
@@ -873,15 +879,23 @@ class IngestionPipeline:
         target = checkpoint["last_event_sequence"]
         if last_applied >= target:
             return [], {"events_read": 0, "bytes_read": 0}
-        store = JournalStore(self.data_dir)
-        events, _head, _stats = store.load(read_only=True)
+        if validated_journal_events is None:
+            store = JournalStore(self.data_dir)
+            events, _head, _stats = store.load(read_only=True)
+            bytes_read = (os.path.getsize(store.events_path)
+                          if os.path.exists(store.events_path) else 0)
+        else:
+            events = list(validated_journal_events)
+            bytes_read = 0
+        if target > len(events):
+            raise PipelineError(
+                "projection target exceeds validated journal events")
         return (
             [ev for ev in events
              if last_applied < ev["sequence_number"] <= target],
             {
                 "events_read": len(events),
-                "bytes_read": (os.path.getsize(store.events_path)
-                               if os.path.exists(store.events_path) else 0),
+                "bytes_read": bytes_read,
             },
         )
 

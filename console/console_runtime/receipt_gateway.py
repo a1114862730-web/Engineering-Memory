@@ -329,8 +329,10 @@ class ReceiptGateway:
                 reason = "CONTROLLED_PREPARE_REJECTED"
                 canonical_effect = "NONE"
             else:
-                prepared_candidate = self.write_loop.store.get(
-                    candidate["candidate_id"])
+                prepared_candidate = prepared.get("candidate")
+                if prepared_candidate is None:
+                    prepared_candidate = self.write_loop.store.get(
+                        candidate["candidate_id"])
                 # A Receipt records engineering history.  Its content label
                 # (including DECISION or GOAL_CLOSEOUT) does not itself make
                 # the append an authority-changing mutation.
@@ -397,7 +399,13 @@ class ReceiptGateway:
             if telemetry is not None:
                 telemetry["timing_ms"]["handoff_ms"] = \
                     _elapsed_ms(stage_started)
-            ledger_candidate = self.write_loop.store.get(candidate["candidate_id"])
+            ledger_candidate = (
+                (promoted.get("candidate") if prepared.get("status") ==
+                 "READY_FOR_REVIEW" and approval_policy is not None and
+                 approval_policy.get("decision") == "ALLOW" else None)
+                or prepared.get("candidate")
+                or self.write_loop.store.get(candidate["candidate_id"])
+            )
             ledger_warnings = []
             if (prepared.get("status") == "READY_FOR_REVIEW"
                     and ledger_candidate.get("status") in (

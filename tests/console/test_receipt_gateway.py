@@ -157,6 +157,28 @@ def test_receipt_stage_telemetry_is_bounded_and_opt_in(
     assert len(json.dumps(telemetry, sort_keys=True)) < 8192
 
 
+def test_receipt_reuses_atomic_candidate_results_and_validated_journal(
+        receipt_world, monkeypatch):
+    gateway = receipt_world["gateway"]
+    real_get = gateway.write_loop.store.get
+    calls = {"get": 0}
+
+    def counted_get(candidate_id):
+        calls["get"] += 1
+        return real_get(candidate_id)
+
+    monkeypatch.setattr(gateway.write_loop.store, "get", counted_get)
+    monkeypatch.setenv("EMH_PIPELINE_TELEMETRY", "1")
+
+    result = gateway.submit_engineering_receipt(make_receipt(gateway))
+
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert calls["get"] == 2
+    sqlite = result["telemetry"]["data_amplification"]["sqlite"]
+    assert sqlite["journal_events_scanned"] > 0
+    assert sqlite["journal_bytes_scanned"] == 0
+
+
 def test_receipt_stage_telemetry_is_absent_by_default(receipt_world):
     result = receipt_world["gateway"].submit_engineering_receipt(
         make_receipt(

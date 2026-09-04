@@ -682,7 +682,7 @@ class WriteLoop:
                 candidate_id, report=report, errors=errors,
                 expected_candidate_digest=candidate["candidate_digest"])
         try:
-            self.store.update(
+            prepared_candidate = self.store.update(
                 candidate_id,
                 expected_candidate_digest=candidate["candidate_digest"],
                 status="READY_FOR_REVIEW",
@@ -698,7 +698,7 @@ class WriteLoop:
         except CandidateConflictError as exc:
             raise WriteLoopError(str(exc)) from exc
         return {"candidate_id": candidate_id, "status": "READY_FOR_REVIEW",
-                "prepare_report": report}
+                "prepare_report": report, "candidate": prepared_candidate}
 
     def _prepare_failed(self, candidate_id, report=None, errors=None,
                         expected_candidate_digest=None):
@@ -807,7 +807,7 @@ class WriteLoop:
         if status == "COMMITTED_CHECKPOINTED":
             refs = self._canonical_refs(report)
             finalize_started = time.perf_counter()
-            self.store.update(
+            approved_candidate = self.store.update(
                 candidate_id,
                 expected_candidate_digest=candidate["candidate_digest"],
                 status="APPROVED", commit_report=report,
@@ -817,9 +817,10 @@ class WriteLoop:
                     "candidate_finalize_ms"] = int(round(
                         (time.perf_counter() - finalize_started) * 1000.0))
             return {"candidate_id": candidate_id, "status": "APPROVED",
-                    "commit_report": report, "canonical_refs": refs}
+                    "commit_report": report, "canonical_refs": refs,
+                    "candidate": approved_candidate}
         if status == "APPROVAL_STALE":
-            self.store.update(
+            stale_candidate = self.store.update(
                 candidate_id,
                 expected_candidate_digest=candidate["candidate_digest"],
                 status="STALE",
@@ -827,10 +828,11 @@ class WriteLoop:
                 errors=list(report.get("errors") or []),
                 updated_at=now_iso())
             return {"candidate_id": candidate_id, "status": "STALE",
-                    "stale_report": report.get("stale_approval")}
+                    "stale_report": report.get("stale_approval"),
+                    "candidate": stale_candidate}
         # PARTIALLY_COMMITTED / COMMITTED_UNCHECKPOINTED /
         # DOWNSTREAM_PROJECTION_FAILED / 其他：如实记录（不伪装成功）
-        self.store.update(
+        failed_candidate = self.store.update(
             candidate_id,
             expected_candidate_digest=candidate["candidate_digest"],
             status="FAILED", commit_report=report,
@@ -838,7 +840,8 @@ class WriteLoop:
             updated_at=now_iso())
         return {"candidate_id": candidate_id, "status": "FAILED",
                 "commit_report": report,
-                "errors": list(report.get("errors") or [])}
+                "errors": list(report.get("errors") or []),
+                "candidate": failed_candidate}
 
     def _binding_check(self, candidate_id, candidate, candidate_digest_confirm,
                        review_packet_digest_confirm):
