@@ -295,7 +295,8 @@ class WriteLoop:
                             confidence="MEDIUM", authority_level=None,
                             verification_status=None, source_filename=None,
                             note=None, observed_at=None,
-                            _resolved_room_binding=None):
+                            _resolved_room_binding=None,
+                            _verified_request_context=None):
         """Inline AgentReport -> Candidate（硬上限 1 MiB，先 gate 后存原文）。
 
         report 只接受 inline str/bytes；Adapter 的 1 MiB / UTF-8 strict 守卫在
@@ -314,9 +315,15 @@ class WriteLoop:
         claim = claim.strip()
         if not claim:
             raise WriteLoopError("claim 必须为非空字符串")
-        project, room = self._resolve_project_room(
-            project_id, working_dir,
-            resolved_binding=_resolved_room_binding)
+        verified_state = None
+        if _verified_request_context is None:
+            project, room = self._resolve_project_room(
+                project_id, working_dir,
+                resolved_binding=_resolved_room_binding)
+        else:
+            project, room, verified_state = self._reuse_request_context(
+                project_id, _resolved_room_binding,
+                _verified_request_context)
         result = AgentReportAdapter().read_source(
             raw, agent_name=agent_name, report_id=report_id,
             source_revision=source_revision,
@@ -335,7 +342,8 @@ class WriteLoop:
         pipeline = self._pipeline_for_binding(
             _resolved_room_binding, observed_at=observed_at)
         self._preflight_envelope(
-            envelope, normalize_params, pipeline=pipeline)
+            envelope, normalize_params, pipeline=pipeline,
+            verified_canonical_state=verified_state)
         # 仅在 sensitivity 已通过后复用现有受控 envelope store；不另造
         # Candidate payload store，也不把原文写进 candidates.jsonl。
         save_envelope(pipeline.root, envelope)
@@ -607,6 +615,49 @@ class WriteLoop:
                         or room.get("authority_scope") != "GLOBAL"):
                     raise WriteLoopError("CONTROLLED_ROOM_BINDING_INVALID")
         return project, room
+
+    @staticmethod
+    def _reuse_request_context(project_id, resolved_binding, context):
+        """Reuse one request's already verified Canonical routing snapshot.
+
+        This is an in-memory, request-local capability supplied only by the
+        Receipt Gateway.  Prepare and approve still perform their normal fresh
+        Canonical validation before any authoritative append.
+        """
+        if not isinstance(context, dict) or set(context) != {
+                "project", "room", "canonical_state", "canonical_revision"}:
+            raise WriteLoopError("VERIFIED_REQUEST_CONTEXT_INVALID")
+        project = context["project"]
+        room = context["room"]
+        revision = context["canonical_revision"]
+        state = context["canonical_state"]
+        if (not isinstance(project, dict) or not isinstance(room, dict)
+                or not isinstance(revision, str)
+                or not revision.startswith("journal:")
+                or state is None
+                or project.get("project_id") != project_id):
+            raise WriteLoopError("VERIFIED_REQUEST_CONTEXT_INVALID")
+        if resolved_binding is None:
+            valid_room = (
+                room.get("project_id") == project_id
+                and room.get("room_type") == "PROJECT"
+                and room.get("status") == "ACTIVE"
+                and room.get("default_detail_search") is True)
+        else:
+            valid_room = (
+                isinstance(resolved_binding, ResolvedRoomBinding)
+                and resolved_binding.project_id == project_id
+                and resolved_binding.room_id == room.get("room_id")
+                and resolved_binding.authority_scope == "GLOBAL"
+                and resolved_binding.resolution_method ==
+                GLOBAL_GOVERNANCE_RESOLUTION_METHOD
+                and room.get("room_type") == "GLOBAL"
+                and room.get("status") == "ALWAYS"
+                and room.get("project_id") is None
+                and room.get("authority_scope") == "GLOBAL")
+        if not valid_room:
+            raise WriteLoopError("VERIFIED_REQUEST_CONTEXT_INVALID")
+        return dict(project), dict(room), state
 
     # ======================================================================
     # Prepare（dry_run 全链校验 -> Review Packet；zero canonical append）
@@ -1020,7 +1071,8 @@ class WriteLoop:
         raise WriteLoopError("未知 adapter: %r"
                              % intake_source.get("adapter_id"))
 
-    def _preflight_envelope(self, envelope, normalize_params, pipeline=None):
+    def _preflight_envelope(self, envelope, normalize_params, pipeline=None,
+                            verified_canonical_state=None):
         """零 durable write 的完整 gate；供 inline 原文落 source store 前调用。"""
         np = dict(normalize_params or {})
         active_pipeline = pipeline or self.pipeline
@@ -1033,7 +1085,8 @@ class WriteLoop:
             claim_domain=np.get("claim_domain"),
             verification_status=np.get("verification_status"),
             sensitivity_class=np.get("sensitivity_class"),
-            dedup=False)
+            dedup=False,
+            verified_canonical_state=verified_canonical_state)
         if prep.get("encoding_error"):
             raise WriteLoopError(prep["encoding_error"]["code"])
         admission = prep.get("admission") or {}

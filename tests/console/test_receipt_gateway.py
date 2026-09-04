@@ -160,23 +160,37 @@ def test_receipt_stage_telemetry_is_bounded_and_opt_in(
 def test_receipt_reuses_atomic_candidate_results_and_validated_journal(
         receipt_world, monkeypatch):
     gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway)
+    from runtime.engine import JournalEngine
+
     real_get = gateway.write_loop.store.get
+    real_open = JournalEngine.open
     calls = {"get": 0}
+    opens = {"read_only": 0, "write": 0}
 
     def counted_get(candidate_id):
         calls["get"] += 1
         return real_get(candidate_id)
 
+    def counted_open(engine, read_only=False):
+        opens["read_only" if read_only else "write"] += 1
+        return real_open(engine, read_only=read_only)
+
     monkeypatch.setattr(gateway.write_loop.store, "get", counted_get)
+    monkeypatch.setattr(JournalEngine, "open", counted_open)
     monkeypatch.setenv("EMH_PIPELINE_TELEMETRY", "1")
 
-    result = gateway.submit_engineering_receipt(make_receipt(gateway))
+    result = gateway.submit_engineering_receipt(receipt)
 
     assert result["ingestion_status"] == "ACCEPTED"
     assert calls["get"] == 2
+    assert opens == {"read_only": 4, "write": 1}
     sqlite = result["telemetry"]["data_amplification"]["sqlite"]
     assert sqlite["journal_events_scanned"] > 0
     assert sqlite["journal_bytes_scanned"] == 0
+    reused = result["telemetry"]["data_amplification"]["request_context"]
+    assert reused["canonical_replays_avoided"] == 2
+    assert reused["scope"] == "REQUEST_LOCAL_PREFLIGHT_ONLY"
 
 
 def test_receipt_stage_telemetry_is_absent_by_default(receipt_world):

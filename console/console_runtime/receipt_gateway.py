@@ -144,7 +144,7 @@ class ReceiptGateway:
         payload_hash = hashlib.sha256(payload).hexdigest()
         stage_started = time.perf_counter()
         try:
-            project, room, scope, before, resolved_binding = \
+            project, room, scope, before, resolved_binding, request_context = \
                 self._resolve_binding(receipt["project_id"], submission_scope)
         except (ProjectResolutionError, ProjectRoomBindingError) as exc:
             body = self._base(
@@ -305,7 +305,14 @@ class ReceiptGateway:
                 note="ENGINEERING_FACT_RECEIPT_V1",
                 observed_at=(None if observation is None else
                              observation["observed_at"]),
-                _resolved_room_binding=resolved_binding)
+                _resolved_room_binding=resolved_binding,
+                _verified_request_context=request_context)
+            if telemetry is not None:
+                telemetry["data_amplification"]["request_context"] = {
+                    "canonical_replays_avoided": 2,
+                    "base_revision": request_context["canonical_revision"],
+                    "scope": "REQUEST_LOCAL_PREFLIGHT_ONLY",
+                }
             if (candidate.get("project_id") != receipt["project_id"]
                     or candidate.get("room_id") != room["room_id"]):
                 raise ProjectRoomBindingError("RECEIPT_PROJECT_ROOM_BINDING_FAILED")
@@ -549,7 +556,14 @@ class ReceiptGateway:
             snapshot = {"revision": canon.canonical_revision(),
                         "sequence": canon.sequence(),
                         "state_digest": canon.state_digest()}
-            return project, room, scope, snapshot, resolved_binding
+            request_context = {
+                "project": dict(project),
+                "room": dict(room),
+                "canonical_state": canon.engine.state,
+                "canonical_revision": snapshot["revision"],
+            }
+            return (project, room, scope, snapshot, resolved_binding,
+                    request_context)
 
     def _snapshot(self):
         with CanonicalSession(self.data_dir) as canon:

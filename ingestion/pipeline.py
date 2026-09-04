@@ -159,7 +159,8 @@ class IngestionPipeline:
 
     def _prepare(self, envelope, *, claim_text, memory_type="FACT", confidence="MEDIUM",
                  authority_level=None, claim_domain=None, verification_status=None,
-                 sensitivity_class=None, dedup=True, additional_envelopes=()):
+                 sensitivity_class=None, dedup=True, additional_envelopes=(),
+                 verified_canonical_state=None):
         """全链校验 -> prepared dict；dedup 提前终止 -> (action, reason, existing)。
 
         dedup=False：retry 续跑已提交 ingestion 时跳过（COMMITTED_UNCHECKPOINTED /
@@ -171,11 +172,16 @@ class IngestionPipeline:
             if action != ACTION_PROCEED:
                 return {"dedup": {"action": action, "reason": reason,
                                   "existing": existing}}
-        eng = self._readonly_engine()
-        try:
-            decision, reason, room = admit(eng.state, envelope["requested_room_id"])
-        finally:
-            eng.close()
+        if verified_canonical_state is None:
+            eng = self._readonly_engine()
+            try:
+                decision, reason, room = admit(
+                    eng.state, envelope["requested_room_id"])
+            finally:
+                eng.close()
+        else:
+            decision, reason, room = admit(
+                verified_canonical_state, envelope["requested_room_id"])
         admission = {"decision": decision, "reason": reason,
                      "room_id": room["room_id"] if room else None}
         if decision != DECISION_ADMITTED:
