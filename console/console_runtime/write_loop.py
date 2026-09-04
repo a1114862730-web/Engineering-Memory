@@ -657,6 +657,8 @@ class WriteLoop:
                 and room.get("authority_scope") == "GLOBAL")
         if not valid_room:
             raise WriteLoopError("VERIFIED_REQUEST_CONTEXT_INVALID")
+        if resolved_binding is not None:
+            state = _ControlledGlobalAdmissionState(state, resolved_binding)
         return dict(project), dict(room), state
 
     # ======================================================================
