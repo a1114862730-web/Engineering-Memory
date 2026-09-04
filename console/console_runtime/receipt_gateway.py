@@ -134,7 +134,7 @@ class ReceiptGateway:
                 body, receipt, transport_actor, transport, None)
 
         if telemetry is not None:
-            telemetry["timing_ms"]["validation_ms"] = \
+            telemetry["timing_ms"]["schema_validation_ms"] = \
                 _elapsed_ms(validation_started)
         payload = canonical_json(receipt).encode("utf-8")
         if telemetry is not None:
@@ -142,6 +142,7 @@ class ReceiptGateway:
                 "receipt_bytes": len(payload),
             }
         payload_hash = hashlib.sha256(payload).hexdigest()
+        stage_started = time.perf_counter()
         try:
             project, room, scope, before, resolved_binding = \
                 self._resolve_binding(receipt["project_id"], submission_scope)
@@ -154,6 +155,9 @@ class ReceiptGateway:
                 message="project could not be bound to exactly one canonical Room")
             return self._stamp_identity(
                 body, receipt, transport_actor, transport, None)
+        if telemetry is not None:
+            telemetry["timing_ms"]["project_binding_ms"] = \
+                _elapsed_ms(stage_started)
 
         if (str(transport).upper() == "MCP" and transport_actor is not None
                 and not self.actor_project_bindings.check(
@@ -169,8 +173,13 @@ class ReceiptGateway:
             return self._stamp_identity(
                 body, receipt, transport_actor, transport, None)
 
-        existing, identity_conflict = self._existing_candidate(
+        stage_started = time.perf_counter()
+        existing, identity_conflict, identity_scan = self._existing_candidate(
             receipt, payload_hash, room["room_id"])
+        if telemetry is not None:
+            telemetry["timing_ms"]["candidate_identity_check_ms"] = \
+                _elapsed_ms(stage_started)
+            telemetry["data_amplification"]["candidate_store"] = identity_scan
         if identity_conflict:
             return self._audited_no_write(
                 receipt, digest, project, scope, before,
@@ -180,7 +189,14 @@ class ReceiptGateway:
             return self._replay(receipt, digest, project, room, scope, before,
                                 existing, transport,
                                 transport_actor=transport_actor)
-        historical = self._historical_ingestion(payload_hash, room["room_id"])
+        stage_started = time.perf_counter()
+        historical, historical_scan = self._historical_ingestion(
+            payload_hash, room["room_id"])
+        if telemetry is not None:
+            telemetry["timing_ms"]["historical_ingestion_check_ms"] = \
+                _elapsed_ms(stage_started)
+            telemetry["data_amplification"]["historical_receipts"] = \
+                historical_scan
         if historical is not None:
             historical_status = historical.get("status")
             if historical_status in (
@@ -227,8 +243,12 @@ class ReceiptGateway:
             }
             return body
 
+        stage_started = time.perf_counter()
         git_verification = self._verify_git(
             receipt, project["project_id"], working_dir=working_dir)
+        if telemetry is not None:
+            telemetry["timing_ms"]["git_validation_ms"] = \
+                _elapsed_ms(stage_started)
         if git_verification["status"] == "CONFLICT":
             body = self._audited_no_write(
                 receipt, digest, project, scope, before,
@@ -237,15 +257,21 @@ class ReceiptGateway:
             body["git_verification"] = git_verification
             return body
 
+        stage_started = time.perf_counter()
         policy = self._bind_policy_actor(
             self.policy.evaluate("receipt.submit", scope=scope),
             transport_actor)
+        if telemetry is not None:
+            telemetry["timing_ms"]["policy_ms"] = _elapsed_ms(stage_started)
         if policy["decision"] != "ALLOW":
             return self._audited_no_write(
                 receipt, digest, project, scope, before,
                 INGESTION_REJECTED, "POLICY_%s" % policy["decision"], transport,
                 policy=policy, transport_actor=transport_actor)
 
+        if telemetry is not None:
+            telemetry["timing_ms"]["validation_ms"] = \
+                _elapsed_ms(submit_started)
         input_ref = "receipt:%s" % receipt["receipt_id"]
         stage_started = time.perf_counter()
         attempt = self.audit.begin(
@@ -317,6 +343,7 @@ class ReceiptGateway:
                             "VERIFIED", "NOT_APPLICABLE")),
                     transport_actor)
                 if approval_policy["decision"] == "ALLOW":
+                    approval_started = time.perf_counter()
                     promoted = self.write_loop.approve(
                         candidate["candidate_id"],
                         candidate_digest_confirm=prepared_candidate[
@@ -328,6 +355,8 @@ class ReceiptGateway:
                             "Routine engineering record promoted after "
                             "machine contract validation."))
                     if telemetry is not None:
+                        telemetry["timing_ms"]["approval_ms"] = \
+                            _elapsed_ms(approval_started)
                         pipeline_telemetry = (
                             (promoted.get("commit_report") or {}).get(
                                 "telemetry") or {})
@@ -354,7 +383,11 @@ class ReceiptGateway:
                     status = INGESTION_REVIEW
                     reason = "HUMAN_REVIEW_REQUIRED"
                     canonical_effect = "NONE_PENDING_HUMAN_REVIEW"
+            stage_started = time.perf_counter()
             after = self._snapshot()
+            if telemetry is not None:
+                telemetry["timing_ms"]["canonical_readback_ms"] = \
+                    _elapsed_ms(stage_started)
             stage_started = time.perf_counter()
             handoff = self.handoffs.save(
                 receipt=receipt, receipt_digest=digest,
@@ -524,7 +557,9 @@ class ReceiptGateway:
 
     def _existing_candidate(self, receipt, payload_hash, room_id):
         same_id = []
+        candidates_read = 0
         for candidate in self.write_loop.store.all():
+            candidates_read += 1
             if candidate.get("project_id") != receipt["project_id"]:
                 continue
             fetch = (candidate.get("intake_source") or {}).get("fetch") or {}
@@ -533,21 +568,29 @@ class ReceiptGateway:
                 same_id.append(candidate)
                 if (candidate.get("room_id") == room_id
                         and evidence_hash == payload_hash):
-                    return candidate, False
+                    return candidate, False, {
+                        "candidates_read": candidates_read,
+                    }
             elif (candidate.get("room_id") == room_id
                   and evidence_hash == payload_hash):
-                return candidate, False
-        return None, bool(same_id)
+                return candidate, False, {
+                    "candidates_read": candidates_read,
+                }
+        return None, bool(same_id), {"candidates_read": candidates_read}
 
     def _historical_ingestion(self, payload_hash, room_id):
         # Legacy root is data_dir; live WriteLoop root is data_dir/ingestion.
         # Read both, never migrate/delete either, and prefer the live root.
         found = None
+        files_read = 0
+        bytes_read = 0
         for root in (Path(self.data_dir), Path(self.data_dir) / "ingestion"):
             receipts = root / "ingestion" / "receipts"
             if not receipts.is_dir():
                 continue
             for path in sorted(receipts.glob("*.json")):
+                files_read += 1
+                bytes_read += path.stat().st_size
                 receipt = load_receipt(str(root), path.stem)
                 envelope = (receipt or {}).get("envelope") or {}
                 attempted_room = ((receipt or {}).get("admission") or {}).get("room_id") \
@@ -556,7 +599,7 @@ class ReceiptGateway:
                         and attempted_room == room_id):
                     found = {"ingestion_id": path.stem,
                              "status": (receipt or {}).get("status")}
-        return found
+        return found, {"files_read": files_read, "bytes_read": bytes_read}
 
     def _replay(self, receipt, digest, project, room, scope, snapshot,
                 candidate, transport, transport_actor=None):

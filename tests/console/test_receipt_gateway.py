@@ -130,7 +130,10 @@ def test_receipt_stage_telemetry_is_bounded_and_opt_in(
         "EMH_LOCAL_RECEIPT_TELEMETRY_V1"
     timing = telemetry["timing_ms"]
     assert {
-        "total_ms", "validation_ms", "audit_intent_ms",
+        "total_ms", "validation_ms", "schema_validation_ms",
+        "project_binding_ms", "candidate_identity_check_ms",
+        "historical_ingestion_check_ms", "git_validation_ms", "policy_ms",
+        "audit_intent_ms", "approval_ms", "canonical_readback_ms",
         "candidate_prepare_ms", "writer_lock_wait_ms",
         "canonical_open_replay_ms", "canonical_append_ms",
         "checkpoint_ms", "sqlite_ms", "fts_ms", "readmodel_build_ms",
@@ -145,6 +148,8 @@ def test_receipt_stage_telemetry_is_bounded_and_opt_in(
     assert amplification["input"]["new_canonical_events"] > 0
     assert amplification["canonical"]["historical_events_read"] >= 0
     assert amplification["canonical"]["bytes_appended"] > 0
+    assert amplification["candidate_store"]["candidates_read"] >= 0
+    assert amplification["historical_receipts"]["files_read"] >= 0
     assert amplification["sqlite"]["events_applied"] > 0
     assert amplification["fts"]["docs_read"] > 0
     assert amplification["readmodel"]["files_written"] > 0
