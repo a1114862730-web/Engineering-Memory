@@ -160,7 +160,7 @@ class IngestionPipeline:
     def _prepare(self, envelope, *, claim_text, memory_type="FACT", confidence="MEDIUM",
                  authority_level=None, claim_domain=None, verification_status=None,
                  sensitivity_class=None, dedup=True, additional_envelopes=(),
-                 verified_canonical_state=None):
+                 verified_canonical_state=None, replay_counters=None):
         """全链校验 -> prepared dict；dedup 提前终止 -> (action, reason, existing)。
 
         dedup=False：retry 续跑已提交 ingestion 时跳过（COMMITTED_UNCHECKPOINTED /
@@ -174,12 +174,17 @@ class IngestionPipeline:
                                   "existing": existing}}
         if verified_canonical_state is None:
             eng = self._readonly_engine()
+            if replay_counters is not None:
+                replay_counters["replay_executed"] += 1
             try:
                 decision, reason, room = admit(
                     eng.state, envelope["requested_room_id"])
             finally:
                 eng.close()
         else:
+            if replay_counters is not None:
+                replay_counters["request_context_reuse_hits"] += 1
+                replay_counters["replay_avoided"] += 1
             decision, reason, room = admit(
                 verified_canonical_state, envelope["requested_room_id"])
         admission = {"decision": decision, "reason": reason,
@@ -286,7 +291,8 @@ class IngestionPipeline:
     # ======================================================================
     def dry_run(self, envelope, *, claim_text, memory_type="FACT", confidence="MEDIUM",
                 authority_level=None, claim_domain=None, verification_status=None,
-                sensitivity_class=None, additional_envelopes=()):
+                sensitivity_class=None, additional_envelopes=(),
+                _replay_counters=None):
         """完整校验 + candidate 生成；zero journal append/sequence/checkpoint。
 
         返回 DryRunReport（含 review packet：确定性 candidate + admission +
@@ -298,7 +304,8 @@ class IngestionPipeline:
             confidence=confidence, authority_level=authority_level,
             claim_domain=claim_domain, verification_status=verification_status,
             sensitivity_class=sensitivity_class,
-            additional_envelopes=additional_envelopes)
+            additional_envelopes=additional_envelopes,
+            replay_counters=_replay_counters)
         dedup = prep.get("dedup")
         if dedup is not None:
             action = dedup["action"]
@@ -359,7 +366,8 @@ class IngestionPipeline:
     def approve(self, envelope, *, claim_text, memory_type="FACT", confidence="MEDIUM",
                 authority_level=None, claim_domain=None, verification_status=None,
                 sensitivity_class=None, approved_by=None, approval_digest=None,
-                approval_note=None, additional_envelopes=()):
+                approval_note=None, additional_envelopes=(),
+                _replay_counters=None):
         """显式人工批准后的完整 commit 链（G3 approval binding）。
 
         先重跑全链校验（与 dry_run 相同的 envelope 必须通过），再执行：
@@ -370,13 +378,16 @@ class IngestionPipeline:
         与当前 review packet digest 不一致 -> APPROVAL_STALE（zero append）；
         缺省从同 ingestion 的 dry_run receipt 读取绑定。
         """
+        revalidation_started = time.perf_counter()
         validate_envelope(envelope)
         prep = self._prepare(
             envelope, claim_text=claim_text, memory_type=memory_type,
             confidence=confidence, authority_level=authority_level,
             claim_domain=claim_domain, verification_status=verification_status,
             sensitivity_class=sensitivity_class,
-            additional_envelopes=additional_envelopes)
+            additional_envelopes=additional_envelopes,
+            replay_counters=_replay_counters)
+        admission_revalidation_ms = _elapsed_ms(revalidation_started)
         dedup = prep.get("dedup")
         if dedup is not None:
             status = {ACTION_IDEMPOTENT_REPLAY: STATUS_IDEMPOTENT_REPLAY,
@@ -421,8 +432,13 @@ class IngestionPipeline:
                                    errors=[stale["reason"]], stale_approval=stale)
         evidence = self._snapshot_evidence(
             envelope, prep.get("additional_envelopes") or ())
-        return self._commit(prep, approval_note=approval_note, approval=approval,
-                            evidence=evidence)
+        report = self._commit(
+            prep, approval_note=approval_note, approval=approval,
+            evidence=evidence)
+        if report.get("telemetry") is not None:
+            report["telemetry"].setdefault("timing_ms", {})[
+                "admission_revalidation_ms"] = admission_revalidation_ms
+        return report
 
     # ======================================================================
     # 公开：retry / status
@@ -764,15 +780,24 @@ class IngestionPipeline:
 
     def _open_write_engine(self):
         """Acquire frozen Canonical writer ownership with a bounded wait."""
+        acquisition_started = time.perf_counter()
         deadline = time.monotonic() + _CANONICAL_WRITER_WAIT_SECONDS
-        waited_ms = 0.0
+        attempt_setup_seconds = 0.0
+        attempts = 0
         while True:
+            attempts += 1
+            setup_started = time.perf_counter()
             eng = JournalEngine(self.data_dir)
+            attempt_setup_seconds += time.perf_counter() - setup_started
             attempt_started = time.perf_counter()
             try:
                 eng.open()
                 return eng, {
-                    "writer_lock_wait_ms": int(round(waited_ms)),
+                    "writer_acquisition_total_ms": _elapsed_ms(
+                        acquisition_started),
+                    "writer_acquisition_attempt_setup_ms": int(round(
+                        attempt_setup_seconds * 1000.0)),
+                    "writer_acquisition_attempts": attempts,
                     "canonical_open_replay_ms": _elapsed_ms(attempt_started),
                     "lock_hold_started": attempt_started,
                 }
@@ -783,7 +808,6 @@ class IngestionPipeline:
                     raise
                 sleep_for = min(_CANONICAL_WRITER_POLL_SECONDS, remaining)
                 time.sleep(sleep_for)
-                waited_ms += (time.perf_counter() - attempt_started) * 1000.0
 
     def _run_downstream(self, new_events, checkpoint,
                         validated_journal_events=None):

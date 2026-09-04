@@ -15,6 +15,7 @@
 - 禁止 auto-approve / 自动 supersession；UI/CLI 永远不直接写 Journal/SQLite/FTS
   （全部 canonical 写入经由 frozen IngestionPipeline 的 dry_run/approve 链）。
 """
+import hashlib
 import os
 import time
 from pathlib import Path
@@ -31,6 +32,7 @@ from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
                                    SEMANTIC_SECRET_BLOCKED,
                                    classify_source_content,
                                    classify_structured_source)
+from runtime.jcs import canonical_json
 
 from .candidate_store import (CandidateConflictError, CandidateStore,
                               candidate_digest, evidence_from_envelope, now_iso)
@@ -82,6 +84,14 @@ class ApprovalBindingError(WriteLoopError):
     def __init__(self, message, stale_report=None):
         super().__init__(message)
         self.stale_report = stale_report
+
+
+def _observe_replay(counters, field, reason=None):
+    if counters is None:
+        return
+    counters[field] += 1
+    if reason is not None:
+        counters["reuse_rejected_reason"].append(reason)
 
 
 class _ControlledGlobalAdmissionState:
@@ -296,7 +306,8 @@ class WriteLoop:
                             verification_status=None, source_filename=None,
                             note=None, observed_at=None,
                             _resolved_room_binding=None,
-                            _verified_request_context=None):
+                            _verified_request_context=None,
+                            _replay_counters=None):
         """Inline AgentReport -> Candidate（硬上限 1 MiB，先 gate 后存原文）。
 
         report 只接受 inline str/bytes；Adapter 的 1 MiB / UTF-8 strict 守卫在
@@ -317,13 +328,22 @@ class WriteLoop:
             raise WriteLoopError("claim 必须为非空字符串")
         verified_state = None
         if _verified_request_context is None:
+            _observe_replay(_replay_counters, "replay_executed")
             project, room = self._resolve_project_room(
                 project_id, working_dir,
                 resolved_binding=_resolved_room_binding)
         else:
-            project, room, verified_state = self._reuse_request_context(
-                project_id, _resolved_room_binding,
-                _verified_request_context)
+            try:
+                project, room, verified_state = self._reuse_request_context(
+                    project_id, _resolved_room_binding,
+                    _verified_request_context)
+            except WriteLoopError as exc:
+                _observe_replay(
+                    _replay_counters, "reuse_rejected", reason=str(exc))
+                raise
+            _observe_replay(
+                _replay_counters, "request_context_reuse_hits")
+            _observe_replay(_replay_counters, "replay_avoided")
         result = AgentReportAdapter().read_source(
             raw, agent_name=agent_name, report_id=report_id,
             source_revision=source_revision,
@@ -343,7 +363,8 @@ class WriteLoop:
             _resolved_room_binding, observed_at=observed_at)
         self._preflight_envelope(
             envelope, normalize_params, pipeline=pipeline,
-            verified_canonical_state=verified_state)
+            verified_canonical_state=verified_state,
+            replay_counters=_replay_counters)
         # 仅在 sensitivity 已通过后复用现有受控 envelope store；不另造
         # Candidate payload store，也不把原文写进 candidates.jsonl。
         save_envelope(pipeline.root, envelope)
@@ -625,18 +646,32 @@ class WriteLoop:
         Canonical validation before any authoritative append.
         """
         if not isinstance(context, dict) or set(context) != {
-                "project", "room", "canonical_state", "canonical_revision"}:
+                "project", "room", "canonical_state", "canonical_revision",
+                "canonical_state_digest", "identity_anchor"}:
             raise WriteLoopError("VERIFIED_REQUEST_CONTEXT_INVALID")
         project = context["project"]
         room = context["room"]
         revision = context["canonical_revision"]
         state = context["canonical_state"]
+        state_digest = context["canonical_state_digest"]
+        identity_anchor = context["identity_anchor"]
         if (not isinstance(project, dict) or not isinstance(room, dict)
                 or not isinstance(revision, str)
                 or not revision.startswith("journal:")
                 or state is None
+                or not isinstance(state_digest, str)
+                or state.aggregate_digest() != state_digest
+                or not isinstance(identity_anchor, str)
                 or project.get("project_id") != project_id):
             raise WriteLoopError("VERIFIED_REQUEST_CONTEXT_INVALID")
+        expected_anchor = hashlib.sha256(canonical_json({
+            "project_id": project_id,
+            "room_id": room.get("room_id"),
+            "canonical_revision": revision,
+            "canonical_state_digest": state_digest,
+        }).encode("utf-8")).hexdigest()
+        if identity_anchor != expected_anchor:
+            raise WriteLoopError("VERIFIED_REQUEST_CONTEXT_IDENTITY_MISMATCH")
         if resolved_binding is None:
             valid_room = (
                 room.get("project_id") == project_id
@@ -664,7 +699,7 @@ class WriteLoop:
     # ======================================================================
     # Prepare（dry_run 全链校验 -> Review Packet；zero canonical append）
     # ======================================================================
-    def prepare(self, candidate_id):
+    def prepare(self, candidate_id, *, _replay_counters=None):
         """全链校验（admission + sensitivity + normalize）+ Review Packet。
 
         通过 -> READY_FOR_REVIEW（envelope + review_packet + digests 存档）；
@@ -725,7 +760,8 @@ class WriteLoop:
             claim_domain=np.get("claim_domain"),
             verification_status=np.get("verification_status"),
             sensitivity_class=np.get("sensitivity_class"),
-            additional_envelopes=attachment_envelopes)
+            additional_envelopes=attachment_envelopes,
+            _replay_counters=_replay_counters)
         status = report["status"]
         if status != "NOT_COMMITTED":
             errors = list(report.get("errors") or [])
@@ -772,7 +808,8 @@ class WriteLoop:
     # Approve（§14 Approval Binding；zero auto-approve）
     # ======================================================================
     def approve(self, candidate_id, *, candidate_digest_confirm,
-                review_packet_digest_confirm, approved_by, approval_note=None):
+                review_packet_digest_confirm, approved_by, approval_note=None,
+                _replay_counters=None):
         """显式人工批准（三重 binding：candidate_id + candidate_digest +
         review_packet_digest）-> 冻结 IngestionPipeline 完整 COMMIT 链。"""
         candidate = self.store.get(candidate_id)
@@ -848,7 +885,8 @@ class WriteLoop:
                 approved_by=approved_by,
                 approval_digest=candidate["review_packet_digest"],
                 approval_note=approval_note,
-                additional_envelopes=attachment_envelopes)
+                additional_envelopes=attachment_envelopes,
+                _replay_counters=_replay_counters)
         except BaseException as exc:
             self.store.update(
                 candidate_id,
@@ -1074,7 +1112,8 @@ class WriteLoop:
                              % intake_source.get("adapter_id"))
 
     def _preflight_envelope(self, envelope, normalize_params, pipeline=None,
-                            verified_canonical_state=None):
+                            verified_canonical_state=None,
+                            replay_counters=None):
         """零 durable write 的完整 gate；供 inline 原文落 source store 前调用。"""
         np = dict(normalize_params or {})
         active_pipeline = pipeline or self.pipeline
@@ -1088,7 +1127,8 @@ class WriteLoop:
             verification_status=np.get("verification_status"),
             sensitivity_class=np.get("sensitivity_class"),
             dedup=False,
-            verified_canonical_state=verified_canonical_state)
+            verified_canonical_state=verified_canonical_state,
+            replay_counters=replay_counters)
         if prep.get("encoding_error"):
             raise WriteLoopError(prep["encoding_error"]["code"])
         admission = prep.get("admission") or {}

@@ -70,6 +70,100 @@ def _candidate_incomplete(candidate):
     return report.get("status") in _INCOMPLETE_INGESTION_STATUSES
 
 
+def _new_replay_counters():
+    return {
+        "replay_executed": 0,
+        "request_context_reuse_hits": 0,
+        "replay_avoided": 0,
+        "reuse_rejected": 0,
+        "reuse_rejected_reason": [],
+    }
+
+
+def _record_replay(counters, field, value=1):
+    if counters is not None:
+        counters[field] += int(value)
+
+
+def _finalize_timing_hierarchy(telemetry, total_ms):
+    """Separate additive request stages from nested inclusive diagnostics."""
+    flat = dict(telemetry.get("timing_ms") or {})
+    top_names = (
+        "validation_ms", "audit_intent_ms", "candidate_prepare_ms",
+        "approval_ms", "canonical_readback_ms", "handoff_ms",
+        "goal_ledger_ms", "response_build_ms", "audit_outcome_ms",
+    )
+    top = {name: int(flat.pop(name, 0)) for name in top_names}
+    measured = sum(top.values())
+    top["orchestration_overhead_ms"] = max(0, int(total_ms) - measured)
+
+    validation_names = (
+        "schema_validation_ms", "project_binding_ms",
+        "candidate_identity_check_ms", "historical_ingestion_check_ms",
+        "git_validation_ms", "policy_ms",
+    )
+    validation = {
+        name: int(flat.pop(name)) for name in validation_names if name in flat}
+
+    approval_names = (
+        "admission_revalidation_ms", "pipeline_total_ms",
+        "candidate_finalize_ms",
+    )
+    approval = {
+        name: int(flat.pop(name)) for name in approval_names if name in flat}
+    approval["other_ms"] = max(
+        0, top["approval_ms"] - sum(approval.values()))
+
+    acquisition = {
+        name: int(flat.pop(name))
+        for name in (
+            "writer_acquisition_total_ms",
+            "writer_acquisition_attempt_setup_ms",
+            "writer_acquisition_attempts",
+        ) if name in flat
+    }
+    if acquisition:
+        acquisition["os_lock_poll_ms_status"] = "EVIDENCE_GAP"
+        acquisition["os_lock_poll_ms_reason"] = (
+            "JournalEngine.open combines OS lock acquisition and replay")
+
+    lock_detail = {
+        name: int(flat.pop(name))
+        for name in (
+            "canonical_open_replay_ms", "canonical_append_ms",
+            "checkpoint_ms", "sqlite_ms", "fts_ms",
+            "readmodel_build_ms", "readmodel_publish_ms", "readmodel_ms",
+        ) if name in flat
+    }
+    pipeline = {
+        name: int(flat.pop(name))
+        for name in ("writer_lock_hold_ms", "pipeline_finalize_ms")
+        if name in flat
+    }
+    if acquisition:
+        pipeline["writer_acquisition"] = acquisition
+    if lock_detail:
+        pipeline["writer_lock_detail_ms"] = lock_detail
+    if pipeline:
+        approval["pipeline_detail"] = pipeline
+
+    closure_sum = sum(top.values())
+    telemetry["timing_ms"] = {
+        "total_ms": int(total_ms),
+        "top_level_exclusive_ms": top,
+        "nested_inclusive_ms": {
+            "validation_detail_ms": validation,
+            "approval_detail_ms": approval,
+            **({"other_detail_ms": flat} if flat else {}),
+        },
+        "closure": {
+            "top_level_sum_ms": closure_sum,
+            "absolute_error_ms": abs(int(total_ms) - closure_sum),
+            "rounding_tolerance_ms": 2,
+        },
+    }
+
+
 class ReceiptGateway:
     """Validate, bind and commit routine engineering receipts through WriteLoop."""
 
@@ -92,6 +186,40 @@ class ReceiptGateway:
     def submit(self, raw_receipt, *, transport="MCP",
                submission_scope=SUBMISSION_SCOPE_PROJECT,
                transport_actor=None, working_dir=None):
+        if not _telemetry_enabled():
+            return self._submit(
+                raw_receipt, transport=transport,
+                submission_scope=submission_scope,
+                transport_actor=transport_actor, working_dir=working_dir)
+        telemetry_started = time.perf_counter()
+        replay_counters = _new_replay_counters()
+        with self.write_loop.store.measure_io() as candidate_store_io:
+            result = self._submit(
+                raw_receipt, transport=transport,
+                submission_scope=submission_scope,
+                transport_actor=transport_actor, working_dir=working_dir,
+                _replay_counters=replay_counters)
+        telemetry = result.get("telemetry")
+        if telemetry is None:
+            telemetry = {
+                "schema_version": "EMH_LOCAL_RECEIPT_TELEMETRY_V1",
+                "timing_ms": {},
+                "data_amplification": {},
+            }
+            _finalize_timing_hierarchy(
+                telemetry, _elapsed_ms(telemetry_started))
+            result["telemetry"] = telemetry
+        telemetry["data_amplification"]["candidate_store_io"] = dict(
+            candidate_store_io)
+        request_context = telemetry["data_amplification"].setdefault(
+            "request_context", {})
+        request_context.update(replay_counters)
+        return result
+
+    def _submit(self, raw_receipt, *, transport="MCP",
+                submission_scope=SUBMISSION_SCOPE_PROJECT,
+                transport_actor=None, working_dir=None,
+                _replay_counters=None):
         submit_started = time.perf_counter()
         telemetry = ({
             "schema_version": "EMH_LOCAL_RECEIPT_TELEMETRY_V1",
@@ -146,6 +274,7 @@ class ReceiptGateway:
         try:
             project, room, scope, before, resolved_binding, request_context = \
                 self._resolve_binding(receipt["project_id"], submission_scope)
+            _record_replay(_replay_counters, "replay_executed")
         except (ProjectResolutionError, ProjectRoomBindingError) as exc:
             body = self._base(
                 receipt=receipt, digest=digest,
@@ -188,7 +317,8 @@ class ReceiptGateway:
         if existing is not None:
             return self._replay(receipt, digest, project, room, scope, before,
                                 existing, transport,
-                                transport_actor=transport_actor)
+                                transport_actor=transport_actor,
+                                replay_counters=_replay_counters)
         stage_started = time.perf_counter()
         historical, historical_scan = self._historical_ingestion(
             payload_hash, room["room_id"])
@@ -306,12 +436,14 @@ class ReceiptGateway:
                 observed_at=(None if observation is None else
                              observation["observed_at"]),
                 _resolved_room_binding=resolved_binding,
-                _verified_request_context=request_context)
+                _verified_request_context=request_context,
+                _replay_counters=_replay_counters)
             if telemetry is not None:
                 telemetry["data_amplification"]["request_context"] = {
-                    "canonical_replays_avoided": 2,
-                    "base_revision": request_context["canonical_revision"],
-                    "scope": "REQUEST_LOCAL_PREFLIGHT_ONLY",
+                    "base_revision": before["revision"],
+                    "scope": ("REQUEST_LOCAL_PREFLIGHT_ONLY"
+                              if request_context is not None
+                              else "NO_REUSE_CONTEXT"),
                 }
             if (candidate.get("project_id") != receipt["project_id"]
                     or candidate.get("room_id") != room["room_id"]):
@@ -325,7 +457,9 @@ class ReceiptGateway:
                   or room.get("authority_scope") != "GLOBAL"):
                     raise ProjectRoomBindingError(
                         "RECEIPT_GLOBAL_ROOM_BINDING_FAILED")
-            prepared = self.write_loop.prepare(candidate["candidate_id"])
+            prepared = self.write_loop.prepare(
+                candidate["candidate_id"],
+                _replay_counters=_replay_counters)
             if telemetry is not None:
                 telemetry["timing_ms"]["candidate_prepare_ms"] = \
                     _elapsed_ms(candidate_prepare_started)
@@ -362,7 +496,8 @@ class ReceiptGateway:
                         approved_by=MACHINE_CONTRACT_APPROVER,
                         approval_note=(
                             "Routine engineering record promoted after "
-                            "machine contract validation."))
+                            "machine contract validation."),
+                        _replay_counters=_replay_counters)
                     if telemetry is not None:
                         telemetry["timing_ms"]["approval_ms"] = \
                             _elapsed_ms(approval_started)
@@ -394,6 +529,7 @@ class ReceiptGateway:
                     canonical_effect = "NONE_PENDING_HUMAN_REVIEW"
             stage_started = time.perf_counter()
             after = self._snapshot()
+            _record_replay(_replay_counters, "replay_executed")
             if telemetry is not None:
                 telemetry["timing_ms"]["canonical_readback_ms"] = \
                     _elapsed_ms(stage_started)
@@ -456,8 +592,8 @@ class ReceiptGateway:
             result = self._stamp_identity(
                 body, receipt, transport_actor, transport, policy)
             if telemetry is not None:
-                telemetry["timing_ms"]["total_ms"] = \
-                    _elapsed_ms(submit_started)
+                total_ms = _elapsed_ms(submit_started)
+                _finalize_timing_hierarchy(telemetry, total_ms)
                 result["telemetry"] = telemetry
             return result
         except (OSError, TimeoutError) as exc:
@@ -561,7 +697,15 @@ class ReceiptGateway:
                 "room": dict(room),
                 "canonical_state": canon.engine.state,
                 "canonical_revision": snapshot["revision"],
+                "canonical_state_digest": snapshot["state_digest"],
             }
+            request_context["identity_anchor"] = hashlib.sha256(
+                canonical_json({
+                    "project_id": project_id,
+                    "room_id": room["room_id"],
+                    "canonical_revision": snapshot["revision"],
+                    "canonical_state_digest": snapshot["state_digest"],
+                }).encode("utf-8")).hexdigest()
             return (project, room, scope, snapshot, resolved_binding,
                     request_context)
 
@@ -624,12 +768,16 @@ class ReceiptGateway:
         return found, {"files_read": files_read, "bytes_read": bytes_read}
 
     def _replay(self, receipt, digest, project, room, scope, snapshot,
-                candidate, transport, transport_actor=None):
+                candidate, transport, transport_actor=None,
+                replay_counters=None):
         if candidate.get("status") == "DETECTED":
             try:
-                prepared = self.write_loop.prepare(candidate["candidate_id"])
+                prepared = self.write_loop.prepare(
+                    candidate["candidate_id"],
+                    _replay_counters=replay_counters)
                 candidate = self.write_loop.store.get(prepared["candidate_id"])
                 snapshot = self._snapshot()
+                _record_replay(replay_counters, "replay_executed")
             except (OSError, TimeoutError):
                 body = self._base(
                     receipt=receipt, digest=digest, project=project, room=room,

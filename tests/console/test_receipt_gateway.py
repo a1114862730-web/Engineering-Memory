@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -129,32 +130,61 @@ def test_receipt_stage_telemetry_is_bounded_and_opt_in(
     assert telemetry["schema_version"] == \
         "EMH_LOCAL_RECEIPT_TELEMETRY_V1"
     timing = telemetry["timing_ms"]
+    top = timing["top_level_exclusive_ms"]
     assert {
-        "total_ms", "validation_ms", "schema_validation_ms",
-        "project_binding_ms", "candidate_identity_check_ms",
-        "historical_ingestion_check_ms", "git_validation_ms", "policy_ms",
-        "audit_intent_ms", "approval_ms", "canonical_readback_ms",
-        "candidate_prepare_ms", "writer_lock_wait_ms",
-        "canonical_open_replay_ms", "canonical_append_ms",
-        "checkpoint_ms", "sqlite_ms", "fts_ms", "readmodel_build_ms",
-        "readmodel_publish_ms", "readmodel_ms", "writer_lock_hold_ms",
-        "pipeline_finalize_ms", "candidate_finalize_ms", "goal_ledger_ms",
-        "handoff_ms", "audit_outcome_ms", "response_build_ms",
-    } <= set(timing)
-    assert all(isinstance(value, (int, float)) and value >= 0
-               for value in timing.values())
+        "validation_ms", "audit_intent_ms", "candidate_prepare_ms",
+        "approval_ms", "canonical_readback_ms", "handoff_ms",
+        "goal_ledger_ms", "response_build_ms", "audit_outcome_ms",
+        "orchestration_overhead_ms",
+    } == set(top)
+    assert all(isinstance(value, int) and value >= 0 for value in top.values())
+    assert sum(top.values()) == timing["closure"]["top_level_sum_ms"]
+    assert timing["closure"]["absolute_error_ms"] <= \
+        timing["closure"]["rounding_tolerance_ms"]
+    nested = timing["nested_inclusive_ms"]
+    validation = nested["validation_detail_ms"]
+    assert {"schema_validation_ms", "project_binding_ms",
+            "candidate_identity_check_ms", "historical_ingestion_check_ms",
+            "git_validation_ms", "policy_ms"} <= set(validation)
+    approval = nested["approval_detail_ms"]
+    assert {"admission_revalidation_ms", "pipeline_total_ms",
+            "candidate_finalize_ms", "other_ms", "pipeline_detail"} <= \
+        set(approval)
+    assert top["approval_ms"] >= max(
+        approval["admission_revalidation_ms"], approval["pipeline_total_ms"],
+        approval["candidate_finalize_ms"])
+    pipeline = approval["pipeline_detail"]
+    acquisition = pipeline["writer_acquisition"]
+    assert acquisition["writer_acquisition_total_ms"] >= 0
+    assert acquisition["writer_acquisition_attempt_setup_ms"] >= 0
+    assert acquisition["writer_acquisition_attempts"] >= 1
+    assert acquisition["os_lock_poll_ms_status"] == "EVIDENCE_GAP"
+    assert pipeline["writer_lock_hold_ms"] >= max(
+        pipeline["writer_lock_detail_ms"].values())
     amplification = telemetry["data_amplification"]
     assert amplification["input"]["receipt_bytes"] > 0
     assert amplification["input"]["new_canonical_events"] > 0
     assert amplification["canonical"]["historical_events_read"] >= 0
     assert amplification["canonical"]["bytes_appended"] > 0
     assert amplification["candidate_store"]["candidates_read"] >= 0
+    candidate_io = amplification["candidate_store_io"]
+    assert candidate_io["load_operations"] >= 1
+    assert candidate_io["records_loaded"] >= 0
+    assert candidate_io["bytes_read"] >= 0
+    assert candidate_io["rewrite_operations"] >= 1
+    assert candidate_io["records_written"] >= 1
+    assert candidate_io["bytes_written"] > 0
+    assert candidate_io["atomic_replace_operations"] == \
+        candidate_io["rewrite_operations"]
+    assert candidate_io["get_operations"] >= 1
+    assert candidate_io["all_operations"] >= 1
+    assert candidate_io["mutation_operations"] >= 1
     assert amplification["historical_receipts"]["files_read"] >= 0
     assert amplification["sqlite"]["events_applied"] > 0
     assert amplification["fts"]["docs_read"] > 0
     assert amplification["readmodel"]["files_written"] > 0
     assert amplification["readmodel"]["bytes_written"] > 0
-    assert len(json.dumps(telemetry, sort_keys=True)) < 8192
+    assert len(json.dumps(telemetry, sort_keys=True)) < 12288
 
 
 def test_receipt_reuses_atomic_candidate_results_and_validated_journal(
@@ -189,8 +219,98 @@ def test_receipt_reuses_atomic_candidate_results_and_validated_journal(
     assert sqlite["journal_events_scanned"] > 0
     assert sqlite["journal_bytes_scanned"] == 0
     reused = result["telemetry"]["data_amplification"]["request_context"]
-    assert reused["canonical_replays_avoided"] == 2
+    assert reused["replay_executed"] == 4
+    assert reused["request_context_reuse_hits"] == 2
+    assert reused["replay_avoided"] == 2
+    assert reused["reuse_rejected"] == 0
+    assert reused["reuse_rejected_reason"] == []
     assert reused["scope"] == "REQUEST_LOCAL_PREFLIGHT_ONLY"
+
+
+def test_idempotent_replay_does_not_claim_request_context_avoidance(
+        receipt_world, monkeypatch):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway, task_id="TELEMETRY-IDEMPOTENT")
+    first = gateway.submit_engineering_receipt(receipt, transport="CLI")
+    assert first["ingestion_status"] == "ACCEPTED"
+
+    monkeypatch.setenv("EMH_PIPELINE_TELEMETRY", "1")
+    replayed = gateway.submit_engineering_receipt(receipt, transport="CLI")
+
+    counters = replayed["telemetry"]["data_amplification"]["request_context"]
+    assert replayed["idempotent_replay"] is True
+    assert counters["replay_executed"] == 1
+    assert counters["request_context_reuse_hits"] == 0
+    assert counters["replay_avoided"] == 0
+
+
+def test_receipt_replay_counters_follow_no_reuse_and_rejected_paths(
+    receipt_world, monkeypatch):
+    gateway = receipt_world["gateway"]
+    receipt_gateway = gateway.receipts
+    real_resolve = receipt_gateway._resolve_binding
+
+    def no_reuse(*args, **kwargs):
+        project, room, scope, before, binding, _context = real_resolve(
+            *args, **kwargs)
+        return project, room, scope, before, binding, None
+
+    monkeypatch.setattr(receipt_gateway, "_resolve_binding", no_reuse)
+    monkeypatch.setenv("EMH_PIPELINE_TELEMETRY", "1")
+    result = gateway.submit_engineering_receipt(make_receipt(
+        gateway, task_id="TELEMETRY-NO-REUSE"), transport="CLI")
+    counters = result["telemetry"]["data_amplification"]["request_context"]
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert counters["replay_executed"] == 6
+    assert counters["replay_avoided"] == 0
+    assert counters["request_context_reuse_hits"] == 0
+
+    monkeypatch.setattr(receipt_gateway, "_resolve_binding", real_resolve)
+
+    def mismatched(*args, **kwargs):
+        project, room, scope, before, binding, context = real_resolve(
+            *args, **kwargs)
+        context = dict(context)
+        context["canonical_revision"] = "journal:" + ("0" * 64)
+        return project, room, scope, before, binding, context
+
+    monkeypatch.setattr(receipt_gateway, "_resolve_binding", mismatched)
+    rejected = gateway.submit_engineering_receipt(make_receipt(
+        gateway, task_id="TELEMETRY-REUSE-MISMATCH"), transport="CLI")
+    rejected_counters = rejected["telemetry"]["data_amplification"][
+        "request_context"]
+    assert rejected["ingestion_status"] == "REJECTED"
+    assert rejected_counters["replay_avoided"] == 0
+    assert rejected_counters["reuse_rejected"] == 1
+    assert rejected_counters["reuse_rejected_reason"] == [
+        "VERIFIED_REQUEST_CONTEXT_IDENTITY_MISMATCH"]
+
+
+def test_writer_acquisition_total_tracks_controlled_lock_wall(receipt_world):
+    from runtime.writer_lock import WriterLock
+
+    root = str(receipt_world["root"])
+    blocker = WriterLock(root)
+    blocker.acquire("telemetry-controlled-blocker")
+    released = threading.Event()
+
+    def release():
+        blocker.release()
+        released.set()
+
+    timer = threading.Timer(0.2, release)
+    timer.start()
+    started = time.perf_counter()
+    eng, metrics = receipt_world["gateway"].write_loop.pipeline.\
+        _open_write_engine()
+    elapsed_ms = int(round((time.perf_counter() - started) * 1000.0))
+    eng.close()
+    timer.join()
+
+    assert released.is_set()
+    assert metrics["writer_acquisition_attempts"] > 1
+    assert metrics["writer_acquisition_total_ms"] >= 150
+    assert abs(metrics["writer_acquisition_total_ms"] - elapsed_ms) <= 50
 
 
 def test_receipt_stage_telemetry_is_absent_by_default(receipt_world):
@@ -468,11 +588,12 @@ def test_downstream_failure_reports_partial_canonical_effect_truthfully(
 
 
 def test_global_governance_cli_binds_global_room_and_requires_review(
-        receipt_world):
+        receipt_world, monkeypatch):
     gateway = receipt_world["gateway"]
     receipt = make_receipt(gateway)
     receipt["task_id"] = "GLOBAL-GOVERNANCE-CLI"
     before = journal_bytes(receipt_world["root"])
+    monkeypatch.setenv("EMH_PIPELINE_TELEMETRY", "1")
 
     result = gateway.submit_engineering_receipt(
         receipt, transport="CLI",
@@ -488,6 +609,10 @@ def test_global_governance_cli_binds_global_room_and_requires_review(
     assert result["approval_policy"]["decision"] == "REQUIRE_CONFIRMATION"
     candidate = gateway.write_loop.store.get(result["candidate_id"])
     assert candidate["room_id"] == receipt_world["world"]["ids"]["global_room"]
+    counters = result["telemetry"]["data_amplification"]["request_context"]
+    assert counters["replay_executed"] == 3
+    assert counters["replay_avoided"] == 2
+    assert counters["reuse_rejected"] == 0
     assert journal_bytes(receipt_world["root"]) == before
 
 

@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 from runtime.jcs import canonical_json, jcs_sha256_hex
@@ -52,6 +53,28 @@ _PREPARED_FIELDS = frozenset({
     "commit_report", "errors", "prepared_at", "approved_at", "rejected_at",
     "reject_reason", "stale_report", "canonical_refs",
 })
+_IO_METRICS = ContextVar("candidate_store_io_metrics", default=None)
+
+
+def _new_io_metrics():
+    return {
+        "load_operations": 0,
+        "records_loaded": 0,
+        "bytes_read": 0,
+        "rewrite_operations": 0,
+        "records_written": 0,
+        "bytes_written": 0,
+        "atomic_replace_operations": 0,
+        "get_operations": 0,
+        "all_operations": 0,
+        "mutation_operations": 0,
+    }
+
+
+def _record_io(field, value=1):
+    metrics = _IO_METRICS.get()
+    if metrics is not None:
+        metrics[field] += int(value)
 
 
 def now_iso():
@@ -125,22 +148,35 @@ class CandidateStore:
             pass
 
     # ---- 持久化 ----
+    @contextmanager
+    def measure_io(self):
+        """Collect request-local actual store I/O without another file scan."""
+        metrics = _new_io_metrics()
+        token = _IO_METRICS.set(metrics)
+        try:
+            yield metrics
+        finally:
+            _IO_METRICS.reset(token)
+
     def _load(self):
         self._candidates = {}
+        _record_io("load_operations")
         if not os.path.exists(self._path):
             return
-        with open(self._path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
+        with open(self._path, "rb") as f:
+            for raw_line in f:
+                _record_io("bytes_read", len(raw_line))
+                line = raw_line.strip()
                 if not line:
                     continue
                 try:
-                    rec = json.loads(line)
+                    rec = json.loads(line.decode("utf-8"))
                 except json.JSONDecodeError:
                     continue
                 cid = rec.get("candidate_id")
                 if cid:
                     self._candidates[cid] = rec
+                    _record_io("records_loaded")
 
     def _save(self):
         parent = os.path.dirname(os.path.abspath(self._path))
@@ -149,15 +185,20 @@ class CandidateStore:
         for cid in sorted(self._candidates):
             lines.append(canonical_json(self._candidates[cid]))
         payload = "\n".join(lines) + ("\n" if lines else "")
+        payload_bytes = payload.encode("utf-8")
+        _record_io("rewrite_operations")
+        _record_io("records_written", len(lines))
+        _record_io("bytes_written", len(payload_bytes))
         fd, tmp_path = tempfile.mkstemp(
             dir=parent, prefix=".%s." % os.path.basename(self._path),
             suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-                f.write(payload)
+            with os.fdopen(fd, "wb") as f:
+                f.write(payload_bytes)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, self._path)
+            _record_io("atomic_replace_operations")
         except BaseException:
             try:
                 os.close(fd)
@@ -192,11 +233,13 @@ class CandidateStore:
 
     # ---- 查询 ----
     def get(self, candidate_id):
+        _record_io("get_operations")
         with self._mutation():
             rec = self._candidates.get(candidate_id)
             return None if rec is None else _copy(rec)
 
     def all(self, status=None, candidate_type=None):
+        _record_io("all_operations")
         with self._mutation():
             out = [self._candidates[cid] for cid in sorted(self._candidates)]
             if status is not None:
@@ -250,6 +293,7 @@ class CandidateStore:
         normalize_params: dry_run/approve 复用（claim_text/memory_type/confidence
         /authority_level/claim_domain/verification_status/sensitivity_class）。
         """
+        _record_io("mutation_operations")
         if candidate_type not in CANDIDATE_TYPES:
             raise ValueError("未知 candidate_type: %r" % (candidate_type,))
         if not (isinstance(claim, str) and claim.strip()):
@@ -300,6 +344,7 @@ class CandidateStore:
             return _copy(candidate)
 
     def update(self, candidate_id, expected_candidate_digest=None, **fields):
+        _record_io("mutation_operations")
         with self._mutation():
             rec = self._candidates.get(candidate_id)
             if rec is None:
@@ -354,6 +399,7 @@ class CandidateStore:
                normalize_params=_UNSET, sensitivity_hint=_UNSET,
                authority_proposal=_UNSET):
         """版本化修改候选；清除旧 prepare/binding，原 revision 仅留 digest 审计。"""
+        _record_io("mutation_operations")
         changes = {
             "claim": claim, "claim_domain": claim_domain, "evidence": evidence,
             "intake_source": intake_source, "normalize_params": normalize_params,
@@ -404,6 +450,7 @@ class CandidateStore:
     def attach_evidence(self, candidate_id, *, evidence, intake_source,
                         attachment_type="SUPPORTING"):
         """附加 metadata-only evidence；原文必须留在已过 gate 的 source store。"""
+        _record_io("mutation_operations")
         if not isinstance(evidence, dict):
             raise ValueError("evidence 必须为对象")
         if not isinstance(intake_source, dict):
