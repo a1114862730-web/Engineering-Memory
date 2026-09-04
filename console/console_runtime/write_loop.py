@@ -16,6 +16,7 @@
   （全部 canonical 写入经由 frozen IngestionPipeline 的 dry_run/approve 链）。
 """
 import os
+import time
 from pathlib import Path
 
 from ingestion.adapters.agent_report import (AgentReportAdapter,
@@ -805,11 +806,16 @@ class WriteLoop:
         status = report["status"]
         if status == "COMMITTED_CHECKPOINTED":
             refs = self._canonical_refs(report)
+            finalize_started = time.perf_counter()
             self.store.update(
                 candidate_id,
                 expected_candidate_digest=candidate["candidate_digest"],
                 status="APPROVED", commit_report=report,
                 canonical_refs=refs, approved_at=now_iso())
+            if report.get("telemetry") is not None:
+                report["telemetry"].setdefault("timing_ms", {})[
+                    "candidate_finalize_ms"] = int(round(
+                        (time.perf_counter() - finalize_started) * 1000.0))
             return {"candidate_id": candidate_id, "status": "APPROVED",
                     "commit_report": report, "canonical_refs": refs}
         if status == "APPROVAL_STALE":

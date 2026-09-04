@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -56,6 +57,14 @@ _INCOMPLETE_INGESTION_STATUSES = frozenset({
 })
 
 
+def _telemetry_enabled():
+    return os.environ.get("EMH_PIPELINE_TELEMETRY") == "1"
+
+
+def _elapsed_ms(start):
+    return int(round((time.perf_counter() - start) * 1000.0))
+
+
 def _candidate_incomplete(candidate):
     report = (candidate or {}).get("commit_report") or {}
     return report.get("status") in _INCOMPLETE_INGESTION_STATUSES
@@ -83,6 +92,13 @@ class ReceiptGateway:
     def submit(self, raw_receipt, *, transport="MCP",
                submission_scope=SUBMISSION_SCOPE_PROJECT,
                transport_actor=None, working_dir=None):
+        submit_started = time.perf_counter()
+        telemetry = ({
+            "schema_version": "EMH_LOCAL_RECEIPT_TELEMETRY_V1",
+            "timing_ms": {},
+            "data_amplification": {},
+        } if _telemetry_enabled() else None)
+        validation_started = time.perf_counter()
         if submission_scope not in SUBMISSION_SCOPES:
             body = self._base(
                 transport_status=TRANSPORT_OK,
@@ -117,7 +133,14 @@ class ReceiptGateway:
             return self._stamp_identity(
                 body, receipt, transport_actor, transport, None)
 
+        if telemetry is not None:
+            telemetry["timing_ms"]["validation_ms"] = \
+                _elapsed_ms(validation_started)
         payload = canonical_json(receipt).encode("utf-8")
+        if telemetry is not None:
+            telemetry["data_amplification"]["input"] = {
+                "receipt_bytes": len(payload),
+            }
         payload_hash = hashlib.sha256(payload).hexdigest()
         try:
             project, room, scope, before, resolved_binding = \
@@ -224,13 +247,18 @@ class ReceiptGateway:
                 policy=policy, transport_actor=transport_actor)
 
         input_ref = "receipt:%s" % receipt["receipt_id"]
+        stage_started = time.perf_counter()
         attempt = self.audit.begin(
             action="receipt.submit", project=project, scope=scope,
             input_reference=input_ref, policy=policy, canonical_before=before,
             actor=self._audit_actor(transport_actor))
+        if telemetry is not None:
+            telemetry["timing_ms"]["audit_intent_ms"] = \
+                _elapsed_ms(stage_started)
         candidate = None
         sensitivity_diagnostic = None
         try:
+            candidate_prepare_started = time.perf_counter()
             sensitivity_preflight = classify_source_content(
                 payload.decode("utf-8"),
                 project_roots=self.write_loop._known_project_roots())
@@ -262,9 +290,12 @@ class ReceiptGateway:
             elif (room.get("room_type") != "GLOBAL"
                   or room.get("project_id") is not None
                   or room.get("authority_scope") != "GLOBAL"):
-                raise ProjectRoomBindingError(
-                    "RECEIPT_GLOBAL_ROOM_BINDING_FAILED")
+                    raise ProjectRoomBindingError(
+                        "RECEIPT_GLOBAL_ROOM_BINDING_FAILED")
             prepared = self.write_loop.prepare(candidate["candidate_id"])
+            if telemetry is not None:
+                telemetry["timing_ms"]["candidate_prepare_ms"] = \
+                    _elapsed_ms(candidate_prepare_started)
             approval_policy = None
             approved_by = None
             if prepared.get("status") != "READY_FOR_REVIEW":
@@ -296,6 +327,14 @@ class ReceiptGateway:
                         approval_note=(
                             "Routine engineering record promoted after "
                             "machine contract validation."))
+                    if telemetry is not None:
+                        pipeline_telemetry = (
+                            (promoted.get("commit_report") or {}).get(
+                                "telemetry") or {})
+                        telemetry["timing_ms"].update(
+                            pipeline_telemetry.get("timing_ms") or {})
+                        telemetry["data_amplification"].update(
+                            pipeline_telemetry.get("data_amplification") or {})
                     if promoted.get("status") == "APPROVED":
                         status = INGESTION_ACCEPTED
                         reason = "MACHINE_CONTRACT_COMMITTED"
@@ -316,11 +355,15 @@ class ReceiptGateway:
                     reason = "HUMAN_REVIEW_REQUIRED"
                     canonical_effect = "NONE_PENDING_HUMAN_REVIEW"
             after = self._snapshot()
+            stage_started = time.perf_counter()
             handoff = self.handoffs.save(
                 receipt=receipt, receipt_digest=digest,
                 candidate_id=candidate["candidate_id"],
                 canonical_revision=after["revision"],
                 canonical_effect=canonical_effect)
+            if telemetry is not None:
+                telemetry["timing_ms"]["handoff_ms"] = \
+                    _elapsed_ms(stage_started)
             ledger_candidate = self.write_loop.store.get(candidate["candidate_id"])
             ledger_warnings = []
             if (prepared.get("status") == "READY_FOR_REVIEW"
@@ -329,8 +372,13 @@ class ReceiptGateway:
                 ledger_events = ["RECEIPT_ACCEPTED", "CANDIDATE_READY"]
                 if ledger_candidate.get("status") == "APPROVED":
                     ledger_events.append("CANDIDATE_APPROVED")
+                stage_started = time.perf_counter()
                 ledger_warnings = self._emit_goal_ledger(
                     ledger_candidate, receipt, tuple(ledger_events))
+                if telemetry is not None:
+                    telemetry["timing_ms"]["goal_ledger_ms"] = \
+                        _elapsed_ms(stage_started)
+            response_started = time.perf_counter()
             body = self._base(
                 receipt=receipt, digest=digest, project=project, room=room,
                 canonical_revision=after["revision"],
@@ -345,13 +393,25 @@ class ReceiptGateway:
             self._stamp_identity(
                 body, receipt, transport_actor, transport, policy)
             body["warnings"].extend(ledger_warnings)
+            if telemetry is not None:
+                telemetry["timing_ms"]["response_build_ms"] = \
+                    _elapsed_ms(response_started)
+            stage_started = time.perf_counter()
             body["audit_receipt"], warning = self._audit_outcome(
                 attempt, project, scope, input_ref, policy, before, after, body,
                 transport_actor=transport_actor)
+            if telemetry is not None:
+                telemetry["timing_ms"]["audit_outcome_ms"] = \
+                    _elapsed_ms(stage_started)
             if warning:
                 body["warnings"].append(warning)
-            return self._stamp_identity(
+            result = self._stamp_identity(
                 body, receipt, transport_actor, transport, policy)
+            if telemetry is not None:
+                telemetry["timing_ms"]["total_ms"] = \
+                    _elapsed_ms(submit_started)
+                result["telemetry"] = telemetry
+            return result
         except (OSError, TimeoutError) as exc:
             after = self._safe_snapshot(before)
             body = self._base(

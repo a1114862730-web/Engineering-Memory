@@ -114,6 +114,56 @@ def test_concurrent_independent_receipts_wait_for_canonical_writer(
     } == {result["canonical_revision"] for result in results}
 
 
+def test_receipt_stage_telemetry_is_bounded_and_opt_in(
+        receipt_world, monkeypatch):
+    monkeypatch.setenv("EMH_PIPELINE_TELEMETRY", "1")
+    result = receipt_world["gateway"].submit_engineering_receipt(
+        make_receipt(
+            receipt_world["gateway"],
+            goal_id="GOAL-TELEMETRY",
+            task_id="TELEMETRY-ONE"),
+        transport="CLI")
+
+    assert result["ingestion_status"] == "ACCEPTED"
+    telemetry = result["telemetry"]
+    assert telemetry["schema_version"] == \
+        "EMH_LOCAL_RECEIPT_TELEMETRY_V1"
+    timing = telemetry["timing_ms"]
+    assert {
+        "total_ms", "validation_ms", "audit_intent_ms",
+        "candidate_prepare_ms", "writer_lock_wait_ms",
+        "canonical_open_replay_ms", "canonical_append_ms",
+        "checkpoint_ms", "sqlite_ms", "fts_ms", "readmodel_build_ms",
+        "readmodel_publish_ms", "readmodel_ms", "writer_lock_hold_ms",
+        "pipeline_finalize_ms", "candidate_finalize_ms", "goal_ledger_ms",
+        "handoff_ms", "audit_outcome_ms", "response_build_ms",
+    } <= set(timing)
+    assert all(isinstance(value, (int, float)) and value >= 0
+               for value in timing.values())
+    amplification = telemetry["data_amplification"]
+    assert amplification["input"]["receipt_bytes"] > 0
+    assert amplification["input"]["new_canonical_events"] > 0
+    assert amplification["canonical"]["historical_events_read"] >= 0
+    assert amplification["canonical"]["bytes_appended"] > 0
+    assert amplification["sqlite"]["events_applied"] > 0
+    assert amplification["fts"]["docs_read"] > 0
+    assert amplification["readmodel"]["files_written"] > 0
+    assert amplification["readmodel"]["bytes_written"] > 0
+    assert len(json.dumps(telemetry, sort_keys=True)) < 8192
+
+
+def test_receipt_stage_telemetry_is_absent_by_default(receipt_world):
+    result = receipt_world["gateway"].submit_engineering_receipt(
+        make_receipt(
+            receipt_world["gateway"],
+            goal_id="GOAL-NO-TELEMETRY",
+            task_id="NO-TELEMETRY-ONE"),
+        transport="CLI")
+
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert "telemetry" not in result
+
+
 def observation(observed_at, target_revision, *, target="runtime:emh-mcp-gateway"):
     return {
         "observed_at": observed_at,

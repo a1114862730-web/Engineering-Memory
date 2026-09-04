@@ -26,6 +26,7 @@ from pathlib import Path
 from runtime.engine import JournalEngine
 from runtime.fts5_discovery import Fts5DiscoveryIndex
 from runtime.ids import new_event_id
+from runtime.jcs import canonical_json
 from runtime.readmodel_builder import ReadModelBuilder
 from runtime.sqlite_projection import SQLiteProjection
 from runtime.writer_lock import WriterAlreadyActiveError
@@ -49,6 +50,36 @@ from .sensitivity import (SECRET_BLOCKED, SensitivityClassifier,
 
 PRODUCER = "INGESTOR"  # journal event producer（ingestion 管道是 journal 生产者）
 ACTOR_PREFIX = "ingestion:"
+
+_TELEMETRY_ENV = "EMH_PIPELINE_TELEMETRY"
+
+
+def _telemetry_enabled():
+    return os.environ.get(_TELEMETRY_ENV) == "1"
+
+
+def _elapsed_ms(start):
+    return int(round((time.perf_counter() - start) * 1000.0))
+
+
+class _TimedReadModelBuilder(ReadModelBuilder):
+    """Measure the existing builder without changing publish semantics."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.publish_ms = 0
+        self.files_written = 0
+        self.bytes_written = 0
+
+    def _commit(self, files):
+        started = time.perf_counter()
+        self.files_written = len(files)
+        self.bytes_written = sum(
+            len(content.encode("utf-8")) for content in files.values())
+        try:
+            return super()._commit(files)
+        finally:
+            self.publish_ms = _elapsed_ms(started)
 
 # Concurrent Gateway requests may reach the frozen Canonical single-writer
 # boundary together.  Preserve that authority model, but wait for a bounded
@@ -618,7 +649,28 @@ class IngestionPipeline:
         env = prep["envelope"]
         ingestion_id = env["ingestion_id"]
         result = prep["normalize"]
-        eng = self._open_write_engine()
+        telemetry = None
+        commit_started = time.perf_counter()
+        eng, open_metrics = self._open_write_engine()
+        lock_hold_started = open_metrics.pop("lock_hold_started")
+        if _telemetry_enabled():
+            telemetry = {
+                "schema_version": "EMH_LOCAL_PIPELINE_TELEMETRY_V1",
+                "timing_ms": dict(open_metrics),
+                "data_amplification": {
+                    "input": {
+                        "receipt_bytes": (evidence or {}).get("bytes"),
+                        "new_canonical_events": 0,
+                    },
+                    "canonical": {
+                        "historical_events_read": len(eng.journal.events),
+                        "historical_bytes_read": (
+                            os.path.getsize(eng.journal.events_path)
+                            if os.path.exists(eng.journal.events_path) else 0),
+                        "bytes_appended": 0,
+                    },
+                },
+            }
         new_events = []
         checkpoint = None
         downstream = None
@@ -626,6 +678,7 @@ class IngestionPipeline:
         errors = []
         try:
             if not journal_complete:
+                stage_started = time.perf_counter()
                 start = 0 if skip_events is None else skip_events
                 for entity_type, entity in result.candidates[start:]:
                     ev = eng.append_event(
@@ -636,15 +689,41 @@ class IngestionPipeline:
                         producer=PRODUCER, actor=ACTOR_PREFIX + ingestion_id,
                         occurred_at=env["received_at"])
                     new_events.append(ev)
+                if telemetry is not None:
+                    telemetry["timing_ms"]["canonical_append_ms"] = \
+                        _elapsed_ms(stage_started)
+                    telemetry["data_amplification"]["input"][
+                        "new_canonical_events"] = len(new_events)
+                    telemetry["data_amplification"]["canonical"][
+                        "bytes_appended"] = sum(
+                            len((canonical_json(ev) + "\n").encode("utf-8"))
+                            for ev in new_events)
             phase = "checkpoint"
+            stage_started = time.perf_counter()
             if checkpoint_exists:
                 checkpoint = eng.checkpoints.load(read_only=False)
                 if checkpoint is None:
                     raise PipelineError("checkpoint_exists=True 但 checkpoint 目录为空")
             else:
                 checkpoint = eng.create_checkpoint()
+            if telemetry is not None:
+                telemetry["timing_ms"]["checkpoint_ms"] = \
+                    _elapsed_ms(stage_started)
+                telemetry["data_amplification"]["checkpoint"] = {
+                    "entities_read": eng.state.entity_count(),
+                    "entities_written": 0,
+                    "records_written": 0 if checkpoint_exists else 2,
+                    "bytes_written": None,
+                    "bytes_written_reason": "EVIDENCE_GAP",
+                }
             phase = "downstream"
             downstream = self._run_downstream(new_events, checkpoint)
+            if telemetry is not None:
+                downstream_telemetry = downstream.pop("telemetry", None) or {}
+                telemetry["timing_ms"].update(
+                    downstream_telemetry.get("timing_ms") or {})
+                telemetry["data_amplification"].update(
+                    downstream_telemetry.get("data_amplification") or {})
         except BaseException as exc:
             errors.append("%s 阶段失败: %r" % (phase, exc))
             if phase == "append":
@@ -659,25 +738,44 @@ class IngestionPipeline:
                                   approval=approval, evidence=evidence)
         finally:
             eng.close()
-        return self._finalize(prep, eng, new_events, checkpoint,
-                              STATUS_COMMITTED_CHECKPOINTED, errors,
-                              downstream=downstream, approval_note=approval_note,
-                              approval=approval, evidence=evidence)
+            if telemetry is not None:
+                telemetry["timing_ms"]["writer_lock_hold_ms"] = \
+                    _elapsed_ms(lock_hold_started)
+        finalize_started = time.perf_counter()
+        report = self._finalize(
+            prep, eng, new_events, checkpoint, STATUS_COMMITTED_CHECKPOINTED,
+            errors, downstream=downstream, approval_note=approval_note,
+            approval=approval, evidence=evidence)
+        if telemetry is not None:
+            telemetry["timing_ms"]["pipeline_finalize_ms"] = \
+                _elapsed_ms(finalize_started)
+            telemetry["timing_ms"]["pipeline_total_ms"] = \
+                _elapsed_ms(commit_started)
+            report["telemetry"] = telemetry
+        return report
 
     def _open_write_engine(self):
         """Acquire frozen Canonical writer ownership with a bounded wait."""
         deadline = time.monotonic() + _CANONICAL_WRITER_WAIT_SECONDS
+        waited_ms = 0.0
         while True:
             eng = JournalEngine(self.data_dir)
+            attempt_started = time.perf_counter()
             try:
                 eng.open()
-                return eng
+                return eng, {
+                    "writer_lock_wait_ms": int(round(waited_ms)),
+                    "canonical_open_replay_ms": _elapsed_ms(attempt_started),
+                    "lock_hold_started": attempt_started,
+                }
             except WriterAlreadyActiveError:
                 eng.close()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise
-                time.sleep(min(_CANONICAL_WRITER_POLL_SECONDS, remaining))
+                sleep_for = min(_CANONICAL_WRITER_POLL_SECONDS, remaining)
+                time.sleep(sleep_for)
+                waited_ms += (time.perf_counter() - attempt_started) * 1000.0
 
     def _run_downstream(self, new_events, checkpoint):
         """SQLite Projection + FTS5 + Read Model（journal/checkpoint 已提交）。
@@ -689,24 +787,74 @@ class IngestionPipeline:
         proj = SQLiteProjection(self.data_dir)
         fts = None
         try:
+            telemetry = None
+            if _telemetry_enabled():
+                telemetry = {
+                    "schema_version": "EMH_LOCAL_PIPELINE_TELEMETRY_V1",
+                    "timing_ms": {},
+                    "data_amplification": {},
+                }
+            stage_started = time.perf_counter()
             proj.create()
-            missing = self._missing_projection_events(proj, checkpoint)
+            missing, scan = self._missing_projection_events(proj, checkpoint)
             for ev in missing:
                 proj.apply_event(ev)
             proj.bind_checkpoint(checkpoint)
             health = proj.health(latest_checkpoint=checkpoint)
+            state_digest = proj.state_digest()
+            entity_count = len(proj.entities()) if telemetry is not None else None
+            if telemetry is not None:
+                telemetry["timing_ms"]["sqlite_ms"] = _elapsed_ms(stage_started)
+                telemetry["data_amplification"]["sqlite"] = {
+                    "journal_events_scanned": scan["events_read"],
+                    "journal_bytes_scanned": scan["bytes_read"],
+                    "events_applied": len(missing),
+                    "rows_read": None,
+                    "rows_read_reason": "EVIDENCE_GAP",
+                    "rows_written": len(missing),
+                    "entity_count_after": entity_count,
+                }
             fts = Fts5DiscoveryIndex(self.data_dir, projection=proj)
-            fts.sync()
+            stage_started = time.perf_counter()
+            fts_report = fts.sync()
             fts_health = fts.health()
+            if telemetry is not None:
+                telemetry["timing_ms"]["fts_ms"] = _elapsed_ms(stage_started)
+                telemetry["data_amplification"]["fts"] = {
+                    "docs_read": entity_count,
+                    "docs_reindexed": fts_report.get("documents_changed"),
+                    "docs_written": fts_report.get("documents_changed"),
+                }
             rm = None
             if self.readmodel_dir:
-                builder = ReadModelBuilder(proj, output_dir=self.readmodel_dir)
+                builder_class = (_TimedReadModelBuilder if telemetry is not None
+                                 else ReadModelBuilder)
+                builder = builder_class(proj, output_dir=self.readmodel_dir)
+                stage_started = time.perf_counter()
                 rm = builder.build(commit=True)
+                if telemetry is not None:
+                    readmodel_total = _elapsed_ms(stage_started)
+                    telemetry["timing_ms"].update({
+                        "readmodel_build_ms": round(
+                            max(0, readmodel_total - builder.publish_ms)),
+                        "readmodel_publish_ms": builder.publish_ms,
+                        "readmodel_ms": readmodel_total,
+                    })
+                    telemetry["data_amplification"]["readmodel"] = {
+                        "entities_read": entity_count,
+                        "entities_written": entity_count,
+                        "files_read": 0,
+                        "files_written": builder.files_written,
+                        "bytes_read": None,
+                        "bytes_read_reason": "EVIDENCE_GAP",
+                        "bytes_written": builder.bytes_written,
+                    }
             return {
                 "projection": {"health": health,
-                                "state_digest": proj.state_digest()},
+                                "state_digest": state_digest},
                 "fts5": {"health": fts_health},
                 "read_model": rm,
+                **({"telemetry": telemetry} if telemetry is not None else {}),
             }
         finally:
             # 关闭连接（Windows 下未关闭的 SQLite 句柄会锁文件）
@@ -724,9 +872,18 @@ class IngestionPipeline:
         last_applied = meta["last_applied_sequence"]
         target = checkpoint["last_event_sequence"]
         if last_applied >= target:
-            return []
-        events, _head, _stats = JournalStore(self.data_dir).load(read_only=True)
-        return [ev for ev in events if last_applied < ev["sequence_number"] <= target]
+            return [], {"events_read": 0, "bytes_read": 0}
+        store = JournalStore(self.data_dir)
+        events, _head, _stats = store.load(read_only=True)
+        return (
+            [ev for ev in events
+             if last_applied < ev["sequence_number"] <= target],
+            {
+                "events_read": len(events),
+                "bytes_read": (os.path.getsize(store.events_path)
+                               if os.path.exists(store.events_path) else 0),
+            },
+        )
 
     def _finalize(self, prep, eng, new_events, checkpoint, status, errors,
                   downstream=None, approval_note=None, approval=None,
