@@ -156,6 +156,16 @@ def opened(root, fast=False):
         engine.close()
 
 
+def kernel_sample(seed, destination, fast):
+    # SQLite mode=ro may still create WAL/SHM coordination sidecars. Never
+    # perform measured or oracle opens on the immutable seed itself.
+    world = clone(seed, destination)
+    state, stats = opened(world, fast)
+    if fast:
+        assert state == opened(world, False)[0]
+    return {"fast": fast, **stats}
+
+
 def gateway_for(root):
     from console_runtime.orchestrator import OrchestratorGateway
     root = Path(root).resolve()
@@ -446,10 +456,9 @@ def benchmark(lab):
     for scale in (1, 5, 10):
         source = lab / ("seed-%dx" % scale)
         kernels = []
-        for fast in (False, True, True, False, False, True):
-            a, stats = opened(source, fast)
-            if fast: assert a == opened(source, False)[0]
-            kernels.append({"fast": fast, **stats})
+        for run, fast in enumerate((False, True, True, False, False, True)):
+            kernels.append(kernel_sample(source,
+                lab / ("kernel-%dx-%d" % (scale, run)), fast))
         receipts = []
         for fast in (False, True):
             world = clone(source, lab / ("growth-%dx-%s" % (scale, fast)))

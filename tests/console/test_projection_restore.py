@@ -1,6 +1,7 @@
 """Differential oracle compares every Canonical entity, including hidden state."""
 from tools.sqlite_restore_lab import (clone, freeze_seed, manifest, opened, crash_trial,
-                                      workload, multiprocess_trial, generation_race_trial)
+                                      workload, multiprocess_trial, generation_race_trial,
+                                      kernel_sample)
 import json
 import sqlite3
 import pytest
@@ -56,6 +57,13 @@ def test_frozen_two_world_oracle(tmp_path):
     right = clone(seed, tmp_path / "b")
     assert opened(left)[0] == opened(right)[0]
     assert manifest(seed) == hashes
+
+
+def test_kernel_samples_keep_seed_byte_immutable(frozen, tmp_path):
+    before = manifest(frozen)
+    kernel_sample(frozen, tmp_path / "baseline-kernel", False)
+    kernel_sample(frozen, tmp_path / "experiment-kernel", True)
+    assert manifest(frozen) == before
 
 
 def test_current_projection_restores_exactly(tmp_path):
