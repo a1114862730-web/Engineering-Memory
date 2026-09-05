@@ -1,5 +1,6 @@
 """Differential oracle compares every Canonical entity, including hidden state."""
-from tools.sqlite_restore_lab import clone, freeze_seed, manifest, opened, crash_trial
+from tools.sqlite_restore_lab import (clone, freeze_seed, manifest, opened, crash_trial,
+                                      workload, multiprocess_trial)
 import json
 import sqlite3
 import pytest
@@ -158,3 +159,18 @@ def test_embedded_digest_is_not_hidden_by_h4(frozen, tmp_path):
     actual, stats = opened(root, fast=True)
     assert actual == expected
     assert stats["projection_restore"]["path"] == "FULL_REPLAY"
+
+
+def test_three_process_generation_attack(frozen, tmp_path):
+    result = multiprocess_trial(clone(frozen, tmp_path / "generations"))
+    assert result["old_reader_cannot_overwrite_new"]
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_real_receipt_chain_with_restore_enabled(frozen, tmp_path, width):
+    result = workload(clone(frozen, tmp_path / "receipts"), True, width)
+    assert result["oracle"] == "EXACT_AGAINST_OWN_FULL_JOURNAL"
+    for worker in result["workers"]:
+        counters = worker["telemetry"]["data_amplification"]["request_context"]
+        assert counters["replay_executed"] >= 0
+        assert worker["telemetry"]["data_amplification"]["projection_restore"]["sessions_restored"] > 0

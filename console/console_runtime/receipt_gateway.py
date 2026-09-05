@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ingestion.receipt import load_receipt
+from ingestion.projection_restore import measure_restore
 from ingestion.sensitivity import (SEMANTIC_SECRET_BLOCKED,
                                    classify_source_content)
 from runtime.jcs import canonical_json
@@ -204,7 +205,8 @@ class ReceiptGateway:
             "schema_version": "EMH_LOCAL_RECEIPT_TELEMETRY_V1",
             "timing_ms": {}, "data_amplification": {},
         }
-        with self.write_loop.store.measure_io() as candidate_store_io:
+        with self.write_loop.store.measure_io() as candidate_store_io, \
+                measure_restore() as canonical_opens:
             result = self._submit(
                 raw_receipt, transport=transport,
                 submission_scope=submission_scope,
@@ -222,6 +224,22 @@ class ReceiptGateway:
         request_context = telemetry["data_amplification"].setdefault(
             "request_context", {})
         request_context.update(replay_counters)
+        restored = [item for item in canonical_opens
+                    if item["path"] in ("DIRECT_RESTORE", "RESTORE_PLUS_TAIL")]
+        if restored:
+            # Existing request_context counter describes read replays. A new
+            # restored session must not be mislabeled as an executed replay.
+            read_restores = sum(item["read_only"] for item in restored)
+            request_context["replay_executed"] -= read_restores
+            request_context["projection_restores"] = read_restores
+            telemetry["data_amplification"]["projection_restore"] = {
+                "sessions_restored": len(restored),
+                "full_replays_executed": sum(item["path"] == "FULL_REPLAY" for item in canonical_opens),
+                "events_replayed": sum(item.get("replay_executed", 0) for item in canonical_opens),
+                "restore_ms": sum(item["restore_ms"] for item in canonical_opens),
+                "tail_replay_ms": sum(item["tail_replay_ms"] for item in canonical_opens),
+                "full_replay_fallbacks": sum(item["full_replay_fallbacks"] for item in canonical_opens),
+            }
         return result
 
     def _submit(self, raw_receipt, *, transport="MCP",

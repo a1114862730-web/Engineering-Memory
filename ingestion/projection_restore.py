@@ -31,11 +31,14 @@ def restore_mode(enabled=True):
 @contextmanager
 def measure_restore():
     values = []
+    parent = _METRICS.get()
     token = _METRICS.set(values)
     try:
         yield values
     finally:
         _METRICS.reset(token)
+        if parent is not None:
+            parent.extend(values)
 
 
 class RestoreRejected(Exception):
@@ -128,7 +131,8 @@ parallel Canonical state service. Full replay remains the fallback authority.
     started = time.perf_counter()
     metrics = {"path": "FULL_REPLAY", "restore_ms": 0.0, "tail_replay_ms": 0.0,
                "chain_scan_ms": 0.0, "full_replay_fallbacks": 0,
-               "tail_events": 0, "restored_entities": 0, "fallback_reason": None}
+               "tail_events": 0, "restored_entities": 0, "fallback_reason": None,
+               "read_only": read_only, "replay_counter_unit": "EVENTS"}
     active = _ENABLED.get() if enabled is None else enabled
     try:
         if not active:

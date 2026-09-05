@@ -8,6 +8,8 @@ import shutil
 import sys
 import time
 import multiprocessing
+import statistics
+from datetime import datetime, timedelta, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 for entry in (ROOT, ROOT / "console", ROOT / "tests" / "runtime"):
@@ -43,7 +45,93 @@ def freeze_seed(destination):
     world["proj"].close()
     (destination / "identity.json").write_text(
         json.dumps(identity, sort_keys=True), encoding="utf-8")
+    prepare_world(destination)
     return manifest(destination)
+
+
+def prepare_world(root):
+    from runtime.sqlite_projection import SQLiteProjection
+    from runtime.fts5_discovery import Fts5DiscoveryIndex
+    from runtime.readmodel_builder import ReadModelBuilder
+    root = Path(root)
+    projection = SQLiteProjection(str(root / "canonical"))
+    fts = Fts5DiscoveryIndex(str(root / "canonical"), projection=projection)
+    try:
+        projection.open()
+        fts.rebuild()
+        ReadModelBuilder(projection, output_dir=str(root / "readmodel")).build(commit=True)
+    finally:
+        fts.close()
+        projection.close()
+    gateway_for(root)
+
+
+def grow_seed(root, target):
+    """Legal synthetic mix: 50% creates, 50% lifecycle history after fixture.
+
+    Seed construction is excluded from timings. Materialize the existing SQLite
+    schema from the already validated engine state in one FULL-sync transaction;
+    verify and bind the existing checkpoint before freezing. No live data used.
+    """
+    from runtime.ids import ulid, new_event_id
+    from runtime.sqlite_projection import SQLiteProjection
+    root = Path(root)
+    engine = JournalEngine(str(root / "canonical"))
+    engine.open()
+    identity = json.loads((root / "identity.json").read_text(encoding="utf-8"))
+    memory_key = identity["mem_c"]
+    memory_template = engine.state.get(memory_key)[1]
+    provenance_template = engine.state.get(identity["prov_a"])[1]
+    last_prov = identity["prov_a"]
+    while engine.head["last_event_sequence"] < target:
+        seq = engine.head["last_event_sequence"] + 1
+        if seq % 4 in (0, 1):
+            kind = "PROVENANCE" if seq % 4 == 0 else "MEMORY"
+            entity = dict(provenance_template if kind == "PROVENANCE" else memory_template)
+            entity.pop("entity_digest", None)
+            key = ("PROV-" if kind == "PROVENANCE" else "MEM-") + ulid()
+            entity["provenance_id" if kind == "PROVENANCE" else "memory_id"] = key
+            if kind == "PROVENANCE":
+                entity["source_ref"] = "lab:synthetic-evidence-%d" % seq
+                last_prov = key
+            else:
+                entity["claim"] = "Synthetic historical scale fact %d" % seq
+                entity["provenance_refs"] = [last_prov]
+            payload = {"entity_type": kind, "entity_id": key, "entity": entity}
+            event_type = "ENTITY_CREATED"
+        else:
+            stamp = (datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seq)).isoformat()
+            payload = {"entity_type": "MEMORY", "entity_id": memory_key,
+                       "changes": {"last_verified_at": stamp}}
+            event_type = "ENTITY_LIFECYCLE_UPDATED"
+        engine.append_event(new_event_id(), event_type, payload, "INGESTOR")
+    cp = engine.create_checkpoint()
+    projection = SQLiteProjection(str(root / "canonical"))
+    try:
+        projection.create()
+        conn = projection._conn
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM canonical_entities")
+        sequences = {}
+        for event in engine.journal.events:
+            key = event["payload"]["entity_id"]
+            old = sequences.setdefault(key, [event["sequence_number"], event["sequence_number"]])
+            old[1] = event["sequence_number"]
+        for key in engine.state.entity_ids():
+            kind, entity = engine.state.get(key)
+            conn.execute("INSERT INTO canonical_entities VALUES (?,?,?,?,?,?,?)",
+                (key, kind, "0.1", canonical_json(entity), entity["entity_digest"], *sequences[key]))
+        conn.execute("UPDATE projection_metadata SET last_applied_sequence=?,last_event_id=?,last_event_digest=?,state_digest=?,source_checkpoint_digest=NULL,source_canonical_revision=NULL WHERE id=1",
+            (cp["last_event_sequence"], cp["last_event_id"], cp["last_event_digest"], cp["state_digest"]))
+        conn.execute("COMMIT")
+        projection.bind_checkpoint(cp)
+        assert projection.verify(cp)[0]
+    finally:
+        projection.close()
+        engine.close()
+    prepare_world(root)
+    return {"events": target, "entities": engine.state.entity_count(),
+            "seed_manifest": manifest(root), "mix": "50_PERCENT_CREATE_50_PERCENT_LIFECYCLE_AFTER_BASE_FIXTURE"}
 
 
 def oracle(engine):
@@ -165,16 +253,186 @@ def crash_trial(root, fast, case):
     assert (baseline is None) == (actual is None), (case, base_stats, stats)
     if actual is not None:
         assert actual == baseline
+    health = None
+    try:
+        health = gateway_for(root).health("project:sandbox-alpha")
+        health = health.get("result", health)
+        health = {k: health.get(k) for k in ("sqlite", "fts", "read_model")}
+    except Exception as exc:
+        health = {"status": "FAIL_CLOSED", "error_type": type(exc).__name__}
     return {"case": case, "crash_exit": worker.exitcode,
         "canonical_authority": "EXISTING_JOURNAL", "equivalence": "EXACT" if actual else "BOTH_FAIL_CLOSED",
         "fastpath_allowed": stats.get("projection_restore", {}).get("path") in ("DIRECT_RESTORE", "RESTORE_PLUS_TAIL"),
         "fallback": stats.get("projection_restore", {}).get("fallback_reason"),
-        "user_visible_result": "READABLE" if actual else "FAIL_CLOSED", "restore": stats}
+        "user_visible_result": "READABLE" if actual else "FAIL_CLOSED", "restore": stats,
+        "projection_state": health.get("sqlite"), "health_state": health}
+
+
+def workload(root, fast, width):
+    from ingestion.projection_restore import restore_mode
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(width + 1)
+    processes = [ctx.Process(target=receipt_worker,
+        args=(str(root), fast, index, barrier, str(root / ("worker-%d.json" % index))))
+        for index in range(width)]
+    for process in processes: process.start()
+    start = time.perf_counter()
+    barrier.wait(timeout=120)
+    for process in processes:
+        process.join(180)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+            raise RuntimeError("BOUNDED_WORKLOAD_TIMEOUT")
+        assert process.exitcode == 0, process.exitcode
+    wall = (time.perf_counter() - start) * 1000
+    workers = [json.loads((root / ("worker-%d.json" % index)).read_text()) for index in range(width)]
+    assert all(worker["ingestion_status"] == "ACCEPTED" for worker in workers), workers
+    full, _ = opened(root, False)
+    restored, stats = opened(root, True)
+    assert full == restored, "POST_RECEIPT_DIFFERENTIAL_MISMATCH"
+    # Retry the exact same receipt through the real chain; no duplicate append.
+    gateway = gateway_for(root)
+    with restore_mode(fast):
+        replay = gateway.submit_engineering_receipt(receipt_for("WORKER-0"), transport="CLI")
+        assert replay["idempotent_replay"] and replay["ingestion_status"] == "ACCEPTED"
+    assert opened(root, False)[0] == full
+    health = gateway.health("project:sandbox-alpha")["result"]
+    assert health["sqlite"] == "CURRENT_AT_CHECKPOINT"
+    assert health["fts"] == "CURRENT_AT_PROJECTION"
+    assert health["read_model"]["status"] == "OK"
+    return {"fast": fast, "width": width, "wall_ms": wall, "workers": workers,
+            "oracle": "EXACT_AGAINST_OWN_FULL_JOURNAL", "idempotency": "PASS",
+            "post_restore": stats, "state_digest": full["state_digest"], "revision": full["revision"]}
+
+
+def generation_worker(root, role, ready, advanced):
+    from ingestion.projection_restore import open_canonical
+    from runtime.sqlite_projection import SQLiteProjection
+    from runtime.ids import new_event_id
+    root = Path(root)
+    if role == "writer":
+        assert ready.get(timeout=30) == "OLD_READER_READY"
+        engine = JournalEngine(str(root / "canonical"))
+        open_canonical(engine, enabled=True)
+        key = next(key for key in engine.state.entity_ids() if engine.state.get(key)[0] == "MEMORY")
+        event = engine.append_event(new_event_id(), "ENTITY_LIFECYCLE_UPDATED",
+            {"entity_type": "MEMORY", "entity_id": key,
+             "changes": {"last_verified_at": "2026-09-05T00:00:00Z"}}, "INGESTOR")
+        checkpoint = engine.create_checkpoint()
+        projection = SQLiteProjection(str(root / "canonical"))
+        projection.apply_event(event)
+        projection.bind_checkpoint(checkpoint)
+        projection.close()
+        engine.close()
+        (root / "generation-event.json").write_text(json.dumps(event), encoding="utf-8")
+        advanced.set()
+        return
+    if role == "old":
+        before, _ = opened(root, True)
+        stale = SQLiteProjection(str(root / "canonical"))
+        stale.open()
+        ready.put("OLD_READER_READY")
+    assert advanced.wait(30)
+    current, _ = opened(root, True)
+    result = {"revision": current["revision"], "digest": current["state_digest"]}
+    if role == "old":
+        event = json.loads((root / "generation-event.json").read_text())
+        rejected = False
+        try:
+            stale.apply_event(event)
+        except Exception:
+            rejected = True
+        finally:
+            stale.close()
+        assert rejected
+        result.update(old_revision=before["revision"], stale_write_rejected=True,
+                      old_snapshot_is_current=before["revision"] == current["revision"])
+    (root / ("generation-" + role + ".json")).write_text(json.dumps(result), encoding="utf-8")
+
+
+def multiprocess_trial(root):
+    ctx = multiprocessing.get_context("spawn")
+    ready, advanced = ctx.Queue(), ctx.Event()
+    processes = [ctx.Process(target=generation_worker, args=(str(root), role, ready, advanced))
+                 for role in ("old", "new", "writer")]
+    for process in processes: process.start()
+    for process in processes:
+        process.join(60)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+            raise RuntimeError("GENERATION_WORKER_TIMEOUT")
+        assert process.exitcode == 0
+    old = json.loads((root / "generation-old.json").read_text())
+    new = json.loads((root / "generation-new.json").read_text())
+    assert old["stale_write_rejected"] and not old["old_snapshot_is_current"]
+    assert old["revision"] == new["revision"]
+    assert opened(root, False)[0] == opened(root, True)[0]
+    return {"reader_A": old, "reader_B": new, "writer_authority_unchanged": True,
+            "old_reader_cannot_overwrite_new": True, "stale_restore_detected": True}
+
+
+def benchmark(lab):
+    lab = Path(lab).resolve()
+    seed = lab / "seed-1x"
+    freeze_seed(seed)
+    result = {"seed_profile": "SYNTHETIC_NOT_LIVE_DATA", "primary_baseline": "6f046a32d8b5e527f4c3280de2ce52bdef334aec",
+              "scales": {}, "workloads": [], "growth": {}, "crashes": []}
+    result["scales"]["1x"] = grow_seed(seed, 828)
+    for scale in (5, 10):
+        target = clone(seed, lab / ("seed-%dx" % scale))
+        result["scales"]["%dx" % scale] = grow_seed(target, 828 * scale)
+        print(json.dumps({"seed_scale": scale, "events": 828 * scale}), flush=True)
+    def save():
+        (lab / "report.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    save()
+    result["multiprocess"] = multiprocess_trial(clone(seed, lab / "generations"))
+    for case in ("after_journal_append", "before_checkpoint", "after_checkpoint",
+                 "during_sqlite_commit", "after_sqlite_before_fts", "after_fts_before_readmodel",
+                 "process_restart", "sqlite_wal_recovery"):
+        for fast in (False, True):
+            world = clone(seed, lab / ("crash-%s-%s" % (case, fast)))
+            result["crashes"].append(crash_trial(world, fast, case))
+        save()
+        print(json.dumps({"crash_complete": case}), flush=True)
+    for width in (1, 2, 4):
+        for run, fast in enumerate((False, True, True, False, False, True)):
+            world = clone(seed, lab / ("W%d-%d-%s" % (width, run, "B" if fast else "A")))
+            trial = workload(world, fast, width)
+            result["workloads"].append(trial)
+            print(json.dumps({"W": width, "fast": fast, "run": run, "wall_ms": trial["wall_ms"]}), flush=True)
+            save()
+    for scale in (1, 5, 10):
+        source = lab / ("seed-%dx" % scale)
+        kernels = []
+        for fast in (False, True, True, False, False, True):
+            a, stats = opened(source, fast)
+            if fast: assert a == opened(source, False)[0]
+            kernels.append({"fast": fast, **stats})
+        receipts = []
+        for fast in (False, True):
+            world = clone(source, lab / ("growth-%dx-%s" % (scale, fast)))
+            receipts.append(workload(world, fast, 1))
+        result["growth"]["%dx" % scale] = {"kernels": kernels, "receipt_samples": receipts}
+        save()
+        print(json.dumps({"growth_complete": scale}), flush=True)
+    for scale, record in result["scales"].items():
+        assert manifest(lab / ("seed-" + scale)) == record["seed_manifest"]
+    result["seed_immutability"] = "PASS"
+    result["summary"] = {}
+    for width in (1, 2, 4):
+        a = statistics.median(r["wall_ms"] for r in result["workloads"] if r["width"] == width and not r["fast"])
+        b = statistics.median(r["wall_ms"] for r in result["workloads"] if r["width"] == width and r["fast"])
+        result["summary"]["W%d" % width] = {"baseline_median_ms": a, "experiment_median_ms": b, "gain_percent": (a-b)/a*100}
+    save()
+    print(json.dumps(result["summary"]), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--lab", required=True, type=Path)
+    parser.add_argument("--benchmark", action="store_true")
     args = parser.parse_args()
     lab = args.lab.resolve()
     if ROOT.name != "Engineering-Memory-wt-sqlite-restore-fastpath":
@@ -182,6 +440,9 @@ def main():
     if not lab.is_relative_to(ROOT / "sandbox") or lab.exists():
         raise SystemExit("NEW_ISOLATED_LAB_DIRECTORY_REQUIRED")
     lab.mkdir(parents=True)
+    if args.benchmark:
+        benchmark(lab)
+        return
     seed = lab / "seed"
     hashes = freeze_seed(seed)
     a, b = clone(seed, lab / "baseline"), clone(seed, lab / "experiment")
