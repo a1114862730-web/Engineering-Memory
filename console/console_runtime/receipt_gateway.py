@@ -87,6 +87,13 @@ def _record_replay(counters, field, value=1):
 
 def _finalize_timing_hierarchy(telemetry, total_ms):
     """Separate additive request stages from nested inclusive diagnostics."""
+    # Complete the active stage even when _submit returns before its normal
+    # accounting point. Markers are request-local and never emitted as payload.
+    for marker in ("_active_top", "_active_detail"):
+        active = telemetry.pop(marker, None)
+        if active is not None:
+            field, started = active
+            telemetry["timing_ms"].setdefault(field, _elapsed_ms(started))
     flat = dict(telemetry.get("timing_ms") or {})
     top_names = (
         "validation_ms", "audit_intent_ms", "candidate_prepare_ms",
@@ -193,19 +200,20 @@ class ReceiptGateway:
                 transport_actor=transport_actor, working_dir=working_dir)
         telemetry_started = time.perf_counter()
         replay_counters = _new_replay_counters()
+        partial_telemetry = {
+            "schema_version": "EMH_LOCAL_RECEIPT_TELEMETRY_V1",
+            "timing_ms": {}, "data_amplification": {},
+        }
         with self.write_loop.store.measure_io() as candidate_store_io:
             result = self._submit(
                 raw_receipt, transport=transport,
                 submission_scope=submission_scope,
                 transport_actor=transport_actor, working_dir=working_dir,
-                _replay_counters=replay_counters)
+                _replay_counters=replay_counters, _telemetry=partial_telemetry)
         telemetry = result.get("telemetry")
         if telemetry is None:
-            telemetry = {
-                "schema_version": "EMH_LOCAL_RECEIPT_TELEMETRY_V1",
-                "timing_ms": {},
-                "data_amplification": {},
-            }
+            telemetry = partial_telemetry
+            telemetry["early_return_reason"] = result.get("reason_code") or "EARLY_RETURN"
             _finalize_timing_hierarchy(
                 telemetry, _elapsed_ms(telemetry_started))
             result["telemetry"] = telemetry
@@ -219,14 +227,17 @@ class ReceiptGateway:
     def _submit(self, raw_receipt, *, transport="MCP",
                 submission_scope=SUBMISSION_SCOPE_PROJECT,
                 transport_actor=None, working_dir=None,
-                _replay_counters=None):
+                _replay_counters=None, _telemetry=None):
         submit_started = time.perf_counter()
-        telemetry = ({
+        telemetry = (_telemetry if _telemetry is not None else {
             "schema_version": "EMH_LOCAL_RECEIPT_TELEMETRY_V1",
             "timing_ms": {},
             "data_amplification": {},
         } if _telemetry_enabled() else None)
         validation_started = time.perf_counter()
+        if telemetry is not None:
+            telemetry["_active_top"] = ("validation_ms", submit_started)
+            telemetry["_active_detail"] = ("schema_validation_ms", validation_started)
         if submission_scope not in SUBMISSION_SCOPES:
             body = self._base(
                 transport_status=TRANSPORT_OK,
@@ -271,6 +282,8 @@ class ReceiptGateway:
             }
         payload_hash = hashlib.sha256(payload).hexdigest()
         stage_started = time.perf_counter()
+        if telemetry is not None:
+            telemetry["_active_detail"] = ("project_binding_ms", stage_started)
         try:
             project, room, scope, before, resolved_binding, request_context = \
                 self._resolve_binding(receipt["project_id"], submission_scope)
@@ -303,6 +316,8 @@ class ReceiptGateway:
                 body, receipt, transport_actor, transport, None)
 
         stage_started = time.perf_counter()
+        if telemetry is not None:
+            telemetry["_active_detail"] = ("candidate_identity_check_ms", stage_started)
         existing, identity_conflict, identity_scan = self._existing_candidate(
             receipt, payload_hash, room["room_id"])
         if telemetry is not None:
@@ -320,6 +335,8 @@ class ReceiptGateway:
                                 transport_actor=transport_actor,
                                 replay_counters=_replay_counters)
         stage_started = time.perf_counter()
+        if telemetry is not None:
+            telemetry["_active_detail"] = ("historical_ingestion_check_ms", stage_started)
         historical, historical_scan = self._historical_ingestion(
             payload_hash, room["room_id"])
         if telemetry is not None:
@@ -374,6 +391,8 @@ class ReceiptGateway:
             return body
 
         stage_started = time.perf_counter()
+        if telemetry is not None:
+            telemetry["_active_detail"] = ("git_validation_ms", stage_started)
         git_verification = self._verify_git(
             receipt, project["project_id"], working_dir=working_dir)
         if telemetry is not None:
@@ -388,6 +407,8 @@ class ReceiptGateway:
             return body
 
         stage_started = time.perf_counter()
+        if telemetry is not None:
+            telemetry["_active_detail"] = ("policy_ms", stage_started)
         policy = self._bind_policy_actor(
             self.policy.evaluate("receipt.submit", scope=scope),
             transport_actor)
@@ -404,6 +425,9 @@ class ReceiptGateway:
                 _elapsed_ms(submit_started)
         input_ref = "receipt:%s" % receipt["receipt_id"]
         stage_started = time.perf_counter()
+        if telemetry is not None:
+            telemetry["_active_top"] = ("audit_intent_ms", stage_started)
+            telemetry.pop("_active_detail", None)
         attempt = self.audit.begin(
             action="receipt.submit", project=project, scope=scope,
             input_reference=input_ref, policy=policy, canonical_before=before,
@@ -415,6 +439,8 @@ class ReceiptGateway:
         sensitivity_diagnostic = None
         try:
             candidate_prepare_started = time.perf_counter()
+            if telemetry is not None:
+                telemetry["_active_top"] = ("candidate_prepare_ms", candidate_prepare_started)
             sensitivity_preflight = classify_source_content(
                 payload.decode("utf-8"),
                 project_roots=self.write_loop._known_project_roots())
@@ -487,6 +513,8 @@ class ReceiptGateway:
                     transport_actor)
                 if approval_policy["decision"] == "ALLOW":
                     approval_started = time.perf_counter()
+                    if telemetry is not None:
+                        telemetry["_active_top"] = ("approval_ms", approval_started)
                     promoted = self.write_loop.approve(
                         candidate["candidate_id"],
                         candidate_digest_confirm=prepared_candidate[
@@ -528,12 +556,16 @@ class ReceiptGateway:
                     reason = "HUMAN_REVIEW_REQUIRED"
                     canonical_effect = "NONE_PENDING_HUMAN_REVIEW"
             stage_started = time.perf_counter()
+            if telemetry is not None:
+                telemetry["_active_top"] = ("canonical_readback_ms", stage_started)
             after = self._snapshot()
             _record_replay(_replay_counters, "replay_executed")
             if telemetry is not None:
                 telemetry["timing_ms"]["canonical_readback_ms"] = \
                     _elapsed_ms(stage_started)
             stage_started = time.perf_counter()
+            if telemetry is not None:
+                telemetry["_active_top"] = ("handoff_ms", stage_started)
             handoff = self.handoffs.save(
                 receipt=receipt, receipt_digest=digest,
                 candidate_id=candidate["candidate_id"],
@@ -557,12 +589,16 @@ class ReceiptGateway:
                 if ledger_candidate.get("status") == "APPROVED":
                     ledger_events.append("CANDIDATE_APPROVED")
                 stage_started = time.perf_counter()
+                if telemetry is not None:
+                    telemetry["_active_top"] = ("goal_ledger_ms", stage_started)
                 ledger_warnings = self._emit_goal_ledger(
                     ledger_candidate, receipt, tuple(ledger_events))
                 if telemetry is not None:
                     telemetry["timing_ms"]["goal_ledger_ms"] = \
                         _elapsed_ms(stage_started)
             response_started = time.perf_counter()
+            if telemetry is not None:
+                telemetry["_active_top"] = ("response_build_ms", response_started)
             body = self._base(
                 receipt=receipt, digest=digest, project=project, room=room,
                 canonical_revision=after["revision"],
@@ -581,6 +617,8 @@ class ReceiptGateway:
                 telemetry["timing_ms"]["response_build_ms"] = \
                     _elapsed_ms(response_started)
             stage_started = time.perf_counter()
+            if telemetry is not None:
+                telemetry["_active_top"] = ("audit_outcome_ms", stage_started)
             body["audit_receipt"], warning = self._audit_outcome(
                 attempt, project, scope, input_ref, policy, before, after, body,
                 transport_actor=transport_actor)

@@ -27,6 +27,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import wraps
 
 from runtime.jcs import canonical_json, jcs_sha256_hex
 from runtime.ids import ulid
@@ -68,6 +69,10 @@ def _new_io_metrics():
         "get_operations": 0,
         "all_operations": 0,
         "mutation_operations": 0,
+        "load_ms": 0.0,
+        "rewrite_ms": 0.0,
+        "fsync_ms": 0.0,
+        "replace_ms": 0.0,
     }
 
 
@@ -75,6 +80,27 @@ def _record_io(field, value=1):
     metrics = _IO_METRICS.get()
     if metrics is not None:
         metrics[field] += int(value)
+
+
+@contextmanager
+def _io_duration(field):
+    metrics = _IO_METRICS.get()
+    started = time.perf_counter() if metrics is not None else None
+    try:
+        yield
+    finally:
+        if metrics is not None:
+            metrics[field] += (time.perf_counter() - started) * 1000.0
+
+
+def _timed_io(field):
+    def decorate(function):
+        @wraps(function)
+        def measured(*args, **kwargs):
+            with _io_duration(field):
+                return function(*args, **kwargs)
+        return measured
+    return decorate
 
 
 def now_iso():
@@ -158,6 +184,7 @@ class CandidateStore:
         finally:
             _IO_METRICS.reset(token)
 
+    @_timed_io("load_ms")
     def _load(self):
         self._candidates = {}
         _record_io("load_operations")
@@ -178,6 +205,7 @@ class CandidateStore:
                     self._candidates[cid] = rec
                     _record_io("records_loaded")
 
+    @_timed_io("rewrite_ms")
     def _save(self):
         parent = os.path.dirname(os.path.abspath(self._path))
         os.makedirs(parent, exist_ok=True)
@@ -195,9 +223,11 @@ class CandidateStore:
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(payload_bytes)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, self._path)
+                with _io_duration("fsync_ms"):
+                    f.flush()
+                    os.fsync(f.fileno())
+            with _io_duration("replace_ms"):
+                os.replace(tmp_path, self._path)
             _record_io("atomic_replace_operations")
         except BaseException:
             try:

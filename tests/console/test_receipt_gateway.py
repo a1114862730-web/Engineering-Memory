@@ -325,6 +325,43 @@ def test_receipt_stage_telemetry_is_absent_by_default(receipt_world):
     assert "telemetry" not in result
 
 
+def test_early_return_retains_executed_validation(receipt_world, monkeypatch):
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway, task_id="EARLY-VALIDATION")
+    monkeypatch.setenv("EMH_PIPELINE_TELEMETRY", "1")
+    def unavailable(*args, **kwargs):
+        time.sleep(0.015)
+        raise ProjectRoomBindingError("controlled fixture failure")
+    monkeypatch.setattr(gateway.receipts, "_resolve_binding", unavailable)
+    result = gateway.submit_engineering_receipt(receipt, transport="CLI")
+    telemetry = result["telemetry"]
+    assert telemetry["early_return_reason"] == result["reason_code"]
+    timing = telemetry["timing_ms"]
+    assert timing["top_level_exclusive_ms"]["validation_ms"] >= 10
+    assert timing["nested_inclusive_ms"]["validation_detail_ms"]["project_binding_ms"] >= 10
+    assert timing["closure"]["absolute_error_ms"] <= 2
+    assert not any(key.startswith("_active") for key in telemetry)
+
+
+def test_candidate_store_duration_measures_durability_operations(receipt_world, monkeypatch):
+    import console_runtime.candidate_store as module
+    gateway = receipt_world["gateway"]
+    receipt = make_receipt(gateway, task_id="DURATION-OPERATIONS")
+    monkeypatch.setenv("EMH_PIPELINE_TELEMETRY", "1")
+    original = module.os.fsync
+    def fsync(fd):
+        time.sleep(0.002)
+        return original(fd)
+    monkeypatch.setattr(module.os, "fsync", fsync)
+    result = gateway.submit_engineering_receipt(receipt, transport="CLI")
+    assert result["ingestion_status"] == "ACCEPTED"
+    durations = result["telemetry"]["data_amplification"]["candidate_store_io"]
+    assert durations["load_ms"] > 0
+    assert durations["fsync_ms"] >= durations["rewrite_operations"]
+    assert durations["replace_ms"] > 0
+    assert durations["rewrite_ms"] >= durations["fsync_ms"] + durations["replace_ms"]
+
+
 def observation(observed_at, target_revision, *, target="runtime:emh-mcp-gateway"):
     return {
         "observed_at": observed_at,
