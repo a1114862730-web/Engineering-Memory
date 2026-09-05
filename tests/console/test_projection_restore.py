@@ -4,6 +4,8 @@ from tools.sqlite_restore_lab import (clone, freeze_seed, manifest, opened, cras
 import json
 import sqlite3
 import pytest
+import shutil
+from datetime import datetime, timedelta, timezone
 
 from runtime.engine import JournalEngine
 from runtime.ids import new_event_id
@@ -20,13 +22,16 @@ def frozen(tmp_path_factory):
 def advance(root, count=1, project=False):
     engine = JournalEngine(str(root / "canonical"))
     engine.open()
-    key = next(key for key in engine.state.entity_ids()
-               if engine.state.get(key)[0] == "MEMORY")
+    keys = [key for key in sorted(engine.state.entity_ids())
+            if engine.state.get(key)[0] == "MEMORY"]
     events = []
-    for _ in range(count):
+    for index in range(count):
+        key = keys[index % len(keys)]
+        stamp = (datetime(2026, 9, 5, tzinfo=timezone.utc)
+                 + timedelta(seconds=index)).isoformat()
         events.append(engine.append_event(new_event_id(), "ENTITY_LIFECYCLE_UPDATED",
             {"entity_type": "MEMORY", "entity_id": key,
-             "changes": {"last_verified_at": "2026-09-05T00:00:00Z"}}, "INGESTOR"))
+             "changes": {"last_verified_at": stamp}}, "INGESTOR"))
     checkpoint = engine.create_checkpoint()
     engine.close()
     if project:
@@ -159,6 +164,22 @@ def test_embedded_digest_is_not_hidden_by_h4(frozen, tmp_path):
     actual, stats = opened(root, fast=True)
     assert actual == expected
     assert stats["projection_restore"]["path"] == "FULL_REPLAY"
+
+
+def test_healthy_foreign_store_projection_is_rejected(frozen, tmp_path):
+    root = clone(frozen, tmp_path / "target")
+    foreign = tmp_path / "foreign"
+    freeze_seed(foreign)
+    foreign_state, foreign_stats = opened(foreign, fast=True)
+    assert foreign_stats["projection_restore"]["path"] == "DIRECT_RESTORE"
+    expected = opened(root)[0]
+    assert foreign_state["revision"] != expected["revision"]
+    shutil.copyfile(foreign / "canonical" / "canonical_projection.sqlite3",
+                    root / "canonical" / "canonical_projection.sqlite3")
+    actual, stats = opened(root, fast=True)
+    assert actual == expected
+    assert stats["projection_restore"]["path"] == "FULL_REPLAY"
+    assert stats["projection_restore"]["fallback_reason"] == "CHECKPOINT_BINDING_MISSING_OR_MISMATCH"
 
 
 def test_three_process_generation_attack(frozen, tmp_path):
