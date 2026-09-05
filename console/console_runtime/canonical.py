@@ -13,6 +13,7 @@ import json
 from runtime.engine import JournalEngine
 from runtime.fts5_discovery import Fts5DiscoveryIndex
 from runtime.sqlite_projection import SQLiteProjection
+from ingestion.projection_restore import open_canonical
 
 
 class ProjectRoomBindingError(ValueError):
@@ -38,7 +39,7 @@ class CanonicalSession:
 
     def open(self):
         self._engine = JournalEngine(self.data_dir)
-        self._engine.open(read_only=True)
+        open_canonical(self._engine, read_only=True)
         self._projection = SQLiteProjection(self.data_dir)
         self._projection.create()
         self._fts = Fts5DiscoveryIndex(self.data_dir, projection=self._projection,

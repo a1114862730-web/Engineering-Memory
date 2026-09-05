@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import sys
 import time
+import multiprocessing
 
 ROOT = Path(__file__).resolve().parents[1]
 for entry in (ROOT, ROOT / "console", ROOT / "tests" / "runtime"):
@@ -65,6 +66,110 @@ def opened(root, fast=False):
         return oracle(engine), {"total_ms": elapsed, **stats}
     finally:
         engine.close()
+
+
+def gateway_for(root):
+    from console_runtime.orchestrator import OrchestratorGateway
+    root = Path(root).resolve()
+    if root == ROOT or root.name == "Engineering-Memory":
+        raise ValueError("explicit isolated store required")
+    return OrchestratorGateway(canonical_root_dir=str(root / "canonical"),
+        run_dir_path=str(root / "run"), readmodel_dir_path=str(root / "readmodel"),
+        delegation_mode="CONFIRM_ON_HIGH_IMPACT")
+
+
+def receipt_for(task):
+    return {"receipt_version": "EMH_ENGINEERING_FACT_RECEIPT_V1",
+        "project_id": "project:sandbox-alpha", "goal_id": "GOAL-RESTORE-LAB",
+        "task_id": task, "actor": "WEB_CHATGPT", "actor_role": "ORCHESTRATOR",
+        "receipt_type": "CONSTRUCTION", "baseline": {"revision": None, "starting_state": {}},
+        "outcome": {"result": "PASS", "resulting_state": {"status": "LAB_RECORDED"}},
+        "facts": [{"fact": "Isolated synthetic receipt workload " + task}],
+        "decisions": [], "friction": [], "verification": [{"test": "lab", "result": "PASS"}],
+        "unresolved": [], "next_actions": [], "constraints": ["ISOLATED_TEST_ONLY"],
+        "evidence": [], "git": {"before": None, "after": None}}
+
+
+def receipt_worker(root, fast, index, barrier, output, crash=None):
+    from ingestion.projection_restore import restore_mode, measure_restore
+    from runtime.sqlite_projection import SQLiteProjection
+    from runtime.fts5_discovery import Fts5DiscoveryIndex
+    from runtime.readmodel_builder import ReadModelBuilder
+    os.environ["EMH_PIPELINE_TELEMETRY"] = "1"  # child process only
+    gateway = gateway_for(root)
+    def cut():
+        os._exit(91)
+    def after(cls, name):
+        original = getattr(cls, name)
+        def invoke(*args, **kwargs):
+            value = original(*args, **kwargs)
+            cut()
+            return value
+        setattr(cls, name, invoke)
+    if crash == "after_journal_append":
+        after(JournalEngine, "append_event")
+    elif crash == "before_checkpoint":
+        JournalEngine.create_checkpoint = lambda *a, **k: cut()
+    elif crash == "after_checkpoint":
+        after(JournalEngine, "create_checkpoint")
+    elif crash in ("during_sqlite_commit", "sqlite_wal_recovery"):
+        original = SQLiteProjection._apply_transaction
+        class ConnectionCut:
+            def __init__(self, conn): self.conn = conn
+            def execute(self, statement, *args, **kwargs):
+                if statement == "COMMIT" and crash == "during_sqlite_commit": cut()
+                result = self.conn.execute(statement, *args, **kwargs)
+                if statement == "COMMIT": cut()
+                return result
+            def __getattr__(self, key): return getattr(self.conn, key)
+        def transaction(proj, event):
+            proj._conn = ConnectionCut(proj._conn)
+            return original(proj, event)
+        SQLiteProjection._apply_transaction = transaction
+    elif crash == "after_sqlite_before_fts":
+        Fts5DiscoveryIndex.sync = lambda *a, **k: cut()
+    elif crash == "after_fts_before_readmodel":
+        ReadModelBuilder.build = lambda *a, **k: cut()
+    if barrier is not None:
+        barrier.wait(timeout=120)
+    start = time.perf_counter()
+    with restore_mode(fast), measure_restore() as restores:
+        result = gateway.submit_engineering_receipt(receipt_for("WORKER-%d" % index), transport="CLI")
+    if crash == "process_restart": cut()
+    payload = {"elapsed_ms": (time.perf_counter() - start) * 1000,
+        "ingestion_status": result.get("ingestion_status"), "reason_code": result.get("reason_code"),
+        "canonical_effect": result.get("canonical_effect"), "telemetry": result.get("telemetry"),
+        "restores": restores}
+    Path(output).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def crash_trial(root, fast, case):
+    ctx = multiprocessing.get_context("spawn")
+    worker = ctx.Process(target=receipt_worker,
+        args=(str(root), fast, 0, None, str(root / "child.json"), case))
+    worker.start()
+    worker.join(120)
+    if worker.is_alive():
+        worker.terminate()
+        worker.join()
+        raise RuntimeError("BOUNDED_CRASH_WORKER_TIMEOUT")
+    assert worker.exitcode == 91, (case, worker.exitcode)
+    def outcome(enabled):
+        try:
+            value, stats = opened(root, enabled)
+            return value, stats
+        except Exception as exc:
+            return None, {"path": "FAIL_CLOSED", "error_type": type(exc).__name__}
+    baseline, base_stats = outcome(False)
+    actual, stats = outcome(True)
+    assert (baseline is None) == (actual is None), (case, base_stats, stats)
+    if actual is not None:
+        assert actual == baseline
+    return {"case": case, "crash_exit": worker.exitcode,
+        "canonical_authority": "EXISTING_JOURNAL", "equivalence": "EXACT" if actual else "BOTH_FAIL_CLOSED",
+        "fastpath_allowed": stats.get("projection_restore", {}).get("path") in ("DIRECT_RESTORE", "RESTORE_PLUS_TAIL"),
+        "fallback": stats.get("projection_restore", {}).get("fallback_reason"),
+        "user_visible_result": "READABLE" if actual else "FAIL_CLOSED", "restore": stats}
 
 
 def main():

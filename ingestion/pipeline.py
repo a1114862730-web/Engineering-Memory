@@ -33,6 +33,7 @@ from runtime.writer_lock import WriterAlreadyActiveError
 
 from .approval import (build_review_packet, candidate_digest,
                        review_packet_digest)
+from .projection_restore import open_canonical
 from .dedup import (ACTION_DUPLICATE_SOURCE, ACTION_IDEMPOTENT_REPLAY,
                     ACTION_PROCEED, ACTION_REJECT, dedup_decision)
 from .envelope import now_iso, payload_to_bytes, validate_envelope
@@ -283,7 +284,7 @@ class IngestionPipeline:
     def _readonly_engine(self):
         """read-only engine（不抢 writer 锁、零写入；admission 事实源）。"""
         eng = JournalEngine(self.data_dir)
-        eng.open(read_only=True)
+        open_canonical(eng, read_only=True)
         return eng
 
     # ======================================================================
@@ -791,7 +792,7 @@ class IngestionPipeline:
             attempt_setup_seconds += time.perf_counter() - setup_started
             attempt_started = time.perf_counter()
             try:
-                eng.open()
+                open_canonical(eng)
                 return eng, {
                     "writer_acquisition_total_ms": _elapsed_ms(
                         acquisition_started),
