@@ -343,6 +343,14 @@ def test_early_return_retains_executed_validation(receipt_world, monkeypatch):
     assert not any(key.startswith("_active") for key in telemetry)
 
 
+def test_scope_early_return_does_not_invent_schema_execution(receipt_world, monkeypatch):
+    monkeypatch.setenv("EMH_PIPELINE_TELEMETRY", "1")
+    result = receipt_world["gateway"].receipts.submit({}, transport="CLI", submission_scope="INVALID")
+    assert result["telemetry"]["early_return_reason"] == "SUBMISSION_SCOPE_INVALID"
+    detail = result["telemetry"]["timing_ms"]["nested_inclusive_ms"]["validation_detail_ms"]
+    assert "schema_validation_ms" not in detail
+
+
 def test_candidate_store_duration_measures_durability_operations(receipt_world, monkeypatch):
     import console_runtime.candidate_store as module
     gateway = receipt_world["gateway"]

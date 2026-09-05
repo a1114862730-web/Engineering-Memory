@@ -255,7 +255,6 @@ class ReceiptGateway:
         validation_started = time.perf_counter()
         if telemetry is not None:
             telemetry["_active_top"] = ("validation_ms", submit_started)
-            telemetry["_active_detail"] = ("schema_validation_ms", validation_started)
         if submission_scope not in SUBMISSION_SCOPES:
             body = self._base(
                 transport_status=TRANSPORT_OK,
@@ -274,6 +273,8 @@ class ReceiptGateway:
         receipt = None
         digest = None
         observation = None
+        if telemetry is not None:
+            telemetry["_active_detail"] = ("schema_validation_ms", time.perf_counter())
         try:
             receipt, digest = normalize_receipt(raw_receipt)
             self._validate_registered_actor(receipt)

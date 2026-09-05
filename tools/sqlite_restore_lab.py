@@ -224,6 +224,9 @@ def receipt_worker(root, fast, index, barrier, output, crash=None):
     with restore_mode(fast), measure_restore() as restores:
         result = gateway.submit_engineering_receipt(receipt_for("WORKER-%d" % index), transport="CLI")
     if crash == "process_restart": cut()
+    if crash == "projection_file_corruption":
+        (Path(root) / "canonical" / "canonical_projection.sqlite3").write_bytes(b"injected file corruption")
+        cut()
     payload = {"elapsed_ms": (time.perf_counter() - start) * 1000,
         "ingestion_status": result.get("ingestion_status"), "reason_code": result.get("reason_code"),
         "canonical_effect": result.get("canonical_effect"), "telemetry": result.get("telemetry"),
@@ -260,11 +263,14 @@ def crash_trial(root, fast, case):
         health = {k: health.get(k) for k in ("sqlite", "fts", "read_model")}
     except Exception as exc:
         health = {"status": "FAIL_CLOSED", "error_type": type(exc).__name__}
+    downstream_ready = (health.get("sqlite") == "CURRENT_AT_CHECKPOINT"
+        and health.get("fts") == "CURRENT_AT_PROJECTION"
+        and (health.get("read_model") or {}).get("status") == "OK")
     return {"case": case, "crash_exit": worker.exitcode,
         "canonical_authority": "EXISTING_JOURNAL", "equivalence": "EXACT" if actual else "BOTH_FAIL_CLOSED",
         "fastpath_allowed": stats.get("projection_restore", {}).get("path") in ("DIRECT_RESTORE", "RESTORE_PLUS_TAIL"),
         "fallback": stats.get("projection_restore", {}).get("fallback_reason"),
-        "user_visible_result": "READABLE" if actual else "FAIL_CLOSED", "restore": stats,
+        "user_visible_result": ("READY" if downstream_ready else "NOT_READY_DERIVED_STATE") if actual else "FAIL_CLOSED", "restore": stats,
         "projection_state": health.get("sqlite"), "health_state": health}
 
 
@@ -373,6 +379,39 @@ def multiprocess_trial(root):
             "old_reader_cannot_overwrite_new": True, "stale_restore_detected": True}
 
 
+def generation_race_reader(root, ready, advanced):
+    from ingestion import projection_restore as restore
+    original = restore._restore
+    def delayed(engine, events):
+        ready.put("OLD_READER_READY")
+        assert advanced.wait(30)
+        return original(engine, events)
+    restore._restore = delayed
+    try:
+        opened(root, True)
+    except restore.RestoreUnsafe as exc:
+        assert str(exc) == "PROJECTION_AHEAD_OF_VERIFIED_JOURNAL"
+        Path(root, "race.json").write_text(json.dumps({"result": "FAIL_CLOSED", "reason": str(exc)}))
+    else:
+        raise AssertionError("stale journal snapshot accepted newer projection")
+
+
+def generation_race_trial(root):
+    ctx = multiprocessing.get_context("spawn")
+    ready, advanced = ctx.Queue(), ctx.Event()
+    processes = [ctx.Process(target=generation_race_reader, args=(str(root), ready, advanced)),
+        ctx.Process(target=generation_worker, args=(str(root), "writer", ready, advanced))]
+    for process in processes: process.start()
+    for process in processes:
+        process.join(60)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+            raise RuntimeError("RACE_WORKER_TIMEOUT")
+        assert process.exitcode == 0
+    return json.loads((root / "race.json").read_text())
+
+
 def benchmark(lab):
     lab = Path(lab).resolve()
     seed = lab / "seed-1x"
@@ -388,9 +427,10 @@ def benchmark(lab):
         (lab / "report.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     save()
     result["multiprocess"] = multiprocess_trial(clone(seed, lab / "generations"))
+    result["multiprocess"]["journal_projection_race"] = generation_race_trial(clone(seed, lab / "generation-race"))
     for case in ("after_journal_append", "before_checkpoint", "after_checkpoint",
                  "during_sqlite_commit", "after_sqlite_before_fts", "after_fts_before_readmodel",
-                 "process_restart", "sqlite_wal_recovery"):
+                 "process_restart", "projection_file_corruption", "sqlite_wal_recovery"):
         for fast in (False, True):
             world = clone(seed, lab / ("crash-%s-%s" % (case, fast)))
             result["crashes"].append(crash_trial(world, fast, case))

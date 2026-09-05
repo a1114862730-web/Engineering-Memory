@@ -1,6 +1,6 @@
 """Differential oracle compares every Canonical entity, including hidden state."""
 from tools.sqlite_restore_lab import (clone, freeze_seed, manifest, opened, crash_trial,
-                                      workload, multiprocess_trial)
+                                      workload, multiprocess_trial, generation_race_trial)
 import json
 import sqlite3
 import pytest
@@ -139,7 +139,7 @@ def test_old_reader_cannot_overwrite_new_projection(frozen, tmp_path):
 
 @pytest.mark.parametrize("case", ["after_journal_append", "before_checkpoint", "after_checkpoint",
     "during_sqlite_commit", "after_sqlite_before_fts", "after_fts_before_readmodel",
-    "process_restart", "sqlite_wal_recovery"])
+    "process_restart", "projection_file_corruption", "sqlite_wal_recovery"])
 def test_process_crash_matrix(frozen, tmp_path, case):
     outcomes = []
     for fast in (False, True):
@@ -164,6 +164,11 @@ def test_embedded_digest_is_not_hidden_by_h4(frozen, tmp_path):
 def test_three_process_generation_attack(frozen, tmp_path):
     result = multiprocess_trial(clone(frozen, tmp_path / "generations"))
     assert result["old_reader_cannot_overwrite_new"]
+
+
+def test_projection_advances_between_journal_scan_and_restore(frozen, tmp_path):
+    result = generation_race_trial(clone(frozen, tmp_path / "race"))
+    assert result["result"] == "FAIL_CLOSED"
 
 
 @pytest.mark.parametrize("width", [1, 4])
