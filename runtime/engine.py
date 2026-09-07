@@ -142,6 +142,8 @@ class JournalEngine:
     def append_event(self, event_id, event_type, payload, producer,
                      occurred_at=None, actor=None, recorded_at=None):
         """一次原子 journal mutation（one event = one atomic journal mutation）。"""
+        if event_type == "STATE_COMMITMENT":
+            raise EngineError("COMMITMENT_REQUIRES_INDEPENDENT_REPLAY_PUBLISHER")
         if not self._opened:
             raise EngineError("engine 未 open")
         if not self._write_mode:
@@ -179,11 +181,74 @@ class JournalEngine:
             raise EngineError("engine 未 open")
         if not self._write_mode:
             raise EngineError("engine 以 read-only 打开，禁止创建 checkpoint")
+        if getattr(self, "_state_commitment_on_checkpoint", False):
+            self.publish_state_commitment()
         return self.checkpoints.create(
             state_digest=self._state.aggregate_digest(),
             journal_head=self.journal.head,
             now_iso=now_iso(),
+            event_schema_version=("0.2" if any(event["event_type"] == "STATE_COMMITMENT"
+                                              for event in self.journal.events) else "0.1"),
         )
+
+    def publish_state_commitment(self):
+        """Prove fresh Journal bytes under the existing lock; never trust _state.
+
+        Publication is opt-in and exceptional proof work. Repeated publication
+        at an unchanged proof tip is idempotent. No checkpoint/SQLite input is
+        used to establish a first proof. Later publication may reuse engine-local
+        bytes only after checking their digest against a proof in fresh Journal
+        bytes, then semantically replay the suffix. A bad caller is rejected.
+        """
+        from .ids import new_event_id
+        from .state_commitment import (COMMITMENT_EVENT, COMMITMENT_EVENT_VERSION,
+                                       PROOF_VERSION, scope_digest, snapshot,
+                                       restore_proven_snapshot)
+        if not self._opened or not self._write_mode or not self._writer_lock.held:
+            raise EngineError("COMMITMENT_WRITER_LOCK_REQUIRED")
+        fresh = JournalStore(self.data_dir)
+        events, head, stats = fresh.load(read_only=True)
+        if stats.get("partial_detected"):
+            raise EngineError("COMMITMENT_PARTIAL_JOURNAL")
+        if (head["last_event_digest"] != self.head["last_event_digest"]
+                or len(events) != self.head["last_event_sequence"]):
+            raise EngineError("COMMITMENT_WRITER_GENERATION_DRIFT")
+        verified, sequence = CanonicalState(schema_gate=self._schema_gate), 0
+        base = getattr(self, "_commitment_base", None)
+        if base is not None:
+            try:
+                verified, sequence = restore_proven_snapshot(base, events, self._schema_gate)
+            except (ValueError, TypeError, KeyError):
+                # Cache bytes never establish authority; a rejected base only
+                # makes proof generation fall back to fresh semantic replay.
+                verified, sequence = CanonicalState(schema_gate=self._schema_gate), 0
+        for event in events[sequence:]:
+            verified.validate_payload(event["event_type"], event["payload"])
+            verified.apply_event(event["event_type"], event["payload"])
+        digest = verified.aggregate_digest()
+        if (digest != self._state.aggregate_digest()
+                or set(verified.entity_ids()) != set(self._state.entity_ids())
+                or any(verified.get(key) != self._state.get(key)
+                       for key in verified.entity_ids())):
+            raise StateMismatchError("COMMITMENT_CALLER_STATE_NOT_JOURNAL_DERIVED")
+        if not events:
+            return None
+        if events[-1]["event_type"] == COMMITMENT_EVENT:
+            self._commitment_base = snapshot(verified, len(events))
+            return dict(events[-1])
+        payload = {"proof_version": PROOF_VERSION, "prefix_sequence": len(events),
+                   "prefix_event_digest": events[-1]["event_digest"],
+                   "genesis_event_digest": events[0]["event_digest"],
+                   "state_digest": digest, "scope_digest": scope_digest(verified)}
+        event = build_envelope(new_event_id(), COMMITMENT_EVENT, len(events) + 1,
+            payload, "SYSTEM", head["last_event_digest"], now_iso(),
+            event_schema_version=COMMITMENT_EVENT_VERSION)
+        event["event_digest"] = compute_event_digest(event)
+        # Replace a possibly stale in-memory Journal mirror with the fresh scan.
+        self.journal = fresh
+        self.journal.append(event)
+        self._commitment_base = snapshot(verified, len(events) + 1)
+        return dict(event)
 
     # ---- 平台耐久性事实（如实报告，不冒充 power-loss durable）----
     def durability_report(self):

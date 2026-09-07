@@ -180,13 +180,13 @@ class CheckpointStore:
             _atomic_write(self.head_path, (canonical_json(head) + "\n").encode("utf-8"))
 
     # ---- create ----
-    def create(self, state_digest, journal_head, now_iso):
+    def create(self, state_digest, journal_head, now_iso, event_schema_version=EVENT_SCHEMA_VERSION):
         """创建 checkpoint：构造 record -> 计算 digest -> temp + fsync + rename -> 更新 head。"""
         record = {
             "checkpoint_id": new_checkpoint_id(),
             "created_at": now_iso,
             "schema_version": SCHEMA_VERSION,
-            "event_schema_version": EVENT_SCHEMA_VERSION,
+            "event_schema_version": event_schema_version,
             "previous_checkpoint_digest": (self._latest["checkpoint_digest"]
                                            if self._latest is not None else None),
             "last_event_id": journal_head["last_event_id"],

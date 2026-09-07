@@ -18,6 +18,8 @@ from .envelope import (
 )
 from .ids import EVT_ID_RE, SHA256_RE
 from .jcs import canonical_json, jcs_sha256_hex
+from .envelope import event_version
+from .state_commitment import COMMITMENT_EVENT, verify_prefix
 
 SEGMENT_FILENAME = "events.jsonl"
 HEAD_FILENAME = "journal_head.json"
@@ -140,7 +142,7 @@ class JournalStore:
                 raise CorruptionError("未知 event_type: %r" % (ev["event_type"],))
             if ev["producer"] not in PRODUCERS:
                 raise CorruptionError("未知 producer: %r" % (ev["producer"],))
-            if ev["event_schema_version"] != EVENT_SCHEMA_VERSION:
+            if ev["event_schema_version"] != event_version(ev["event_type"]):
                 raise CorruptionError("不支持的 event_schema_version: %r" % (ev["event_schema_version"],))
             if (not isinstance(ev["sequence_number"], int)
                     or isinstance(ev["sequence_number"], bool)
@@ -180,6 +182,11 @@ class JournalStore:
                     raise CorruptionError("事件 %d previous_event_digest 链断裂" % (i + 1,))
             seen_ids[ev["event_id"]] = ev["event_digest"]
             seen_digests[ev["event_digest"]] = ev["event_id"]
+            if ev["event_type"] == COMMITMENT_EVENT:
+                try:
+                    verify_prefix(ev, events)
+                except ValueError as exc:
+                    raise CorruptionError(str(exc)) from exc
 
     # ---- head ----
     def _load_head_file(self):

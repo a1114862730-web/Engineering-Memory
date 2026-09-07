@@ -35,7 +35,7 @@ def clone(seed, destination):
     return destination
 
 
-def freeze_seed(destination):
+def freeze_seed(destination, *, commitment=True):
     destination = Path(destination)
     if destination.exists():
         raise ValueError("seed must be new")
@@ -43,10 +43,30 @@ def freeze_seed(destination):
     identity = world["ids"]
     world["eng"].close()
     world["proj"].close()
+    if commitment:
+        bind_seed_commitment(destination)
     (destination / "identity.json").write_text(
         json.dumps(identity, sort_keys=True), encoding="utf-8")
     prepare_world(destination)
     return manifest(destination)
+
+
+def bind_seed_commitment(root):
+    """Explicit isolated bootstrap; full proof cost is excluded from restore timing."""
+    from runtime.sqlite_projection import SQLiteProjection
+    engine = JournalEngine(str(Path(root) / "canonical"))
+    engine.open()
+    projection = SQLiteProjection(engine.data_dir)
+    try:
+        engine.publish_state_commitment()
+        checkpoint = engine.create_checkpoint()
+        projection.open()
+        sequence = projection.metadata()["last_applied_sequence"]
+        projection.apply_events(engine.journal.events[sequence:])
+        projection.bind_checkpoint(checkpoint)
+    finally:
+        projection.close()
+        engine.close()
 
 
 def prepare_world(root):
@@ -114,6 +134,8 @@ def grow_seed(root, target):
         conn.execute("DELETE FROM canonical_entities")
         sequences = {}
         for event in engine.journal.events:
+            if event["event_type"] == "STATE_COMMITMENT":
+                continue
             key = event["payload"]["entity_id"]
             old = sequences.setdefault(key, [event["sequence_number"], event["sequence_number"]])
             old[1] = event["sequence_number"]
@@ -337,7 +359,9 @@ def generation_worker(root, role, ready, advanced):
              "changes": {"last_verified_at": "2026-09-05T00:00:00Z"}}, "INGESTOR")
         checkpoint = engine.create_checkpoint()
         projection = SQLiteProjection(str(root / "canonical"))
-        projection.apply_event(event)
+        projection.open()
+        sequence = projection.metadata()["last_applied_sequence"]
+        projection.apply_events(engine.journal.events[sequence:])
         projection.bind_checkpoint(checkpoint)
         projection.close()
         engine.close()

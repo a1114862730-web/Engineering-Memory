@@ -80,6 +80,10 @@ class CanonicalState:
 
     # ---- 校验（不修改）----
     def validate_payload(self, event_type, payload):
+        if event_type == "STATE_COMMITMENT":
+            from .state_commitment import verify_state
+            verify_state(payload, self)
+            return
         if event_type == "ENTITY_CREATED":
             self._validate_create(payload)
         else:
@@ -222,6 +226,8 @@ class CanonicalState:
 
     # ---- 应用（假定已 validate_payload；供重放/append 后调用）----
     def apply_event(self, event_type, payload):
+        if event_type == "STATE_COMMITMENT":
+            return  # Proof record advances Journal identity, not domain state.
         if event_type == "ENTITY_CREATED":
             self._apply_create(payload)
         else:

@@ -44,6 +44,8 @@ from .jcs import canonical_json, jcs_sha256_hex
 from .journal import JournalStore
 from .schema_gate import SchemaGate
 from .state import CanonicalState, aggregate_digest_of, entity_digest_of
+from .envelope import event_version
+from .state_commitment import COMMITMENT_EVENT
 
 DEFAULT_DB_FILENAME = "canonical_projection.sqlite3"
 
@@ -341,20 +343,21 @@ class SQLiteProjection:
             except ValueError as exc:
                 raise ProjectionEventRejectedError("事件被域逻辑拒绝（未应用）: %s" % exc) from exc
             payload = event["payload"]
-            _, entity = self._state.get(payload["entity_id"])
             seq = event["sequence_number"]
             # 6. upsert（同一实体行演进）
-            conn.execute(
-                "INSERT INTO canonical_entities (entity_id, entity_type, schema_version,"
-                " canonical_json, entity_digest, created_sequence, updated_sequence)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT(entity_id) DO UPDATE SET"
-                " entity_type=excluded.entity_type, schema_version=excluded.schema_version,"
-                " canonical_json=excluded.canonical_json,"
-                " entity_digest=excluded.entity_digest,"
-                " updated_sequence=excluded.updated_sequence",
-                (payload["entity_id"], payload["entity_type"], CANONICAL_SCHEMA_VERSION,
-                 canonical_json(entity), entity["entity_digest"], seq, seq))
+            if event["event_type"] != COMMITMENT_EVENT:
+                _, entity = self._state.get(payload["entity_id"])
+                conn.execute(
+                    "INSERT INTO canonical_entities (entity_id, entity_type, schema_version,"
+                    " canonical_json, entity_digest, created_sequence, updated_sequence)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(entity_id) DO UPDATE SET"
+                    " entity_type=excluded.entity_type, schema_version=excluded.schema_version,"
+                    " canonical_json=excluded.canonical_json,"
+                    " entity_digest=excluded.entity_digest,"
+                    " updated_sequence=excluded.updated_sequence",
+                    (payload["entity_id"], payload["entity_type"], CANONICAL_SCHEMA_VERSION,
+                     canonical_json(entity), entity["entity_digest"], seq, seq))
             # 7. §10：state_digest 从 SQLite 实体集读回计算（不以内存状态为准）
             rows = conn.execute(
                 "SELECT entity_id, entity_type, canonical_json FROM canonical_entities").fetchall()
@@ -396,7 +399,7 @@ class SQLiteProjection:
                 raise ProjectionEventRejectedError("事件缺字段: %s" % field)
         if event["event_type"] not in EVENT_TYPES:
             raise ProjectionEventRejectedError("未知 event_type: %r" % event["event_type"])
-        if event["event_schema_version"] != EVENT_SCHEMA_VERSION:
+        if event["event_schema_version"] != event_version(event["event_type"]):
             raise ProjectionEventRejectedError(
                 "不支持的 event_schema_version: %r" % event["event_schema_version"])
         seq = event["sequence_number"]

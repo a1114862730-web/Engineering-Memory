@@ -11,9 +11,10 @@
 """
 from .ids import EVT_ID_RE, ULID_RE
 from .jcs import SAFE_INT_MAX, jcs_sha256_hex
+from .state_commitment import COMMITMENT_EVENT, COMMITMENT_EVENT_VERSION, validate_proof
 
 EVENT_SCHEMA_VERSION = "0.1"
-EVENT_TYPES = ("ENTITY_CREATED", "ENTITY_LIFECYCLE_UPDATED")
+EVENT_TYPES = ("ENTITY_CREATED", "ENTITY_LIFECYCLE_UPDATED", COMMITMENT_EVENT)
 PRODUCERS = ("INGESTOR", "AGENT", "HUMAN_RULING", "SYSTEM", "REPAIR_TOOL")
 
 # G2: Runtime counters 边界（Event/Checkpoint 契约字段），自 JCS safe integer 域按字段收窄
@@ -129,6 +130,9 @@ def validate_payload(event_type, payload):
         raise EnvelopeError("未知 event_type: %r" % (event_type,))
     if not isinstance(payload, dict):
         raise EnvelopeError("payload 必须为对象")
+    if event_type == COMMITMENT_EVENT:
+        validate_proof(payload)
+        return
     if event_type == "ENTITY_CREATED":
         missing = {"entity_type", "entity_id", "entity"} - set(payload)
         if missing:
@@ -228,3 +232,7 @@ def build_envelope(event_id, event_type, sequence_number, payload, producer,
 def compute_event_digest(env_without_digest):
     """event_digest = SHA-256( JCS( envelope 去除 event_digest 自身 ) )。"""
     return jcs_sha256_hex(env_without_digest)
+
+
+def event_version(event_type):
+    return COMMITMENT_EVENT_VERSION if event_type == COMMITMENT_EVENT else EVENT_SCHEMA_VERSION
