@@ -70,6 +70,7 @@ from .transport_auth import (
 from .transport_principal_bindings import (
     TransportPrincipalBindingError, TransportPrincipalBindings,
 )
+from ingestion.projection_restore import measure_restore, restore_mode
 
 
 DEFAULT_MCP_PORT = 8790
@@ -1315,6 +1316,59 @@ def _observe_tool_call(tool_name, invoke):
     return result
 
 
+def _restore_request_summary(runtime_generation, configured_enabled, restores,
+                             request_status):
+    """Build one bounded, payload-free summary for a real MCP request."""
+    restores = list(restores)
+    expected_fields = (
+        "path", "fallback_reason", "restore_ms", "chain_scan_ms",
+        "tail_replay_ms", "checkpoint_id", "canonical_revision",
+    )
+    unavailable_fields = sorted({
+        field for item in restores for field in expected_fields
+        if field not in item})
+
+    def measured_total(field):
+        if field in unavailable_fields:
+            return None
+        return sum(item[field] for item in restores)
+
+    checkpoint_ids = [item.get("checkpoint_id") for item in restores
+                      if item.get("checkpoint_id")]
+    revisions = [item.get("canonical_revision") for item in restores
+                 if item.get("canonical_revision")]
+    return {
+        "schema_version": "EMH_RESTORE_REQUEST_SUMMARY_V1",
+        "runtime_generation": runtime_generation,
+        "configured_enabled": bool(configured_enabled),
+        "request_status": request_status,
+        "opens": len(restores),
+        "direct_restore_count": sum(
+            item.get("path") == "DIRECT_RESTORE" for item in restores),
+        "restore_plus_tail_count": sum(
+            item.get("path") == "RESTORE_PLUS_TAIL" for item in restores),
+        "full_replay_count": sum(
+            item.get("path") == "FULL_REPLAY" for item in restores),
+        "fail_closed_count": sum(
+            item.get("path") == "FAIL_CLOSED" for item in restores),
+        "unknown_path_count": sum("path" not in item for item in restores),
+        "fallback_reasons": sorted({
+            item["fallback_reason"] for item in restores
+            if item.get("fallback_reason")}),
+        "restore_ms": measured_total("restore_ms"),
+        "chain_scan_ms": measured_total("chain_scan_ms"),
+        "tail_ms": measured_total("tail_replay_ms"),
+        "checkpoint_id": checkpoint_ids[-1] if checkpoint_ids else None,
+        "canonical_revision": revisions[-1] if revisions else None,
+        "unavailable_fields": unavailable_fields,
+        "observation_status": (
+            "ZERO_RESTORE" if not restores else
+            "ALL_FALLBACK" if all(
+                item.get("path") == "FULL_REPLAY" for item in restores)
+            else "OBSERVED"),
+    }
+
+
 class RequestSizeLimitMiddleware:
     """Bound request bodies, including chunked requests, before MCP parsing."""
     def __init__(self, app, max_bytes=MAX_HTTP_BODY_BYTES):
@@ -1370,7 +1424,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      host="127.0.0.1", port=DEFAULT_MCP_PORT,
                      auth_mode=LEGACY_FIXED, external_verifier=None,
                      auth_issuer=None, auth_resource=None,
-                     auth_required_scope=None):
+                     auth_required_scope=None,
+                     projection_restore_enabled=False):
     loopback_only(host)
     validate_auth_mode(auth_mode)
     gateway = OrchestratorGateway(
@@ -1688,10 +1743,26 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
 
     async def observed_call_tool(req):
         runtime_diagnostics.observe_tool_call()
-        return await call_tool_handler(req)
+        request_status = "ERROR"
+        with restore_mode(projection_restore_enabled), \
+                measure_restore() as restores:
+            try:
+                result = await call_tool_handler(req)
+                root = getattr(result, "root", None)
+                request_status = (
+                    "TOOL_ERROR" if getattr(root, "isError", False)
+                    else "COMPLETE")
+                return result
+            finally:
+                summary = _restore_request_summary(
+                    runtime_diagnostics.gateway_runtime_id,
+                    projection_restore_enabled, restores, request_status)
+                _TOOL_CALL_LOGGER.info(
+                    "RESTORE_REQUEST_SUMMARY %s", _json_text(summary))
 
     mcp._mcp_server.request_handlers[ListToolsRequest] = observed_list_tools
     mcp._mcp_server.request_handlers[CallToolRequest] = observed_call_tool
+    mcp._emh_projection_restore_enabled = bool(projection_restore_enabled)
 
     return mcp, gateway
 
@@ -1719,6 +1790,8 @@ def main(argv=None):
                         default="CONFIRM_ON_HIGH_IMPACT")
     parser.add_argument("--auth-mode", choices=(LEGACY_FIXED, DUAL, OAUTH_ONLY),
                         default=LEGACY_FIXED)
+    parser.add_argument("--projection-restore", action="store_true",
+                        help="enable request-local projection restore for this runtime generation")
     args = parser.parse_args(argv)
     loopback_only(args.host)
     if not 1 <= args.port <= 65535:
@@ -1741,13 +1814,16 @@ def main(argv=None):
         canonical_root_dir=args.canonical_root, run_dir_path=args.run_dir,
         readmodel_dir_path=args.readmodel_dir,
         delegation_mode=args.delegation_mode, host=args.host, port=args.port,
-        auth_mode=args.auth_mode)
+        auth_mode=args.auth_mode,
+        projection_restore_enabled=args.projection_restore)
     publish_discovery_locator(host=args.host, port=args.port)
     pid_file = run_path / "mcp-gateway.pid"
     pid_file.write_text(str(os.getpid()), encoding="ascii")
     logging.getLogger("emh.mcp").info(
-        "EMH MCP Gateway listening on loopback port=%d pid=%d mode=%s",
-        args.port, os.getpid(), args.delegation_mode)
+        "EMH MCP Gateway listening on loopback port=%d pid=%d mode=%s "
+        "projection_restore=%s",
+        args.port, os.getpid(), args.delegation_mode,
+        "ON" if args.projection_restore else "OFF")
     import uvicorn
     try:
         # A genuine pythonw.exe has no stdout/stderr handles.  Uvicorn's

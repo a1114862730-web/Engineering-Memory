@@ -29,6 +29,11 @@ def restore_mode(enabled=True):
         _ENABLED.reset(token)
 
 
+def restore_enabled():
+    """Return the request-local runtime choice without exposing a write knob."""
+    return bool(_ENABLED.get())
+
+
 @contextmanager
 def measure_restore():
     values = []
@@ -168,9 +173,13 @@ parallel Canonical state service. Full replay remains the fallback authority.
     metrics = {"path": "FULL_REPLAY", "restore_ms": 0.0, "tail_replay_ms": 0.0,
                "chain_scan_ms": 0.0, "full_replay_fallbacks": 0,
                "tail_events": 0, "restored_entities": 0, "fallback_reason": None,
+               "checkpoint_id": None, "canonical_revision": None,
                "read_only": read_only, "replay_counter_unit": "EVENTS"}
     active = _ENABLED.get() if enabled is None else enabled
-    engine._state_commitment_on_checkpoint = bool(active and not read_only)
+    # Enabling a generation must never be the format-activation operation.
+    # A writer may keep an already-v0.2 store current, but the first commitment
+    # is reserved for the explicit rollout operation.
+    engine._state_commitment_on_checkpoint = False
     try:
         if not active:
             stats = engine.open(read_only=read_only)
@@ -185,6 +194,10 @@ parallel Canonical state service. Full replay remains the fallback authority.
             try:
                 scan_start = time.perf_counter()
                 latest = engine.checkpoints.load(read_only=True)
+                if latest is not None:
+                    metrics["checkpoint_id"] = latest["checkpoint_id"]
+                    metrics["canonical_revision"] = (
+                        "journal:" + latest["checkpoint_digest"])
                 committed = latest["event_count"] if latest else None
                 events, _head, jstats = engine.journal.load(
                     committed_event_count=committed, read_only=True)
@@ -210,6 +223,9 @@ parallel Canonical state service. Full replay remains the fallback authority.
                     metrics["restore_ms"] = (time.perf_counter() - restore_start) * 1000
                     metrics["restored_entities"] = state.entity_count()
                     metrics["identity"] = identity
+                    metrics["checkpoint_id"] = identity["checkpoint_id"]
+                    metrics["canonical_revision"] = identity[
+                        "source_canonical_revision"]
                     tail_start = time.perf_counter()
                     for event in events[sequence:]:
                         state.validate_payload(event["event_type"], event["payload"])
@@ -225,6 +241,8 @@ parallel Canonical state service. Full replay remains the fallback authority.
                     engine._state = state
                     engine._opened = True
                     engine._write_mode = not read_only
+                    engine._state_commitment_on_checkpoint = bool(
+                        active and not read_only)
                     engine._open_stats = {"events": len(events), "checkpointed_events": committed or 0,
                                           "projection_restore": dict(metrics)}
                     return engine._open_stats
@@ -234,6 +252,15 @@ parallel Canonical state service. Full replay remains the fallback authority.
                     engine._write_mode = False
         metrics["full_replay_fallbacks"] = 1
         stats = engine.open(read_only=read_only)
+        latest = engine.checkpoints.latest
+        if latest is not None:
+            metrics["checkpoint_id"] = latest["checkpoint_id"]
+            metrics["canonical_revision"] = (
+                "journal:" + latest["checkpoint_digest"])
+        if active and not read_only:
+            engine._state_commitment_on_checkpoint = any(
+                event["event_type"] == COMMITMENT_EVENT
+                for event in engine.journal.events)
         metrics["replay_executed"] = stats["events"]
         return {**stats, "projection_restore": dict(metrics)}
     except BaseException:

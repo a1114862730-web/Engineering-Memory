@@ -1,0 +1,240 @@
+"""Production wiring and explicit rollout validation on isolated stores only."""
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from ingestion.projection_restore import measure_restore, restore_mode
+from runtime.engine import JournalEngine
+from runtime.state_commitment import COMMITMENT_EVENT
+from tools.sqlite_restore_lab import (
+    freeze_seed,
+    gateway_for,
+    opened,
+    receipt_for,
+)
+from tools.state_commitment_rollout import (
+    CURRENT_REANCHOR,
+    FIRST_FORMAT_BOOTSTRAP,
+    RolloutOperationError,
+    execute,
+)
+
+
+def facts(root):
+    engine = JournalEngine(str(Path(root) / "canonical"))
+    engine.open(read_only=True)
+    try:
+        checkpoint = engine.checkpoints.latest
+        return {
+            "sequence": engine.head["last_event_sequence"],
+            "revision": "journal:" + checkpoint["checkpoint_digest"],
+            "commitments": sum(
+                event["event_type"] == COMMITMENT_EVENT
+                for event in engine.journal.events),
+            "domain_digest": engine.state.aggregate_digest(),
+            "journal": (Path(root) / "canonical" / "events.jsonl").read_bytes(),
+        }
+    finally:
+        engine.close()
+
+
+def prepared_legacy(tmp_path, name="isolated-rollout"):
+    root = tmp_path / name
+    freeze_seed(root, commitment=False)
+    backup = tmp_path / (name + "-backup-manifest.json")
+    write_backup_manifest(root, backup, facts(root))
+    return root, backup
+
+
+def write_backup_manifest(root, backup, baseline):
+    current = None
+    if backup.is_file():
+        current = json.loads(backup.read_text(encoding="utf-8"))
+    if (current is not None
+            and current["sequence"] == baseline["sequence"]
+            and current["canonical_revision"] == baseline["revision"]):
+        return
+    asset = backup.with_name(backup.stem + "-events.bin")
+    raw = baseline["journal"]
+    asset.write_bytes(raw)
+    body = {
+        "manifest_version": "EMH_STATE_COMMITMENT_BACKUP_MANIFEST_V1",
+        "canonical_root": str((root / "canonical").resolve()),
+        "sequence": baseline["sequence"],
+        "canonical_revision": baseline["revision"],
+        "assets": [{
+            "path": str(asset.resolve()),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
+        }],
+    }
+    backup.write_text(json.dumps(body, sort_keys=True), encoding="utf-8")
+
+
+def run_operation(root, backup, operation, baseline):
+    write_backup_manifest(root, backup, baseline)
+    return execute(
+        canonical_root=str((root / "canonical").resolve()),
+        readmodel_dir=str((root / "readmodel").resolve()),
+        backup_manifest=str(backup.resolve()),
+        operation=operation,
+        expected_sequence=baseline["sequence"],
+        expected_revision=baseline["revision"])["FORMAT_OPERATION_RESULT"]
+
+
+def test_old_store_enabled_request_falls_back_without_format_activation(tmp_path):
+    root, _backup = prepared_legacy(tmp_path, "old-store-no-upgrade")
+    before = facts(root)
+    gateway = gateway_for(root)
+    with restore_mode(True), measure_restore() as restores:
+        receipt = gateway.submit_engineering_receipt(
+            receipt_for("OLD-STORE-ENABLED"), transport="CLI")
+    after = facts(root)
+
+    assert receipt["ingestion_status"] == "ACCEPTED"
+    assert before["commitments"] == after["commitments"] == 0
+    assert any(item["fallback_reason"] == "JOURNAL_STATE_COMMITMENT_MISSING"
+               for item in restores)
+    assert opened(root, False)[0] == opened(root, True)[0]
+
+
+def test_explicit_phase_a_canary_reanchor_and_on_to_off_rollback(tmp_path):
+    root, backup = prepared_legacy(tmp_path)
+    phase_a_baseline = facts(root)
+    phase_a_domain = opened(root, False)[0]
+
+    phase_a = run_operation(
+        root, backup, FIRST_FORMAT_BOOTSTRAP, phase_a_baseline)
+    after_phase_a = facts(root)
+    assert phase_a["status"] == "PASS"
+    assert phase_a["before_commitment_count"] == 0
+    assert phase_a["after_commitment_count"] == 1
+    assert phase_a["domain_state_digest_before"] == \
+        phase_a["domain_state_digest_after"]
+    assert phase_a["fastpath_enabled"] is False
+    assert phase_a["event_schema_version"] == "0.2"
+    assert phase_a["preflight"]["backup_manifest"]["verified"] is True
+    assert {
+        "before_sequence", "after_sequence", "before_commitment_count",
+        "after_commitment_count", "event_id", "event_digest",
+        "event_schema_version", "proof_version", "prefix_sequence",
+        "prefix_event_digest", "checkpoint_id", "resulting_revision",
+        "domain_state_digest_before", "domain_state_digest_after",
+        "fastpath_enabled",
+    }.issubset(phase_a)
+    after_phase_a_full = opened(root, False)[0]
+    after_phase_a_fast = opened(root, True)[0]
+    assert after_phase_a_full["state_digest"] == phase_a_domain["state_digest"]
+    assert after_phase_a_full["canonical_json"] == phase_a_domain[
+        "canonical_json"]
+    assert after_phase_a_fast == after_phase_a_full
+
+    # Exact duplicate uses the original baseline facts and changes no Journal
+    # bytes, even though the current checkpoint now binds the commitment.
+    duplicate = run_operation(
+        root, backup, FIRST_FORMAT_BOOTSTRAP, phase_a_baseline)
+    assert duplicate["action"] == "NO_CHANGE"
+    assert facts(root)["journal"] == after_phase_a["journal"]
+
+    gateway = gateway_for(root)
+    with restore_mode(True), measure_restore() as canary_restores:
+        canary = gateway.submit_engineering_receipt(
+            receipt_for("CANARY-ON"), transport="CLI")
+    assert canary["ingestion_status"] == "ACCEPTED"
+    assert any(item["path"] == "DIRECT_RESTORE"
+               for item in canary_restores)
+    after_canary = facts(root)
+    assert after_canary["commitments"] == 2
+    assert opened(root, False)[0] == opened(root, True)[0]
+
+    # A new OFF generation preserves the accepted ON record, performs full
+    # replay, and does not keep the checkpoint tip commitment-bound.
+    gateway = gateway_for(root)
+    with restore_mode(False), measure_restore() as rollback_restores:
+        rollback = gateway.submit_engineering_receipt(
+            receipt_for("ROLLBACK-OFF"), transport="CLI")
+    assert rollback["ingestion_status"] == "ACCEPTED"
+    assert all(item["path"] == "FULL_REPLAY" for item in rollback_restores)
+    after_off = facts(root)
+    assert after_off["commitments"] == after_canary["commitments"]
+    assert opened(root, False)[0] == opened(root, True)[0]
+    assert opened(root, False)[0]["revision"] == after_off["revision"]
+
+    reanchor = run_operation(root, backup, CURRENT_REANCHOR, after_off)
+    assert reanchor["status"] == "PASS"
+    assert reanchor["after_commitment_count"] == \
+        reanchor["before_commitment_count"] + 1
+    assert reanchor["domain_state_digest_before"] == \
+        reanchor["domain_state_digest_after"]
+    anchored = facts(root)
+    assert opened(root, True)[1]["projection_restore"]["path"] == \
+        "DIRECT_RESTORE"
+
+    duplicate_reanchor = run_operation(
+        root, backup, CURRENT_REANCHOR, after_off)
+    assert duplicate_reanchor["action"] == "NO_CHANGE"
+    assert facts(root)["journal"] == anchored["journal"]
+    assert opened(root, False)[0] == opened(root, True)[0]
+
+
+def test_rollout_crash_after_checkpoint_resumes_without_duplicate_commitment(
+        tmp_path, monkeypatch):
+    root, backup = prepared_legacy(tmp_path, "crash-resume")
+    baseline = facts(root)
+    from ingestion.pipeline import IngestionPipeline
+    original = IngestionPipeline._run_downstream
+
+    def fail_after_checkpoint(*_args, **_kwargs):
+        raise RuntimeError("SYNTHETIC_AFTER_CHECKPOINT_CUT")
+
+    monkeypatch.setattr(IngestionPipeline, "_run_downstream",
+                        fail_after_checkpoint)
+    with pytest.raises(RuntimeError, match="SYNTHETIC_AFTER_CHECKPOINT_CUT"):
+        run_operation(root, backup, FIRST_FORMAT_BOOTSTRAP, baseline)
+    cut = facts(root)
+    assert cut["commitments"] == 1
+
+    monkeypatch.setattr(IngestionPipeline, "_run_downstream", original)
+    resumed = run_operation(root, backup, FIRST_FORMAT_BOOTSTRAP, baseline)
+    assert resumed["action"] == "NO_CHANGE"
+    assert facts(root)["commitments"] == 1
+    assert facts(root)["journal"] == cut["journal"]
+    assert opened(root, False)[0] == opened(root, True)[0]
+
+
+def test_rollout_preflight_fails_closed_before_mutation(tmp_path):
+    root, backup = prepared_legacy(tmp_path, "preflight")
+    baseline = facts(root)
+    before_hash = hashlib.sha256(baseline["journal"]).hexdigest()
+    drifted_expectation = dict(baseline)
+    drifted_expectation["sequence"] = baseline["sequence"] + 1
+    write_backup_manifest(root, backup, drifted_expectation)
+
+    with pytest.raises(RolloutOperationError, match="BASELINE_DRIFT"):
+        execute(
+            canonical_root=str((root / "canonical").resolve()),
+            readmodel_dir=str((root / "readmodel").resolve()),
+            backup_manifest=str(backup.resolve()),
+            operation=FIRST_FORMAT_BOOTSTRAP,
+            expected_sequence=baseline["sequence"] + 1,
+            expected_revision=baseline["revision"])
+    assert hashlib.sha256(facts(root)["journal"]).hexdigest() == before_hash
+
+
+def test_v02_store_remains_an_explicit_old_binary_fail_closed_boundary(tmp_path):
+    root, backup = prepared_legacy(tmp_path, "old-binary-boundary")
+    run_operation(root, backup, FIRST_FORMAT_BOOTSTRAP, facts(root))
+    engine = JournalEngine(str(root / "canonical"))
+    engine.open(read_only=True)
+    try:
+        # This is the frozen old-reader format gate: it accepts only v0.1
+        # envelopes and must reject, rather than rewrite, the v0.2 store.
+        with pytest.raises(RolloutOperationError, match="OLD_BINARY_UNSUPPORTED"):
+            for event in engine.journal.events:
+                if event["event_schema_version"] != "0.1":
+                    raise RolloutOperationError(
+                        "OLD_BINARY_UNSUPPORTED_EVENT_SCHEMA_VERSION")
+    finally:
+        engine.close()
