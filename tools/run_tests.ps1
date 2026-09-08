@@ -39,18 +39,19 @@ try {
         "-c",
         "import sys, pytest, jsonschema; assert sys.version_info >= (3, 11); print(sys.executable)"
     )
-    Invoke-CheckedPython -Arguments @(
-        "-m", "unittest",
-        "tests.ingestion.test_material_intake",
-        "tests.ingestion.test_git_file_adapter",
-        "tests.ingestion.test_router"
-    )
-    $targetedPytest = @(
-        "-m", "pytest", "-p", "no:cacheprovider",
-        "tests/console/test_material_mainline.py",
-        "tests/runtime/test_readmodel_publish_gate.py"
-    )
-    Invoke-CheckedPython -Arguments $targetedPytest
+    if ($Suite -eq "targeted") {
+        Invoke-CheckedPython -Arguments @(
+            "-m", "unittest",
+            "tests.ingestion.test_material_intake",
+            "tests.ingestion.test_git_file_adapter",
+            "tests.ingestion.test_router"
+        )
+        Invoke-CheckedPython -Arguments @(
+            "-m", "pytest", "-p", "no:cacheprovider",
+            "tests/console/test_material_mainline.py",
+            "tests/runtime/test_readmodel_publish_gate.py"
+        )
+    }
 
     if ($Suite -eq "full") {
         Invoke-CheckedPython -Arguments @(
@@ -69,6 +70,14 @@ try {
         ) + @(
             Get-ChildItem -LiteralPath "tests/mcp" -Filter "test_*.py" |
                 Sort-Object Name | ForEach-Object FullName
+        ) + @(
+            Get-ChildItem -LiteralPath "tests/goal_ledger" -Filter "test_*.py" |
+                Sort-Object Name | ForEach-Object FullName
+        ) + @(
+            Get-ChildItem -LiteralPath "tests/contracts" -Filter "test_*.py" |
+                Sort-Object Name | ForEach-Object FullName
+        ) + @(
+            (Resolve-Path -LiteralPath "tests/runtime/test_readmodel_publish_gate.py").Path
         )
         Invoke-CheckedPython -Arguments (@(
             "-m", "pytest", "-p", "no:cacheprovider"

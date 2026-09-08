@@ -127,7 +127,9 @@ def test_C2_inline_agent_report_is_bounded_and_gate_first(loop):
     envelope_dir = Path(loop.pipeline.root) / "ingestion" / "envelopes"
     before_files = ({p.name for p in envelope_dir.glob("*.json")}
                     if envelope_dir.exists() else set())
-    candidate_before = Path(loop.store._path).read_bytes()
+    candidate_path = Path(loop.store._path)
+    candidate_path.touch(exist_ok=True)
+    candidate_before = candidate_path.read_bytes()
     with pytest.raises(AdapterError) as oversize:
         loop.intake_agent_report(
             b"x" * (1024 * 1024 + 1), agent_name="Codex",
@@ -148,7 +150,7 @@ def test_C2_inline_agent_report_is_bounded_and_gate_first(loop):
     after_files = ({p.name for p in envelope_dir.glob("*.json")}
                    if envelope_dir.exists() else set())
     assert after_files == before_files
-    assert Path(loop.store._path).read_bytes() == candidate_before
+    assert candidate_path.read_bytes() == candidate_before
     assert secret_text.encode("utf-8") not in candidate_before
 
 
