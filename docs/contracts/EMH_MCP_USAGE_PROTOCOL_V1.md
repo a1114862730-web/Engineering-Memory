@@ -333,6 +333,57 @@ authentication: valid
 
 `SECRET_BLOCKED` 响应禁止包含命中原文、matched substring、credential/token、regex capture、secret value 或 path 原文值。它只指出安全结构位置与稳定规则标识。
 
+#### 11.4.1 Fastpath Health Diagnostics
+
+启用当前磁盘实现的 Gateway generation 在 `emh_health.result.mcp_runtime.fastpath`
+返回 `EMH_FASTPATH_DIAGNOSTICS_V1`。该对象是 bounded、sanitized、generation-bound
+的诊断快照：`diagnostic_only=true`、`canonical_fact=false`，不能作为 Canonical
+事实或跨 restart 的累计账本。Gateway restart 会建立新的 `runtime_generation` 并把
+generation-local 计数归零；历史 Gateway 日志与当前 generation state 是不同证据面。
+
+只在 MCP request 完成后发布其 sanitized summary。当前 `emh_health` 请求不会进入它
+自己返回的 `last_completed_request`；下一次 request 才能观察到前一次完成结果。
+`completed_request_count` 以已完成 MCP request 为单位，`opens`、`path_counts`、
+`fail_closed_count`、`unknown_path_count` 与 `fallback` 以这些请求内发生的 Canonical
+open attempts 累计。`timing.restore_ms`、`chain_scan_ms`、`tail_ms` 先在每个 request
+内对所有 open measurements 求和，再在当前 generation 内累计；任一次所需测量缺失、
+非有限或无效后，对应 generation timing 保持 `null`。这里的 `null` 表示
+`NOT_OBSERVED_OR_NOT_APPLICABLE`，不能解释为零耗时。`checkpoint_id` 与
+`canonical_revision` 表示最后完成 request 的 final open identity，二者不完整时均为
+`null`。
+
+以下 first-health-sample 示例与实现 result shape 逐键校验：
+
+<!-- FASTPATH_HEALTH_RESULT_EXAMPLE_START -->
+```json
+{
+  "schema_version": "EMH_FASTPATH_DIAGNOSTICS_V1",
+  "runtime_generation": "MCP-RUNTIME-example",
+  "configured_enabled": true,
+  "observation_status": "NO_COMPLETED_REQUESTS",
+  "completed_request_count": 0,
+  "opens": 0,
+  "path_counts": {"DIRECT_RESTORE": 0, "RESTORE_PLUS_TAIL": 0, "FULL_REPLAY": 0},
+  "fail_closed_count": 0,
+  "unknown_path_count": 0,
+  "fallback": {"count": 0, "reasons": {}},
+  "timing": {"restore_ms": null, "chain_scan_ms": null, "tail_ms": null},
+  "checkpoint_id": null,
+  "canonical_revision": null,
+  "last_completed_request": null,
+  "diagnostic_only": true,
+  "canonical_fact": false,
+  "generation_bound": true,
+  "bounded": true,
+  "sanitized": true,
+  "path_and_fallback_count_unit": "CANONICAL_OPEN_ATTEMPTS",
+  "timing_semantics": "SUM_COMPLETED_REQUEST_OPEN_MEASUREMENTS",
+  "identity_semantics": "LAST_COMPLETED_REQUEST_FINAL_OPEN",
+  "current_health_request_not_included_until_completed": true
+}
+```
+<!-- FASTPATH_HEALTH_RESULT_EXAMPLE_END -->
+
 ### 11.5 Secret Carrier、Tool Schema 与 Reload
 
 `LOCAL_ENV_CARRIER` 适用于 local/self-hosted AI：config 只保存 env reference，Owner 注入 secret，AI 不读取值；若进程已启动，Client Adapter 可返回 `RELOAD_REQUIRED`。
@@ -417,6 +468,12 @@ ChatGPT compatibility 由 `WEB_CHATGPT` 作为普通 registered Actor + local cr
 `emh_inspect(kind="goal_evidence", identifier=<原始 Goal ID>)`。Task lookup
 返回 `AMBIGUOUS` 时沿其明确的 Receipt 候选继续读取，不根据相关度猜唯一结果。
 Semantic Recall 用于发现，不保证自然语言“最新”具有 latest authority。
+对于满足现有 eligibility、scope 与 budget gates 的直接 `user_query` evidence，Recall
+的 query lane reservation 按可容纳的 user-query 需求计算；较弱的 project alias 或
+background candidate 的更小需求不能机械压低该 reservation。该保证不承诺任意自然
+语言 query 必然命中，也不选择 latest authority。需要 deterministic latest/recovery
+时，必须沿 Receipt、Task、Goal identity 与 Current Context/Mainline Navigation 做 exact
+navigation。
 
 `locator="receipt:EFR-..."` 和含 `#/...` 的 locator 是 provenance 引用，
 不是 exact_lookup 输入语法。复制结果时优先使用并列的 `receipt_id`、

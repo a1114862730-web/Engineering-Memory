@@ -2,27 +2,55 @@
 
 版本：`EMH_RECEIPT_PRODUCER_V1`。
 
-Receipt Producer 是 `FACT_GENERATOR`，不是 Decision Maker、Authority 或 Canonical Writer。它把一份显式、bounded 的 Task Result 与本地 Git machine fact 转换为既有 [`ENGINEERING_FACT_RECEIPT_V1`](ENGINEERING_FACT_RECEIPT_V1.md)，并可将已验证 Receipt 提交到既有 Receipt Gateway。
+Receipt Producer 是 `FACT_GENERATOR`，不是 Decision Maker、Authority 或 Canonical Writer。正式 MCP 路径把一份显式、bounded、closed 的 `EMH_RECEIPT_PRODUCER_INPUT_V1` 与机器拥有的 Canonical/Git facts 编译为既有 [`ENGINEERING_FACT_RECEIPT_V1`](ENGINEERING_FACT_RECEIPT_V1.md)，并在同一次调用中提交既有 Receipt Gateway。旧 Task Result 文件入口只保留为 offline CLI compatibility。
 
 ```text
-Task Result
+EMH_RECEIPT_PRODUCER_INPUT_V1
     ↓ closed-field validation
-Machine Fact Collector (git HEAD + porcelain status + modified files)
+Machine Fact Collector (fresh Canonical revision + optional current Git state)
     ↓
 ENGINEERING_FACT_RECEIPT_V1 schema validation
-    ↓ optional explicit submit
+    ↓ explicit submit through the same tool
 Existing Receipt Gateway
     ↓
-READY_FOR_REVIEW | explicit conflict/rejection
+routine machine-contract promotion | READY_FOR_REVIEW | explicit conflict/rejection
 ```
 
 ## 输入合同
 
-Task Result 是 UTF-8 JSON object，最大 1 MiB。必填：`project_id`、`actor`、`outcome`，且 `goal_id` 或 `task_id` 至少一个。
+正式输入由 live `emh_write_contract(section="RECEIPT_PRODUCER")` 定义。顶层必填：`producer_input_version`、`project_id`、`goal_id`、`task_id`、`executor`、`receipt_type`、`outcome`、`git_evidence_mode` 与八个内容 section；只有 `baseline_starting_state`、`extensions`、`working_dir` 可选。未知字段和调用方提供的 machine-owned 字段 fail closed。
 
-可选字段：`actor_role`、`receipt_type`、`baseline`、`facts`、`decisions`、`friction`、`verification`、`unresolved`、`next_actions`、`constraints`、`evidence`、`extensions`。八个内容 section 缺省为空数组；未知顶层字段 fail-closed。
+`executor` 是只允许 `actor` 与 `actor_role` 的 closed object，两者均必填。`actor_role` 不得缺省、不得由 transport actor 或 Registry 自动推断；缺失时返回 `MISSING_PRODUCER_FIELD`，并以 `field_path=executor.actor_role`、`rule_id=EXECUTOR_REQUIRED_FIELD` 指明 `ACTOR_ROLE_REQUIRED` 语义。
 
-`verification` 中的 tests/review result 必须由 Task Result 显式提供。Producer 不运行测试、不伪造 Review，也不把缺失结果补成 PASS。
+以下最小示例是可执行合同样本；测试会直接交给 `ReceiptInputCompiler`：
+
+<!-- PRODUCER_MINIMAL_VALID_START -->
+```json
+{
+  "producer_input_version": "EMH_RECEIPT_PRODUCER_INPUT_V1",
+  "project_id": "project:sandbox-alpha",
+  "goal_id": "GOAL-EXAMPLE",
+  "task_id": "TASK-EXAMPLE",
+  "executor": {"actor": "CODEX", "actor_role": "CONSTRUCTOR"},
+  "receipt_type": "CONSTRUCTION",
+  "outcome": {"result": "PASS", "resulting_state": {"status": "CONSTRUCTION_RECORDED"}},
+  "facts": [{"fact": "Bounded engineering work completed."}],
+  "decisions": [],
+  "friction": [],
+  "verification": [],
+  "unresolved": [],
+  "next_actions": [{"action": "INDEPENDENT_REVIEW"}],
+  "constraints": [{"constraint": "NO_DIRECT_CANONICAL_WRITE"}],
+  "evidence": [],
+  "git_evidence_mode": "NOT_APPLICABLE",
+  "baseline_starting_state": {}
+}
+```
+<!-- PRODUCER_MINIMAL_VALID_END -->
+
+旧 Task Result 文件入口仍接受最大 1 MiB 的 UTF-8 JSON object，但生成有效 Receipt 时同样必须显式提供 `actor_role`；它不代表正式 MCP Producer 输入可以省略该字段。
+
+`verification` 中的 tests/review result 必须由调用方输入显式提供。Producer 不运行测试、不伪造 Review，也不把缺失结果补成 PASS。
 
 ## Agent attribution
 
@@ -35,20 +63,26 @@ Registry 不是 IAM；Agent 不能通过 Task Result 自行注册或取得 autho
 
 ## Machine Fact Collector
 
-Producer 只执行以下只读命令，`shell=false`：
+正式 Producer 每次 compile 都通过 Project context 取得 fresh Canonical revision。使用
+`git_evidence_mode=NOT_APPLICABLE` 时输出 `git.before=null`、`git.after=null`；使用
+`CURRENT_PROJECT_STATE` 时先验证 registered Project worktree，`working_dir` 只作为
+worktree locator，随后以 `shell=false` 执行：
 
 ```text
 git -C <repo> rev-parse HEAD
 git -C <repo> status --porcelain=v1 --untracked-files=all
 ```
 
-HEAD 与完整 porcelain 保存到 `git.after`；解析出的 `modified_files` 保存到 `extensions.receipt_producer`。Read-only Reviewer 的 Git block 固定为 null。
+HEAD 与完整 porcelain 保存到 `git.after`。调用方不得提供 `baseline.revision`、
+`git.before`、`git.after` 或其他 machine-owned 字段。旧 Task Result 文件 helper 另外把
+解析出的 `modified_files` 保存到 `extensions.receipt_producer`；这不是正式 MCP
+Producer 的输入字段。Read-only Reviewer 的 Git block 固定为 null。
 
 ## Secret 与 authority 边界
 
-Producer 只读取调用方显式指定的 Task Result JSON，不扫描目录、不读取 credential store、`.env`、key 或其他 secret source。生成前复用 sensitivity classifier；命中 secret 时返回 `SECRET_BLOCKED`，不写 Receipt output。
+Producer 只读取调用方显式输入，不扫描目录、不读取 credential store、`.env`、key 或其他 secret source。生成前复用 sensitivity classifier；命中 secret 时返回 `SECRET_BLOCKED`，不写 Receipt output。
 
-Producer 不提供且不得调用 Candidate approve、ingest、Journal write、Canonical write 或 Agent registration。Gateway submit 仅产生既有 Gateway 的受控结果；`REVIEW_REQUIRED` 不等于 Review、Approval 或 Canonical effect。
+Producer 本身不提供 Candidate approve、ingest、Journal write、Canonical write 或 Agent registration。Gateway submit 仍按现有 policy 工作：机器合同完整、非 `MANUAL` 的 routine Receipt 可由 `EMH_MACHINE_CONTRACT` 完成 digest-bound 晋升；`REVIEW_REQUIRED` 仍不等于 Review、Approval 或 Canonical effect，高影响与人工边界不变。
 
 ## CLI
 
@@ -59,4 +93,4 @@ tools/produce_emh_receipt.ps1 `
   [-Python <python.exe>] [-Submit]
 ```
 
-默认使用 `EMH_TEST_PYTHON`，否则使用仓库 `.venv\Scripts\python.exe`。默认拒绝覆盖已有输出；`-Submit` 只调用既有 Receipt Gateway，不 approve、不 ingest。
+默认使用 `EMH_TEST_PYTHON`，否则使用仓库 `.venv\Scripts\python.exe`。默认拒绝覆盖已有输出；`-Submit` 只调用既有 Receipt Gateway，不提供独立 approve/ingest 权限；Gateway 对 routine 与 `MANUAL`/high-impact 的既有 policy 分流不变。

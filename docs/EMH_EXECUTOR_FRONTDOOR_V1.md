@@ -206,8 +206,11 @@ Receipt Gateway、不创建 Candidate、不写 Audit/Checkpoint/Canonical。使�
 
 ## 如何处理结果
 
-- `REVIEW_REQUIRED`：回执已通过受控预检，等待人类 review/approve；尚未改变 CURRENT。
-- `ACCEPTED`：已存在同一已批准事实，常见于幂等重放。
+- `REVIEW_REQUIRED`：`MANUAL`、机器合同不完整或 high-impact 边界停在受控
+  review/approve；尚未改变 CURRENT。
+- `ACCEPTED`：机器合同完整的 routine record 已由 `EMH_MACHINE_CONTRACT` 通过既有
+  WriteLoop/Pipeline 完成 digest-bound 晋升，或同一已批准事实发生幂等重放；必须用
+  `canonical_effect`、`canonical_revision` 与 exact readback 区分并核验。
 - `CONFLICT`：baseline、Git 或 identity 冲突；不得静默覆盖。
 - `REJECTED`：合同、项目、Room、secret、policy 或受控 prepare 未通过。
 - `RETRYABLE_ERROR`：EMH 传输/可用性摩擦；不等于工程任务失败，可重试同一 Receipt。

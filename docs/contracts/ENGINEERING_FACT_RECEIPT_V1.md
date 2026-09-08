@@ -80,10 +80,12 @@ Observation 系统。事实源只在开放扩展点：
   `observation_observed_at`、`observation_target`、
   `observation_target_revision` Recall claim header。Header 仅为派生展示，不是第二
   事实源，也不得反向维护 extensions。
-- MCP transport 的 `emh_submit_engineering_receipt` 固定要求
-  `actor=WEB_CHATGPT`、`actor_role=ORCHESTRATOR`；不匹配返回
-  `ACTOR_IDENTITY_CONFLICT`，不静默改写、不中途创建 Candidate、无 Canonical
-  effect。CLI/其他受控非 MCP 入口不受该固定身份覆盖。
+- MCP transport actor 来自 authenticated MCP context；Receipt 的 `actor` 与
+  `actor_role` 来自 `receipt.executor` 语义并表示工程执行 provenance；policy
+  principal 来自 authenticated actor/policy evaluation。三者可以不同，transport
+  authentication 不会改写 Receipt executor，Receipt executor 也不能认证 caller。
+  `WEB_CHATGPT / ORCHESTRATOR` 只是兼容示例，不是 universal identity。身份冲突
+  fail closed，不静默改写、不中途创建 Candidate，也不产生 Canonical effect。
 
 ## Git Evidence 语义
 

@@ -1,10 +1,11 @@
 # Engineering Memory Hub
 
-Engineering Memory Hub（EMH）接收执行 AI 主动提交的结构化工程事实回执，经项目隔离、证据校验和人工 review 后，发布为未来 AI 可回读的长期记忆。
+Engineering Memory Hub（EMH）接收执行 AI 主动提交的结构化工程事实回执，经项目隔离与证据校验后进入同一 Receipt Gateway。机器合同完整、非 `MANUAL` 的 routine record 由 `EMH_MACHINE_CONTRACT` 通过既有 digest-bound WriteLoop/Pipeline 自动晋升；`MANUAL`、机器合同不完整或真正 high-impact 的操作仍停在人类确认边界。
 
 ```text
 Engineering Task → Executor AI → ENGINEERING_FACT_RECEIPT_V1
-    → Receipt Gateway → Project/Room Binding → Candidate/Review
+    → Receipt Gateway → Project/Room Binding → Candidate
+    → routine machine-contract promotion | MANUAL/high-impact human boundary
     → Canonical/Journal → Read Model → Future AI Readback
 ```
 
@@ -17,7 +18,7 @@ Executor 稳定入口：[`docs/EMH_EXECUTOR_FRONTDOOR_V1.md`](docs/EMH_EXECUTOR_
 | 层 | 入口 | 责任 |
 |---|---|---|
 | Receipt Intake | `console/console_runtime/receipt_gateway.py` | 固定信封、项目解析、Room 硬绑定、digest/重放、baseline/Git 冲突、transport/ingestion 分层 |
-| Controlled Review | `console/console_runtime/write_loop.py` + `ingestion/` | 既有 envelope/sensitivity/admission/normalize、Candidate、人工 review/approve |
+| Controlled Admission & Promotion | `console/console_runtime/write_loop.py` + `ingestion/` | 既有 envelope/sensitivity/admission/normalize、Candidate、routine machine-contract promotion 与保留的人类确认边界 |
 | Memory Publishing | frozen `runtime/` + `readmodel/` | Journal、Checkpoint、SQLite、FTS、Read Model、Publish Gate |
 | Readback | `console/console_runtime/recall.py` + API/MCP | Current / History / Why / Decision / Evidence / Provenance / Timeline |
 

@@ -77,10 +77,18 @@ emh_recall(
   `current_phase`、`latest_decision`、`next_action`、`blockers`。每个字段必须
   返回 `value/status/source/reason`；无可信来源时必须返回
   `status=EVIDENCE_GAP` 与 `value=null`，禁止猜值。
-- Projection 来源优先级固定为：Canonical Decision > checkpoint-bound
-  Approved Receipt > explicit Structured Goal State > Receipt-derived state。
-  只接受 exact Receipt/Canonical 字段与 digest/checkpoint locator；不得读取聊天
-  推断当前状态，也不得把 `NAVIGATION_ONLY` Handoff Snapshot 当事实。
+- Projection 先确定 Goal-bound 主线，再选择字段来源。最新且有效的
+  `MAINLINE_NAVIGATION` 必须是 checkpoint-bound `APPROVED` Receipt，并显式提供
+  `active_goal`、`lane_state`、`current_phase`、`latest_decision`、`next_action` 与
+  `blockers`；缺字段、无可比较 observation time、无有效 Goal identity 或冲突均
+  fail closed，不能替换已有有效主线。未出现显式主线锚点时才使用 legacy
+  Goal-bound source fallback。
+- 主线确定后，`current_phase`、`latest_decision`、`next_action` 与 `blockers` 只在
+  active Goal 和有效锚点时间范围内选择。Receipt-backed 来源依次为 checkpoint-bound
+  Approved Receipt、explicit Structured Goal State、Receipt-derived state；source
+  eligibility、Goal closeout 与 currentness gate 仍先行生效。只接受 exact
+  Receipt/Canonical 字段与 digest/checkpoint locator；不得读取聊天推断当前状态，也
+  不得把 `NAVIGATION_ONLY` Handoff Snapshot 当事实。
 - Receipt 字段先作为历史事实保留，再对 `next_action` 与 `blockers` 判断当前性：
   `DETECTED/PREPARED/READY_FOR_REVIEW` 为 `AVAILABLE`；`APPROVED` 且存在
   checkpoint binding 仍为 `AVAILABLE`，因为 Canonical commit 只验证该记录，
@@ -89,13 +97,13 @@ emh_recall(
   固定来源优先级，再在同一优先级内比较时间；同一时点存在不同值时必须返回
   `EVIDENCE_GAP`，不得写成“最新时间永远赢”。
 - `active_constraints` 取自 `result.included.constraints`；为空时输出空列表并标记 `EVIDENCE_GAP`，禁止从仓库背景或旧会话补造 Canonical 约束。
-- Recall 聚合的 `latest_decision` 取自 `result.included.decisions` 中具有可比较
-  Canonical 时间字段的最新 native Canonical Decision；Projection 的
-  `latest_decision` 则表示当前工程状态决策，也可以来自 exact Receipt-backed
-  structured state。native Recall Decision 优先；仅当 Recall 聚合为空且
-  Projection 返回非空 `AVAILABLE` 值时，Bootstrap 使用该值作为 consumer-facing
-  reconciled aggregate，并且不同时输出 `LATEST_DECISION_MISSING`。两边均无可用值时
-  仍输出 `null` 并保留该 `EVIDENCE_GAP`。
+- Recall 聚合仍从 `result.included.decisions` 取得具有可比较 Canonical 时间字段的
+  最新 native Canonical Decision，但它不是无条件优先。只有该 Decision 的
+  `goal_id` 与 Projection 的 active Goal 精确一致时，它才以
+  `CANONICAL_DECISION` 来源成为 Projection 的 `latest_decision`；unbound、Goal
+  mismatch 或 active Goal 不可用时保留 `EVIDENCE_GAP`，不得覆盖 Goal-bound
+  Receipt state。Bootstrap 的 consumer-facing `latest_decision` 只采用最终
+  `AVAILABLE` 的 Projection 值；两边均无可用值时输出 `null` 并保留 gap。
 - `excluded`、`warnings` 与 freshness 不得静默丢弃；它们必须影响输出中的 gaps/warnings。
 
 ### 3. 检查读模型
