@@ -381,12 +381,13 @@ class RecallEngine:
         why_recalled 的 query_source 区分 user_query / project_alias。
         """
         entity_types = self._l2_entity_types(req["intent"])
-        result = self._fts_search(canon, req["query"], scope_rooms, entity_types)
-        alias_results = []
+        queries = [req["query"]]
         for alias in self._project_alias_queries(req["project_id"]):
             if alias.lower() in req["query"].strip().lower():
                 continue  # user query 已含该别名，无需补查
-            alias_results.append(self._fts_search(canon, alias, scope_rooms, entity_types))
+            queries.append(alias)
+        results = self._fts_searches(canon, queries, scope_rooms, entity_types)
+        result, alias_results = results[0], results[1:]
         matches = {}
         for source, result_obj in (("user_query", result),):
             if result_obj is None:
@@ -423,14 +424,14 @@ class RecallEngine:
         from .projects import PROJECT_QUERY_ALIASES
         return list(PROJECT_QUERY_ALIASES.get(project_id) or ())
 
-    def _fts_search(self, canon, query, scope_rooms, entity_types):
+    def _fts_searches(self, canon, queries, scope_rooms, entity_types):
         try:
-            return canon.fts.search(
-                query, allowed_room_scope=scope_rooms,
+            return canon.fts.search_many(
+                queries, allowed_room_scope=scope_rooms,
                 entity_types=entity_types, limit=200)
         except Exception as exc:
-            return {"candidates": [], "index_state": None,
-                    "error": "fts 不可用: %r" % (exc,)}
+            return [{"candidates": [], "index_state": None,
+                     "error": "fts 不可用: %r" % (exc,)} for _query in queries]
 
     @staticmethod
     def _l2_entity_types(intent):

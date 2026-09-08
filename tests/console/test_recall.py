@@ -555,7 +555,8 @@ def test_zero_direct_fts_hit_retains_honest_alias_source(
             "score": 1.0, "rank": 1, "excerpt": "alias-only discovery"}]
         return {"candidates": candidates, "index_state": "CURRENT"}
 
-    monkeypatch.setattr(recall_engine, "_fts_search", search)
+    monkeypatch.setattr(recall_engine, "_fts_searches", lambda canon, queries, rooms, types:
+                        [search(canon, query, rooms, types) for query in queries])
     pack = recall_engine.recall({
         "query": "no direct evidence", "project_id": "project:sandbox-alpha",
         "intent": "EVIDENCE", "budget": 8000})

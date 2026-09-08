@@ -49,6 +49,7 @@ eligibility / authority / as_of 必须由上层读取 canonical entity 后独立
 import json
 import os
 import sqlite3
+from contextlib import ExitStack
 from datetime import datetime, timezone
 
 from .envelope import ENTITY_TYPES
@@ -866,6 +867,61 @@ class Fts5DiscoveryIndex:
         if not isinstance(query, str):
             raise FtsQueryError("query 必须为字符串")
         health = self.health()
+        return self._search_validated(query, allowed_room_scope, entity_types, limit, health)
+
+    def search_many(self, queries, allowed_room_scope=None, entity_types=None, limit=20):
+        """One closed discovery operation, with no validation proof escaping it.
+
+        Both SQLite read transactions pin the full artifact contents (including
+        metadata, checkpoint bindings, document digests and Room membership),
+        not just a revision string. Health and all searches read those snapshots.
+        After releasing them, data_version detects commits by other connections;
+        file identity detects replacement and total_changes detects local writes.
+        Any change rejects the entire result. The next operation always validates
+        anew. Public single search retains its independent health check.
+        """
+        if not isinstance(queries, (list, tuple)) or any(
+                not isinstance(query, str) for query in queries):
+            raise FtsQueryError("queries 必须为字符串列表")
+        queries = tuple(queries)
+        if not queries:
+            return []
+        self._projection.create()
+        self.open()
+        connections = ((self._projection._conn, self._projection.db_path),
+                       (self._conn, self.db_path))
+        # Never borrow a caller's transaction or roll it back on exit.
+        if any(conn.in_transaction for conn, _path in connections):
+            raise FtsIndexNotReadyError("FTS discovery operation requires independent transactions")
+        before = tuple(self._search_snapshot_identity(conn, path)
+                       for conn, path in connections)
+        with ExitStack() as stack:
+            for conn, _path in connections:
+                query_only = conn.execute("PRAGMA query_only").fetchone()[0]
+                stack.callback(conn.execute, "PRAGMA query_only=%d" % query_only)
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")
+                stack.callback(conn.rollback)
+                # BEGIN is deferred: an actual read pins each database snapshot.
+                conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+            health = self.health()
+            results = [self._search_validated(
+                query, allowed_room_scope, entity_types, limit, health) for query in queries]
+        # Check outside the read transactions: inside, data_version is snapshot-bound.
+        after = tuple(self._search_snapshot_identity(conn, path)
+                      for conn, path in connections)
+        if before != after:
+            raise FtsIndexNotReadyError("FTS discovery state changed during operation")
+        return results
+
+    @staticmethod
+    def _search_snapshot_identity(conn, path):
+        stat = os.stat(path)
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+                conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0])
+
+    def _search_validated(self, query, allowed_room_scope, entity_types, limit, health):
+        """Internal query body; caller owns the health check and its read scope."""
         if health == FTS_HEALTH_UNAVAILABLE:
             raise FtsIndexNotReadyError("FTS UNAVAILABLE -> 无法搜索")
         if health == FTS_HEALTH_REBUILD_REQUIRED:
