@@ -5,7 +5,10 @@
 Preflight is an independent, deterministic inspection of an explicit
 distribution target. It is not composed from current Health or Bootstrap and
 does not imply Core lifecycle state. Its machine schema is
-`schemas/EMH_PREFLIGHT_CONTRACT_V1.schema.json`.
+`schemas/EMH_PREFLIGHT_CONTRACT_V1.schema.json`. A Release resource candidate
+must package that file at
+`<resource_root>/schemas/EMH_PREFLIGHT_CONTRACT_V1.schema.json`; validation
+must not fall back to the source checkout.
 
 ## Closed status model
 

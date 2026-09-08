@@ -21,6 +21,11 @@ ROOT_ENV = (
 )
 
 
+def _apply_environment(monkeypatch, environment):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+
 def test_source_mode_defaults_remain_compatible(monkeypatch):
     for name in ROOT_ENV:
         monkeypatch.delenv(name, raising=False)
@@ -50,6 +55,62 @@ def test_explicit_release_roots_are_physically_separate(tmp_path, monkeypatch):
     assert default_schema_dir() == roots.resource_root / "schema" / "v0.1"
 
 
+def test_release_carrier_normalizes_inherited_legacy_roots_at_real_consumers(
+        tmp_path, monkeypatch):
+    base = tmp_path / "release layout with spaces"
+    legacy = tmp_path / "legacy checkout with spaces"
+    legacy_roots = {
+        "EMH_CANONICAL_ROOT": legacy / "canonical-main",
+        "EMH_RUN_DIR": legacy / "console" / "run",
+        "EMH_READMODEL_DIR": legacy / "readmodel" / "generated-v0.1",
+    }
+    for name, value in legacy_roots.items():
+        monkeypatch.setenv(name, str(value))
+    roots = DistributionRoots.resolve(
+        install_root=base / "install", resource_root=base / "resources",
+        data_root=base / "data", runtime_root=base / "runtime",
+        config_root=base / "config")
+    spec = resolve_carrier(
+        "CONSOLE", roots=roots, interpreter=roots.install_root / "python.exe",
+        mode=DistributionMode.RELEASE)
+    _apply_environment(monkeypatch, spec.environment)
+
+    assert paths.canonical_root() == roots.data_root / "canonical-main"
+    assert paths.readmodel_dir() == roots.data_root / "readmodel" / "generated-v0.1"
+    assert paths.run_dir() == roots.runtime_root
+    paths.ensure_run_dir()
+    paths.pid_path().write_text("123", encoding="ascii")
+    paths.log_path().write_text("release", encoding="utf-8")
+    assert paths.pid_path().is_file()
+    assert paths.log_path().is_file()
+    assert legacy.exists() is False
+
+
+def test_source_carrier_preserves_inherited_legacy_root_compatibility(
+        tmp_path, monkeypatch):
+    base = tmp_path / "source layout with spaces"
+    legacy = tmp_path / "source legacy roots"
+    legacy_roots = {
+        "EMH_CANONICAL_ROOT": legacy / "canonical",
+        "EMH_RUN_DIR": legacy / "run",
+        "EMH_READMODEL_DIR": legacy / "readmodel",
+    }
+    for name, value in legacy_roots.items():
+        monkeypatch.setenv(name, str(value))
+    roots = DistributionRoots.resolve(
+        install_root=Path(__file__).resolve().parents[2],
+        resource_root=base / "resources", data_root=base / "data",
+        runtime_root=base / "runtime", config_root=base / "config")
+    spec = resolve_carrier(
+        "DISCOVERY", roots=roots, interpreter=Path(sys.executable).resolve(),
+        mode=DistributionMode.SOURCE_DEVELOPMENT)
+    _apply_environment(monkeypatch, spec.environment)
+
+    assert paths.canonical_root() == legacy_roots["EMH_CANONICAL_ROOT"]
+    assert paths.run_dir() == legacy_roots["EMH_RUN_DIR"]
+    assert paths.readmodel_dir() == legacy_roots["EMH_READMODEL_DIR"]
+
+
 def test_four_carriers_use_explicit_interpreter_and_structured_argv(tmp_path):
     install = tmp_path / "install root with spaces"
     interpreter = install / "python.exe"
@@ -69,8 +130,40 @@ def test_four_carriers_use_explicit_interpreter_and_structured_argv(tmp_path):
         assert spec.shell is False
         assert spec.command()[0] == str(interpreter.resolve())
         assert spec.environment["EMH_INSTALL_ROOT"] == str(install.resolve())
+        assert spec.argv[:2] == ("-I", "-B")
+        assert "PYTHONPATH" not in spec.environment
         assert "python" not in spec.command()[0].lower().replace(
             str(interpreter.resolve()).lower(), "")
+
+
+def test_four_source_carriers_run_from_foreign_cwd_with_spaces(tmp_path):
+    repository = Path(__file__).resolve().parents[2]
+    interpreter = Path(sys.executable).resolve()
+    foreign = tmp_path / "foreign cwd with spaces"
+    foreign.mkdir()
+    roots = DistributionRoots.resolve(
+        install_root=repository, resource_root=repository,
+        data_root=tmp_path / "data root", runtime_root=tmp_path / "runtime root",
+        config_root=tmp_path / "config root")
+    results = {}
+    for carrier in ("CONSOLE", "GATEWAY", "WATCHDOG", "DISCOVERY"):
+        spec = resolve_carrier(
+            carrier, roots=roots, interpreter=interpreter,
+            mode=DistributionMode.SOURCE_DEVELOPMENT)
+        environment = os.environ.copy()
+        for name in ROOT_ENV:
+            environment.pop(name, None)
+        environment.update(spec.environment)
+        completed = subprocess.run(
+            [*spec.command(), "--help"], shell=False, cwd=foreign,
+            env=environment, text=True, capture_output=True, timeout=60)
+        results[carrier] = completed
+
+    assert interpreter.is_file()
+    assert all(result.returncode == 0 for result in results.values()), {
+        name: result.stderr for name, result in results.items()
+    }
+    assert not any(foreign.iterdir())
 
 
 def test_release_carrier_rejects_host_interpreter(tmp_path):

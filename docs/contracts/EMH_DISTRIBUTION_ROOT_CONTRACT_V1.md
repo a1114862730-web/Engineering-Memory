@@ -29,9 +29,13 @@ If the new root variables are absent, existing source behavior remains:
 - Runtime defaults to `<checkout>/console/run`.
 - Read Model defaults to `<checkout>/readmodel/generated-v0.1`.
 
-Existing narrow overrides (`EMH_CANONICAL_ROOT`, `EMH_RUN_DIR` and
-`EMH_READMODEL_DIR`) retain precedence for compatibility with isolated tests
-and current deployment wrappers.
+In `SOURCE_DEVELOPMENT`, existing narrow overrides (`EMH_CANONICAL_ROOT`,
+`EMH_RUN_DIR` and `EMH_READMODEL_DIR`) retain precedence for compatibility
+with isolated tests and current deployment wrappers. Source carrier specs set
+an explicit child-process `PYTHONPATH` containing `<install_root>/console` and
+`<install_root>` and do not use isolated mode, so all four carriers are
+independent of the caller's working directory without changing global
+environment state.
 
 ## Release-candidate behavior
 
@@ -39,6 +43,13 @@ A release candidate supplies all five roots explicitly. Frozen Canonical
 schemas resolve from `<resource_root>/schema/v0.1`; Console static resources
 resolve from `<resource_root>/console/ui/dist`; Canonical and Read Model paths
 derive from Data Root; PID/log state derives from Runtime Root.
+
+Release carrier specs normalize inherited narrow overrides in the child
+environment: `EMH_CANONICAL_ROOT` becomes `<data_root>/canonical-main`,
+`EMH_READMODEL_DIR` becomes `<data_root>/readmodel/generated-v0.1`, and
+`EMH_RUN_DIR` becomes `<runtime_root>`. Parent-process legacy values therefore
+cannot escape the five explicit Release roots. This normalization is
+Release-only and does not remove Source Development compatibility.
 
 The distribution entrypoint is represented by an executable identity, not a
 shell command. A carrier specification contains:
@@ -55,8 +66,9 @@ environment:
   EMH_CONFIG_ROOT: ...
 ```
 
-Release-mode carrier resolution rejects an interpreter outside Install Root
-and never searches global `PATH`. The bounded carrier set is:
+Release-mode carrier resolution uses Python isolated mode, rejects an
+interpreter outside Install Root and never searches global `PATH`. The bounded
+carrier set is:
 
 - `CONSOLE`: module `console_runtime.server`;
 - `GATEWAY`: module `console_runtime.mcp_server`;

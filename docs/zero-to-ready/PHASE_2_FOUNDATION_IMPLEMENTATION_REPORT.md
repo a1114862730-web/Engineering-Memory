@@ -13,6 +13,51 @@ PRODUCTION_DISTRIBUTION_ROUTE_SELECTED: false
 The package establishes and tests a Windows x64 foundation candidate. It is
 not an installer, final release, clean-machine proof or cross-platform claim.
 
+## Independent review and bounded correction
+
+```yaml
+INDEPENDENT_REVIEW:
+  first_result: FAIL
+  reviewer: GPT-6_HIGH
+  reviewed_range:
+    baseline: 27973a547ec80918e041063562785d3b48971a9a
+    candidate: eca54319ab7bf3fb2a5954da6e173a7661b9d92a
+  required_changes:
+    - R1_RELEASE_ROOT_OVERRIDE_ISOLATION
+    - R2_SOURCE_DEVELOPMENT_CARRIER_EXECUTION
+    - R3_PREFLIGHT_SCHEMA_PACKAGING
+
+CORRECTION:
+  status: CORRECTION_PASS_CANDIDATE
+  evidence:
+    release_legacy_override_escape: false
+    release_canonical_owner: DATA_ROOT
+    release_readmodel_owner: DATA_ROOT
+    release_pid_log_owner: RUNTIME_ROOT
+    source_legacy_compatibility: true
+    source_carriers_from_foreign_cwd: 4/4 PASS
+    release_carriers_from_fresh_candidate: 4/4 PASS
+    private_runtime_archive_sha256: 009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b
+    preflight_schema_packaged: true
+    preflight_schema_source_fallback_required: false
+    valid_preflight_output_schema_validation: PASS
+    missing_required_field_schema_validation: REJECTED
+    invalid_status_schema_validation: REJECTED
+    affected_targeted_tests: 16 passed
+    official_unittest_stage_1: 245 passed
+    official_unittest_stage_2: 287 passed
+    official_pytest_stage: 769 passed, 2 warnings
+    official_schema_validator: 31 valid accepted, 30 invalid rejected, 5 temporal and 47 special checks passed
+    official_goal0_checks: 28 passed
+    official_full_repository_suite: PASS
+    failures: 0
+```
+
+The correction retains the claim boundary: this is a Windows x64 Phase 2
+Foundation Candidate. It does not claim Hermetic Release Ready, Installer
+Ready, Clean Machine Ready, Cross-platform Ready or a selected production
+route.
+
 ## S03 — Root separation
 
 ```yaml
@@ -157,6 +202,19 @@ candidate_to_production_inflation: NOT_CLAIMED
 ```
 
 ## Friction register
+
+The construction return described eight friction items, but the committed
+construction log contains only the six mechanically enumerable entries below.
+The two absent entries are `NOT_IN_COMMITTED_CONSTRUCTION_LOG`; no historical
+detail is invented. This correction encountered no additional product,
+orchestration, host-client or executor friction.
+
+```yaml
+construction_return_claimed_count: 8
+committed_construction_item_count: 6
+uncommitted_item_detail: NOT_IN_COMMITTED_CONSTRUCTION_LOG
+correction_new_friction_count: 0
+```
 
 ```yaml
 - id: F-P2-01

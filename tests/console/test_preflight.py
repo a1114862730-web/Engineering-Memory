@@ -4,13 +4,16 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import zipfile
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
 
 from console_runtime.distribution import DistributionRoots
 from console_runtime.preflight import evaluate_preflight
+from scripts.phase2_build_private_runtime import build_candidate, SOURCE_DIRECTORIES
 
 
 def _roots(tmp_path, create_data=False, create_runtime=False):
@@ -38,6 +41,32 @@ def _snapshot(root):
     return sorted((str(path.relative_to(root)), path.stat().st_size,
                    hashlib.sha256(path.read_bytes()).hexdigest())
                   for path in root.rglob("*") if path.is_file())
+
+
+def _build_fixture_candidate(tmp_path):
+    repository = Path(__file__).resolve().parents[2]
+    source_root = tmp_path / "fixture source with spaces"
+    for name in SOURCE_DIRECTORIES:
+        (source_root / name).mkdir(parents=True)
+    (source_root / "schema" / "v0.1").mkdir()
+    source_schema = source_root / "schemas" / "EMH_PREFLIGHT_CONTRACT_V1.schema.json"
+    source_schema.write_bytes(
+        (repository / "schemas" / source_schema.name).read_bytes())
+    archive = tmp_path / "python-3.11.9-embed-amd64.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("python.exe", b"fixture")
+        handle.writestr("python311._pth", b"python311.zip\n")
+        handle.writestr("python311.zip", b"fixture")
+    site_packages = tmp_path / "site packages"
+    site_packages.mkdir()
+    candidate = tmp_path / "candidate resource root with spaces"
+    build_candidate(
+        archive_path=archive,
+        archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+        runtime_source="fixture", runtime_version="3.11.9",
+        source_root=source_root, site_packages=site_packages,
+        output_root=candidate)
+    return candidate, source_schema, source_root
 
 
 def test_missing_data_and_runtime_roots_are_not_created_and_output_is_stable(tmp_path):
@@ -128,6 +157,35 @@ def test_result_matches_preflight_json_schema(tmp_path):
     schema_path = Path(__file__).resolve().parents[2] / "schemas" / "EMH_PREFLIGHT_CONTRACT_V1.schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     Draft202012Validator(schema).validate(result)
+
+
+def test_packaged_preflight_schema_validates_without_source_fallback(tmp_path):
+    candidate, source_schema, source_root = _build_fixture_candidate(tmp_path)
+    source_schema.unlink()
+    roots = DistributionRoots.resolve(
+        install_root=candidate, resource_root=candidate,
+        data_root=tmp_path / "candidate data", runtime_root=tmp_path / "candidate runtime",
+        config_root=tmp_path / "candidate config")
+    result = evaluate_preflight(
+        roots=roots, mode="RELEASE", deployment_profile="CORE_ONLY",
+        interpreter=candidate / "python.exe")
+    packaged_schema = (
+        roots.resource_root / "schemas" / "EMH_PREFLIGHT_CONTRACT_V1.schema.json")
+    schema = json.loads(packaged_schema.read_text(encoding="utf-8"))
+    validator = Draft202012Validator(schema)
+
+    validator.validate(result)
+    invalid_missing = json.loads(json.dumps(result))
+    invalid_missing.pop("evaluation_id")
+    invalid_status = json.loads(json.dumps(result))
+    invalid_status["preflight"]["status"] = "READY"
+    with pytest.raises(ValidationError):
+        validator.validate(invalid_missing)
+    with pytest.raises(ValidationError):
+        validator.validate(invalid_status)
+    assert packaged_schema.is_file()
+    assert str(source_root) not in next(candidate.glob("python*._pth")).read_text(
+        encoding="utf-8")
 
 
 def test_cli_preflight_from_foreign_cwd_is_side_effect_free(tmp_path):

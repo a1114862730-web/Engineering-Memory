@@ -8,7 +8,9 @@ import shutil
 import zipfile
 
 
-SOURCE_DIRECTORIES = ("console", "runtime", "ingestion", "readmodel", "schema")
+SOURCE_DIRECTORIES = (
+    "console", "runtime", "ingestion", "readmodel", "schema", "schemas",
+)
 
 
 def sha256_file(path):

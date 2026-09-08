@@ -57,6 +57,17 @@ class DistributionRoots:
             paths.CONFIG_ROOT_ENV: str(self.config_root),
         }
 
+    def release_environment(self):
+        """Return roots that keep legacy consumers inside the release layout."""
+        environment = self.environment()
+        environment.update({
+            "EMH_CANONICAL_ROOT": str(self.data_root / paths.CANONICAL_ROOT_NAME),
+            "EMH_RUN_DIR": str(self.runtime_root),
+            "EMH_READMODEL_DIR": str(
+                self.data_root / "readmodel" / "generated-v0.1"),
+        })
+        return environment
+
     def apply(self):
         for name, value in self.environment().items():
             os.environ[name] = value
@@ -110,21 +121,28 @@ def resolve_carrier(carrier, *, roots, interpreter, mode=DistributionMode.RELEAS
     executable = _resolved(interpreter)
     if mode is DistributionMode.RELEASE and not is_within(executable, roots.install_root):
         raise ValueError("release interpreter must be inside install_root")
-    environment = roots.environment()
+    environment = (roots.release_environment()
+                   if mode is DistributionMode.RELEASE
+                   else roots.environment())
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    python_options = ("-I", "-B")
+    if mode is DistributionMode.SOURCE_DEVELOPMENT:
+        environment["PYTHONPATH"] = os.pathsep.join((
+            str(roots.install_root / "console"), str(roots.install_root)))
+        python_options = ("-B",)
     if carrier in _MODULE_CARRIERS:
         return ExecutionSpec(
             carrier, CarrierKind.MODULE, executable,
-            ("-I", "-B", "-m", _MODULE_CARRIERS[carrier]), environment)
+            (*python_options, "-m", _MODULE_CARRIERS[carrier]), environment)
     if carrier == "WATCHDOG":
         script = roots.install_root / "console" / "console_runtime" / "resident.py"
         return ExecutionSpec(
             carrier, CarrierKind.SCRIPT, executable,
-            ("-I", "-B", str(script), "--runtime-root", str(roots.runtime_root)),
+            (*python_options, str(script), "--runtime-root", str(roots.runtime_root)),
             environment)
     if carrier == "DISCOVERY":
         script = roots.install_root / "console" / "emh.py"
         return ExecutionSpec(
             carrier, CarrierKind.CLI_ENTRY, executable,
-            ("-I", "-B", str(script)), environment)
+            (*python_options, str(script)), environment)
     raise ValueError("unknown carrier: %s" % carrier)
