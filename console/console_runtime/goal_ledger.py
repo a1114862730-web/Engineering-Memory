@@ -15,6 +15,7 @@ from runtime.writer_lock import WriterLock
 from .paths import (CANDIDATES_FILENAME, GOAL_LEDGER_FILENAME,
                     canonical_root, run_dir)
 from .receipt_schema import normalize_receipt
+from .json_snapshot import detach_json_snapshot
 
 
 GOAL_LEDGER_VERSION = "EMH_GOAL_LEDGER_V1"
@@ -243,7 +244,7 @@ class GoalLedgerStore:
                 "candidate": candidate,
                 "receipt": receipt,
             })
-        return json.loads(canonical_json(records))
+        return detach_json_snapshot(records)
 
     def rebuild(self, *, candidates_path=None, canonical_root_dir=None):
         """Rebuild from candidates + receipt envelopes + canonical readonly input."""

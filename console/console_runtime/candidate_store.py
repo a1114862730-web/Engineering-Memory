@@ -40,6 +40,7 @@ from .contracts import (
     CANDIDATE_STATUSES,
 )
 from .paths import candidates_path, ensure_run_dir
+from .json_snapshot import detach_json_snapshot
 
 PREFIX = "CAND-"
 _UNSET = object()
@@ -276,7 +277,7 @@ class CandidateStore:
                 out = [c for c in out if c["status"] == status]
             if candidate_type is not None:
                 out = [c for c in out if c["candidate_type"] == candidate_type]
-            return [_copy(c) for c in out]
+            return [detach_json_snapshot(c) for c in out]
 
     def by_receipt_id(self, receipt_id):
         """Return exact Candidate bindings for one Receipt identity."""
