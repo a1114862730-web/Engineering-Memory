@@ -563,6 +563,31 @@ class RecallEngine:
         why_excluded = {}
         chars = 0
 
+        hard_entities = list(l1.get("hard_invariants") or [])
+        hard_ids = {self._entity_id_of(entity) for entity in hard_entities}
+        hard_sizes = [self._item_chars(
+            self._render_included(canon, entity, None))
+            for entity in hard_entities]
+        active_constraints = [
+            entity for entity in l1["constraints"]
+            if self._entity_id_of(entity) not in hard_ids]
+        active_sizes = [self._item_chars(
+            self._render_included(canon, entity, None))
+            for entity in active_constraints]
+        # Preserve every hard invariant fitting the existing hard lane, in
+        # its existing order.  Query pressure may consume unused lane space,
+        # but must not shrink that selected set to one minimum-size invariant.
+        hard_lane_limit = (min(budget, max(budget // 3, min(hard_sizes)))
+                           if hard_sizes else 0)
+        constraint_floor = 0
+        for size in hard_sizes:
+            if constraint_floor + size <= hard_lane_limit:
+                constraint_floor += size
+        protected_hard_chars = constraint_floor
+        if active_sizes:
+            constraint_floor += min(active_sizes)
+        query_capacity = max(0, budget - constraint_floor)
+
         # Reserve a deterministic lane for query-relevant L2.  L1 remains
         # important, but is no longer allowed to bypass the total budget or
         # starve an exact query match.
@@ -571,9 +596,19 @@ class RecallEngine:
             key=lambda m: (
                 m["candidate"].get("query_source") != "user_query",
                 m["candidate"]["score"], m["candidate"]["entity_id"]))
-        relevant_sizes = []
+        user_query_sizes = []
+        alias_sizes = []
         for match in matches:
             entity = match["entity"]
+            eid = self._entity_id_of(entity)
+            if (entity.get("room_id") not in scope_rooms
+                    or eid in superseded_ids
+                    or entity.get("freshness_status") == "STALE"
+                    or (match["bucket"] == "decisions" and entity.get(
+                        "decision_status") in _DECISION_NON_CURRENT_STATUSES)
+                    or (match["bucket"] == "memories" and entity.get(
+                        "status") in _MEMORY_SUPERSEDED_STATUSES)):
+                continue
             if (req["intent"] == "INCIDENT"
                     and self._entity_type_of(entity) == "MEMORY"
                     and not self._incident_memory(entity)):
@@ -582,25 +617,32 @@ class RecallEngine:
                     and self._entity_type_of(entity) == "MEMORY"
                     and not self._decision_memory(entity)):
                 continue
-            relevant_sizes.append(self._item_chars(
-                self._render_included(canon, entity, match["candidate"])))
+            size = self._item_chars(
+                self._render_included(canon, entity, match["candidate"]))
+            if size > query_capacity:
+                continue
+            sizes = (user_query_sizes if match["candidate"].get(
+                "query_source") == "user_query" else alias_sizes)
+            sizes.append(size)
         l2_reserve = 0
-        if relevant_sizes and budget > 0:
+        if (user_query_sizes or alias_sizes) and query_capacity > 0:
+            # Reserve fitting user evidence as one lane.  Tiny aliases or
+            # lower-ranked small hits cannot shrink the user-query demand.
+            reserve_size = (sum(user_query_sizes) if user_query_sizes
+                            else min(alias_sizes))
             l2_reserve = min(
-                budget,
-                max(budget // 3, min(relevant_sizes)))
+                query_capacity, max(budget // 3, reserve_size))
         l1_budget = max(0, budget - l2_reserve)
 
-        hard_entities = list(l1.get("hard_invariants") or [])
-        hard_ids = {self._entity_id_of(entity) for entity in hard_entities}
-        hard_sizes = [self._item_chars(
-            self._render_included(canon, entity, None))
-            for entity in hard_entities]
         hard_reserve = 0
         if hard_sizes and l1_budget > 0:
+            hard_capacity = l1_budget
+            if (active_sizes and l1_budget >=
+                    protected_hard_chars + min(active_sizes)):
+                hard_capacity -= min(active_sizes)
             hard_reserve = min(
-                l1_budget,
-                max(budget // 3, min(hard_sizes)))
+                hard_capacity,
+                hard_lane_limit)
 
         # Four logical compartments remain locally controlled by Recall:
         # hard invariants, active constraints, query evidence and background
@@ -619,9 +661,6 @@ class RecallEngine:
             why_recalled[eid] = self._why_recalled(entity, None)
             chars += self._item_chars(item)
 
-        active_constraints = [
-            entity for entity in l1["constraints"]
-            if self._entity_id_of(entity) not in hard_ids]
         l1_items = ([('constraints', entity) for entity in active_constraints]
                     + [('decisions', entity) for entity in l1["decisions"]])
         for bucket, entity in l1_items:

@@ -7,10 +7,13 @@ import sqlite3
 import pytest
 import shutil
 from datetime import datetime, timedelta, timezone
+from itertools import count
+from types import SimpleNamespace
 
 from runtime.engine import JournalEngine
 from runtime.ids import new_event_id
 from runtime.sqlite_projection import SQLiteProjection
+from ingestion import projection_restore
 
 
 @pytest.fixture(scope="module")
@@ -78,12 +81,73 @@ def test_current_projection_restores_exactly(tmp_path):
 @pytest.mark.parametrize("count", [1, 17])
 def test_verified_behind_projection_tail(frozen, tmp_path, count):
     root = clone(frozen, tmp_path / "world")
-    advance(root, count)
+    _events, checkpoint = advance(root, count)
     expected = opened(root)[0]
     actual, stats = opened(root, fast=True)
     assert actual == expected
     assert stats["projection_restore"]["path"] == "RESTORE_PLUS_TAIL"
     assert stats["projection_restore"]["tail_events"] == count
+    assert stats["projection_restore"]["canonical_revision"] == actual["revision"]
+    assert stats["projection_restore"]["checkpoint_id"] == checkpoint["checkpoint_id"]
+
+
+@pytest.mark.parametrize("phase,field", [
+    ("fallback", "restore_ms"), ("restore_failure", "restore_ms"),
+    ("scan_failure", "chain_scan_ms"), ("tail_failure", "tail_replay_ms"),
+])
+def test_attempted_phase_timing_survives_rejection_or_failure(
+        frozen, tmp_path, monkeypatch, phase, field):
+    root = clone(frozen, tmp_path / phase)
+    if phase == "fallback":
+        (root / "canonical" / "canonical_projection.sqlite3").unlink()
+    elif phase == "tail_failure":
+        advance(root)
+    before = manifest(root)
+    ticks = count()
+    monkeypatch.setattr(projection_restore, "time", SimpleNamespace(
+        perf_counter=lambda: next(ticks)))
+    engine = JournalEngine(str(root / "canonical"))
+
+    def fail(*_args, **_kwargs):
+        raise projection_restore.RestoreUnsafe("SYNTHETIC_TIMING_FAILURE")
+
+    if phase == "scan_failure":
+        monkeypatch.setattr(engine.checkpoints, "load", fail)
+    elif phase == "restore_failure":
+        monkeypatch.setattr(projection_restore, "_restore", fail)
+    elif phase == "tail_failure":
+        original = projection_restore._restore
+
+        def restored_with_rejected_tail(*args):
+            state, sequence, identity = original(*args)
+            monkeypatch.setattr(state, "validate_payload", fail)
+            return state, sequence, identity
+
+        monkeypatch.setattr(projection_restore, "_restore", restored_with_rejected_tail)
+    try:
+        with projection_restore.measure_restore() as observations:
+            if phase == "fallback":
+                projection_restore.open_canonical(engine, read_only=True, enabled=True)
+            else:
+                with pytest.raises(projection_restore.RestoreUnsafe):
+                    projection_restore.open_canonical(engine, read_only=True, enabled=True)
+    finally:
+        engine.close()
+    assert len(observations) == 1
+    assert observations[0][field] == 1000
+    assert observations[0]["path"] == (
+        "FULL_REPLAY" if phase == "fallback" else "FAIL_CLOSED")
+    after = manifest(root)
+    assert {name: after[name] for name in before} == before
+    # A read-only SQLite WAL connection can allocate shared-memory sidecars;
+    # the Journal, projection database, and every existing durable byte stay exact.
+    assert set(after) - set(before) <= {
+        "canonical/canonical_projection.sqlite3-shm",
+        "canonical/canonical_projection.sqlite3-wal",
+    }
+    wal = root / "canonical" / "canonical_projection.sqlite3-wal"
+    if "canonical/canonical_projection.sqlite3-wal" not in before and wal.exists():
+        assert wal.stat().st_size == 0
 
 
 @pytest.mark.parametrize("case", ["missing", "empty", "corrupt", "state_digest",

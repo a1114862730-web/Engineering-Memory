@@ -410,6 +410,21 @@ ChatGPT compatibility 由 `WEB_CHATGPT` 作为普通 registered Actor + local cr
 
 ## 12. Exact Lookup、Section Discovery 与身份标签
 
+不知道 Receipt ID 时，先用 `emh_recall(intent="EVIDENCE", query=<主题词>)`
+发现证据；若完整自然语言没有直接 FTS 命中，可只保留用户提供的主题词再查一次，
+例如 `Fastpath`。从返回 claim 的 `task_id=` / `goal_id=`，或 CURRENT_CONTEXT
+摘要的 `receipt_identity` 获取稳定身份，再调用 exact Task lookup 或
+`emh_inspect(kind="goal_evidence", identifier=<原始 Goal ID>)`。Task lookup
+返回 `AMBIGUOUS` 时沿其明确的 Receipt 候选继续读取，不根据相关度猜唯一结果。
+Semantic Recall 用于发现，不保证自然语言“最新”具有 latest authority。
+
+`locator="receipt:EFR-..."` 和含 `#/...` 的 locator 是 provenance 引用，
+不是 exact_lookup 输入语法。复制结果时优先使用并列的 `receipt_id`、
+`candidate_id`、`goal_id` 或 `task_id` 原始字段。`MEM-...` 等 Canonical entity
+ID 也不是此入口的 Receipt identity；应沿该证据已有的 Task/Goal 身份继续恢复。
+例如 `identifier="EFR-..."` 可查 Receipt，`identifier="receipt:EFR-..."`
+会按原样 Task ID 查找并可能返回 `NOT_FOUND`；本说明不扩展 parser grammar。
+
 已知稳定 identity 使用现有 `emh_inspect(kind="exact_lookup", identifier="...")`：
 `EFR-` 机械解析为 Receipt、`CAND-` 为 Candidate、`GOAL-` 为 Goal，其余只做
 exact `task_id` 比对。禁止 fuzzy、substring、embedding 与 FTS fallback；多份 exact

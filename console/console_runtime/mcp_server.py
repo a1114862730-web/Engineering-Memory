@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import site
@@ -71,6 +72,7 @@ from .transport_principal_bindings import (
     TransportPrincipalBindingError, TransportPrincipalBindings,
 )
 from ingestion.projection_restore import measure_restore, restore_mode
+from runtime.ids import CHK_ID_RE
 
 
 DEFAULT_MCP_PORT = 8790
@@ -126,6 +128,25 @@ _TOOL_CALL_LOGGER = logging.getLogger("emh.mcp")
 _SAFE_RESULT_STATUS = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _SAFE_RECEIPT_ID = re.compile(r"^EFR-[A-Z0-9-]{1,64}$")
 _SAFE_ERROR_TYPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_SAFE_CANONICAL_REVISION = re.compile(r"^journal:[a-f0-9]{64}$")
+_RESTORE_PATH_FIELDS = {
+    "DIRECT_RESTORE": "direct_restore_count",
+    "RESTORE_PLUS_TAIL": "restore_plus_tail_count",
+    "FULL_REPLAY": "full_replay_count",
+}
+# Closed diagnostic vocabulary: exception messages and arbitrary payload strings
+# must never become health response data or unbounded reason keys.
+_RESTORE_REASON_CODES = frozenset({
+    "CANONICAL_ROOT_MISSING", "PROJECTION_MISSING", "PROJECTION_EMPTY",
+    "CHECKPOINT_BINDING_MISSING_OR_MISMATCH", "REVISION_MISMATCH",
+    "CHECKPOINT_SEQUENCE_OR_ID_MISMATCH", "CHECKPOINT_JOURNAL_MISMATCH",
+    "JOURNAL_STATE_COMMITMENT_MISSING", "PROJECTION_INTEGRITY_MISMATCH",
+    "EMBEDDED_ENTITY_DIGEST_MISMATCH", "PROJECT_OR_ROOM_SCOPE_MISMATCH",
+    "RESTORED_STATE_DIGEST_MISMATCH", "ProjectionError", "ValueError",
+    "KeyError", "TypeError", "Error", "DatabaseError", "DataError",
+    "IntegrityError", "InternalError", "InterfaceError", "NotSupportedError",
+    "OperationalError", "ProgrammingError",
+})
 _SAFE_DISCOVERY_GATEWAY = re.compile(
     r"^http://(?:127\.0\.0\.1|localhost|\[::1\]):(?P<port>\d{1,5})/mcp$")
 _DISCOVERY_FIELDS = frozenset({
@@ -277,7 +298,7 @@ def mcp_result_shape_diagnostic():
 class McpRuntimeDiagnostics:
     """In-memory, payload-free counters for the current Gateway epoch."""
 
-    def __init__(self):
+    def __init__(self, projection_restore_enabled=False):
         self.gateway_runtime_id = "MCP-RUNTIME-" + uuid.uuid4().hex
         self.gateway_start_time = _utc_now()
         self._lock = threading.Lock()
@@ -288,6 +309,31 @@ class McpRuntimeDiagnostics:
         self._last_tools_list_at = None
         self._tool_call_count = 0
         self._last_tool_call_at = None
+        self._fastpath = {
+            "schema_version": "EMH_FASTPATH_DIAGNOSTICS_V1",
+            "runtime_generation": self.gateway_runtime_id,
+            "configured_enabled": bool(projection_restore_enabled),
+            "observation_status": "NO_COMPLETED_REQUESTS",
+            "completed_request_count": 0,
+            "opens": 0,
+            "path_counts": dict.fromkeys(_RESTORE_PATH_FIELDS, 0),
+            "fail_closed_count": 0,
+            "unknown_path_count": 0,
+            "fallback": {"count": 0, "reasons": {}},
+            "timing": dict.fromkeys(("restore_ms", "chain_scan_ms", "tail_ms")),
+            "checkpoint_id": None,
+            "canonical_revision": None,
+            "last_completed_request": None,
+            "diagnostic_only": True,
+            "canonical_fact": False,
+            "generation_bound": True,
+            "bounded": True,
+            "sanitized": True,
+            "path_and_fallback_count_unit": "CANONICAL_OPEN_ATTEMPTS",
+            "timing_semantics": "SUM_COMPLETED_REQUEST_OPEN_MEASUREMENTS",
+            "identity_semantics": "LAST_COMPLETED_REQUEST_FINAL_OPEN",
+            "current_health_request_not_included_until_completed": True,
+        }
 
     def bind_tools(self, tools):
         with self._lock:
@@ -305,6 +351,43 @@ class McpRuntimeDiagnostics:
             self._tool_call_count += 1
             self._last_tool_call_at = _utc_now()
 
+    def observe_restore_completion(self, tool_name, summary):
+        """Publish only the sanitized summary of an already completed request."""
+        with self._lock:
+            state = self._fastpath
+            if summary["runtime_generation"] != self.gateway_runtime_id:
+                return
+            first = state["completed_request_count"] == 0
+            state["completed_request_count"] += 1
+            state["opens"] += summary["opens"]
+            for path, field in _RESTORE_PATH_FIELDS.items():
+                state["path_counts"][path] += summary[field]
+            for field in ("fail_closed_count", "unknown_path_count"):
+                state[field] += summary[field]
+            state["fallback"]["count"] += summary["fallback_count"]
+            reasons = state["fallback"]["reasons"]
+            for reason, count in summary["fallback_reason_counts"].items():
+                reasons[reason] = reasons.get(reason, 0) + count
+            state["fallback"]["reasons"] = dict(sorted(reasons.items()))
+            for field, total in state["timing"].items():
+                value = summary[field]
+                state["timing"][field] = (
+                    value if first else None if total is None or value is None
+                    else round(total + value, 3))
+            state["checkpoint_id"] = summary["checkpoint_id"]
+            state["canonical_revision"] = summary["canonical_revision"]
+            state["last_completed_request"] = {
+                **copy.deepcopy(summary),
+                "tool_name": tool_name if tool_name in self._tool_names else None,
+                "completed_at": _utc_now(),
+                "completed_request_number": state["completed_request_count"],
+            }
+            state["observation_status"] = (
+                "ZERO_RESTORE" if state["opens"] == 0 else
+                "ALL_FALLBACK" if state["fallback"]["count"] == state["opens"]
+                and state["path_counts"]["FULL_REPLAY"] == state["opens"]
+                else "OBSERVED")
+
     def snapshot(self):
         with self._lock:
             return {
@@ -319,6 +402,7 @@ class McpRuntimeDiagnostics:
                 "last_tool_call_at": self._last_tool_call_at,
                 "counters_reset_on_gateway_restart": True,
                 "host_model_registry_status": "UNOBSERVABLE_FROM_EMH",
+                "fastpath": copy.deepcopy(self._fastpath),
             }
 
 
@@ -1324,19 +1408,35 @@ def _restore_request_summary(runtime_generation, configured_enabled, restores,
         "path", "fallback_reason", "restore_ms", "chain_scan_ms",
         "tail_replay_ms", "checkpoint_id", "canonical_revision",
     )
-    unavailable_fields = sorted({
+    unavailable_fields = {
         field for item in restores for field in expected_fields
-        if field not in item})
+        if field not in item}
 
     def measured_total(field):
+        values = [item.get(field) for item in restores]
+        if any(isinstance(value, bool) or not isinstance(value, (int, float))
+               or not math.isfinite(value) or value < 0 for value in values):
+            unavailable_fields.add(field)
         if field in unavailable_fields:
             return None
-        return sum(item[field] for item in restores)
+        return round(sum(values), 3)
 
-    checkpoint_ids = [item.get("checkpoint_id") for item in restores
-                      if item.get("checkpoint_id")]
-    revisions = [item.get("canonical_revision") for item in restores
-                 if item.get("canonical_revision")]
+    timing = {"restore_ms": measured_total("restore_ms"),
+              "chain_scan_ms": measured_total("chain_scan_ms"),
+              "tail_ms": measured_total("tail_replay_ms")}
+    reasons = {}
+    for item in restores:
+        reason = item.get("fallback_reason")
+        if reason:
+            code = (reason if isinstance(reason, str)
+                    and reason in _RESTORE_REASON_CODES else "OTHER_RESTORE_REASON")
+            reasons[code] = reasons.get(code, 0) + 1
+    final = restores[-1] if restores else {}
+    checkpoint_id = _safe_log_token(final.get("checkpoint_id"), CHK_ID_RE)
+    revision = _safe_log_token(
+        final.get("canonical_revision"), _SAFE_CANONICAL_REVISION)
+    if bool(checkpoint_id) != bool(revision):
+        checkpoint_id = revision = None
     return {
         "schema_version": "EMH_RESTORE_REQUEST_SUMMARY_V1",
         "runtime_generation": runtime_generation,
@@ -1351,19 +1451,20 @@ def _restore_request_summary(runtime_generation, configured_enabled, restores,
             item.get("path") == "FULL_REPLAY" for item in restores),
         "fail_closed_count": sum(
             item.get("path") == "FAIL_CLOSED" for item in restores),
-        "unknown_path_count": sum("path" not in item for item in restores),
-        "fallback_reasons": sorted({
-            item["fallback_reason"] for item in restores
-            if item.get("fallback_reason")}),
-        "restore_ms": measured_total("restore_ms"),
-        "chain_scan_ms": measured_total("chain_scan_ms"),
-        "tail_ms": measured_total("tail_replay_ms"),
-        "checkpoint_id": checkpoint_ids[-1] if checkpoint_ids else None,
-        "canonical_revision": revisions[-1] if revisions else None,
-        "unavailable_fields": unavailable_fields,
+        "unknown_path_count": sum(
+            item.get("path") not in (*_RESTORE_PATH_FIELDS, "FAIL_CLOSED")
+            for item in restores),
+        "fallback_count": sum(reasons.values()),
+        "fallback_reasons": sorted(reasons),
+        "fallback_reason_counts": dict(sorted(reasons.items())),
+        **timing,
+        "checkpoint_id": checkpoint_id,
+        "canonical_revision": revision,
+        "unavailable_fields": sorted(unavailable_fields),
         "observation_status": (
             "ZERO_RESTORE" if not restores else
-            "ALL_FALLBACK" if all(
+            "ALL_FALLBACK" if reasons and sum(reasons.values()) == len(restores)
+            and all(
                 item.get("path") == "FULL_REPLAY" for item in restores)
             else "OBSERVED"),
     }
@@ -1431,7 +1532,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     gateway = OrchestratorGateway(
         canonical_root_dir=canonical_root_dir, run_dir_path=run_dir_path,
         readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode)
-    runtime_diagnostics = McpRuntimeDiagnostics()
+    runtime_diagnostics = McpRuntimeDiagnostics(projection_restore_enabled)
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=["127.0.0.1:%d" % port, "localhost:%d" % port,
@@ -1678,7 +1779,12 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     @mcp.tool(
         name="emh_inspect", structured_output=True,
         description=("Inspect sanitized candidates, exact receipt-to-candidate bindings, "
-                     "relations, authority, audit, failures, projection or policy."),
+                     "relations, authority, audit, failures, projection or policy. "
+                     "For kind=exact_lookup, identifier is the raw Receipt ID (EFR-...), "
+                     "Candidate ID (CAND-...), Goal ID (GOAL-...), or Task ID. "
+                     "Locator strings such as "
+                     "receipt:EFR-... are provenance references, not exact_lookup inputs. "
+                     "Use goal_evidence for deterministic Goal evidence recovery."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_inspect(kind: InspectKind, ctx: Context, project_id: str | None = None,
@@ -1702,7 +1808,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
 
     @mcp.tool(
         name="emh_health", structured_output=True,
-        description="Read canonical/projection/FTS/read-model and controlled workflow health.",
+        description=("Read canonical/projection/FTS/read-model and controlled workflow "
+                     "health, including bounded, generation-local Fastpath diagnostics "
+                     "from completed MCP requests. Diagnostics are not Canonical facts."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     def emh_health(ctx: Context,
@@ -1757,6 +1865,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                 summary = _restore_request_summary(
                     runtime_diagnostics.gateway_runtime_id,
                     projection_restore_enabled, restores, request_status)
+                runtime_diagnostics.observe_restore_completion(req.params.name, summary)
                 _TOOL_CALL_LOGGER.info(
                     "RESTORE_REQUEST_SUMMARY %s", _json_text(summary))
 

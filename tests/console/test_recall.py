@@ -387,6 +387,264 @@ def test_exact_query_survives_l1_policy_pressure_and_overflow_is_reported(
     assert why["context_chars"] <= 2000
 
 
+def _query_budget_fixture(recall_engine, world, monkeypatch, *, direct_sizes,
+                          alias_size=1, hard_size=180):
+    """Pressure each lane without depending on incidental FTS scores."""
+    room_id = world["ids"]["active_room"]
+
+    def memory(entity_id, size, memory_type="FACT"):
+        return {
+            "memory_id": entity_id, "room_id": room_id,
+            "status": "ACTIVE", "memory_type": memory_type,
+            "claim": "x" * size, "freshness_status": "FRESH",
+            "provenance_refs": [],
+        }
+
+    hard = memory("MEM-BLAST-HARD", hard_size, "POLICY")
+    constraints = [hard] + [
+        memory("MEM-BLAST-POLICY-%02d" % index, 90, "POLICY")
+        for index in range(12)]
+    matches = {}
+    for rank, size in enumerate(direct_sizes, 1):
+        item = memory("MEM-BLAST-USER-%02d" % rank, size)
+        matches[item["memory_id"]] = _fts_match(item, "memories", rank)
+    if alias_size is not None:
+        alias = memory("MEM-BLAST-ALIAS", alias_size)
+        alias_match = _fts_match(alias, "memories", 1)
+        alias_match["candidate"]["query_source"] = "project_alias"
+        matches[alias["memory_id"]] = alias_match
+    monkeypatch.setattr(
+        recall_engine, "_l1_bootstrap",
+        lambda *_args: {
+            "decisions": [], "constraints": constraints,
+            "hard_invariants": [hard]})
+    monkeypatch.setattr(
+        recall_engine, "_l2_relevant",
+        lambda *_args: {"candidates": matches, "index_state": "CURRENT"})
+    return matches, hard
+
+
+@pytest.mark.parametrize("intent", ["HISTORY", "EVIDENCE", "CURRENT_CONTEXT"])
+@pytest.mark.parametrize("rank", [1, 2])
+def test_user_query_evidence_survives_tiny_alias_budget_pressure(
+        recall_engine, world, monkeypatch, intent, rank):
+    # Rank 2 follows a body larger than the entire budget.  A non-fitting hit
+    # must not suppress the next actual user-query evidence or all policy.
+    sizes = ([4000] if rank == 2 else []) + [850]
+    _query_budget_fixture(
+        recall_engine, world, monkeypatch, direct_sizes=sizes)
+    pack = recall_engine.recall({
+        "query": "fastpath evidence", "project_id": "project:sandbox-alpha",
+        "intent": intent, "budget": 1500})
+    assert "MEM-BLAST-USER-%02d" % rank in _ids(pack["included"]["memories"])
+    assert "MEM-BLAST-HARD" in _ids(pack["included"]["constraints"])
+    assert pack["context_chars"] <= 1500
+    assert pack["response_bound"]["serialized_chars"] <= \
+        pack["response_bound"]["hard_limit"]
+
+
+def test_lower_ranked_small_user_hit_cannot_starve_first_user_evidence(
+        recall_engine, world, monkeypatch):
+    _query_budget_fixture(
+        recall_engine, world, monkeypatch,
+        direct_sizes=[850, 1], alias_size=1)
+    pack = recall_engine.recall({
+        "query": "fastpath evidence", "project_id": "project:sandbox-alpha",
+        "intent": "EVIDENCE", "budget": 1500})
+    assert "MEM-BLAST-USER-01" in _ids(pack["included"]["memories"])
+    assert "MEM-BLAST-HARD" in _ids(pack["included"]["constraints"])
+    assert pack["context_chars"] <= 1500
+
+
+@pytest.mark.parametrize(
+    "direct_sizes,alias_size,budget,hard_size,expected_users", [
+        pytest.param([850], None, 1500, 180, {1}, id="alias-no-match"),
+        pytest.param([], 1, 1500, 180, set(), id="alias-only-zero-direct-hit"),
+        pytest.param([], None, 1500, 180, set(), id="background-only"),
+        pytest.param([4000], 1, 8000, 180, {1}, id="large-payload-normal-budget"),
+        pytest.param([850], 1, 600, 180, set(), id="tight-budget-honest-gap"),
+        pytest.param([850], 1, 1500, 900, set(), id="large-hard-constraints"),
+        pytest.param([1450], 1, 1500, 180, set(), id="near-whole-budget-query"),
+        pytest.param([4000], None, 1500, 180, set(), id="oversized-query-only"),
+        pytest.param([1500, 1100], 1, 8000, 180, {1, 2}, id="multiple-user-hits"),
+        pytest.param([100, 850], 1, 1500, 180, {1, 2}, id="small-user-before-rank-two"),
+    ])
+def test_query_budget_attack_matrix_preserves_constraints_and_bounds(
+        recall_engine, world, monkeypatch, direct_sizes, alias_size,
+        budget, hard_size, expected_users):
+    matches, _hard = _query_budget_fixture(
+        recall_engine, world, monkeypatch, direct_sizes=direct_sizes,
+        alias_size=alias_size, hard_size=hard_size)
+    request = {
+        "query": "fastpath evidence", "project_id": "project:sandbox-alpha",
+        "intent": "EVIDENCE", "budget": budget}
+    pack = recall_engine.recall(request)
+    ids = _ids(pack["included"]["memories"])
+    assert {int(entity_id.rsplit("-", 1)[1]) for entity_id in ids
+            if entity_id.startswith("MEM-BLAST-USER-")} == expected_users
+    constraint_ids = _ids(pack["included"]["constraints"])
+    assert "MEM-BLAST-HARD" in constraint_ids
+    assert any(entity_id.startswith("MEM-BLAST-POLICY-")
+               for entity_id in constraint_ids)
+    assert pack["context_chars"] <= budget
+    assert pack["response_bound"]["serialized_chars"] <= \
+        pack["response_bound"]["hard_limit"]
+    assert "latest" not in pack and "winner" not in pack
+    if not direct_sizes and alias_size is None:
+        assert pack["budget_report"]["l2_reserved_chars"] == 0
+    for rank in set(range(1, len(direct_sizes) + 1)) - expected_users:
+        assert "MEM-BLAST-USER-%02d" % rank in _ids(
+            pack["excluded"]["budget"])
+    # Candidate insertion order and repeated calls cannot change selection.
+    matches_copy = dict(reversed(list(matches.items())))
+    monkeypatch.setattr(
+        recall_engine, "_l2_relevant",
+        lambda *_args: {"candidates": matches_copy, "index_state": "CURRENT"})
+    repeat = recall_engine.recall(request)
+    pack.pop("generated_at")
+    repeat.pop("generated_at")
+    assert pack == repeat
+
+
+@pytest.mark.parametrize("ineligible", [
+    "stale", "archived", "superseded_relation", "wrong_project",
+    "rejected_decision",
+])
+def test_ineligible_user_hit_does_not_consume_query_reserve(
+        recall_engine, world, monkeypatch, ineligible):
+    matches, _hard = _query_budget_fixture(
+        recall_engine, world, monkeypatch, direct_sizes=[1, 850])
+    first = matches["MEM-BLAST-USER-01"]
+    if ineligible == "stale":
+        first["entity"]["freshness_status"] = "STALE"
+    elif ineligible == "archived":
+        first["entity"]["status"] = "ARCHIVED"
+    elif ineligible == "superseded_relation":
+        monkeypatch.setattr(
+            recall_engine, "_superseded_ids", lambda _canon: {
+                "MEM-BLAST-USER-01"})
+    elif ineligible == "wrong_project":
+        first["entity"]["room_id"] = world["ids"]["closed_room"]
+    else:
+        first["entity"] = {
+            "decision_id": "MEM-BLAST-USER-01",
+            "room_id": world["ids"]["active_room"],
+            "decision_status": "REJECTED", "title": "rejected",
+            "decision": "cannot become reserve authority", "provenance_refs": [],
+        }
+        first["bucket"] = "decisions"
+    pack = recall_engine.recall({
+        "query": "fastpath evidence", "project_id": "project:sandbox-alpha",
+        "intent": "EVIDENCE", "budget": 1500})
+    ids = _ids([item for items in pack["included"].values() for item in items])
+    assert "MEM-BLAST-USER-02" in ids
+    assert "MEM-BLAST-USER-01" not in ids
+    assert "MEM-BLAST-HARD" in ids
+    assert pack["context_chars"] <= 1500
+
+
+def test_zero_direct_fts_hit_retains_honest_alias_source(
+        recall_engine, world, monkeypatch):
+    calls = []
+    entity_id = world["ids"]["mem_c"]
+
+    def search(_canon, query, _rooms, _types):
+        calls.append(query)
+        candidates = [] if query == "no direct evidence" else [{
+            "entity_id": entity_id, "entity_type": "MEMORY",
+            "score": 1.0, "rank": 1, "excerpt": "alias-only discovery"}]
+        return {"candidates": candidates, "index_state": "CURRENT"}
+
+    monkeypatch.setattr(recall_engine, "_fts_search", search)
+    pack = recall_engine.recall({
+        "query": "no direct evidence", "project_id": "project:sandbox-alpha",
+        "intent": "EVIDENCE", "budget": 8000})
+    assert calls[0] == "no direct evidence" and len(calls) > 1
+    assert entity_id in _ids(pack["included"]["memories"])
+    assert pack["why_recalled"][entity_id]["fts"]["query_source"] == "project_alias"
+    assert "latest" not in pack and "winner" not in pack
+
+
+def test_multiple_hard_invariants_survive_when_query_cannot_fit(
+        recall_engine, world, monkeypatch):
+    _matches, hard = _query_budget_fixture(
+        recall_engine, world, monkeypatch, direct_sizes=[1100])
+    l1 = recall_engine._l1_bootstrap(None, None, None, None)
+    second_hard = dict(hard, memory_id="MEM-BLAST-HARD-SECOND", claim="x" * 140)
+    l1["hard_invariants"].append(second_hard)
+    l1["constraints"].append(second_hard)
+    monkeypatch.setattr(recall_engine, "_l1_bootstrap", lambda *_args: l1)
+    pack = recall_engine.recall({
+        "query": "fastpath evidence", "project_id": "project:sandbox-alpha",
+        "intent": "EVIDENCE", "budget": 1500})
+    constraint_ids = _ids(pack["included"]["constraints"])
+    assert "MEM-BLAST-HARD" in constraint_ids
+    assert "MEM-BLAST-HARD-SECOND" in constraint_ids
+    assert any(entity_id.startswith("MEM-BLAST-POLICY-")
+               for entity_id in constraint_ids)
+    assert "MEM-BLAST-USER-01" in _ids(pack["excluded"]["budget"])
+    assert pack["context_chars"] <= 1500
+
+
+def test_query_wire_overflow_keeps_bounded_exact_identity(
+        recall_engine, world, monkeypatch):
+    matches, _hard = _query_budget_fixture(
+        recall_engine, world, monkeypatch, direct_sizes=[100])
+    matches["MEM-BLAST-USER-01"]["candidate"]["excerpt"] = "wire-only" * 5000
+    pack = recall_engine.recall({
+        "query": "fastpath evidence", "project_id": "project:sandbox-alpha",
+        "intent": "EVIDENCE", "budget": 8000})
+    assert pack["status"] == "EVIDENCE_GAP"
+    assert pack["reason_code"] == "RECALL_RESPONSE_BOUND_EXCEEDED"
+    assert "MEM-BLAST-USER-01" in _ids(pack["primary_entity_locators"])
+    assert "wire-only" not in json.dumps(pack)
+    assert pack["response_bound"]["serialized_chars"] <= \
+        DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS
+
+
+def test_many_user_hits_preserve_existing_hard_invariant_selection(
+        recall_engine, world, monkeypatch):
+    _matches, hard = _query_budget_fixture(
+        recall_engine, world, monkeypatch,
+        direct_sizes=[3700, 3700, 3700], hard_size=480)
+    hard_entities = [dict(hard, memory_id="MEM-HARD-PROTECTED-%d" % index)
+                     for index in range(5)]
+    active = dict(hard, memory_id="MEM-ACTIVE-PROTECTED", claim="x" * 1000)
+    monkeypatch.setattr(recall_engine, "_l1_bootstrap", lambda *_args: {
+        "hard_invariants": hard_entities, "decisions": [],
+        "constraints": hard_entities + [active]})
+    pack = recall_engine.recall({
+        "query": "fastpath evidence", "project_id": "project:sandbox-alpha",
+        "intent": "EVIDENCE", "budget": 12000})
+    constraint_ids = _ids(pack["included"]["constraints"])
+    assert {item["memory_id"] for item in hard_entities}.issubset(constraint_ids)
+    assert active["memory_id"] in constraint_ids
+    assert "MEM-BLAST-USER-01" in _ids(pack["included"]["memories"])
+    assert "MEM-BLAST-USER-03" in _ids(pack["excluded"]["budget"])
+    assert pack["context_chars"] <= 12000
+
+
+def test_background_only_keeps_hard_set_when_active_cannot_coexist(
+        recall_engine, world, monkeypatch):
+    _matches, hard = _query_budget_fixture(
+        recall_engine, world, monkeypatch,
+        direct_sizes=[], alias_size=None, hard_size=227)
+    second = dict(hard, memory_id="MEM-HARD-SECOND", claim="x" * 77)
+    active = dict(hard, memory_id="MEM-ACTIVE-TOO-LARGE", claim="x" * 900)
+    monkeypatch.setattr(recall_engine, "_l1_bootstrap", lambda *_args: {
+        "hard_invariants": [hard, second], "decisions": [],
+        "constraints": [hard, second, active]})
+    pack = recall_engine.recall({
+        "query": "no direct evidence", "project_id": "project:sandbox-alpha",
+        "intent": "EVIDENCE", "budget": 1200})
+    assert _ids(pack["included"]["constraints"]) == {
+        hard["memory_id"], second["memory_id"]}
+    assert active["memory_id"] in _ids(pack["excluded"]["budget"])
+    assert pack["budget_report"]["l2_reserved_chars"] == 0
+    assert pack["budget_report"]["hard_invariant_reserved_chars"] == 400
+    assert pack["context_chars"] <= 1200
+
+
 def test_recall_large_exclusion_fixture_is_compact_deterministic_and_bounded(
         recall_engine, world, monkeypatch):
     room_id = world["ids"]["active_room"]

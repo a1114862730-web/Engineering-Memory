@@ -193,15 +193,17 @@ parallel Canonical state service. Full replay remains the fallback authority.
                 engine._write_mode = True
             try:
                 scan_start = time.perf_counter()
-                latest = engine.checkpoints.load(read_only=True)
-                if latest is not None:
-                    metrics["checkpoint_id"] = latest["checkpoint_id"]
-                    metrics["canonical_revision"] = (
-                        "journal:" + latest["checkpoint_digest"])
-                committed = latest["event_count"] if latest else None
-                events, _head, jstats = engine.journal.load(
-                    committed_event_count=committed, read_only=True)
-                metrics["chain_scan_ms"] = (time.perf_counter() - scan_start) * 1000
+                try:
+                    latest = engine.checkpoints.load(read_only=True)
+                    if latest is not None:
+                        metrics["checkpoint_id"] = latest["checkpoint_id"]
+                        metrics["canonical_revision"] = (
+                            "journal:" + latest["checkpoint_digest"])
+                    committed = latest["event_count"] if latest else None
+                    events, _head, jstats = engine.journal.load(
+                        committed_event_count=committed, read_only=True)
+                finally:
+                    metrics["chain_scan_ms"] = (time.perf_counter() - scan_start) * 1000
                 if jstats.get("partial_detected"):
                     raise RestoreUnsafe("PARTIAL_JOURNAL_TAIL")
                 if latest is not None:
@@ -213,28 +215,38 @@ parallel Canonical state service. Full replay remains the fallback authority.
                         raise CheckpointMismatchError("CHECKPOINT_JOURNAL_MISMATCH")
                 restore_start = time.perf_counter()
                 try:
-                    state, sequence, identity = _restore(engine, events)
+                    try:
+                        state, sequence, identity = _restore(engine, events)
+                    finally:
+                        metrics["restore_ms"] = (time.perf_counter() - restore_start) * 1000
                 except RestoreRejected as exc:
                     metrics["fallback_reason"] = str(exc)
                 else:
                     if not read_only:
                         from runtime.state_commitment import snapshot
                         engine._commitment_base = snapshot(state, sequence)
-                    metrics["restore_ms"] = (time.perf_counter() - restore_start) * 1000
                     metrics["restored_entities"] = state.entity_count()
                     metrics["identity"] = identity
                     metrics["checkpoint_id"] = identity["checkpoint_id"]
                     metrics["canonical_revision"] = identity[
                         "source_canonical_revision"]
                     tail_start = time.perf_counter()
-                    for event in events[sequence:]:
-                        state.validate_payload(event["event_type"], event["payload"])
-                        state.apply_event(event["event_type"], event["payload"])
-                    # Preserve original engine semantics for uncheckpointed
-                    # changes: never label a different state with old revision.
-                    if latest is not None and state.aggregate_digest() != latest["state_digest"]:
-                        raise StateMismatchError("CHECKPOINT_FINAL_STATE_MISMATCH")
-                    metrics["tail_replay_ms"] = (time.perf_counter() - tail_start) * 1000
+                    try:
+                        for event in events[sequence:]:
+                            state.validate_payload(event["event_type"], event["payload"])
+                            state.apply_event(event["event_type"], event["payload"])
+                        # Preserve original engine semantics for uncheckpointed
+                        # changes: never label a different state with old revision.
+                        if latest is not None and state.aggregate_digest() != latest["state_digest"]:
+                            raise StateMismatchError("CHECKPOINT_FINAL_STATE_MISMATCH")
+                        # Keep the restore source in identity; top-level diagnostics
+                        # describe the state after verified tail replay.
+                        if latest is not None:
+                            metrics["checkpoint_id"] = latest["checkpoint_id"]
+                            metrics["canonical_revision"] = (
+                                "journal:" + latest["checkpoint_digest"])
+                    finally:
+                        metrics["tail_replay_ms"] = (time.perf_counter() - tail_start) * 1000
                     metrics["tail_events"] = len(events) - sequence
                     metrics["replay_executed"] = len(events) - sequence
                     metrics["path"] = "RESTORE_PLUS_TAIL" if sequence < len(events) else "DIRECT_RESTORE"

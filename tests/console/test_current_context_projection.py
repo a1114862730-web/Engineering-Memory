@@ -1,3 +1,5 @@
+import pytest
+
 from console.console_runtime.current_context_projection import (
     PROJECTION_VERSION, build_current_context_projection, empty_projection,
 )
@@ -1249,3 +1251,155 @@ def test_parallel_lanes_are_bounded_navigation_only_and_linear_per_lane():
     } for lane in lanes)
     assert "large" not in repr(lanes)
     assert "history" not in repr(lanes)
+
+
+@pytest.mark.parametrize("missing_field", (
+    "active_goal", "current_phase", "latest_decision", "next_action",
+    "blockers",
+))
+def test_mainline_anchor_required_fields_cannot_come_from_legacy_fallbacks(
+        missing_field):
+    older = _chain_candidate("CAND-VALID-ANCHOR", "2026-09-08T01:00:00Z", "1")
+    newer = _chain_candidate("CAND-INCOMPLETE-ANCHOR", "2026-09-08T02:00:00Z", "2")
+    state = _lane_state(
+        active_goal="GOAL-UNAUTHORIZED-REPLACEMENT", phase="NEW-PHASE",
+        decision="NEW-DECISION", action="NEW-ACTION")
+    state.pop(missing_field)
+    state["resume_phase"] = "NEW-PHASE"
+    incomplete = _lane_case_receipt(
+        "2", "GOAL-UNAUTHORIZED-REPLACEMENT", "MAINLINE_NAVIGATION", state)
+    incomplete.update({
+        "decisions": ["NEW-DECISION"],
+        "next_actions": ["NEW-ACTION"],
+        "unresolved": [],
+    })
+    receipts = {
+        older["candidate_id"]: _lane_case_receipt(
+            "1", "GOAL-VALID", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-VALID", action="KEEP-VALID-ACTION")),
+        newer["candidate_id"]: incomplete,
+    }
+
+    for candidates in ([older, newer], [newer, older]):
+        projection = _build(candidates, receipts)["projection"]
+        assert projection["active_goal"]["value"] == "GOAL-VALID"
+        assert projection["next_action"]["value"] == "KEEP-VALID-ACTION"
+        assert projection["parallel_lanes"] == []
+
+
+def test_newer_five_field_navigation_without_lane_state_keeps_valid_anchor():
+    older = _chain_candidate("CAND-OLDER-SIX-FIELDS", "2026-09-08T01:00:00Z", "3")
+    newer = _chain_candidate("CAND-NEWER-FIVE-FIELDS", "2026-09-08T02:00:00Z", "4")
+    state = _lane_state(active_goal="GOAL-MAIN", action="NEW-PHASE-B-ACTION")
+    state.pop("lane_state")
+    receipts = {
+        older["candidate_id"]: _lane_case_receipt(
+            "3", "GOAL-MAIN", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-MAIN", action="CONTINUE-OBSERVATION")),
+        newer["candidate_id"]: _lane_case_receipt(
+            "4", "GOAL-MAIN", "MAINLINE_NAVIGATION", state),
+    }
+
+    for candidates in ([older, newer], [newer, older]):
+        projection = _build(candidates, receipts)["projection"]
+        assert projection["next_action"]["value"] == "CONTINUE-OBSERVATION"
+        assert projection["next_action"]["source"]["receipt_id"] == "EFR-" + "3" * 32
+
+
+@pytest.mark.parametrize("later_observed_at, expected_marker", (
+    ("2026-09-08T02:00:00Z", "6"),
+    ("2026-09-08T00:30:00Z", "5"),
+    ("2026-09-08T08:30:00+08:00", "5"),
+))
+def test_two_committed_navigation_receipts_follow_observation_time(
+        later_observed_at, expected_marker):
+    older = _chain_candidate("CAND-OLDER-COMMIT", "2026-09-08T03:00:00Z", "5")
+    newer = _chain_candidate("CAND-LATER-COMMIT", "2026-09-08T04:00:00Z", "6")
+    older["canonical_refs"] = {
+        "checkpoint_id": "CHK-OLD", "canonical_revision": "journal:" + "5" * 64,
+    }
+    newer["canonical_refs"] = {
+        "checkpoint_id": "CHK-NEW", "canonical_revision": "journal:" + "6" * 64,
+    }
+    receipts = {}
+    for candidate, marker, observed_at in (
+            (older, "5", "2026-09-08T01:00:00Z"),
+            (newer, "6", later_observed_at)):
+        receipt = _lane_case_receipt(
+            marker, "GOAL-MAIN", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-MAIN", phase="PHASE-" + marker,
+                        action="ACTION-" + marker))
+        receipt["extensions"] = {"observation": {"observed_at": observed_at}}
+        receipts[candidate["candidate_id"]] = receipt
+
+    for candidates in ([older, newer], [newer, older]):
+        projection = _build(candidates, receipts)["projection"]
+        assert projection["next_action"]["value"] == "ACTION-" + expected_marker
+        assert projection["current_phase"]["value"] == "PHASE-" + expected_marker
+        assert projection["next_action"]["source"]["receipt_id"] == (
+            "EFR-" + expected_marker * 32)
+
+
+@pytest.mark.parametrize("receipt_type", ("MAINLINE_NAVIGATION", "CONSTRUCTION"))
+@pytest.mark.parametrize("lane_state", ([], {}, "UNKNOWN"))
+def test_invalid_lane_state_is_ineligible_without_breaking_fresh_projection(
+        receipt_type, lane_state):
+    older = _chain_candidate("CAND-VALID-LANE", "2026-09-08T01:00:00Z", "7")
+    newer = _chain_candidate("CAND-INVALID-LANE", "2026-09-08T02:00:00Z", "8")
+    state = _lane_state(lane_state=lane_state)
+    if receipt_type == "MAINLINE_NAVIGATION":
+        state["active_goal"] = "GOAL-INVALID-LANE"
+    receipts = {
+        older["candidate_id"]: _lane_case_receipt(
+            "7", "GOAL-MAIN", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-MAIN", action="KEEP-MAIN")),
+        newer["candidate_id"]: _lane_case_receipt(
+            "8", "GOAL-INVALID-LANE", receipt_type, state),
+    }
+
+    projection = _build([older, newer], receipts)["projection"]
+    assert projection["active_goal"]["value"] == "GOAL-MAIN"
+    assert projection["next_action"]["value"] == "KEEP-MAIN"
+    assert projection["parallel_lanes"] == []
+
+
+@pytest.mark.parametrize("candidate_change", (
+    {"status": "READY_FOR_REVIEW"},
+    {"canonical_refs": {}},
+    {"approved_at": "NOT-A-TIMESTAMP"},
+))
+def test_complete_navigation_still_requires_approved_bound_orderable_candidate(
+        candidate_change):
+    older = _chain_candidate("CAND-VALID-GATES", "2026-09-08T01:00:00Z", "9")
+    newer = _chain_candidate("CAND-INVALID-GATES", "2026-09-08T02:00:00Z", "A")
+    newer.update(candidate_change)
+    receipts = {
+        older["candidate_id"]: _lane_case_receipt(
+            "9", "GOAL-MAIN", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-MAIN", action="KEEP-MAIN")),
+        newer["candidate_id"]: _lane_case_receipt(
+            "A", "GOAL-MAIN", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-MAIN", action="INELIGIBLE-ACTION")),
+    }
+
+    projection = _build([older, newer], receipts)["projection"]
+    assert projection["next_action"]["value"] == "KEEP-MAIN"
+
+
+@pytest.mark.parametrize("active_goal", ([], {}, "", "   "))
+def test_invalid_mainline_goal_identity_cannot_break_or_replace_valid_anchor(
+        active_goal):
+    older = _chain_candidate("CAND-GOAL-VALID", "2026-09-08T01:00:00Z", "B")
+    newer = _chain_candidate("CAND-GOAL-INVALID", "2026-09-08T02:00:00Z", "C")
+    receipts = {
+        older["candidate_id"]: _lane_case_receipt(
+            "B", "GOAL-MAIN", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal="GOAL-MAIN", action="KEEP-MAIN")),
+        newer["candidate_id"]: _lane_case_receipt(
+            "C", "GOAL-OTHER", "MAINLINE_NAVIGATION",
+            _lane_state(active_goal=active_goal, action="INVALID-GOAL-ACTION")),
+    }
+
+    projection = _build([older, newer], receipts)["projection"]
+    assert projection["active_goal"]["value"] == "GOAL-MAIN"
+    assert projection["next_action"]["value"] == "KEEP-MAIN"

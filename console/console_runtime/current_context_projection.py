@@ -13,7 +13,10 @@ from ingestion.envelope import payload_to_bytes, validate_envelope
 from ingestion.receipt import load_envelope
 from runtime.jcs import canonical_json
 
-from .contracts import CURRENT_CONTEXT_LANE_STATES, receipt_semantic_profile
+from .contracts import (
+    CURRENT_CONTEXT_LANE_STATES, MAINLINE_NAVIGATION_REQUIRED_FIELDS,
+    receipt_semantic_profile,
+)
 from .goal_projection import approved_closeout_candidate
 from .receipt_schema import normalize_receipt
 
@@ -390,6 +393,7 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
         receipt_type = _action_name(receipt.get("receipt_type"))
         state, _state_prefix = _exact_goal_state(receipt)
         if (receipt_type == _MAINLINE_NAVIGATION_RECEIPT_TYPE
+                and isinstance(state.get("active_goal"), str)
                 and state.get("active_goal") in closed_goal_ids):
             continue
         conditional = eligibility == "CONDITIONAL"
@@ -452,18 +456,21 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
 
 
 def _valid_mainline_anchor(source):
-    required = {
-        "active_goal", "lane_state", "current_phase", "latest_decision",
-        "next_action", "blockers",
-    }
-    values = source["values"]
+    state, _state_prefix = _exact_goal_state(source["receipt"])
     return bool(
         _action_name(source["receipt"].get("receipt_type"))
         == _MAINLINE_NAVIGATION_RECEIPT_TYPE
         and source["candidate"].get("status") == "APPROVED"
         and _checkpoint_bound(source["candidate"])
-        and required.issubset(values)
-        and values["lane_state"][0] in _LANE_STATES
+        # Only explicit navigation state can establish a mainline anchor.
+        # Legacy goal/decision/action/unresolved and resume_phase fallbacks
+        # remain available to ordinary Receipts, never to this authority gate.
+        and all(field in state and state[field] is not None
+                for field in MAINLINE_NAVIGATION_REQUIRED_FIELDS)
+        and isinstance(state["active_goal"], str)
+        and bool(state["active_goal"].strip())
+        and isinstance(state["lane_state"], str)
+        and state["lane_state"] in _LANE_STATES
         and _valid_rfc3339_utc_comparable(source["timestamp"])
     )
 
@@ -511,7 +518,9 @@ def _parallel_lanes(sources, primary_goal, evidence_gaps):
             continue
         lane_state = source["values"]["lane_state"][0]
         goal_id = source["receipt"].get("goal_id")
-        if not goal_id or goal_id == primary_goal or lane_state not in _LANE_STATES:
+        if (not goal_id or goal_id == primary_goal
+                or not isinstance(lane_state, str)
+                or lane_state not in _LANE_STATES):
             continue
         by_goal.setdefault(goal_id, []).append(source)
 
