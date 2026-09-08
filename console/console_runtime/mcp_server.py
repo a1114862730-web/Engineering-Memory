@@ -53,6 +53,7 @@ from mcp.types import (CallToolRequest, CallToolResult, JSONRPCResponse,
                        ListToolsRequest, TextContent, ToolAnnotations)
 
 from .bootstrap import restore_engineering_context
+from .distribution import standard_discovery_locator_path
 from .gateway_contracts import (DELEGATION_MODES, GatewayError,
                                 MAX_TOOL_STRING_CHARS)
 from .orchestrator import (EXACT_LOOKUP_MAX_SERIALIZED_CHARS,
@@ -1130,13 +1131,8 @@ def discovery_locator_path(*, environ=None, home_dir=None):
     override = environment.get("EMH_DISCOVERY_LOCATOR")
     if override:
         return Path(override)
-    base = (environment.get("XDG_CONFIG_HOME")
-            or environment.get("LOCALAPPDATA")
-            or environment.get("APPDATA"))
-    if base:
-        return Path(base) / "emh" / "locator.json"
-    home = Path.home() if home_dir is None else Path(home_dir)
-    return home / ".config" / "emh" / "locator.json"
+    return standard_discovery_locator_path(
+        environ=environment, home_dir=home_dir)
 
 
 def build_discovery_locator(*, host="127.0.0.1", port=DEFAULT_MCP_PORT,

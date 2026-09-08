@@ -7,6 +7,9 @@ from pathlib import Path
 from . import paths
 
 
+DISCOVERY_LOCATOR_ENV = "EMH_DISCOVERY_LOCATOR"
+
+
 class DistributionMode(str, Enum):
     SOURCE_DEVELOPMENT = "SOURCE_DEVELOPMENT"
     RELEASE = "RELEASE"
@@ -20,6 +23,18 @@ class CarrierKind(str, Enum):
 
 def _resolved(value):
     return Path(value).expanduser().resolve(strict=False)
+
+
+def standard_discovery_locator_path(*, environ=None, home_dir=None):
+    """Return the standard per-user locator without consulting its override."""
+    environment = os.environ if environ is None else environ
+    base = (environment.get("XDG_CONFIG_HOME")
+            or environment.get("LOCALAPPDATA")
+            or environment.get("APPDATA"))
+    if base:
+        return Path(base) / "emh" / "locator.json"
+    home = Path.home() if home_dir is None else Path(home_dir)
+    return home / ".config" / "emh" / "locator.json"
 
 
 def is_within(path, root):
@@ -65,6 +80,7 @@ class DistributionRoots:
             "EMH_RUN_DIR": str(self.runtime_root),
             "EMH_READMODEL_DIR": str(
                 self.data_root / "readmodel" / "generated-v0.1"),
+            DISCOVERY_LOCATOR_ENV: str(standard_discovery_locator_path()),
         })
         return environment
 

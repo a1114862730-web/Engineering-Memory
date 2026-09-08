@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -9,7 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
 
 from console_runtime import paths
 from console_runtime.distribution import (
-    CarrierKind, DistributionMode, DistributionRoots, resolve_carrier,
+    CarrierKind, DISCOVERY_LOCATOR_ENV, DistributionMode, DistributionRoots,
+    resolve_carrier, standard_discovery_locator_path,
+)
+from console_runtime.mcp_server import (
+    discovery_locator_path, publish_discovery_locator,
 )
 from runtime.schema_gate import default_schema_dir
 
@@ -17,7 +22,7 @@ from runtime.schema_gate import default_schema_dir
 ROOT_ENV = (
     "EMH_INSTALL_ROOT", "EMH_RESOURCE_ROOT", "EMH_DATA_ROOT",
     "EMH_RUNTIME_ROOT", "EMH_CONFIG_ROOT", "EMH_CANONICAL_ROOT",
-    "EMH_RUN_DIR", "EMH_READMODEL_DIR",
+    "EMH_RUN_DIR", "EMH_READMODEL_DIR", DISCOVERY_LOCATOR_ENV,
 )
 
 
@@ -109,6 +114,83 @@ def test_source_carrier_preserves_inherited_legacy_root_compatibility(
     assert paths.canonical_root() == legacy_roots["EMH_CANONICAL_ROOT"]
     assert paths.run_dir() == legacy_roots["EMH_RUN_DIR"]
     assert paths.readmodel_dir() == legacy_roots["EMH_READMODEL_DIR"]
+
+
+def test_release_discovery_publishes_and_reads_standard_user_locator(
+        tmp_path, monkeypatch):
+    repository = Path(__file__).resolve().parents[2]
+    base = tmp_path / "release discovery layout with spaces"
+    foreign = tmp_path / "foreign cwd with spaces"
+    foreign.mkdir()
+    standard_config = tmp_path / "standard user config with spaces"
+    legacy_locator = (
+        tmp_path / "synthetic legacy checkout" / "config" / "locator.json")
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("APPDATA", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(standard_config))
+    monkeypatch.setenv(DISCOVERY_LOCATOR_ENV, str(legacy_locator))
+    roots = DistributionRoots.resolve(
+        install_root=base / "install", resource_root=base / "resources",
+        data_root=base / "data", runtime_root=base / "runtime",
+        config_root=base / "config")
+    spec = resolve_carrier(
+        "DISCOVERY", roots=roots,
+        interpreter=roots.install_root / "python.exe",
+        mode=DistributionMode.RELEASE)
+    authoritative_locator = standard_config / "emh" / "locator.json"
+
+    assert standard_discovery_locator_path() == authoritative_locator
+    assert Path(spec.environment[DISCOVERY_LOCATOR_ENV]) == authoritative_locator
+    _apply_environment(monkeypatch, spec.environment)
+    published = publish_discovery_locator(
+        cli_entry=roots.install_root / "console" / "emh.py")
+    environment = os.environ.copy()
+    completed = subprocess.run(
+        [sys.executable, str(repository / "console" / "emh.py"),
+         "discover", "--json"],
+        shell=False, cwd=foreign, env=environment, text=True,
+        capture_output=True, timeout=60)
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == published
+    assert discovery_locator_path(environ=environment) == authoritative_locator
+    assert authoritative_locator.is_file()
+    assert legacy_locator.exists() is False
+
+
+def test_source_discovery_preserves_custom_locator_compatibility(
+        tmp_path, monkeypatch):
+    repository = Path(__file__).resolve().parents[2]
+    foreign = tmp_path / "source foreign cwd with spaces"
+    foreign.mkdir()
+    standard_config = tmp_path / "source standard config"
+    custom_locator = (
+        tmp_path / "source custom locator" / "locator.json")
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("APPDATA", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(standard_config))
+    monkeypatch.setenv(DISCOVERY_LOCATOR_ENV, str(custom_locator))
+    roots = DistributionRoots.resolve(
+        install_root=repository, resource_root=tmp_path / "resources",
+        data_root=tmp_path / "data", runtime_root=tmp_path / "runtime",
+        config_root=tmp_path / "config")
+    spec = resolve_carrier(
+        "DISCOVERY", roots=roots, interpreter=Path(sys.executable).resolve(),
+        mode=DistributionMode.SOURCE_DEVELOPMENT)
+
+    assert DISCOVERY_LOCATOR_ENV not in spec.environment
+    _apply_environment(monkeypatch, spec.environment)
+    published = publish_discovery_locator(
+        cli_entry=repository / "console" / "emh.py")
+    completed = subprocess.run(
+        [*spec.command(), "discover", "--json"], shell=False, cwd=foreign,
+        env=os.environ.copy(), text=True, capture_output=True, timeout=60)
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == published
+    assert discovery_locator_path() == custom_locator
+    assert custom_locator.is_file()
+    assert (standard_config / "emh" / "locator.json").exists() is False
 
 
 def test_four_carriers_use_explicit_interpreter_and_structured_argv(tmp_path):

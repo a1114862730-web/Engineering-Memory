@@ -30,12 +30,12 @@ If the new root variables are absent, existing source behavior remains:
 - Read Model defaults to `<checkout>/readmodel/generated-v0.1`.
 
 In `SOURCE_DEVELOPMENT`, existing narrow overrides (`EMH_CANONICAL_ROOT`,
-`EMH_RUN_DIR` and `EMH_READMODEL_DIR`) retain precedence for compatibility
-with isolated tests and current deployment wrappers. Source carrier specs set
-an explicit child-process `PYTHONPATH` containing `<install_root>/console` and
-`<install_root>` and do not use isolated mode, so all four carriers are
-independent of the caller's working directory without changing global
-environment state.
+`EMH_RUN_DIR`, `EMH_READMODEL_DIR` and `EMH_DISCOVERY_LOCATOR`) retain
+precedence for compatibility with isolated tests and current deployment
+wrappers. Source carrier specs set an explicit child-process `PYTHONPATH`
+containing `<install_root>/console` and `<install_root>` and do not use isolated
+mode, so all four carriers are independent of the caller's working directory
+without changing global environment state.
 
 ## Release-candidate behavior
 
@@ -48,8 +48,17 @@ Release carrier specs normalize inherited narrow overrides in the child
 environment: `EMH_CANONICAL_ROOT` becomes `<data_root>/canonical-main`,
 `EMH_READMODEL_DIR` becomes `<data_root>/readmodel/generated-v0.1`, and
 `EMH_RUN_DIR` becomes `<runtime_root>`. Parent-process legacy values therefore
-cannot escape the five explicit Release roots. This normalization is
+cannot redirect those Release-owned locations. This normalization is
 Release-only and does not remove Source Development compatibility.
+
+The discovery locator is a separate standard per-user authority, not a sixth
+Distribution Root and not necessarily a child of any of the five roots. Its
+authoritative location is selected by the existing user-configuration order:
+`XDG_CONFIG_HOME`, then `LOCALAPPDATA`, then `APPDATA`, with
+`<home>/.config/emh/locator.json` as the fallback. Release carrier specs set
+`EMH_DISCOVERY_LOCATOR` to that derived standard path, so an arbitrary inherited
+`EMH_DISCOVERY_LOCATOR` cannot redirect either locator publication or discovery
+readback. `SOURCE_DEVELOPMENT` continues to honor an explicit locator override.
 
 The distribution entrypoint is represented by an executable identity, not a
 shell command. A carrier specification contains:

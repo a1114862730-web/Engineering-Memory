@@ -8,6 +8,8 @@ RESULT: CONSTRUCTION_PASS_CANDIDATE
 PLATFORM: WINDOWS_X64
 BASELINE: 27973a547ec80918e041063562785d3b48971a9a
 PRODUCTION_DISTRIBUTION_ROUTE_SELECTED: false
+LATEST_TASK: TASK-EMH-ZERO-TO-READY-PHASE-2-FOUNDATION-DISCOVERY-LOCATOR-BOUNDED-CORRECTION-2
+LATEST_RESULT: CORRECTION_2_PASS_CANDIDATE
 ```
 
 The package establishes and tests a Windows x64 foundation candidate. It is
@@ -57,6 +59,68 @@ The correction retains the claim boundary: this is a Windows x64 Phase 2
 Foundation Candidate. It does not claim Hermetic Release Ready, Installer
 Ready, Clean Machine Ready, Cross-platform Ready or a selected production
 route.
+
+GPT-6 then performed a local re-review of
+`eca54319ab7bf3fb2a5954da6e173a7661b9d92a..1521c151ba2546846b828be0ff867bfd21e1c6af`.
+R2 Source carriers, R3 Preflight schema, Hermetic, Native, Preflight and the
+official full suite passed, but the review remained `FAIL` because an inherited
+`EMH_DISCOVERY_LOCATOR` could still redirect Release publication and readback
+to an arbitrary legacy checkout.
+
+```yaml
+LOCAL_REREVIEW:
+  result: FAIL
+  reviewer: GPT-6_HIGH
+  reviewed_range:
+    baseline: eca54319ab7bf3fb2a5954da6e173a7661b9d92a
+    candidate: 1521c151ba2546846b828be0ff867bfd21e1c6af
+  remaining_required_change:
+    - R1_REMAINING_DISCOVERY_LOCATOR_OVERRIDE_ESCAPE
+
+CORRECTION_2:
+  status: CORRECTION_2_PASS_CANDIDATE
+  implementation: RELEASE_NORMALIZE_TO_STANDARD_USER_CONFIG_AUTHORITY
+  evidence:
+    arbitrary_inherited_locator_escape: false
+    standard_user_locator_is_distribution_root: false
+    release_publisher_authoritative_path: true
+    release_discovery_readback_same_path: true
+    source_custom_locator_compatibility: true
+    second_path_attack: EMH_RUN_DIR_NORMALIZED
+    additional_material_release_path_escape: none_found
+    source_carriers_from_foreign_cwd: 4/4 PASS
+    release_carriers_from_fresh_candidate: 4/4 PASS
+    sanitized_path: C:\Windows\System32
+    private_runtime_version: 3.11.9
+    private_runtime_archive_sha256: 009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b
+    private_runtime_external_sys_path: []
+    private_runtime_host_site_packages_escape: false
+    preflight_schema_packaged: true
+    valid_preflight_output_schema_validation: PASS
+    missing_evaluation_id_schema_validation: REJECTED
+    invalid_READY_status_schema_validation: REJECTED
+    preflight_side_effect_free: true
+    preflight_deterministic: true
+    corrupted_sqlite_status: ERROR
+    sqlite_wal_created: false
+    sqlite_shm_created: false
+    writer_lock_created: false
+    sqlite_fts5: PASS
+    sqlite_json: PASS
+    native_origins_inside_candidate: true
+    official_unittest_stage_1: 245 passed
+    official_unittest_stage_2: 287 passed
+    official_pytest_stage: 771 passed, 2 warnings
+    official_schema_validator: 31 valid accepted, 30 invalid rejected, 5 temporal and 47 special checks passed
+    official_goal0_checks: 28 passed
+    official_full_repository_suite: PASS
+    failures: 0
+```
+
+The preserved review chain is therefore: Initial Construction -> GPT-6 FAIL
+#1 (R1/R2/R3) -> Correction #1 -> GPT-6 Local Re-review FAIL (remaining
+`EMH_DISCOVERY_LOCATOR` escape) -> Correction #2. Correction #2 does not reopen
+R2, R3, Hermetic, Native, Preflight, GatewayOnly or S06-S10 architecture.
 
 ## S03 — Root separation
 
@@ -213,7 +277,8 @@ orchestration, host-client or executor friction.
 construction_return_claimed_count: 8
 committed_construction_item_count: 6
 uncommitted_item_detail: NOT_IN_COMMITTED_CONSTRUCTION_LOG
-correction_new_friction_count: 0
+correction_1_new_friction_count: 0
+correction_2_new_friction_count: 3
 ```
 
 ```yaml
@@ -253,6 +318,24 @@ correction_new_friction_count: 0
   impact: Scratch cleanup could not use deletion.
   disposition: FIXED_IN_SCOPE
   suggested_fix: Move the exact verified scratch directory to an isolated temporary path.
+- id: F-P2-C2-01
+  category: EXECUTOR_SELF_ERROR
+  observation: The first read-only Bootstrap carrier call did not retain its running-session handle.
+  impact: Its successful output could not be captured for evidence.
+  disposition: FIXED_IN_SCOPE
+  suggested_fix: Preserve the session identifier before waiting for long-running CLI output.
+- id: F-P2-C2-02
+  category: EXECUTOR_SELF_ERROR
+  observation: One Windows search used a shell-style wildcard path that rg rejected.
+  impact: The focused search returned a carrier error after other requested output had completed.
+  disposition: FIXED_IN_SCOPE
+  suggested_fix: Use rg directory roots with include globs instead of wildcard path arguments on Windows.
+- id: F-P2-C2-03
+  category: HOST_CLIENT_EXTERNAL
+  observation: Host policy rejected a disposable interpreter-copy probe and later rejected recursive cleanup of the verified fresh candidate.
+  impact: The first probe did not start; the verified candidate remains isolated under the system temporary directory without entering the worktree.
+  disposition: DIAGNOSED_NO_PRODUCT_DEFECT
+  suggested_fix: Use the required fresh candidate directly and retain the exact isolated temporary artifact when host cleanup policy denies deletion.
 ```
 
 ## Unresolved
