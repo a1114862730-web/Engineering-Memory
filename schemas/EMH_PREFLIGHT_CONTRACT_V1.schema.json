@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-memory.local/schemas/EMH_PREFLIGHT_CONTRACT_V1.schema.json",
+  "title": "EMH Preflight Contract V1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "evaluation_id", "distribution", "target",
+    "host_environment", "roots", "preflight", "warnings", "unavailable_fields"
+  ],
+  "properties": {
+    "schema_version": {"const": "EMH_PREFLIGHT_CONTRACT_V1"},
+    "evaluation_id": {"type": "string", "pattern": "^PREFLIGHT-[A-F0-9]{24}$"},
+    "distribution": {
+      "type": "object", "additionalProperties": false,
+      "required": ["mode", "emh_version"],
+      "properties": {
+        "mode": {"enum": ["SOURCE_DEVELOPMENT", "RELEASE"]},
+        "emh_version": {"type": "string", "minLength": 1}
+      }
+    },
+    "target": {
+      "type": "object", "additionalProperties": false,
+      "required": ["deployment_profile", "requested_integrations"],
+      "properties": {
+        "deployment_profile": {"enum": ["CORE_ONLY", "LOCAL_CONSOLE", "GATEWAY_ONLY", "REMOTE_TUNNEL"]},
+        "requested_integrations": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+      }
+    },
+    "host_environment": {
+      "type": "object", "additionalProperties": false,
+      "required": ["os", "arch"],
+      "properties": {"os": {"type": "string"}, "arch": {"type": "string"}}
+    },
+    "roots": {
+      "type": "object", "additionalProperties": false,
+      "required": ["install_root", "resource_root", "data_root", "runtime_root", "config_root"],
+      "properties": {
+        "install_root": {"type": "string"}, "resource_root": {"type": "string"},
+        "data_root": {"type": "string"}, "runtime_root": {"type": "string"},
+        "config_root": {"type": "string"}
+      }
+    },
+    "preflight": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "summary", "requirements"],
+      "properties": {
+        "status": {"enum": ["BLOCKED", "DEGRADED", "SATISFIED", "ERROR"]},
+        "summary": {"type": "string"},
+        "requirements": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["id", "owner", "status", "blocks", "blocking", "verification"],
+            "properties": {
+              "id": {"type": "string"},
+              "owner": {"enum": ["EMH", "HOST_ENVIRONMENT", "USER", "USER_AI", "EXTERNAL_PLATFORM"]},
+              "status": {"enum": ["BLOCKED", "DEGRADED", "SATISFIED", "ERROR"]},
+              "blocks": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+              "blocking": {"type": "boolean"},
+              "verification": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "warnings": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "unavailable_fields": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+  }
+}

@@ -42,7 +42,8 @@ if _WORKSPACE not in sys.path:
     sys.path.insert(0, _WORKSPACE)
 
 from .api import create_app
-from .paths import canonical_root, ensure_run_dir, log_path, pid_path, run_dir
+from .paths import (canonical_root, ensure_run_dir, log_path, pid_path,
+                    resource_root, run_dir)
 from .security import load_or_create_token, loopback_only
 
 DEFAULT_PORT = 8787
@@ -94,7 +95,7 @@ def main(argv=None):
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
     static_dir = None if args.no_static else (
-        args.static_dir or str(Path(__file__).resolve().parents[1] / "ui" / "dist"))
+        args.static_dir or str(resource_root() / "console" / "ui" / "dist"))
     app = create_app(static_dir=static_dir)
 
     pid_path().write_text(str(os.getpid()), encoding="ascii")

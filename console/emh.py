@@ -31,6 +31,8 @@ from console_runtime.material_mainline import MaterialMainline
 from console_runtime.mcp_server import read_discovery_locator
 from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.paths import canonical_root, run_dir
+from console_runtime.distribution import DistributionMode, DistributionRoots
+from console_runtime.preflight import evaluate_preflight
 from console_runtime.projects import (ProjectResolutionError, known_projects,
                                       resolve_project,
                                       SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
@@ -70,6 +72,29 @@ def _gateway():
 
 def _transport_bindings():
     return TransportPrincipalBindings()
+
+
+def cmd_preflight(args):
+    """Evaluate the explicit Zero-to-Ready target without mutating any root."""
+    roots = DistributionRoots.resolve(
+        install_root=args.install_root,
+        resource_root=args.resource_root,
+        data_root=args.data_root,
+        runtime_root=args.runtime_root,
+        config_root=args.config_root)
+    try:
+        result = evaluate_preflight(
+            roots=roots, mode=args.mode,
+            deployment_profile=args.deployment_profile,
+            requested_integrations=args.integration,
+            interpreter=args.interpreter,
+            emh_version=args.emh_version)
+    except ValueError as exc:
+        print(json.dumps({"status": "ERROR", "message": str(exc)},
+                         ensure_ascii=False, indent=2))
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result["preflight"]["status"] != "ERROR" else 2
 
 
 # ---------------------------------------------------------------------------
@@ -601,6 +626,22 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status", help="系统健康").set_defaults(fn=cmd_status)
+    p = sub.add_parser(
+        "preflight", help="Zero-to-Ready 只读、零副作用目标检查")
+    p.add_argument("--mode", choices=[item.value for item in DistributionMode],
+                   required=True)
+    p.add_argument("--deployment-profile",
+                   choices=["CORE_ONLY", "LOCAL_CONSOLE", "GATEWAY_ONLY",
+                            "REMOTE_TUNNEL"], required=True)
+    p.add_argument("--install-root", required=True)
+    p.add_argument("--resource-root", required=True)
+    p.add_argument("--data-root", required=True)
+    p.add_argument("--runtime-root", required=True)
+    p.add_argument("--config-root", required=True)
+    p.add_argument("--interpreter", default=None)
+    p.add_argument("--integration", action="append", default=[])
+    p.add_argument("--emh-version", default="UNKNOWN")
+    p.set_defaults(fn=cmd_preflight)
     p = sub.add_parser(
         "discover", help="机器级 EMH 定位（不要求 repo 或 Project）")
     p.add_argument("--json", action="store_true",

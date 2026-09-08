@@ -13,6 +13,7 @@ SNAPSHOT 是 checkpoint-bound read context，不入事件流，因此不在 crea
 （CREATE 与 lifecycle resulting-state 均通过 CanonicalState.validate_payload 调用）。
 """
 import json
+import os
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -21,7 +22,13 @@ from referencing.exceptions import NoSuchResource
 
 from .envelope import ENTITY_TYPES
 
-SCHEMA_DIR = Path(__file__).resolve().parents[1] / "schema" / "v0.1"
+
+
+def default_schema_dir():
+    """Resolve immutable schemas from the explicit release resource root."""
+    resource_root = os.environ.get("EMH_RESOURCE_ROOT")
+    root = Path(resource_root) if resource_root else Path(__file__).resolve().parents[1]
+    return root / "schema" / "v0.1"
 
 # 7 类 event-sourced 实体 -> 冻结 schema 文件名（schema/v0.1 目录）
 ENTITY_SCHEMA_FILES = {
@@ -48,7 +55,7 @@ class SchemaGate:
     """
 
     def __init__(self, schema_dir=None):
-        schema_dir = Path(schema_dir) if schema_dir is not None else SCHEMA_DIR
+        schema_dir = Path(schema_dir) if schema_dir is not None else default_schema_dir()
         if not schema_dir.is_dir():
             raise SchemaGateError("schema gate 无法定位冻结 schema 目录: %s" % schema_dir)
         self.schema_dir = schema_dir

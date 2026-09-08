@@ -145,14 +145,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="emh-resident", description="EMH Resident watchdog (loopback)")
     parser.add_argument("--console-dir", default=None)
+    parser.add_argument("--runtime-root", default=None)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--backoff-seconds", type=int, default=BACKOFF_SECONDS)
     parser.add_argument("--autostart-task", default=AUTOSTART_TASK_NAME)
     args = parser.parse_args(argv)
 
     console_dir = Path(args.console_dir or Path(__file__).resolve().parents[1])
+    runtime = Path(args.runtime_root) if args.runtime_root else console_dir / "run"
     action = watchdog_check_once(
-        console_dir / "run", args.autostart_task, port=args.port,
+        runtime, args.autostart_task, port=args.port,
         backoff_seconds=args.backoff_seconds)
     print("WATCHDOG_ACTION=%s" % action)
     # restart_failed 非 0 退出：计划任务/日志失败可见性

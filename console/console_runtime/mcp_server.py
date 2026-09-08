@@ -1145,8 +1145,11 @@ def build_discovery_locator(*, host="127.0.0.1", port=DEFAULT_MCP_PORT,
     loopback_only(host)
     if not 1 <= int(port) <= 65535:
         raise ValueError("port must be in [1, 65535]")
-    entry = Path(cli_entry) if cli_entry is not None else \
-        Path(__file__).resolve().parents[1] / "emh.py"
+    if cli_entry is None:
+        from .paths import install_root
+        entry = install_root() / "console" / "emh.py"
+    else:
+        entry = Path(cli_entry)
     return {
         "contract_version": DISCOVERY_LOCATOR_VERSION,
         "installed": True,
