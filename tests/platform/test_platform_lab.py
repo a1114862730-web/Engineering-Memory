@@ -30,9 +30,11 @@ from platform_probe import (  # noqa: E402
     _probe_git,
     _probe_sqlite,
     collect_bundle,
+    sanitize_evidence_bundle,
     sanitize_serializable,
     sanitize_path,
     sanitize_text,
+    sanitize_version_text,
 )
 
 
@@ -116,6 +118,36 @@ def test_cross_host_identity_paths_are_sanitized(attack, expected):
     assert "ReviewAlice" not in sanitized
 
 
+@pytest.mark.parametrize(("attack", "expected"), (
+    ("ReviewAlice@review.invalid:repo/project",
+     "<USER>@review.invalid:repo/project"),
+    ("ssh://ReviewAlice@review.invalid/repo",
+     "ssh://<USER>@review.invalid/repo"),
+    ("ReviewAlice@review.invalid", "<USER>@review.invalid"),
+))
+def test_ssh_remote_user_component_is_sanitized(attack, expected):
+    sanitized = sanitize_text(attack)
+    assert sanitized == expected
+    assert "ReviewAlice" not in sanitized
+
+
+@pytest.mark.parametrize("value", (
+    "Windows 10.0.26200",
+    "3.11.15",
+    "2.54.0.windows.1",
+    "Darwin 25.x",
+    "6.6.87.2-microsoft-standard-WSL2",
+    "git version 2.54.0.windows.1",
+    "#1 SMP PREEMPT_DYNAMIC Thu Jun 5 18:30:46 UTC 2025",
+))
+def test_normal_machine_version_values_are_preserved(value):
+    assert sanitize_version_text(value) == value
+
+
+def test_foreign_identity_in_version_is_structurally_redacted():
+    assert sanitize_version_text("build ReviewAlice 1.2.3") == "REDACTED_METADATA"
+
+
 def test_serialization_boundary_sanitizes_freeform_and_credential_values():
     value = {
         "version": "kernel /home/ReviewAlice/private/item",
@@ -129,6 +161,40 @@ def test_serialization_boundary_sanitizes_freeform_and_credential_values():
     assert "abcd1234" not in encoded
     assert sanitized["version"] == "kernel <HOME>/private/item"
     assert sanitized["errors"] == ["<REDACTED_CREDENTIAL>", "<REDACTED_CREDENTIAL>"]
+
+
+def test_bundle_serialization_applies_field_semantics_to_foreign_identity():
+    bundle = collect_bundle(
+        "L0_STATIC", cwd=ROOT, observed_at="2026-09-09T00:00:00.000Z")
+    bundle["platform"]["version"] = "build ReviewAlice 1.2.3"
+    bundle["git"]["version"] = "git version ReviewAlice 2.54.0"
+    bundle["capabilities"][0]["provider"] = "ReviewAlice"
+    bundle["warnings"] = ["ssh://ReviewAlice@review.invalid/repo"]
+    sanitized = sanitize_evidence_bundle(bundle)
+    encoded = json.dumps(sanitized)
+    assert "ReviewAlice" not in encoded
+    assert sanitized["platform"]["version"] == "REDACTED_METADATA"
+    assert sanitized["git"]["version"] == "REDACTED_METADATA"
+    assert sanitized["capabilities"][0]["provider"] == "REDACTED_METADATA"
+    assert sanitized["warnings"] == ["REDACTED_METADATA"]
+    assert validate_bundle(sanitized)
+    Draft202012Validator(
+        _schema(), format_checker=Draft202012Validator.FORMAT_CHECKER).validate(sanitized)
+
+
+def test_probe_write_boundary_drops_foreign_platform_version(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        platform_probe.platform, "version", lambda: "build ReviewAlice 1.2.3")
+    bundle = collect_bundle(
+        "L1_REFERENCE_NATIVE", cwd=ROOT,
+        observed_at="2026-09-09T00:00:00.000Z")
+    output = tmp_path / "bundle.json"
+    platform_probe._write_bundle(bundle, output)
+    written = output.read_text(encoding="utf-8")
+    assert "ReviewAlice" not in written
+    assert bundle["platform"]["version"] == "REDACTED_METADATA"
+    assert validate_bundle(json.loads(written))
 
 
 def test_external_executable_basename_is_allowlisted_not_identity_bearing():
@@ -179,6 +245,18 @@ def _invalid_bundle(case):
         bundle["environment"]["home"] = "<HOME>evil"
     elif case == "empty_evidence":
         bundle["capabilities"][0]["evidence"] = [""]
+    elif case == "empty_service_manager_observed":
+        bundle["service_manager"]["observed"] = ""
+    elif case == "additional_property":
+        bundle["unexpected"] = True
+    elif case == "capability_min_items":
+        bundle["capabilities"].pop()
+    elif case == "integer_writable_temp":
+        bundle["filesystem"]["writable_temp"] = 1
+    elif case == "integer_platform_os":
+        bundle["platform"]["os"] = 1
+    elif case == "empty_provider":
+        bundle["capabilities"][0]["provider"] = ""
     else:
         raise AssertionError(case)
     return bundle
@@ -187,6 +265,8 @@ def _invalid_bundle(case):
 @pytest.mark.parametrize("case", (
     "schema_version", "status", "missing_required", "integer_git_version",
     "integer_case_sensitive", "invalid_home_placeholder", "empty_evidence",
+    "empty_service_manager_observed", "additional_property", "capability_min_items",
+    "integer_writable_temp", "integer_platform_os", "empty_provider",
 ))
 def test_schema_and_stdlib_validator_differential_negative_matrix(case, tmp_path):
     bundle = _invalid_bundle(case)
@@ -204,6 +284,51 @@ def test_schema_and_stdlib_validator_differential_negative_matrix(case, tmp_path
     ], check=False, capture_output=True, text=True)
     assert result.returncode != 0
     assert not output_path.exists()
+
+
+@pytest.mark.parametrize(("case", "value"), (
+    ("platform_version", "build ReviewAlice 1.2.3"),
+    ("git_version", "git version ReviewAlice 2.54.0"),
+    ("provider", "ReviewAlice"),
+    ("warning", "ReviewAlice@review.invalid:repo/project"),
+))
+def test_direct_malicious_bundle_cannot_bypass_privacy_boundary(
+        tmp_path, case, value):
+    bundle = collect_bundle(
+        "L0_STATIC", cwd=ROOT, observed_at="2026-09-09T00:00:00.000Z")
+    if case == "platform_version":
+        bundle["platform"]["version"] = value
+    elif case == "git_version":
+        bundle["git"]["version"] = value
+    elif case == "provider":
+        bundle["capabilities"][0]["provider"] = value
+    else:
+        bundle["warnings"] = [value]
+
+    validator = Draft202012Validator(
+        _schema(), format_checker=Draft202012Validator.FORMAT_CHECKER)
+    assert list(validator.iter_errors(bundle)), case
+    with pytest.raises(ConformanceError):
+        validate_bundle(bundle)
+    input_path = tmp_path / (case + ".json")
+    output_path = tmp_path / (case + "-conformed.json")
+    input_path.write_text(json.dumps(bundle), encoding="utf-8")
+    result = subprocess.run([
+        sys.executable, str(CONFORMANCE), "--input", str(input_path),
+        "--output", str(output_path),
+    ], check=False, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "ReviewAlice" not in result.stderr
+    assert not output_path.exists()
+
+
+def test_service_manager_whitespace_matches_schema_min_length_semantics():
+    bundle = collect_bundle(
+        "L0_STATIC", cwd=ROOT, observed_at="2026-09-09T00:00:00.000Z")
+    bundle["service_manager"]["observed"] = "   "
+    Draft202012Validator(
+        _schema(), format_checker=Draft202012Validator.FORMAT_CHECKER).validate(bundle)
+    assert validate_bundle(bundle)
 
 
 @pytest.mark.parametrize(("case", "reason"), (

@@ -58,13 +58,26 @@ _UNC_USER_PATH = re.compile(
     r"(?P<tail>(?:[\\/][^\s\"']*)?)")
 _POSIX_USER_PATH = re.compile(
     r"(?i)/(?:home|Users)/[^/\s\"']+(?P<tail>(?:/[^\s\"']*)?)")
-_POSIX_ABSOLUTE_PATH = re.compile(r"(?<![A-Za-z0-9>])/(?!/)[^\s\"']+")
-_WINDOWS_ABSOLUTE_PATH = re.compile(r"(?i)[a-z]:[\\/][^\s\"']+")
-_UNC_PATH = re.compile(r"[\\/]{2}[^\\/\s]+[\\/][^\s\"']+")
+_POSIX_ABSOLUTE_PATH = re.compile(r"(?<![A-Za-z0-9>:/])/(?!/)[^\s\"']+")
+_WINDOWS_ABSOLUTE_PATH = re.compile(
+    r"(?i)(?<![A-Za-z0-9])[a-z]:[\\/][^\s\"']+")
+_UNC_PATH = re.compile(r"(?<!:)[\\/]{2}[^\\/\s]+[\\/][^\s\"']+")
 _CREDENTIAL_LIKE = re.compile(
     r"(?i)(?:^|[\\/\s_.:=\-])(?:\.ssh|credentials?|secrets?|tokens?|"
     r"password|passwd|private[ _-]?key|authorization|bearer)(?:$|[\\/\s_.:=\-])|"
     r"\b(?:sk|ghp|gho|ghu|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{8,}")
+_SSH_URI_IDENTITY = re.compile(
+    r"(?i)(?P<prefix>\bssh://)[A-Za-z0-9._-]+@")
+_USER_HOST_IDENTITY = re.compile(
+    r"(?i)(?<![A-Za-z0-9._%+<>-])[A-Za-z0-9._-]+@"
+    r"(?P<host>[A-Za-z0-9.-]+)(?=[:/\s]|$)")
+_VERSION_TEXT = re.compile(
+    r"(?:REDACTED_METADATA|UNKNOWN|"
+    r"(?:(?:Windows|Linux|Darwin|git version) )?"
+    r"[0-9][A-Za-z0-9._+~-]*|"
+    r"#[0-9]+(?: +(?:[A-Z][A-Z0-9_]*|[A-Z][a-z]{2}|"
+    r"[0-9][0-9:+-]*))*)")
+_MACHINE_CODE = re.compile(r"[A-Z][A-Z0-9_]*")
 _SAFE_EXECUTABLE_NAMES = {
     "git", "git.exe", "python", "python.exe", "python3", "python3.exe",
     "pythonw.exe", "schtasks", "schtasks.exe", "systemctl", "launchctl",
@@ -119,6 +132,11 @@ def sanitize_text(value, *, home=None, temp=None, workspace=None):
     text = _UNC_PATH.sub("<EXTERNAL>", text)
     text = _POSIX_ABSOLUTE_PATH.sub("<EXTERNAL>", text)
 
+    text = _SSH_URI_IDENTITY.sub(
+        lambda match: match.group("prefix") + "<USER>@", text)
+    text = _USER_HOST_IDENTITY.sub(
+        lambda match: "<USER>@" + match.group("host"), text)
+
     identity = Path(home or Path.home()).name
     if identity:
         text = _replace_literal_casefold(text, identity, "<USER>")
@@ -139,6 +157,8 @@ def sensitive_text_category(value, *, actual_home=None):
         return "ABSOLUTE_PATH_FORBIDDEN"
     if _POSIX_ABSOLUTE_PATH.search(text):
         return "ABSOLUTE_PATH_FORBIDDEN"
+    if _SSH_URI_IDENTITY.search(text) or _USER_HOST_IDENTITY.search(text):
+        return "SSH_REMOTE_IDENTITY_FORBIDDEN"
     identity = Path(actual_home or Path.home()).name
     if identity and identity.casefold() in text.casefold():
         return "IDENTITY_SEGMENT_FORBIDDEN"
@@ -158,6 +178,61 @@ def sanitize_serializable(value):
     if isinstance(value, str):
         return sanitize_text(value)
     return value
+
+
+def sanitize_version_text(value):
+    """Keep machine version syntax while closing arbitrary free-form identity."""
+    text = sanitize_text(value)
+    return text if _VERSION_TEXT.fullmatch(text) else "REDACTED_METADATA"
+
+
+def _sanitize_machine_code(value):
+    text = sanitize_text(value)
+    return text if _MACHINE_CODE.fullmatch(text) else "REDACTED_METADATA"
+
+
+def sanitize_evidence_bundle(value):
+    """Apply field semantics in addition to the host-independent string boundary."""
+    bundle = sanitize_serializable(value)
+    if not isinstance(bundle, dict):
+        return bundle
+
+    platform_data = bundle.get("platform")
+    if isinstance(platform_data, dict):
+        for field in ("version", "release"):
+            if isinstance(platform_data.get(field), str):
+                platform_data[field] = sanitize_version_text(platform_data[field])
+    runtime_data = bundle.get("runtime")
+    if isinstance(runtime_data, dict) and isinstance(runtime_data.get("python"), str):
+        runtime_data["python"] = sanitize_version_text(runtime_data["python"])
+    git_data = bundle.get("git")
+    if isinstance(git_data, dict) and isinstance(git_data.get("version"), str):
+        git_data["version"] = sanitize_version_text(git_data["version"])
+
+    capabilities = bundle.get("capabilities")
+    if isinstance(capabilities, list):
+        for capability in capabilities:
+            if not isinstance(capability, dict):
+                continue
+            if isinstance(capability.get("provider"), str):
+                capability["provider"] = _sanitize_machine_code(capability["provider"])
+            for field in ("evidence", "errors"):
+                if isinstance(capability.get(field), list):
+                    capability[field] = [
+                        _sanitize_machine_code(item) if isinstance(item, str) else item
+                        for item in capability[field]
+                    ]
+            for field in ("reason_code", "errno_class"):
+                if isinstance(capability.get(field), str):
+                    capability[field] = _sanitize_machine_code(capability[field])
+
+    for field in ("limitations", "warnings"):
+        if isinstance(bundle.get(field), list):
+            bundle[field] = [
+                _sanitize_machine_code(item) if isinstance(item, str) else item
+                for item in bundle[field]
+            ]
+    return bundle
 
 
 def sanitize_path(value, *, home=None, temp=None, workspace=None, system_root=None,
@@ -388,7 +463,7 @@ def _probe_git(cwd, *, which=shutil.which, runner=_safe_run):
             {"executable": safe_executable, "version": None,
              "availability": "BROKEN", "repository_state": "UNKNOWN"},
         )
-    version = sanitize_text(version_result.stdout.strip())
+    version = sanitize_version_text(version_result.stdout.strip())
     worktree_result, worktree_error = runner(
         [executable, "-C", str(cwd), "rev-parse", "--is-inside-work-tree"], cwd=cwd)
     if worktree_error:
@@ -507,7 +582,7 @@ def collect_bundle(evidence_level, *, cwd=None, observed_at=None):
     cwd = Path(cwd or Path.cwd())
     system = platform.system() or "UNKNOWN"
     release = platform.release() or "UNKNOWN"
-    version = platform.version() or "UNKNOWN"
+    version = sanitize_version_text(platform.version() or "UNKNOWN")
     architecture = platform.machine() or "UNKNOWN"
     observed_at = observed_at or _utc_now()
 
@@ -582,7 +657,7 @@ def collect_bundle(evidence_level, *, cwd=None, observed_at=None):
     }
     if filesystem["cleanup"]["status"] == "FAILED":
         bundle["warnings"].append(filesystem["cleanup"]["reason_code"])
-    bundle = sanitize_serializable(bundle)
+    bundle = sanitize_evidence_bundle(bundle)
     identity_bytes = json.dumps(
         bundle, ensure_ascii=True, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
@@ -592,7 +667,7 @@ def collect_bundle(evidence_level, *, cwd=None, observed_at=None):
 
 def _write_bundle(bundle, output):
     encoded = json.dumps(
-        sanitize_serializable(bundle), ensure_ascii=False, indent=2, sort_keys=True
+        sanitize_evidence_bundle(bundle), ensure_ascii=False, indent=2, sort_keys=True
     ) + "\n"
     Path(output).write_text(encoded, encoding="utf-8", newline="\n")
     return encoded
@@ -608,7 +683,7 @@ def main(argv=None):
     try:
         bundle = collect_bundle(args.evidence_level)
         encoded = json.dumps(
-            sanitize_serializable(bundle), ensure_ascii=False, indent=2,
+            sanitize_evidence_bundle(bundle), ensure_ascii=False, indent=2,
             sort_keys=True) + "\n"
         if args.output:
             _write_bundle(bundle, args.output)

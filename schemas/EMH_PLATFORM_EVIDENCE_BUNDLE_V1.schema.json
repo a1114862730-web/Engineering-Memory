@@ -13,9 +13,17 @@
     "status": {
       "enum": ["SATISFIED", "UNAVAILABLE", "NOT_APPLICABLE", "BROKEN", "UNKNOWN"]
     },
+    "machineCode": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]*$"
+    },
+    "versionText": {
+      "type": "string",
+      "pattern": "^(?:REDACTED_METADATA|UNKNOWN|(?:(?:Windows|Linux|Darwin|git version) )?[0-9][A-Za-z0-9._+~-]*|#[0-9]+(?: +(?:[A-Z][A-Z0-9_]*|[A-Z][a-z]{2}|[0-9][0-9:+-]*))*)$"
+    },
     "stringList": {
       "type": "array",
-      "items": {"type": "string", "minLength": 1},
+      "items": {"$ref": "#/$defs/machineCode"},
       "uniqueItems": true
     },
     "capability": {
@@ -37,12 +45,16 @@
           ]
         },
         "status": {"$ref": "#/$defs/status"},
-        "provider": {"type": "string", "minLength": 1},
+        "provider": {"$ref": "#/$defs/machineCode"},
         "observed_value": {"type": ["string", "boolean", "number", "null"]},
         "evidence": {"$ref": "#/$defs/stringList"},
         "errors": {"$ref": "#/$defs/stringList"},
-        "reason_code": {"type": ["string", "null"], "minLength": 1},
-        "errno_class": {"type": ["string", "null"], "minLength": 1}
+        "reason_code": {
+          "anyOf": [{"$ref": "#/$defs/machineCode"}, {"type": "null"}]
+        },
+        "errno_class": {
+          "anyOf": [{"$ref": "#/$defs/machineCode"}, {"type": "null"}]
+        }
       }
     }
   },
@@ -62,8 +74,8 @@
       "required": ["os", "version", "release", "architecture"],
       "properties": {
         "os": {"type": "string", "minLength": 1},
-        "version": {"type": "string", "minLength": 1},
-        "release": {"type": "string", "minLength": 1},
+        "version": {"$ref": "#/$defs/versionText"},
+        "release": {"$ref": "#/$defs/versionText"},
         "architecture": {"type": "string", "minLength": 1}
       }
     },
@@ -72,7 +84,7 @@
       "additionalProperties": false,
       "required": ["python", "implementation"],
       "properties": {
-        "python": {"type": "string", "minLength": 1},
+        "python": {"$ref": "#/$defs/versionText"},
         "implementation": {"type": "string", "minLength": 1}
       }
     },
@@ -101,8 +113,10 @@
       "additionalProperties": false,
       "required": ["executable", "version", "availability", "repository_state"],
       "properties": {
-        "executable": {"type": ["string", "null"]},
-        "version": {"type": ["string", "null"]},
+        "executable": {"type": ["string", "null"], "minLength": 1},
+        "version": {
+          "anyOf": [{"$ref": "#/$defs/versionText"}, {"type": "null"}]
+        },
         "availability": {"$ref": "#/$defs/status"},
         "repository_state": {
           "enum": ["INSIDE_WORK_TREE", "BARE_REPOSITORY", "NOT_REPOSITORY", "UNKNOWN"]

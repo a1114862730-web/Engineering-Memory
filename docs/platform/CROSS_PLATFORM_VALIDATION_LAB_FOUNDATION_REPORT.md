@@ -1,8 +1,8 @@
 # Cross-Platform Validation Lab Foundation Report
 
-Task: `TASK-EMH-CROSS-PLATFORM-VALIDATION-LAB-FOUNDATION-BOUNDED-CORRECTION-1`
+Task: `TASK-EMH-CROSS-PLATFORM-VALIDATION-LAB-FOUNDATION-R1-R2-FINAL-BOUNDED-CORRECTION-2`
 
-Source construction: `TASK-EMH-CROSS-PLATFORM-VALIDATION-LAB-FOUNDATION-CONSTRUCTION-1`
+Source review: `TASK-EMH-CROSS-PLATFORM-LAB-CORRECTION-GPT6-MANUAL-RECOVERY-CONFIRM-AND-RESUME-1`
 
 Goal: `GOAL-EMH-ZERO-TO-SELF-SERVICE-DEPLOYMENT-1`
 
@@ -13,20 +13,25 @@ Evidence date: 2026-09-09 (Asia/Shanghai)
 ## Result
 
 ```yaml
-RESULT: CORRECTION_PASS_CANDIDATE
+RESULT: CORRECTION_2_PASS_CANDIDATE
 ORIGINAL_CONSTRUCTION_RESULT: CONSTRUCTION_PASS_CANDIDATE
-INDEPENDENT_REVIEW:
-  reviewer: GPT-6_HIGH
-  result: FAIL
-  required_changes:
-    - R1_EVIDENCE_PRIVACY_AND_ERROR_SANITIZATION
-    - R2_SCHEMA_AND_CROSS_FIELD_CONFORMANCE
-    - R3_GIT_FAILURE_CLASSIFICATION
-    - R4_PROBE_CLEANUP_TRUTHFULNESS
-    - R5_ASSUMPTION_AUDIT_CORRECTION
-    - R6_CAPABILITY_FAILURE_SEMANTICS_AND_OPTIONAL_SQLITE
-CORRECTION:
-  status: PASS_CANDIDATE
+REVIEW_HISTORY:
+  - stage: CONSTRUCTION
+    result: CONSTRUCTION_PASS_CANDIDATE
+  - stage: GPT6_INITIAL_REVIEW
+    result: FAIL
+    required_changes: [R1, R2, R3, R4, R5, R6]
+  - stage: CORRECTION_1
+    result: CORRECTION_PASS_CANDIDATE
+    head: 87dbbff6580ec33bd2fedf1bf11f2fe794d311e0
+  - stage: REVIEWER_ENVIRONMENT_INTERRUPTION
+    result: RECOVERED_WITH_VALID_SYSTEM_TEMP_AND_EXECUTOR_ENVIRONMENT
+  - stage: GPT6_VALID_REVIEW_AFTER_RECOVERY
+    result: FAIL_PRODUCT
+    remaining_material_defects: [R1-F1, R2-F1]
+    frozen_pass_gates: [R3, R4, R5, R6]
+  - stage: CORRECTION_2
+    result: PASS_CANDIDATE
 LAB_FOUNDATION_ESTABLISHED: true
 LINUX_SUPPORTED: false
 MACOS_SUPPORTED: false
@@ -36,9 +41,49 @@ INSTALLER_READY: false
 PRODUCTION_ROUTE_SELECTED: false
 ```
 
-The original construction result and the subsequent independent Review FAIL are
-preserved. This bounded correction addresses R1-R6 and re-establishes only a lab
-foundation candidate. It does not establish cross-platform product support.
+The original construction, initial independent R1-R6 Review FAIL, Correction #1,
+reviewer-environment interruption and recovery, and the valid GPT-6 `FAIL_PRODUCT`
+with only R1-F1/R2-F1 remaining are preserved. Correction #2 closes only those two
+material defects. R3-R6 remained frozen and received regression-only verification.
+This remains a lab foundation candidate, not cross-platform product support.
+
+## Final R1/R2 bounded correction
+
+| Defect | Correction | Verification |
+|---|---|---|
+| R1-F1 privacy | `user@host:path`, `user@host`, and `ssh://user@host/...` redact the user component at serialization and are rejected when raw in a direct external Bundle. Version fields now accept bounded machine-version syntax or become `REDACTED_METADATA`; provider and diagnostic fields accept only uppercase machine codes. | Normal Windows, Python, Git, Darwin-form, WSL release, and Linux kernel build versions remain unchanged. Foreign platform/Git identity, provider identity, and warning SSH identity are absent after serialization; raw malicious Bundles are rejected by JSON Schema, stdlib conformance, and CLI with no output. |
+| R2-F1 schema parity | The stdlib validator now enforces the existing `service_manager.observed` string `minLength: 1`. | Empty string is rejected by JSON Schema, stdlib validator, and CLI; CLI exits 2 and writes no output. Whitespace-only remains valid because V1 specifies length, not nonblank semantics. |
+
+The bounded primitive-constraint sweep mechanically covered type, required, enum,
+`minLength`, array `minItems`, `additionalProperties`, exact boolean type, and exact
+string type. No additional Schema-declared primitive constraint omission was found;
+no validator rewrite or wider parity scope is required.
+
+Correction #2 environment regression:
+
+```yaml
+WINDOWS_L1:
+  evidence_level: L1_REFERENCE_NATIVE
+  probe: PASS
+  conformance: PASS
+  ordinary_identity_attack: REJECTED_NO_OUTPUT
+  ssh_remote_attack: REJECTED_NO_OUTPUT
+WSL_L2:
+  environment: Ubuntu-24.04_WSL2
+  evidence_level: L2_COMPATIBILITY_ENVIRONMENT
+  probe: PASS
+  conformance: PASS
+  windows_path_cross_host_attack: REJECTED_NO_OUTPUT
+  ssh_remote_attack: REJECTED_NO_OUTPUT
+  linux_supported: false
+  native_linux_validated: false
+R3_R6_REGRESSION:
+  git_bad_config_and_timeout: PASS
+  cleanup_failure_visible: PASS
+  C02_still_ILLEGAL_PLATFORM_LEAK: PASS
+  sqlite_missing: PASS
+  symlink_ENOTSUP_EPERM_EIO: PASS
+```
 
 ## GPT-6 required-changes correction
 
@@ -269,8 +314,10 @@ tests passed, but only a hosted execution can validate GitHub workflow semantics
 
 ```yaml
 TESTS:
-  platform_targeted: 46_passed
-  platform_plus_related_preflight_schema: 66_passed_7_subtests
+  correction_2_r1_r2_minimal: 32_passed
+  platform_targeted: 70_passed
+  platform_plus_related_preflight_schema: 90_passed_7_subtests
+  r3_r6_regression_only: 7_passed
   new_schema:
     meta_schema: PASS
     generated_bundle: PASS
@@ -301,6 +348,9 @@ The two official-full warnings are existing dependency warnings:
 | Product scope creep | PASS | Capability set is closed at 16 EMH deployability/validation/recovery needs. |
 | Cross-host identity patterns | PASS | Windows tests reject/sanitize Linux/macOS identities; WSL sanitizes Windows identities. |
 | Free-form metadata | PASS | Platform/Git version, provider/error strings, token markers, and unsafe executable basenames cross the serialization boundary. |
+| Ordinary foreign identity | PASS | `build ReviewAlice 1.2.3` becomes `REDACTED_METADATA`; a raw direct Bundle fails JSON Schema, stdlib conformance, and CLI without output. |
+| SSH remote identity | PASS | `user@host:path`, `user@host`, and `ssh://user@host/...` remove the user component during serialization; raw direct Bundles fail closed. |
+| Empty service-manager observation | PASS | Empty string fails all three validators and produces no conformed output; whitespace-only follows the declared `minLength: 1` semantics. |
 | Raw exception | PASS | Missing output parent and synthetic write denial return structured JSON with no traceback or path. |
 | Schema gap | PASS | Seven Draft 2020-12 negatives and the stdlib validator reject the same malformed bundles. |
 | Cross-field contradiction | PASS | Git availability, platform identity, and architecture contradictions return nonzero and suppress output. |

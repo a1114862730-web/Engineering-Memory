@@ -148,6 +148,17 @@ never serialized. Only presence of `XDG_CONFIG_HOME` may affect provider
 classification; its value is not recorded. No credential-related environment
 variable is read.
 
+The V1 bundle does not treat arbitrary text as version or diagnostic evidence.
+Platform release/version, Python version, and Git version accept only bounded machine
+version syntax: numeric version identifiers, the explicit Windows/Linux/Darwin or
+`git version` prefix forms, and the structured Linux kernel build form used by the L2
+lane. Non-conforming producer metadata becomes `REDACTED_METADATA`; an unsanitized
+external bundle is rejected. Provider, evidence, error, reason, errno, limitation,
+and warning values are uppercase machine codes. This structural
+boundary prevents a foreign free-form identity from being reclassified as evidence
+without attempting to guess every possible username. SSH URI, `user@host`, and
+`user@host:path` forms always redact or reject the user component.
+
 ## Probe and conformance constraints
 
 Both `scripts/platform_probe.py` and `scripts/platform_conformance.py` use the Python

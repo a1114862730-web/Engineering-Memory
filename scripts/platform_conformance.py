@@ -29,6 +29,13 @@ CAPABILITY_FIELDS = {
     "reason_code", "errno_class",
 }
 FORBIDDEN_KEYS = {"username", "user_name", "token", "password", "credential", "secret", "ssh"}
+VERSION_TEXT = re.compile(
+    r"(?:REDACTED_METADATA|UNKNOWN|"
+    r"(?:(?:Windows|Linux|Darwin|git version) )?"
+    r"[0-9][A-Za-z0-9._+~-]*|"
+    r"#[0-9]+(?: +(?:[A-Z][A-Z0-9_]*|[A-Z][a-z]{2}|"
+    r"[0-9][0-9:+-]*))*)")
+MACHINE_CODE = re.compile(r"[A-Z][A-Z0-9_]*")
 
 
 class ConformanceError(ValueError):
@@ -46,7 +53,18 @@ def _exact_mapping(value, fields, code):
 
 def _string_list(value, code):
     if (not isinstance(value, list) or any(not isinstance(item, str) for item in value)
-            or any(not item for item in value) or len(value) != len(set(value))):
+            or any(not MACHINE_CODE.fullmatch(item) for item in value)
+            or len(value) != len(set(value))):
+        _fail(code)
+
+
+def _version_text(value, code):
+    if not isinstance(value, str) or not VERSION_TEXT.fullmatch(value):
+        _fail(code)
+
+
+def _machine_code(value, code):
+    if not isinstance(value, str) or not MACHINE_CODE.fullmatch(value):
         _fail(code)
 
 
@@ -88,6 +106,9 @@ def validate_bundle(bundle):
                   *bundle["environment"].values()):
         if not isinstance(value, str) or not value:
             _fail("IDENTITY_VALUE_INVALID")
+    _version_text(bundle["platform"]["version"], "PLATFORM_VERSION_INVALID")
+    _version_text(bundle["platform"]["release"], "PLATFORM_RELEASE_INVALID")
+    _version_text(bundle["runtime"]["python"], "PYTHON_VERSION_INVALID")
     for key in ("home", "temp", "cwd"):
         allowed = {
             "home": r"<HOME>(?:/[^/]+)*",
@@ -108,16 +129,14 @@ def validate_bundle(bundle):
         identifiers.append(capability["id"])
         if capability["status"] not in STATUSES:
             _fail("CAPABILITY_STATUS_INVALID")
-        if not isinstance(capability["provider"], str) or not capability["provider"]:
-            _fail("CAPABILITY_PROVIDER_INVALID")
+        _machine_code(capability["provider"], "CAPABILITY_PROVIDER_INVALID")
         if not isinstance(capability["observed_value"], (str, bool, int, float, type(None))):
             _fail("CAPABILITY_OBSERVED_VALUE_INVALID")
         _string_list(capability["evidence"], "CAPABILITY_EVIDENCE_INVALID")
         _string_list(capability["errors"], "CAPABILITY_ERRORS_INVALID")
         for field in ("reason_code", "errno_class"):
-            if capability[field] is not None and (
-                    not isinstance(capability[field], str) or not capability[field]):
-                _fail("CAPABILITY_REASON_INVALID")
+            if capability[field] is not None:
+                _machine_code(capability[field], "CAPABILITY_REASON_INVALID")
         if (capability["status"] == "NOT_APPLICABLE"
                 and "TARGET_PROFILE_EXCLUDES_CAPABILITY" not in capability["evidence"]):
             _fail("NOT_APPLICABLE_WITHOUT_TARGET_PROFILE")
@@ -141,9 +160,8 @@ def validate_bundle(bundle):
     if git["executable"] is not None and (
             not isinstance(git["executable"], str) or not git["executable"]):
         _fail("GIT_EXECUTABLE_INVALID")
-    if git["version"] is not None and (
-            not isinstance(git["version"], str) or not git["version"]):
-        _fail("GIT_VERSION_INVALID")
+    if git["version"] is not None:
+        _version_text(git["version"], "GIT_VERSION_INVALID")
     if by_id["GIT_CAPABILITY"]["status"] != git["availability"]:
         _fail("GIT_CAPABILITY_CONTRADICTION")
     if git["availability"] == "UNAVAILABLE" and (
@@ -180,7 +198,8 @@ def validate_bundle(bundle):
         _fail("CLEANUP_FAILURE_REASON_INVALID")
     _exact_mapping(bundle["service_manager"], {"observed"},
                    "SERVICE_MANAGER_FIELDS_INVALID")
-    if not isinstance(bundle["service_manager"]["observed"], str):
+    if (not isinstance(bundle["service_manager"]["observed"], str)
+            or not bundle["service_manager"]["observed"]):
         _fail("SERVICE_MANAGER_VALUE_INVALID")
     _string_list(bundle["limitations"], "LIMITATIONS_INVALID")
     _string_list(bundle["warnings"], "WARNINGS_INVALID")
