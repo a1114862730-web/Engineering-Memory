@@ -43,9 +43,9 @@ Hard claim rules:
 | Status | Meaning |
 |---|---|
 | `SATISFIED` | The bounded probe directly observed the capability working. |
-| `UNAVAILABLE` | The capability/provider could not be used in this environment; this is not automatically a harness failure. |
+| `UNAVAILABLE` | The capability/provider is absent, or a known platform, policy, or permission limitation prevents use in this environment; this is not automatically a harness failure. |
 | `NOT_APPLICABLE` | An explicit target/profile contract excludes the capability. Absence or failed discovery is insufficient. |
-| `BROKEN` | A provider was present or an operation was attempted, but the bounded probe failed. |
+| `BROKEN` | The provider/capability path is present or expected, but execution fails unexpectedly, inconsistently, or with an unclassified result. |
 | `UNKNOWN` | The available observation cannot decide the capability state. |
 
 Conformance completion is distinct from capability satisfaction. Exit `0` means
@@ -73,9 +73,9 @@ a speculative provider class hierarchy.
 | `PROCESS_SPAWN` | A safe child Python process runs with argv and `shell=False`. |
 | `EXECUTABLE_DISCOVERY` | Current interpreter identity can be observed without exposing its real path. |
 | `GIT_CAPABILITY` | Git executable, version, and repository relationship are independently classified. |
-| `SQLITE_CAPABILITY` | Stdlib SQLite version and a basic in-memory query are observed. FTS closure is out of scope. |
+| `SQLITE_CAPABILITY` | Optional stdlib SQLite availability, version, and a basic in-memory query are observed. A missing module is `UNAVAILABLE`; a present module whose query path fails is `BROKEN`. FTS closure is out of scope. |
 | `SERVICE_MANAGER_CAPABILITY` | A known service manager is observed without starting/stopping services. |
-| `SYMLINK_CAPABILITY` | A Temp symlink is attempted; permission denial is `UNAVAILABLE`, not automatic product failure. |
+| `SYMLINK_CAPABILITY` | A Temp symlink is attempted. Known unsupported (`ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`) and permission/privilege denial (`EPERM`, `EACCES`, or a native equivalent) are `UNAVAILABLE`; unexpected I/O such as `EIO` is `BROKEN`. |
 
 Adding a capability requires an identified EMH deployability, validation, or recovery
 need. Generic host inventory fields are out of scope.
@@ -91,6 +91,11 @@ Git capability and repository state are separate axes:
 | Git works; cwd is not a repository | `SATISFIED` | `NOT_REPOSITORY` |
 | Git works; cwd is a worktree | `SATISFIED` | `INSIDE_WORK_TREE` |
 | Git works; cwd is a bare repository | `SATISFIED` | `BARE_REPOSITORY` |
+
+`NOT_REPOSITORY` requires an explicit Git diagnostic that the cwd is outside a
+repository. A `rev-parse` timeout, configuration failure, execution failure, or
+unrecognized nonzero result is `BROKEN` / `UNKNOWN`; successful `git --version`
+alone never proves repository classification.
 
 `NOT_APPLICABLE` requires an external target/profile rule and is never inferred from
 missing Git. The Foundation probe therefore never emits Git `NOT_APPLICABLE`.
@@ -109,9 +114,10 @@ The required sections are:
 - OS/release/version/architecture and Python runtime identity;
 - sanitized environment locations and path separator;
 - the exact 16-capability list with status, provider, observed value, bounded
-  evidence codes, and sanitized error codes;
+  evidence/error codes, and optional structured `reason_code` / `errno_class`;
 - Git availability and repository state;
-- filesystem case/symlink/temp-write observations;
+- filesystem case/symlink/temp-write observations plus explicit scratch cleanup
+  status and a safe cleanup reason code on failure;
 - observed service manager;
 - limitations and warnings.
 
@@ -130,23 +136,37 @@ The probe and conformance runner must not retain or print:
 - raw exception messages that may contain paths or sensitive values.
 
 Locations use `<HOME>`, `<TEMP>`, `<WORKSPACE>`, `<SYSTEM>`,
-`<EXTERNAL>`, or `<EXTERNAL_EXECUTABLE>`; an embedded current-user name in a safe
-relative suffix is replaced with `<USER>`. Errors are closed type/reason codes. Only
-presence of `XDG_CONFIG_HOME` may affect provider classification; its value is not
-recorded. No credential-related environment variable is read.
+`<EXTERNAL>`, or `<EXTERNAL_EXECUTABLE>`. The serialization boundary sanitizes every
+free-form string, not only path collector output, and recognizes Windows user paths,
+UNC user paths, Linux `/home/<identity>`, and macOS `/Users/<identity>` regardless of
+the current host OS. Safe relative evidence may remain below a placeholder; identity
+segments become `<USER>`. External executable basenames are retained only from a
+small non-identifying allowlist. Credential-, token-, secret-, password-, and
+SSH-like values become a closed redaction marker or are rejected by conformance.
+Errors are closed type/reason/errno-class codes; raw exception text and tracebacks are
+never serialized. Only presence of `XDG_CONFIG_HOME` may affect provider
+classification; its value is not recorded. No credential-related environment
+variable is read.
 
 ## Probe and conformance constraints
 
 Both `scripts/platform_probe.py` and `scripts/platform_conformance.py` use the Python
 standard library only, import no EMH product module, use no network, need no admin,
 and install nothing. Scratch objects are created only through the system temporary
-directory and are removed after observation. The caller-selected output path must
-already have a parent directory; the tools do not mutate arbitrary directory trees.
+directory. Cleanup is attempted without an ignore-errors mode; a failure remains
+visible in `filesystem.cleanup` and `warnings` without retaining the scratch path.
+The caller-selected output path must already have a parent directory; the tools do
+not mutate arbitrary directory trees.
 
-The conformance runner enforces exact keys, capability order and enums, Git semantic
-separation, `NOT_APPLICABLE` provenance, path placeholders, and sensitive-value
-rejection. Draft 2020-12 schema validity is independently exercised by repository
-tests; hosted lanes do not install a JSON Schema package.
+The conformance runner is the stdlib-only machine validator for this exact V1 schema.
+It enforces exact keys and value types, non-empty evidence codes, capability order and
+enums, strict path placeholders, cleanup structure, Git semantics,
+`NOT_APPLICABLE` provenance, sensitive-value rejection, and consistency between the
+duplicated Git, platform-identity, and architecture facts. Schema-invalid or
+cross-field-contradictory input returns nonzero and no conformed output is written.
+Repository tests differentially exercise required/schema/type negative cases against
+both Draft 2020-12 validation and the stdlib validator; hosted lanes install no JSON
+Schema package.
 
 ## Deferred provider architecture
 

@@ -1,6 +1,8 @@
 # Cross-Platform Validation Lab Foundation Report
 
-Task: `TASK-EMH-CROSS-PLATFORM-VALIDATION-LAB-FOUNDATION-CONSTRUCTION-1`
+Task: `TASK-EMH-CROSS-PLATFORM-VALIDATION-LAB-FOUNDATION-BOUNDED-CORRECTION-1`
+
+Source construction: `TASK-EMH-CROSS-PLATFORM-VALIDATION-LAB-FOUNDATION-CONSTRUCTION-1`
 
 Goal: `GOAL-EMH-ZERO-TO-SELF-SERVICE-DEPLOYMENT-1`
 
@@ -11,7 +13,20 @@ Evidence date: 2026-09-09 (Asia/Shanghai)
 ## Result
 
 ```yaml
-RESULT: CONSTRUCTION_PASS_CANDIDATE
+RESULT: CORRECTION_PASS_CANDIDATE
+ORIGINAL_CONSTRUCTION_RESULT: CONSTRUCTION_PASS_CANDIDATE
+INDEPENDENT_REVIEW:
+  reviewer: GPT-6_HIGH
+  result: FAIL
+  required_changes:
+    - R1_EVIDENCE_PRIVACY_AND_ERROR_SANITIZATION
+    - R2_SCHEMA_AND_CROSS_FIELD_CONFORMANCE
+    - R3_GIT_FAILURE_CLASSIFICATION
+    - R4_PROBE_CLEANUP_TRUTHFULNESS
+    - R5_ASSUMPTION_AUDIT_CORRECTION
+    - R6_CAPABILITY_FAILURE_SEMANTICS_AND_OPTIONAL_SQLITE
+CORRECTION:
+  status: PASS_CANDIDATE
 LAB_FOUNDATION_ESTABLISHED: true
 LINUX_SUPPORTED: false
 MACOS_SUPPORTED: false
@@ -21,8 +36,20 @@ INSTALLER_READY: false
 PRODUCTION_ROUTE_SELECTED: false
 ```
 
-The result establishes a repeatable validation lab foundation. It does not establish
-cross-platform product support.
+The original construction result and the subsequent independent Review FAIL are
+preserved. This bounded correction addresses R1-R6 and re-establishes only a lab
+foundation candidate. It does not establish cross-platform product support.
+
+## GPT-6 required-changes correction
+
+| Change | Corrected behavior | Verification |
+|---|---|---|
+| R1 privacy | Every serialized free-form string crosses one host-independent sanitizer; Windows/UNC/Linux/macOS identity paths, unsafe executable basenames, credentials, tokens, SSH-like values, and raw exception text cannot enter output. | Cross-host attacks, serialization attack, conformance rejection, missing-parent and write-denied CLI attacks passed. |
+| R2 conformance | The stdlib validator now matches the V1 machine schema for required/type/enum/non-empty/placeholder constraints and rejects real duplicated-fact contradictions. Invalid input writes no conformed output. | Seven schema differential negatives and three cross-field output-suppression cases passed. |
+| R3 Git | Only an explicit Git non-repository diagnostic produces `NOT_REPOSITORY`; config errors, timeouts, unexpected nonzero results, and broken execution produce `BROKEN` / `UNKNOWN`. | Available repository/bare, definitive non-repository, unavailable, broken executable, config error, and timeout cases passed. |
+| R4 cleanup | Scratch deletion no longer ignores errors. `filesystem.cleanup` and `warnings` expose a safe failure reason without retaining the scratch path. | Synthetic delete-denied case left scratch present, reported failure, and remained schema-valid. |
+| R5 audit | C02 is no longer unconditional Core/Keep, and the three product security-path gaps found by Review are recorded without modifying product code. | Corrected audit has 40 findings; original 37-finding snapshot and Review FAIL remain visible. |
+| R6 status semantics | `UNAVAILABLE` is limited to absent/known-limited paths; present/expected paths with unexpected failure are `BROKEN`. SQLite import is optional, and symlink errno classes retain safe structured cause. | Missing/present-broken SQLite plus `ENOTSUP`, `EPERM`, and `EIO` attacks passed. |
 
 ## P3-0 Baseline and environment discovery
 
@@ -49,9 +76,10 @@ The complete file:line audit is in `CROSS_PLATFORM_ASSUMPTION_AUDIT_V1.md`.
 
 ```yaml
 ASSUMPTION_AUDIT:
-  findings: 37
-  windows_specific_count: 14
-  illegal_core_leak_count: 3
+  original_findings: 37
+  corrected_findings: 40
+  windows_specific_count: 18
+  illegal_core_leak_count: 7
   platform_provider_candidate_count: 7
   native_evidence_required_count: 8
   complete: true
@@ -105,11 +133,15 @@ EVIDENCE_SCHEMA:
 ```
 
 Paths are classified as `<HOME>`, `<TEMP>`, `<WORKSPACE>`, `<SYSTEM>`,
-`<EXTERNAL>`, or `<EXTERNAL_EXECUTABLE>`. A current-user identifier embedded in a
-Temp-relative component is replaced with `<USER>`. Environment dumps, usernames,
+`<EXTERNAL>`, or `<EXTERNAL_EXECUTABLE>`. Sanitization occurs again at the final
+serialization boundary and recognizes Windows, UNC, Linux-home, and macOS-home
+identity patterns on every host. Relative identity components become `<USER>`;
+unsafe external executable names are suppressed. Environment dumps, usernames,
 credentials, SSH material, raw exception messages, and repository secrets are not
-part of the schema or probe output. Evidence instances were written only to system
-Temp for validation and were removed; none is committed.
+part of the schema or probe output. Capability failures retain only structured
+`reason_code` and `errno_class`; filesystem cleanup is explicit. Evidence instances
+were written only to system Temp or WSL `/tmp` for validation and were removed; none
+is committed.
 
 ## P3-4 Portable probe and conformance
 
@@ -119,9 +151,11 @@ configuration operation.
 
 - `platform_probe.py` measures OS/runtime identity, Temp create/write/read, alternate
   case lookup, same-directory replace, symlink availability, safe child process,
-  read-only Git identity/repository state, stdlib SQLite, and service-manager presence.
+  read-only Git identity/repository state, optional stdlib SQLite, service-manager
+  presence, and truthful scratch cleanup.
 - `platform_conformance.py` validates exact structure, enum/status semantics, Git state
-  separation, N/A provenance, path placeholders, and the sensitive-data boundary.
+  separation, N/A provenance, strict value types/path placeholders, duplicated-fact
+  consistency, cleanup semantics, and the sensitive-data boundary.
 - Exit `0` means conformance execution completed; unavailable/unknown capabilities do
   not automatically fail the harness.
 
@@ -137,6 +171,7 @@ WINDOWS_REFERENCE:
   capability_count: 16
   capability_statuses:
     SATISFIED: 16
+  scratch_cleanup: SATISFIED
   filesystem_case_sensitive: false
   symlink: SATISFIED_ON_THIS_MACHINE
   writable_temp: true
@@ -149,6 +184,7 @@ WINDOWS_REFERENCE:
   path_with_spaces: PASS
   output_location: SYSTEM_TEMP_ONLY
   repository_artifact: NONE
+  cross_host_posix_identity_attack: PASS
 ```
 
 `NOT_REPOSITORY` is expected because the required execution used a foreign Temp cwd;
@@ -173,9 +209,11 @@ WSL:
   probe_result: PASS
   conformance_executed: true
   conformance_result: PASS
+  scratch_cleanup: SATISFIED
   evidence_level: L2_COMPATIBILITY_ENVIRONMENT
   linux_supported: false
   native_linux_validated: false
+  cross_host_windows_identity_attack: PASS
 ```
 
 The L2 probe observed case-sensitive Temp behavior, working symlinks, stdlib SQLite
@@ -231,8 +269,8 @@ tests passed, but only a hosted execution can validate GitHub workflow semantics
 
 ```yaml
 TESTS:
-  platform_targeted: 10_passed
-  platform_plus_related_preflight: 18_passed
+  platform_targeted: 46_passed
+  platform_plus_related_preflight_schema: 66_passed_7_subtests
   new_schema:
     meta_schema: PASS
     generated_bundle: PASS
@@ -261,6 +299,15 @@ The two official-full warnings are existing dependency warnings:
 | WSL inflation | PASS | L2 passed; Linux support and native validation remain false. |
 | Sensitive evidence leak | PASS | Malicious path rejection, username-redaction regression, strict schema, and conformance all pass; no evidence instance is retained. |
 | Product scope creep | PASS | Capability set is closed at 16 EMH deployability/validation/recovery needs. |
+| Cross-host identity patterns | PASS | Windows tests reject/sanitize Linux/macOS identities; WSL sanitizes Windows identities. |
+| Free-form metadata | PASS | Platform/Git version, provider/error strings, token markers, and unsafe executable basenames cross the serialization boundary. |
+| Raw exception | PASS | Missing output parent and synthetic write denial return structured JSON with no traceback or path. |
+| Schema gap | PASS | Seven Draft 2020-12 negatives and the stdlib validator reject the same malformed bundles. |
+| Cross-field contradiction | PASS | Git availability, platform identity, and architecture contradictions return nonzero and suppress output. |
+| Git execution failures | PASS | Config error and timeout are `BROKEN` / `UNKNOWN`, never successful non-repository evidence. |
+| Cleanup denial | PASS | Remaining scratch and cleanup failure are both visible while the bundle stays schema-valid. |
+| Missing SQLite | PASS | Missing module emits `UNAVAILABLE`; all other capabilities are still observed and the bundle conforms. |
+| Symlink errno classes | PASS | `ENOTSUP`/`EPERM` are `UNAVAILABLE`; `EIO` is `BROKEN`, with structured cause only. |
 
 ## Friction feedback
 
@@ -272,11 +319,14 @@ The two official-full warnings are existing dependency warnings:
 | `EXECUTOR_SELF_ERROR` | A multiline WSL shell carrier lost its scratch variable. | Direct argv retry passed; no product or host mutation. |
 | `HOST_CLIENT_EXTERNAL` | WSL emitted an encoded localhost/NAT warning. | Recorded as host warning; network was unused and conformance passed. |
 | `HOST_CLIENT_EXTERNAL` | No local YAML parser is installed. | No package install; workflow remains static-checked and hosted-unvalidated. |
+| `HOST_CLIENT_EXTERNAL` | The command carrier rejected recursive PowerShell Temp cleanup despite a resolved-path guard. | Deleted the two exact known files and empty directory through bounded same-process APIs; no repository or system configuration change. |
+| `EXECUTOR_SELF_ERROR` | The first Windows Temp creation retry used unsupported `New-Item -LiteralPath`, and two WSL summary carriers had quoting errors after probe/conformance had already succeeded. | Verified partial state, changed only the carrier, read back the existing evidence, completed the cross-host attack, and removed both Temp locations. Product code and evidence results were not regenerated to hide the friction. |
 
 ## Next evidence needed
 
-1. Independent GPT-6 attack of baseline-to-candidate range.
-2. After review and explicit push authorization, run the three L3 hosted jobs and bind
+1. Independent GPT-6 local re-review of R1-R6 plus Windows L1 and WSL L2 regression
+   over `96223618...<correction commit>`.
+2. Only after that review and explicit push authorization, run the three L3 hosted jobs and bind
    each completed artifact to its job/commit identity.
 3. Use actual L3 failures to choose the smallest product provider/refactor boundary,
    beginning with project locator, Resident lifecycle, or machine-evidence taxonomy as

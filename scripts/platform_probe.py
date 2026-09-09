@@ -8,14 +8,15 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import errno
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,27 @@ CAPABILITY_IDS = (
     "SYMLINK_CAPABILITY",
 )
 
+_WINDOWS_USER_PATH = re.compile(
+    r"(?i)(?:[a-z]:)?[\\/]+Users[\\/]+[^\\/\s\"']+"
+    r"(?P<tail>(?:[\\/][^\s\"']*)?)")
+_UNC_USER_PATH = re.compile(
+    r"(?i)[\\/]{2}[^\\/\s]+[\\/]+Users[\\/]+[^\\/\s\"']+"
+    r"(?P<tail>(?:[\\/][^\s\"']*)?)")
+_POSIX_USER_PATH = re.compile(
+    r"(?i)/(?:home|Users)/[^/\s\"']+(?P<tail>(?:/[^\s\"']*)?)")
+_POSIX_ABSOLUTE_PATH = re.compile(r"(?<![A-Za-z0-9>])/(?!/)[^\s\"']+")
+_WINDOWS_ABSOLUTE_PATH = re.compile(r"(?i)[a-z]:[\\/][^\s\"']+")
+_UNC_PATH = re.compile(r"[\\/]{2}[^\\/\s]+[\\/][^\s\"']+")
+_CREDENTIAL_LIKE = re.compile(
+    r"(?i)(?:^|[\\/\s_.:=\-])(?:\.ssh|credentials?|secrets?|tokens?|"
+    r"password|passwd|private[ _-]?key|authorization|bearer)(?:$|[\\/\s_.:=\-])|"
+    r"\b(?:sk|ghp|gho|ghu|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{8,}")
+_SAFE_EXECUTABLE_NAMES = {
+    "git", "git.exe", "python", "python.exe", "python3", "python3.exe",
+    "pythonw.exe", "schtasks", "schtasks.exe", "systemctl", "launchctl",
+}
+_SQLITE_UNSET = object()
+
 
 def _utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(
@@ -60,6 +82,82 @@ def _relative_to(path, root):
         return path.resolve(strict=False).relative_to(root.resolve(strict=False))
     except (OSError, ValueError):
         return None
+
+
+def _placeholder_path(label, tail):
+    suffix = (tail or "").replace("\\", "/")
+    return label + suffix.rstrip(".,;:)")
+
+
+def _replace_literal_casefold(text, needle, replacement):
+    if not needle:
+        return text
+    return re.sub(re.escape(needle), lambda _match: replacement, text,
+                  flags=re.IGNORECASE)
+
+
+def sanitize_text(value, *, home=None, temp=None, workspace=None):
+    """Sanitize one free-form string without depending on the current host OS."""
+    text = str(value)
+    roots = (
+        ("<TEMP>", temp or tempfile.gettempdir()),
+        ("<WORKSPACE>", workspace or Path(__file__).resolve().parents[1]),
+        ("<HOME>", home or Path.home()),
+    )
+    for label, root in roots:
+        root_text = str(root)
+        for spelling in {root_text, root_text.replace("\\", "/")}:
+            text = _replace_literal_casefold(text, spelling, label)
+
+    text = _UNC_USER_PATH.sub(
+        lambda match: _placeholder_path("<HOME>", match.group("tail")), text)
+    text = _WINDOWS_USER_PATH.sub(
+        lambda match: _placeholder_path("<HOME>", match.group("tail")), text)
+    text = _POSIX_USER_PATH.sub(
+        lambda match: _placeholder_path("<HOME>", match.group("tail")), text)
+    text = _WINDOWS_ABSOLUTE_PATH.sub("<EXTERNAL>", text)
+    text = _UNC_PATH.sub("<EXTERNAL>", text)
+    text = _POSIX_ABSOLUTE_PATH.sub("<EXTERNAL>", text)
+
+    identity = Path(home or Path.home()).name
+    if identity:
+        text = _replace_literal_casefold(text, identity, "<USER>")
+    if _CREDENTIAL_LIKE.search(text):
+        return "<REDACTED_CREDENTIAL>"
+    return text
+
+
+def sensitive_text_category(value, *, actual_home=None):
+    """Return a safe reason code when a string crosses the evidence boundary."""
+    text = str(value)
+    if actual_home and str(actual_home).casefold() in text.casefold():
+        return "REAL_HOME_PATH_FORBIDDEN"
+    if (_WINDOWS_USER_PATH.search(text) or _UNC_USER_PATH.search(text)
+            or _POSIX_USER_PATH.search(text)):
+        return "IDENTIFYING_ABSOLUTE_PATH_FORBIDDEN"
+    if _WINDOWS_ABSOLUTE_PATH.search(text) or _UNC_PATH.search(text):
+        return "ABSOLUTE_PATH_FORBIDDEN"
+    if _POSIX_ABSOLUTE_PATH.search(text):
+        return "ABSOLUTE_PATH_FORBIDDEN"
+    identity = Path(actual_home or Path.home()).name
+    if identity and identity.casefold() in text.casefold():
+        return "IDENTITY_SEGMENT_FORBIDDEN"
+    if _CREDENTIAL_LIKE.search(text):
+        return "CREDENTIAL_LIKE_VALUE_FORBIDDEN"
+    return None
+
+
+def sanitize_serializable(value):
+    """Apply the sensitive boundary to every string in a JSON-like value."""
+    if isinstance(value, dict):
+        return {key: sanitize_serializable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [sanitize_serializable(item) for item in value]
+    if isinstance(value, tuple):
+        return [sanitize_serializable(item) for item in value]
+    if isinstance(value, str):
+        return sanitize_text(value)
+    return value
 
 
 def sanitize_path(value, *, home=None, temp=None, workspace=None, system_root=None,
@@ -84,13 +182,21 @@ def sanitize_path(value, *, home=None, temp=None, workspace=None, system_root=No
             if identity:
                 suffix = re.sub(re.escape(identity), "<USER>", suffix,
                                 flags=re.IGNORECASE)
-            return label if suffix == "." else label + "/" + suffix
+            result = label if suffix == "." else label + "/" + suffix
+            return sanitize_text(result, home=home_path, temp=temp, workspace=workspace)
     if keep_name and path.name:
-        return "<EXTERNAL_EXECUTABLE>/" + path.name
+        name = re.split(r"[\\/]", str(value))[-1]
+        if name.casefold() in _SAFE_EXECUTABLE_NAMES:
+            return "<EXTERNAL_EXECUTABLE>/" + name
+        return "<EXTERNAL_EXECUTABLE>"
+    sanitized = sanitize_text(str(value), home=home_path, temp=temp, workspace=workspace)
+    if sanitized.startswith("<"):
+        return sanitized
     return "<EXTERNAL>"
 
 
-def _capability(identifier, status, provider, observed_value=None, evidence=(), errors=()):
+def _capability(identifier, status, provider, observed_value=None, evidence=(), errors=(),
+                reason_code=None, errno_class=None):
     return {
         "id": identifier,
         "status": status,
@@ -98,6 +204,8 @@ def _capability(identifier, status, provider, observed_value=None, evidence=(), 
         "observed_value": observed_value,
         "evidence": list(evidence),
         "errors": list(errors),
+        "reason_code": reason_code,
+        "errno_class": errno_class,
     }
 
 
@@ -121,12 +229,30 @@ def _safe_run(argv, *, cwd, timeout=15):
         return None, type(exc).__name__.upper()
 
 
-def _probe_filesystem():
+def _errno_class(exc):
+    value = getattr(exc, "errno", None)
+    unsupported = {item for item in (
+        getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None)) if item is not None}
+    permission = {item for item in (
+        getattr(errno, "EPERM", None), getattr(errno, "EACCES", None))
+        if item is not None}
+    if value in unsupported:
+        return "KNOWN_UNSUPPORTED"
+    if value in permission or isinstance(exc, PermissionError):
+        return "PERMISSION_DENIED"
+    if value == getattr(errno, "EIO", None):
+        return "UNEXPECTED_IO_FAILURE"
+    return "OTHER_OS_ERROR"
+
+
+def _probe_filesystem(*, remover=shutil.rmtree):
     capabilities = {}
     result = {
         "case_sensitive": None,
         "symlink": "UNKNOWN",
         "writable_temp": False,
+        "cleanup": {"status": "UNKNOWN", "reason_code": None},
     }
     try:
         scratch = Path(tempfile.mkdtemp(prefix="emh-platform-probe-"))
@@ -202,18 +328,25 @@ def _probe_filesystem():
             capabilities["SYMLINK_CAPABILITY"] = _capability(
                 "SYMLINK_CAPABILITY", result["symlink"], "OS_SYMLINK",
                 linked, ("TEMP_FILE_SYMLINK",))
-        except PermissionError:
-            result["symlink"] = "UNAVAILABLE"
-            capabilities["SYMLINK_CAPABILITY"] = _capability(
-                "SYMLINK_CAPABILITY", "UNAVAILABLE", "OS_SYMLINK", False,
-                evidence=("SYMLINK_PERMISSION_UNAVAILABLE",))
         except OSError as exc:
-            result["symlink"] = "BROKEN"
+            classification = _errno_class(exc)
+            unavailable = classification in ("KNOWN_UNSUPPORTED", "PERMISSION_DENIED")
+            result["symlink"] = "UNAVAILABLE" if unavailable else "BROKEN"
             capabilities["SYMLINK_CAPABILITY"] = _capability(
-                "SYMLINK_CAPABILITY", "BROKEN", "OS_SYMLINK", False,
-                errors=(type(exc).__name__.upper(),))
+                "SYMLINK_CAPABILITY", result["symlink"], "OS_SYMLINK", False,
+                errors=(type(exc).__name__.upper(),),
+                reason_code=("SYMLINK_KNOWN_UNAVAILABLE" if unavailable
+                             else "SYMLINK_EXECUTION_FAILED"),
+                errno_class=classification)
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        try:
+            remover(scratch)
+            result["cleanup"] = {"status": "SATISFIED", "reason_code": None}
+        except OSError as exc:
+            result["cleanup"] = {
+                "status": "FAILED",
+                "reason_code": "SCRATCH_CLEANUP_%s" % type(exc).__name__.upper(),
+            }
     return capabilities, result
 
 
@@ -255,21 +388,49 @@ def _probe_git(cwd, *, which=shutil.which, runner=_safe_run):
             {"executable": safe_executable, "version": None,
              "availability": "BROKEN", "repository_state": "UNKNOWN"},
         )
-    version = version_result.stdout.strip()
+    version = sanitize_text(version_result.stdout.strip())
     worktree_result, worktree_error = runner(
         [executable, "-C", str(cwd), "rev-parse", "--is-inside-work-tree"], cwd=cwd)
     if worktree_error:
-        repository_state = "UNKNOWN"
-    elif worktree_result.returncode == 0 and worktree_result.stdout.strip().lower() == "true":
+        return (
+            _capability("GIT_CAPABILITY", "BROKEN", "GIT_CLI", False,
+                        errors=(worktree_error,), reason_code="GIT_REV_PARSE_FAILED",
+                        errno_class=("TIMEOUT" if worktree_error == "TIMEOUT"
+                                     else "EXECUTION_ERROR")),
+            {"executable": safe_executable, "version": version,
+             "availability": "BROKEN", "repository_state": "UNKNOWN"},
+        )
+    if worktree_result.returncode == 0 and worktree_result.stdout.strip().lower() == "true":
         repository_state = "INSIDE_WORK_TREE"
     elif worktree_result.returncode == 0:
         bare_result, bare_error = runner(
             [executable, "-C", str(cwd), "rev-parse", "--is-bare-repository"], cwd=cwd)
-        repository_state = (
-            "BARE_REPOSITORY" if not bare_error and bare_result.returncode == 0
-            and bare_result.stdout.strip().lower() == "true" else "NOT_REPOSITORY")
+        if (not bare_error and bare_result.returncode == 0
+                and bare_result.stdout.strip().lower() == "true"):
+            repository_state = "BARE_REPOSITORY"
+        else:
+            return (
+                _capability("GIT_CAPABILITY", "BROKEN", "GIT_CLI", False,
+                            errors=((bare_error or "GIT_BARE_CLASSIFICATION_FAILED"),),
+                            reason_code="GIT_REV_PARSE_FAILED",
+                            errno_class=("TIMEOUT" if bare_error == "TIMEOUT"
+                                         else "UNEXPECTED_RESULT")),
+                {"executable": safe_executable, "version": version,
+                 "availability": "BROKEN", "repository_state": "UNKNOWN"},
+            )
     else:
-        repository_state = "NOT_REPOSITORY"
+        stderr = getattr(worktree_result, "stderr", "") or ""
+        if re.search(r"(?i)not a git repository|outside repository", stderr):
+            repository_state = "NOT_REPOSITORY"
+        else:
+            return (
+                _capability("GIT_CAPABILITY", "BROKEN", "GIT_CLI", False,
+                            errors=("GIT_REV_PARSE_NONZERO",),
+                            reason_code="GIT_REV_PARSE_FAILED",
+                            errno_class="UNEXPECTED_RESULT"),
+                {"executable": safe_executable, "version": version,
+                 "availability": "BROKEN", "repository_state": "UNKNOWN"},
+            )
     capability = _capability(
         "GIT_CAPABILITY", "SATISFIED", "GIT_CLI", True,
         ("GIT_VERSION_READ_ONLY", "GIT_REPOSITORY_CLASSIFIED"))
@@ -281,20 +442,33 @@ def _probe_git(cwd, *, which=shutil.which, runner=_safe_run):
     }
 
 
-def _probe_sqlite():
+def _probe_sqlite(module=_SQLITE_UNSET, *, importer=importlib.import_module):
+    if module is _SQLITE_UNSET:
+        try:
+            module = importer("sqlite3")
+        except ImportError:
+            return _capability(
+                "SQLITE_CAPABILITY", "UNAVAILABLE", "PYTHON_SQLITE3", False,
+                evidence=("SQLITE_MODULE_NOT_AVAILABLE",),
+                reason_code="SQLITE_MODULE_UNAVAILABLE",
+                errno_class="MODULE_UNAVAILABLE")
     try:
-        connection = sqlite3.connect(":memory:")
+        connection = module.connect(":memory:")
         try:
             value = connection.execute("SELECT 40 + 2").fetchone()[0]
         finally:
             connection.close()
-    except sqlite3.Error as exc:
+    except Exception as exc:
         return _capability("SQLITE_CAPABILITY", "BROKEN", "PYTHON_SQLITE3",
-                           errors=(type(exc).__name__.upper(),))
+                           errors=(type(exc).__name__.upper(),),
+                           reason_code="SQLITE_OPERATION_FAILED",
+                           errno_class="EXECUTION_ERROR")
     passed = value == 42
     return _capability(
         "SQLITE_CAPABILITY", "SATISFIED" if passed else "BROKEN",
-        "PYTHON_SQLITE3", sqlite3.sqlite_version, ("IN_MEMORY_QUERY",))
+        "PYTHON_SQLITE3", sanitize_text(module.sqlite_version), ("IN_MEMORY_QUERY",),
+        reason_code=None if passed else "SQLITE_RESULT_MISMATCH",
+        errno_class=None if passed else "UNEXPECTED_RESULT")
 
 
 def _service_manager(system):
@@ -406,6 +580,9 @@ def collect_bundle(evidence_level, *, cwd=None, observed_at=None):
         ],
         "warnings": [],
     }
+    if filesystem["cleanup"]["status"] == "FAILED":
+        bundle["warnings"].append(filesystem["cleanup"]["reason_code"])
+    bundle = sanitize_serializable(bundle)
     identity_bytes = json.dumps(
         bundle, ensure_ascii=True, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
@@ -414,7 +591,9 @@ def collect_bundle(evidence_level, *, cwd=None, observed_at=None):
 
 
 def _write_bundle(bundle, output):
-    encoded = json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    encoded = json.dumps(
+        sanitize_serializable(bundle), ensure_ascii=False, indent=2, sort_keys=True
+    ) + "\n"
     Path(output).write_text(encoded, encoding="utf-8", newline="\n")
     return encoded
 
@@ -426,13 +605,25 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="write JSON to stdout")
     parser.add_argument("--output", help="write JSON to an existing directory")
     args = parser.parse_args(argv)
-    bundle = collect_bundle(args.evidence_level)
-    encoded = json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    if args.output:
-        _write_bundle(bundle, args.output)
-    if args.json or not args.output:
-        sys.stdout.write(encoded)
-    return 0
+    try:
+        bundle = collect_bundle(args.evidence_level)
+        encoded = json.dumps(
+            sanitize_serializable(bundle), ensure_ascii=False, indent=2,
+            sort_keys=True) + "\n"
+        if args.output:
+            _write_bundle(bundle, args.output)
+        if args.json or not args.output:
+            sys.stdout.write(encoded)
+        return 0
+    except Exception as exc:
+        payload = {
+            "status": "HARNESS_FAILURE",
+            "code": "PROBE_EXECUTION_FAILED",
+            "category": type(exc).__name__.upper(),
+            "errno": getattr(exc, "errno", None),
+        }
+        sys.stderr.write(json.dumps(payload, sort_keys=True) + "\n")
+        return 2
 
 
 if __name__ == "__main__":

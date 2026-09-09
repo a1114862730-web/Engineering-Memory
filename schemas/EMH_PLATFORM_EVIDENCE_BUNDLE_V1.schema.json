@@ -21,7 +21,10 @@
     "capability": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "status", "provider", "observed_value", "evidence", "errors"],
+      "required": [
+        "id", "status", "provider", "observed_value", "evidence", "errors",
+        "reason_code", "errno_class"
+      ],
       "properties": {
         "id": {
           "enum": [
@@ -37,7 +40,9 @@
         "provider": {"type": "string", "minLength": 1},
         "observed_value": {"type": ["string", "boolean", "number", "null"]},
         "evidence": {"$ref": "#/$defs/stringList"},
-        "errors": {"$ref": "#/$defs/stringList"}
+        "errors": {"$ref": "#/$defs/stringList"},
+        "reason_code": {"type": ["string", "null"], "minLength": 1},
+        "errno_class": {"type": ["string", "null"], "minLength": 1}
       }
     }
   },
@@ -76,9 +81,12 @@
       "additionalProperties": false,
       "required": ["home", "temp", "cwd", "path_separator"],
       "properties": {
-        "home": {"type": "string", "pattern": "^<HOME>"},
-        "temp": {"type": "string", "pattern": "^<TEMP>"},
-        "cwd": {"type": "string", "pattern": "^<[^>]+>"},
+        "home": {"type": "string", "pattern": "^<HOME>(?:/[^/]+)*$"},
+        "temp": {"type": "string", "pattern": "^<TEMP>(?:/[^/]+)*$"},
+        "cwd": {
+          "type": "string",
+          "pattern": "^<(?:HOME|TEMP|WORKSPACE|SYSTEM|EXTERNAL)>(?:/[^/]+)*$"
+        },
         "path_separator": {"type": "string", "minLength": 1, "maxLength": 1}
       }
     },
@@ -104,11 +112,20 @@
     "filesystem": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["case_sensitive", "symlink", "writable_temp"],
+      "required": ["case_sensitive", "symlink", "writable_temp", "cleanup"],
       "properties": {
         "case_sensitive": {"type": ["boolean", "null"]},
         "symlink": {"$ref": "#/$defs/status"},
-        "writable_temp": {"type": "boolean"}
+        "writable_temp": {"type": "boolean"},
+        "cleanup": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "reason_code"],
+          "properties": {
+            "status": {"enum": ["SATISFIED", "FAILED"]},
+            "reason_code": {"type": ["string", "null"], "minLength": 1}
+          }
+        }
       }
     },
     "service_manager": {
