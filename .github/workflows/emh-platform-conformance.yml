@@ -1,4 +1,5 @@
 name: EMH platform conformance
+# Diagnostic PR activation marker: PACKAGE_B_B1_TARGET_PR_ACTIVATION_1
 
 on:
   workflow_dispatch:
