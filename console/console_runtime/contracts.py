@@ -299,4 +299,3 @@ CONTEXT_PACK_CONTRACT_VERSION = "EMH_CONTEXT_PACK_V1"
 # 常量
 # ---------------------------------------------------------------------------
 PROJECT_CONTEXT_REQUIRED = "PROJECT_CONTEXT_REQUIRED"
-DEFAULT_PROJECT_ID = "project:quant-research-workbench"  # 当前唯一真实 ACTIVE 项目

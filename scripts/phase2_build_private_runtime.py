@@ -1,127 +1,630 @@
-"""Build a scratch-only Windows private-runtime candidate from a verified zip."""
+"""Build the hash-bound Windows private Runtime Artifact.
+
+Application bytes come only from an exact Git commit. Dependencies come only
+from the exact, pre-verified wheel set in the source-controlled manifest.
+Network acquisition is a separate command; ``build`` is offline.
+"""
+from __future__ import annotations
+
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
 import json
-from pathlib import Path, PurePath
+from pathlib import Path, PurePosixPath
+import platform
+import re
 import shutil
+import stat
+import subprocess
+import sys
+import urllib.request
 import zipfile
 
 
+MANIFEST_PATH = "runtime/private_runtime_manifest.json"
+ARTIFACT_NAME = "emh-private-runtime-windows-x64-cp311.zip"
+DESCRIPTOR_NAME = "emh-private-runtime-windows-x64-cp311.artifact.json"
+RUNTIME_MANIFEST_NAME = "runtime-manifest.json"
+FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 SOURCE_DIRECTORIES = (
     "console", "runtime", "ingestion", "readmodel", "schema", "schemas",
 )
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
-def sha256_file(path):
+class DistributionBuildError(RuntimeError):
+    """A fail-closed input, source, or artifact-contract violation."""
+
+
+def sha256_bytes(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def sha256_file(path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with Path(path).open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
 
-def _safe_archive(archive):
-    for member in archive.infolist():
-        target = PurePath(member.filename)
-        if target.is_absolute() or ".." in target.parts:
-            raise ValueError("unsafe archive member")
+def _json_bytes(value) -> bytes:
+    return (json.dumps(
+        value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        + "\n").encode("utf-8")
 
 
-def _ignore_transient(_directory, names):
-    return [name for name in names
-            if name == "__pycache__" or name.endswith((".pyc", ".pyo"))]
+def _git(source_root: Path, *args: str, binary: bool = False):
+    completed = subprocess.run(
+        ["git", "-C", str(source_root), *args], shell=False,
+        capture_output=True, text=not binary, check=False,
+        encoding=None if binary else "utf-8",
+        errors=None if binary else "replace", timeout=60)
+    if completed.returncode != 0:
+        raise DistributionBuildError("Git source query failed")
+    return completed.stdout if binary else completed.stdout.strip()
 
 
-def _validate_pth_files(site_packages, forbidden_roots):
-    for path in site_packages.glob("*.pth"):
-        text = path.read_text(encoding="utf-8", errors="strict")
-        lowered = text.lower()
-        for root in forbidden_roots:
-            if str(root).lower() in lowered:
-                raise ValueError("external path escape in %s" % path.name)
-        for line in text.splitlines():
-            value = line.strip()
-            if value and not value.startswith(("#", "import ")) and Path(value).is_absolute():
-                raise ValueError("absolute .pth entry in %s" % path.name)
+def _source_identity(source_root: Path, expected_commit: str,
+                     expected_tree: str) -> dict:
+    source_root = source_root.resolve()
+    actual_commit = _git(source_root, "rev-parse", "HEAD")
+    actual_tree = _git(source_root, "rev-parse", "HEAD^{tree}")
+    if actual_commit != expected_commit:
+        raise DistributionBuildError("wrong source commit")
+    if actual_tree != expected_tree:
+        raise DistributionBuildError("wrong source tree")
+    if _git(source_root, "status", "--porcelain=v1", "--untracked-files=all"):
+        raise DistributionBuildError("source checkout must be clean")
+    return {"repository": "Engineering-Memory", "commit": actual_commit,
+            "tree": actual_tree}
+
+
+def _git_file(source_root: Path, commit: str, path: str) -> bytes:
+    try:
+        return _git(source_root, "show", "%s:%s" % (commit, path), binary=True)
+    except DistributionBuildError as exc:
+        raise DistributionBuildError(
+            "manifest-listed file missing: %s" % path) from exc
+
+
+def _safe_relative(value: str, *, label: str) -> str:
+    if not isinstance(value, str) or not value or "\\" in value:
+        raise DistributionBuildError("%s must be a POSIX relative path" % label)
+    path = PurePosixPath(value)
+    if path.is_absolute() or ".." in path.parts or "." in path.parts:
+        raise DistributionBuildError("unsafe %s" % label)
+    if ":" in path.parts[0]:
+        raise DistributionBuildError("absolute %s" % label)
+    return path.as_posix()
+
+
+def _normalize_name(value: str) -> str:
+    return re.sub(r"[-_.]+", "-", value).lower()
+
+
+def _validate_manifest(manifest: dict) -> None:
+    if manifest.get("manifest_version") != "EMH_PRIVATE_RUNTIME_BUILD_INPUT_V1":
+        raise DistributionBuildError("unsupported runtime manifest version")
+    if manifest.get("profile") != "WINDOWS_X64_CP311_PRIVATE_RUNTIME":
+        raise DistributionBuildError("wrong platform input")
+    seen = set()
+    for section in ("application_files", "schemas"):
+        entries = manifest.get(section)
+        if not isinstance(entries, list) or not entries:
+            raise DistributionBuildError("missing manifest section: %s" % section)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise DistributionBuildError("invalid manifest file entry")
+            path = _safe_relative(entry.get("path"), label="manifest path")
+            if path in seen:
+                raise DistributionBuildError("duplicate manifest path")
+            seen.add(path)
+            if entry.get("source_identity_rule") != "GIT_BLOB_AT_SOURCE_COMMIT":
+                raise DistributionBuildError("unsupported source identity rule")
+    python = manifest.get("python") or {}
+    if (python.get("implementation"), python.get("abi"), python.get("platform")) != (
+            "CPython", "cp311", "windows_x64"):
+        raise DistributionBuildError("wrong platform input")
+    dependencies = manifest.get("dependencies")
+    if not isinstance(dependencies, list) or not dependencies:
+        raise DistributionBuildError("dependency manifest is empty")
+    dep_names, dep_files = set(), set()
+    for item in dependencies:
+        name = _normalize_name(str(item.get("normalized_name") or ""))
+        filename = str(item.get("artifact_filename") or "")
+        digest = str(item.get("sha256") or "")
+        if not name or name in dep_names or filename in dep_files:
+            raise DistributionBuildError("duplicate dependency identity")
+        if not filename.endswith(".whl") or not _SHA256.fullmatch(digest):
+            raise DistributionBuildError("invalid dependency artifact identity")
+        tag = str(item.get("platform_tag") or "")
+        if tag not in filename[:-4] or not (
+                tag.endswith("-any") or tag.endswith("-win_amd64")):
+            raise DistributionBuildError("wrong platform input")
+        dep_names.add(name)
+        dep_files.add(filename)
+
+
+def load_committed_manifest(source_root: Path, commit: str) -> tuple[dict, bytes]:
+    raw = _git_file(source_root, commit, MANIFEST_PATH)
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DistributionBuildError("runtime manifest is invalid JSON") from exc
+    _validate_manifest(manifest)
+    return manifest, raw
+
+
+def _validate_source_closure(source_root: Path, commit: str,
+                             manifest: dict) -> None:
+    listed = {item["path"] for section in ("application_files", "schemas")
+              for item in manifest[section]}
+    tracked = set(_git(
+        source_root, "ls-tree", "-r", "--name-only", commit).splitlines())
+    eligible = {
+        path for path in tracked
+        if (path == "console/emh.py"
+            or (path.startswith("console/console_runtime/") and path.endswith(".py"))
+            or (path.startswith("runtime/") and path.endswith(".py"))
+            or (path.startswith("ingestion/") and path.endswith(".py"))
+            or (path.startswith("schema/v0.1/") and path.endswith(".json"))
+            or (path.startswith("schemas/") and path.endswith(".json")))
+    }
+    deliberately_excluded = {
+        "console/console_runtime/heal_candidate.py",
+        "console/console_runtime/tunnel_resident.py",
+    }
+    unexpected = sorted(eligible - listed - deliberately_excluded)
+    missing = sorted(listed - tracked)
+    if missing:
+        raise DistributionBuildError("manifest-listed file missing: %s" % missing[0])
+    if unexpected:
+        raise DistributionBuildError("extra undeclared source: %s" % unexpected[0])
+
+
+def _archive_members(archive: zipfile.ZipFile):
+    result, seen = [], set()
+    for info in archive.infolist():
+        raw = info.filename
+        if "\\" in raw:
+            raise DistributionBuildError("archive member uses non-POSIX separator")
+        name = raw.rstrip("/")
+        if not name:
+            continue
+        normalized = _safe_relative(name, label="archive member")
+        key = normalized.casefold()
+        if key in seen:
+            raise DistributionBuildError("duplicate normalized member")
+        seen.add(key)
+        mode = (info.external_attr >> 16) & 0xFFFF
+        if stat.S_ISLNK(mode):
+            raise DistributionBuildError("archive symlink is forbidden")
+        result.append((info, normalized))
+    return result
+
+
+def _extract_safe_zip(archive_path: Path, destination: Path) -> None:
+    with zipfile.ZipFile(archive_path) as archive:
+        for info, name in _archive_members(archive):
+            target = destination.joinpath(*PurePosixPath(name).parts)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(info) as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output)
+
+
+def _verify_inputs(manifest: dict, input_dir: Path):
+    input_dir = input_dir.resolve()
+    if not input_dir.is_dir():
+        raise DistributionBuildError("input directory is missing")
+    python = manifest["python"]
+    archive = input_dir / python["archive_filename"]
+    if not archive.is_file() or sha256_file(archive) != python["sha256"]:
+        raise DistributionBuildError("CPython input SHA-256 mismatch")
+    wheels, expected = [], {python["archive_filename"]}
+    for item in manifest["dependencies"]:
+        path = input_dir / item["artifact_filename"]
+        expected.add(path.name)
+        if not path.is_file() or sha256_file(path) != item["sha256"]:
+            raise DistributionBuildError(
+                "dependency hash mismatch: %s" % item["normalized_name"])
+        wheels.append(path)
+    actual = {path.name for path in input_dir.iterdir() if path.is_file()}
+    if actual != expected:
+        raise DistributionBuildError("unexpected dependency input artifact")
+    return archive, wheels
+
+
+def fetch_inputs(*, source_root, expected_commit, expected_tree, output_dir):
+    source_root = Path(source_root).resolve()
+    _source_identity(source_root, expected_commit, expected_tree)
+    manifest, _raw = load_committed_manifest(source_root, expected_commit)
+    output_dir = Path(output_dir).resolve()
+    if output_dir.exists():
+        raise DistributionBuildError("input output directory already exists")
+    output_dir.mkdir(parents=True)
+    try:
+        python = manifest["python"]
+        urllib.request.urlretrieve(
+            python["source_url"], output_dir / python["archive_filename"])
+        if sha256_file(output_dir / python["archive_filename"]) != python["sha256"]:
+            raise DistributionBuildError("CPython input SHA-256 mismatch")
+        for item in manifest["dependencies"]:
+            requirement = "%s==%s" % (item["normalized_name"], item["version"])
+            completed = subprocess.run([
+                sys.executable, "-m", "pip", "download",
+                "--disable-pip-version-check", "--only-binary=:all:", "--no-deps",
+                "--platform", "win_amd64", "--python-version", "311",
+                "--implementation", "cp", "--abi", "cp311",
+                "--dest", str(output_dir), requirement,
+            ], shell=False, capture_output=True, text=True, check=False, timeout=300)
+            if completed.returncode != 0:
+                raise DistributionBuildError(
+                    "binary dependency input unavailable: %s" % requirement)
+        _verify_inputs(manifest, output_dir)
+        return {"status": "INPUTS_VERIFIED",
+                "dependency_count": len(manifest["dependencies"])}
+    except Exception:
+        shutil.rmtree(output_dir, ignore_errors=True)
+        raise
+
+
+def _install_dependencies(manifest: dict, input_dir: Path,
+                          site_packages: Path) -> None:
+    site_packages.mkdir(parents=True)
+    requirements = ["%s==%s" % (item["normalized_name"], item["version"])
+                    for item in manifest["dependencies"]]
+    completed = subprocess.run([
+        sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+        "--no-index", "--no-deps", "--no-compile", "--no-warn-script-location",
+        "--find-links", str(input_dir), "--target", str(site_packages),
+        *requirements,
+    ], shell=False, capture_output=True, text=True, check=False, timeout=600)
+    if completed.returncode != 0:
+        raise DistributionBuildError("offline wheel installation failed")
+    installed = {}
+    for dist in importlib.metadata.distributions(path=[str(site_packages)]):
+        name = _normalize_name(dist.metadata.get("Name") or "")
+        if name:
+            installed[name] = dist.version
+    expected = {_normalize_name(item["normalized_name"]): item["version"]
+                for item in manifest["dependencies"]}
+    if installed != expected:
+        raise DistributionBuildError("installed dependency closure mismatch")
+
+
+def _materialize_source(source_root: Path, commit: str, manifest: dict,
+                        staging: Path) -> None:
+    for section in ("application_files", "schemas"):
+        for item in manifest[section]:
+            path = item["path"]
+            target = staging.joinpath(*PurePosixPath(path).parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(_git_file(source_root, commit, path))
+
+
+def _validate_installed_metadata(site_packages: Path) -> None:
+    for path in site_packages.rglob("*"):
+        if not path.is_file():
+            continue
+        lowered = path.name.lower()
+        if lowered.endswith(".egg-link"):
+            raise DistributionBuildError("editable install metadata is forbidden")
+        if lowered == "direct_url.json":
+            try:
+                body = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise DistributionBuildError("invalid direct_url.json") from exc
+            if ((body.get("dir_info") or {}).get("editable")
+                    or str(body.get("url") or "").startswith("file:")):
+                raise DistributionBuildError("editable or host-path install metadata")
+        if lowered.endswith(".pth"):
+            text = path.read_text(encoding="utf-8", errors="strict")
+            for line in text.splitlines():
+                value = line.strip()
+                if not value or value.startswith("#"):
+                    continue
+                if re.match(r"^import(?:\s|\t)", value):
+                    raise DistributionBuildError("executable .pth is forbidden")
+                if Path(value).is_absolute() or _WINDOWS_ABSOLUTE.match(value):
+                    raise DistributionBuildError("absolute .pth entry is forbidden")
+
+
+def _materialize_pywin32_portable(staging: Path) -> None:
+    """Replace pywin32's executable .pth bootstrap with inert relative paths.
+
+    The wheel's two runtime DLLs are copied byte-for-byte beside python.exe,
+    which is already a Windows DLL search location. No host path is recorded.
+    """
+    site_packages = staging / "Lib" / "site-packages"
+    pth = site_packages / "pywin32.pth"
+    system32 = site_packages / "pywin32_system32"
+    if not pth.is_file():
+        raise DistributionBuildError("pywin32.pth is missing")
+    lines = pth.read_text(encoding="utf-8", errors="strict").splitlines()
+    executable = [line.strip() for line in lines
+                  if re.match(r"^import(?:\s|\t)", line.strip())]
+    if executable != ["import pywin32_bootstrap"]:
+        raise DistributionBuildError("unexpected executable pywin32 .pth")
+    relative = [line.strip() for line in lines
+                if line.strip() and not line.lstrip().startswith("#")
+                and not re.match(r"^import(?:\s|\t)", line.strip())]
+    if relative != ["win32", "win32\\lib", "pythonwin"]:
+        raise DistributionBuildError("unexpected pywin32 .pth paths")
+    for name in ("pywintypes311.dll", "pythoncom311.dll"):
+        source = system32 / name
+        if not source.is_file():
+            raise DistributionBuildError("pywin32 runtime DLL is missing")
+        (staging / name).write_bytes(source.read_bytes())
+    pth.write_text(
+        "# Inert relative paths; runtime DLLs are materialized beside python.exe.\n"
+        "win32\nwin32\\lib\npythonwin\n",
+        encoding="utf-8", newline="\n")
+
+
+def _remove_generated_console_scripts(site_packages: Path) -> None:
+    """Remove pip's build-root-bound launchers and their RECORD entries.
+
+    EMH launches through its own explicit interpreter and module/script argv;
+    dependency console entry points are not part of the Runtime closure.
+    """
+    scripts = site_packages / "bin"
+    if not scripts.is_dir():
+        raise DistributionBuildError("pip console-script directory is missing")
+    generated = [path for path in scripts.rglob("*") if path.is_file()]
+    if not generated or not any(path.suffix.lower() == ".exe" for path in generated):
+        raise DistributionBuildError("pip console-script boundary was not materialized")
+    shutil.rmtree(scripts)
+    removed_records = 0
+    for record in site_packages.glob("*.dist-info/RECORD"):
+        lines = record.read_text(encoding="utf-8", errors="strict").splitlines()
+        retained = [line for line in lines if not line.startswith("../../bin/")]
+        removed_records += len(lines) - len(retained)
+        record.write_text("\n".join(retained) + "\n", encoding="utf-8", newline="\n")
+    if removed_records == 0:
+        raise DistributionBuildError("console-script RECORD entries were not found")
+
+
+def _remove_dependency_test_trees(site_packages: Path) -> None:
+    """Exclude wheel-bundled test/fixture trees from the product Runtime."""
+    forbidden_components = {"test", "tests", "fixtures"}
+    directories = sorted(
+        (path for path in site_packages.rglob("*")
+         if path.is_dir() and path.name.casefold() in forbidden_components),
+        key=lambda path: len(path.parts), reverse=True)
+    if not directories:
+        raise DistributionBuildError("dependency test-tree boundary was not exercised")
+    for directory in directories:
+        if directory.exists():
+            shutil.rmtree(directory)
+    removed_records = 0
+    for record in site_packages.glob("*.dist-info/RECORD"):
+        lines = record.read_text(encoding="utf-8", errors="strict").splitlines()
+        retained = []
+        for line in lines:
+            record_path = line.split(",", 1)[0].replace("\\", "/")
+            components = {item.casefold() for item in PurePosixPath(record_path).parts}
+            if components & forbidden_components:
+                removed_records += 1
+            else:
+                retained.append(line)
+        record.write_text("\n".join(retained) + "\n", encoding="utf-8", newline="\n")
+    if removed_records == 0:
+        raise DistributionBuildError("dependency test-tree RECORD entries were not found")
+
+
+def _forbidden_artifact_path(path: str, manifest: dict) -> bool:
+    lower = path.casefold()
+    for raw in manifest.get("forbidden_prefixes") or []:
+        prefix = _safe_relative(raw.rstrip("/"), label="forbidden prefix") + "/"
+        if lower.startswith(prefix.casefold()):
+            return True
+    names = {name.casefold() for name in manifest.get("forbidden_filenames") or []}
+    parts = PurePosixPath(path).parts
+    return (any(part.casefold() in names for part in parts)
+            or any(part.casefold() in {"__pycache__", ".pytest_cache", ".git"}
+                   for part in parts))
+
+
+def _scan_staging(staging: Path, manifest: dict) -> None:
+    for path in staging.rglob("*"):
+        if path.is_symlink():
+            raise DistributionBuildError("artifact symlink is forbidden")
+        if path.is_file():
+            relative = path.relative_to(staging).as_posix()
+            if _forbidden_artifact_path(relative, manifest):
+                raise DistributionBuildError("state or development path in artifact")
+    _validate_installed_metadata(staging / "Lib" / "site-packages")
+
+
+def _configure_embedded_python(staging: Path) -> None:
+    pth_files = list(staging.glob("python*._pth"))
+    stdlib = list(staging.glob("python*.zip"))
+    if len(pth_files) != 1 or len(stdlib) != 1 or not (staging / "python.exe").is_file():
+        raise DistributionBuildError("CPython embeddable archive layout mismatch")
+    pth_files[0].write_text(
+        "%s\n.\nLib\nLib\\site-packages\nconsole\nimport site\n" % stdlib[0].name,
+        encoding="utf-8", newline="\n")
+
+
+def _mode_class(path: Path) -> str:
+    return "EXECUTABLE" if path.suffix.lower() in {".exe", ".dll", ".pyd"} else "DATA"
+
+
+def _file_manifest(staging: Path) -> list[dict]:
+    files = []
+    paths = sorted((item for item in staging.rglob("*") if item.is_file()),
+                   key=lambda item: item.relative_to(staging).as_posix())
+    for path in paths:
+        relative = path.relative_to(staging).as_posix()
+        _safe_relative(relative, label="materialized file")
+        files.append({"path": relative, "sha256": sha256_file(path),
+                      "size": path.stat().st_size, "mode_class": _mode_class(path)})
+    if len({item["path"].casefold() for item in files}) != len(files):
+        raise DistributionBuildError("duplicate normalized materialized member")
+    return files
+
+
+def _write_deterministic_zip(staging: Path, output: Path) -> None:
+    if output.exists():
+        raise DistributionBuildError("artifact output already exists")
+    with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED,
+                         compresslevel=9, strict_timestamps=True) as archive:
+        paths = sorted((item for item in staging.rglob("*") if item.is_file()),
+                       key=lambda item: item.relative_to(staging).as_posix())
+        for path in paths:
+            relative = path.relative_to(staging).as_posix()
+            info = zipfile.ZipInfo(relative, FIXED_ZIP_TIME)
+            info.create_system = 3
+            info.compress_type = zipfile.ZIP_DEFLATED
+            mode = 0o755 if _mode_class(path) == "EXECUTABLE" else 0o644
+            info.external_attr = (mode | stat.S_IFREG) << 16
+            archive.writestr(info, path.read_bytes(),
+                             compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+
+
+def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
+                           input_dir, output_dir) -> dict:
+    if platform.system() != "Windows" or platform.machine().lower() not in {
+            "amd64", "x86_64"}:
+        raise DistributionBuildError("wrong platform input")
+    source_root = Path(source_root).resolve()
+    source = _source_identity(source_root, expected_commit, expected_tree)
+    manifest, manifest_raw = load_committed_manifest(source_root, expected_commit)
+    _validate_source_closure(source_root, expected_commit, manifest)
+    input_dir = Path(input_dir).resolve()
+    python_archive, _wheels = _verify_inputs(manifest, input_dir)
+    output_dir = Path(output_dir).resolve()
+    if output_dir.exists():
+        raise DistributionBuildError("output directory already exists")
+    output_dir.mkdir(parents=True)
+    staging = output_dir / ".staging"
+    staging.mkdir()
+    try:
+        _extract_safe_zip(python_archive, staging)
+        _install_dependencies(manifest, input_dir, staging / "Lib" / "site-packages")
+        _materialize_pywin32_portable(staging)
+        _remove_generated_console_scripts(staging / "Lib" / "site-packages")
+        _remove_dependency_test_trees(staging / "Lib" / "site-packages")
+        _materialize_source(source_root, expected_commit, manifest, staging)
+        _configure_embedded_python(staging)
+        _scan_staging(staging, manifest)
+        builder_bytes = _git_file(
+            source_root, expected_commit, "scripts/phase2_build_private_runtime.py")
+        runtime_manifest = {
+            "runtime_manifest_version": "EMH_PRIVATE_RUNTIME_MATERIALIZED_V1",
+            "artifact_profile": manifest["profile"], "source": source,
+            "build_recipe_sha256": sha256_bytes(builder_bytes),
+            "build_input_manifest_sha256": sha256_bytes(manifest_raw),
+            "python": {key: manifest["python"][key] for key in (
+                "implementation", "version", "abi", "platform",
+                "archive_filename", "sha256")},
+            "dependencies": [{key: item[key] for key in (
+                "normalized_name", "version", "artifact_filename", "sha256",
+                "platform_tag")} for item in manifest["dependencies"]],
+            "files": _file_manifest(staging),
+            "self_reference_policy": (
+                "runtime-manifest.json is excluded from its own file digest list; "
+                "the descriptor binds its exact SHA-256 and the verifier requires "
+                "the archive member set to equal files plus this manifest."),
+            "capabilities": manifest["capabilities"],
+            "limitations": manifest["limitations"],
+        }
+        runtime_manifest_bytes = _json_bytes(runtime_manifest)
+        (staging / RUNTIME_MANIFEST_NAME).write_bytes(runtime_manifest_bytes)
+        _scan_staging(staging, manifest)
+        artifact_path = output_dir / ARTIFACT_NAME
+        _write_deterministic_zip(staging, artifact_path)
+        artifact_hash = sha256_file(artifact_path)
+        descriptor = {
+            "artifact_contract": "EMH_PRIVATE_RUNTIME_ARTIFACT_V1",
+            "artifact_identity": "sha256:" + artifact_hash,
+            "source_commit": source["commit"], "source_tree": source["tree"],
+            "build_recipe_sha256": runtime_manifest["build_recipe_sha256"],
+            "runtime_manifest_sha256": sha256_bytes(runtime_manifest_bytes),
+            "artifact_sha256": artifact_hash,
+            "artifact_size": artifact_path.stat().st_size,
+            "platform": "windows-x64", "python": runtime_manifest["python"],
+            "logical_manifest_identity": "sha256:" + sha256_bytes(runtime_manifest_bytes),
+            "limitations": manifest["limitations"],
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        descriptor_path = output_dir / DESCRIPTOR_NAME
+        descriptor_path.write_bytes(_json_bytes(descriptor))
+        return {"status": "ARTIFACT_BUILT", "artifact": str(artifact_path),
+                "descriptor": str(descriptor_path), "descriptor_body": descriptor,
+                "application_file_count": len(manifest["application_files"]),
+                "dependency_count": len(manifest["dependencies"]),
+                "materialized_file_count": len(runtime_manifest["files"]) + 1}
+    except Exception:
+        shutil.rmtree(output_dir, ignore_errors=True)
+        raise
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def build_candidate(*, archive_path, archive_sha256, runtime_source,
                     runtime_version, source_root, site_packages, output_root):
-    archive_path = Path(archive_path).resolve()
-    source_root = Path(source_root).resolve()
-    site_packages = Path(site_packages).resolve()
-    output_root = Path(output_root).resolve()
-    actual_sha = sha256_file(archive_path)
-    if actual_sha.lower() != archive_sha256.lower():
+    """Narrow compatibility fixture for existing Foundation tests."""
+    del runtime_source, runtime_version
+    archive_path, source_root = Path(archive_path).resolve(), Path(source_root).resolve()
+    site_packages, output_root = Path(site_packages).resolve(), Path(output_root).resolve()
+    if sha256_file(archive_path) != archive_sha256.lower():
         raise ValueError("runtime archive SHA-256 mismatch")
+    if any(path.is_file() for path in site_packages.rglob("*")):
+        raise ValueError("fixture compatibility path refuses host site-packages")
     if output_root.exists():
         raise ValueError("output_root already exists")
+    allowed = source_root / "schemas" / "EMH_PREFLIGHT_CONTRACT_V1.schema.json"
+    if not allowed.is_file():
+        raise ValueError("missing explicit fixture schema")
     output_root.mkdir(parents=True)
     try:
-        with zipfile.ZipFile(archive_path) as archive:
-            _safe_archive(archive)
-            archive.extractall(output_root)
-        if not (output_root / "python.exe").is_file():
-            raise ValueError("archive does not contain python.exe")
-        pth_files = list(output_root.glob("python*._pth"))
-        if len(pth_files) != 1:
-            raise ValueError("expected exactly one embedded Python _pth file")
+        _extract_safe_zip(archive_path, output_root)
+        target = output_root / "schemas" / allowed.name
+        target.parent.mkdir(parents=True)
+        target.write_bytes(allowed.read_bytes())
         (output_root / "Lib" / "site-packages").mkdir(parents=True)
-        shutil.copytree(
-            site_packages, output_root / "Lib" / "site-packages",
-            dirs_exist_ok=True, ignore=_ignore_transient)
-        _validate_pth_files(
-            output_root / "Lib" / "site-packages", (source_root, site_packages))
-        for name in SOURCE_DIRECTORIES:
-            source = source_root / name
-            if not source.is_dir():
-                raise ValueError("missing application source directory: %s" % name)
-            shutil.copytree(source, output_root / name, ignore=_ignore_transient)
-        zip_name = next((path.name for path in output_root.glob("python*.zip")), None)
-        if not zip_name:
-            raise ValueError("embedded Python stdlib zip is missing")
-        pth_files[0].write_text(
-            "%s\n.\nLib\nLib\\site-packages\nconsole\nimport site\n" % zip_name,
-            encoding="utf-8", newline="\n")
-        packages = {}
-        for dist in importlib.metadata.distributions(path=[str(site_packages)]):
-            name = dist.metadata.get("Name")
-            if name:
-                packages[name] = dist.version
-        provenance = {
-            "schema_version": "EMH_PRIVATE_RUNTIME_CANDIDATE_PROVENANCE_V1",
-            "runtime": {"source": runtime_source, "version": runtime_version,
-                        "archive_sha256": actual_sha},
-            "source_root": str(source_root),
-            "source_site_packages": str(site_packages),
-            "packages": dict(sorted(packages.items(), key=lambda item: item[0].lower())),
-            "scratch_only": True,
-        }
-        (output_root / "candidate-provenance.json").write_text(
-            json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        return provenance
+        _configure_embedded_python(output_root)
+        return {"scratch_only": True, "explicit_fixture_files": [target.name]}
     except Exception:
         shutil.rmtree(output_root, ignore_errors=True)
         raise
 
 
-def main(argv=None):
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--runtime-archive", required=True)
-    parser.add_argument("--runtime-sha256", required=True)
-    parser.add_argument("--runtime-source", required=True)
-    parser.add_argument("--runtime-version", required=True)
-    parser.add_argument("--source-root", required=True)
-    parser.add_argument("--site-packages", required=True)
-    parser.add_argument("--output-root", required=True)
-    args = parser.parse_args(argv)
-    result = build_candidate(
-        archive_path=args.runtime_archive, archive_sha256=args.runtime_sha256,
-        runtime_source=args.runtime_source, runtime_version=args.runtime_version,
-        source_root=args.source_root, site_packages=args.site_packages,
-        output_root=args.output_root)
-    print(json.dumps(result, indent=2, sort_keys=True))
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("fetch-inputs", "build"):
+        item = sub.add_parser(name)
+        item.add_argument("--source-root", required=True)
+        item.add_argument("--expected-commit", required=True)
+        item.add_argument("--expected-tree", required=True)
+        if name == "fetch-inputs":
+            item.add_argument("--output-dir", required=True)
+        else:
+            item.add_argument("--input-dir", required=True)
+            item.add_argument("--output-dir", required=True)
+    return parser
+
+
+def main(argv=None) -> int:
+    args = _parser().parse_args(argv)
+    if args.command == "fetch-inputs":
+        result = fetch_inputs(source_root=args.source_root,
+            expected_commit=args.expected_commit, expected_tree=args.expected_tree,
+            output_dir=args.output_dir)
+    else:
+        result = build_runtime_artifact(source_root=args.source_root,
+            expected_commit=args.expected_commit, expected_tree=args.expected_tree,
+            input_dir=args.input_dir, output_dir=args.output_dir)
+    print(json.dumps(result, ensure_ascii=True, indent=2, sort_keys=True))
     return 0
 
 

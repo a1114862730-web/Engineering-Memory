@@ -2,9 +2,7 @@
 
 解析顺序：
 1. 显式 project_id（调用方直接给定）——唯一权威路径；
-2. working directory mapping：目录前缀匹配 PROJECT_DIR_MAP（如
-   D:\\quant-research-workbench -> project:quant-research-workbench）；
-3. project registry（run/project-registry.json，用户/CLI 维护的机械映射表）。
+2. project registry（run/project-registry.json，用户/CLI 维护的机械映射表）。
 
 无法确定 -> PROJECT_CONTEXT_REQUIRED（显式错误，绝不猜测）。
 """
@@ -17,10 +15,9 @@ from pathlib import Path
 from .contracts import PROJECT_CONTEXT_REQUIRED
 from .paths import run_dir
 
-# 机械目录映射（第一版显式白名单；新增项目必须显式扩展）
-PROJECT_DIR_MAP = {
-    "D:\\quant-research-workbench": "project:quant-research-workbench",
-}
+# 兼容名称供现有调用方读取。产品源码不携带开发机路径；
+# working-directory 解析的唯一外部来源是 Project Registry。
+PROJECT_DIR_MAP = {}
 
 # query -> project 机械别名（Recall 输入中检测项目；子串匹配，禁止语义猜测）
 PROJECT_QUERY_ALIASES = {
