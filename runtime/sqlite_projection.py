@@ -26,6 +26,7 @@
 
 SQLite WAL 只是 SQLite 自身的事务实现细节，与 Canonical Event Journal 完全无关。
 """
+import hashlib
 import json
 import os
 import sqlite3
@@ -53,6 +54,7 @@ DEFAULT_DB_FILENAME = "canonical_projection.sqlite3"
 # projection_schema_version 描述 SQLite 自己的表结构版本（与 canonical 0.1 完全独立）
 PROJECTION_SCHEMA_VERSION = 1
 CANONICAL_SCHEMA_VERSION = "0.1"
+_READ_SNAPSHOT_ATTEMPTS = 2
 
 # §13 Projection Health State（G1 七态，不用模糊 bool）
 HEALTH_EMPTY = "EMPTY"
@@ -102,6 +104,92 @@ class ProjectionEventRejectedError(ProjectionError):
 
 def _now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _file_generation(path):
+    """Exact main-file generation around one complete content read."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(stream.fileno())
+
+    def identity(stat):
+        return (stat.st_dev, stat.st_ino, stat.st_size,
+                stat.st_mtime_ns, stat.st_ctime_ns)
+
+    return identity(before), identity(after), digest.hexdigest()
+
+
+def _sidecar_mode(database, error_type, label):
+    wal = Path(str(database) + "-wal")
+    shm = Path(str(database) + "-shm")
+    rollback = Path(str(database) + "-journal")
+    if rollback.exists() or wal.exists() != shm.exists():
+        raise error_type(
+            "READ_SNAPSHOT_UNAVAILABLE: unsafe %s recovery sidecar state" % label)
+    return "live" if wal.exists() else "quiet"
+
+
+def _open_read_only_snapshot(database, error_type, label):
+    """Open and pin a snapshot whose quiet classification is generation-bound.
+
+    The returned connection owns an active read transaction.  Its first SELECT
+    has established the SQLite snapshot.  A caller may perform its initial
+    reads in that transaction and must then COMMIT or ROLLBACK it.
+    """
+    if not database.is_file():
+        raise error_type(
+            "DERIVED_STORE_UNAVAILABLE: %s database does not exist" % label)
+
+    for _attempt in range(_READ_SNAPSHOT_ATTEMPTS):
+        mode = _sidecar_mode(database, error_type, label)
+        before = _file_generation(database) if mode == "quiet" else None
+        query = "?mode=ro" if mode == "live" else "?mode=ro&immutable=1"
+        try:
+            conn = sqlite3.connect(database.resolve().as_uri() + query, uri=True)
+        except sqlite3.Error as exc:
+            if mode == "quiet":
+                try:
+                    changed = (_sidecar_mode(database, error_type, label) != "quiet"
+                               or _file_generation(database) != before)
+                except (OSError, error_type):
+                    changed = False
+                if changed:
+                    continue
+            raise error_type(
+                "READ_SNAPSHOT_UNAVAILABLE: %s read-only open failed: %s"
+                % (label, exc)) from exc
+        conn.row_factory = sqlite3.Row
+        conn.isolation_level = None
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=2000")
+            conn.execute("BEGIN")
+            # BEGIN is deferred.  This read, not connect(), establishes the
+            # snapshot whose generation is checked below.
+            conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+            if mode == "quiet" and (
+                    _sidecar_mode(database, error_type, label) != "quiet"
+                    or _file_generation(database) != before):
+                conn.execute("ROLLBACK")
+                conn.close()
+                continue
+            return conn
+        except BaseException:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            finally:
+                conn.close()
+            raise
+    raise error_type(
+        "READ_SNAPSHOT_UNAVAILABLE: %s changed before the read snapshot"
+        % label)
 
 
 class SQLiteProjection:
@@ -164,35 +252,15 @@ class SQLiteProjection:
         used when live WAL frames exist because it can silently ignore them.
         """
         database = Path(self.db_path)
-        wal = Path(self.db_path + "-wal")
-        shm = Path(self.db_path + "-shm")
-        rollback = Path(self.db_path + "-journal")
-        if not database.is_file():
-            raise ProjectionReadOnlyError(
-                "DERIVED_STORE_UNAVAILABLE: projection database does not exist")
-        if rollback.exists() or wal.exists() != shm.exists():
-            raise ProjectionReadOnlyError(
-                "READ_SNAPSHOT_UNAVAILABLE: unsafe SQLite recovery sidecar state")
-        # A quiet WAL-mode database can make SQLite create fresh WAL/SHM even
-        # for mode=ro.  With no sidecars there are no committed WAL frames to
-        # ignore, so immutable pins that already-checkpointed main-file
-        # snapshot.  Live WAL always uses ordinary mode=ro and therefore sees
-        # its latest committed frames through the writer-owned SHM.
-        query = "?mode=ro" if wal.exists() else "?mode=ro&immutable=1"
+        conn = _open_read_only_snapshot(
+            database, ProjectionReadOnlyError, "SQLite projection")
         try:
-            conn = sqlite3.connect(database.resolve().as_uri() + query, uri=True)
-        except sqlite3.Error as exc:
-            raise ProjectionReadOnlyError(
-                "READ_SNAPSHOT_UNAVAILABLE: SQLite read-only open failed: %s" % exc
-            ) from exc
-        conn.row_factory = sqlite3.Row
-        conn.isolation_level = None
-        try:
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("PRAGMA busy_timeout=2000")
             self._conn = conn
             self._restore_state()
+            conn.execute("COMMIT")
         except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             conn.close()
             self._conn = None
             raise

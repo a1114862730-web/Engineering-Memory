@@ -61,6 +61,7 @@ from .sqlite_projection import (
     HEALTH_REBUILD_REQUIRED,
     HEALTH_UNSUPPORTED_SCHEMA,
     SQLiteProjection,
+    _open_read_only_snapshot,
 )
 
 DEFAULT_FTS_FILENAME = "fts5_discovery.sqlite3"
@@ -236,28 +237,12 @@ class Fts5DiscoveryIndex:
     def _open_read_only(self):
         """Open an existing FTS snapshot without creating recovery sidecars."""
         database = Path(self.db_path)
-        wal = Path(self.db_path + "-wal")
-        shm = Path(self.db_path + "-shm")
-        rollback = Path(self.db_path + "-journal")
-        if not database.is_file():
-            raise FtsReadOnlyError(
-                "DERIVED_STORE_UNAVAILABLE: FTS database does not exist")
-        if rollback.exists() or wal.exists() != shm.exists():
-            raise FtsReadOnlyError(
-                "READ_SNAPSHOT_UNAVAILABLE: unsafe FTS recovery sidecar state")
-        query = "?mode=ro" if wal.exists() else "?mode=ro&immutable=1"
+        conn = _open_read_only_snapshot(database, FtsReadOnlyError, "FTS")
         try:
-            conn = sqlite3.connect(database.resolve().as_uri() + query, uri=True)
-        except sqlite3.Error as exc:
-            raise FtsReadOnlyError(
-                "READ_SNAPSHOT_UNAVAILABLE: FTS read-only open failed: %s" % exc
-            ) from exc
-        conn.row_factory = sqlite3.Row
-        conn.isolation_level = None
-        try:
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("PRAGMA busy_timeout=2000")
+            conn.execute("COMMIT")
         except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             conn.close()
             raise
         self._conn = conn

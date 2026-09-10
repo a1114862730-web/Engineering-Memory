@@ -93,6 +93,40 @@ def _environment(root: Path) -> dict[str, str]:
     return env
 
 
+def _commit_between_immutable_connect_and_snapshot(
+        monkeypatch: pytest.MonkeyPatch, database: Path, update_sql: str,
+        *, checkpoint_and_close: bool,
+) -> tuple[list[sqlite3.Connection], list[str]]:
+    """Force the reviewed quiet-classification race at the real connect seam."""
+    real_connect = sqlite3.connect
+    open_writers: list[sqlite3.Connection] = []
+    events: list[str] = []
+    fired = False
+
+    def racing_connect(target, *args, **kwargs):
+        nonlocal fired
+        conn = real_connect(target, *args, **kwargs)
+        if "immutable=1" in str(target) and database.name in str(target):
+            events.append("immutable_connected")
+        if (not fired and "immutable=1" in str(target)
+                and database.name in str(target)):
+            fired = True
+            writer = real_connect(str(database))
+            writer.isolation_level = None
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(update_sql)
+            events.append("committed")
+            if checkpoint_and_close:
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                writer.close()
+            else:
+                open_writers.append(writer)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", racing_connect)
+    return open_writers, events
+
+
 def _run_surface(
         root: Path, surface: str,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, dict[str, object]]]]:
@@ -321,6 +355,116 @@ def test_projection_read_only_unsafe_wal_without_shm_fails_closed(
         assert _snapshot(unsafe) == before
     finally:
         writer.close()
+
+
+def test_projection_quiet_to_live_commit_before_snapshot_never_stale(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "projection-quiet-to-live"
+    seed = SQLiteProjection(str(root))
+    seed.create()
+    seed.close()
+    database = Path(seed.db_path)
+    assert _auxiliary_files(root) == []
+
+    writers, events = _commit_between_immutable_connect_and_snapshot(
+        monkeypatch, database,
+        "UPDATE projection_metadata SET last_applied_sequence=11 WHERE id=1",
+        checkpoint_and_close=False,
+    )
+    reader = SQLiteProjection(str(root), read_only=True)
+    try:
+        assert reader.metadata()["last_applied_sequence"] == 11
+        assert events == ["immutable_connected", "committed"]
+        assert Path(str(database) + "-wal").is_file()
+        assert Path(str(database) + "-shm").is_file()
+    finally:
+        reader.close()
+        for writer in writers:
+            writer.close()
+
+
+def test_projection_quiet_to_checkpoint_disappear_never_stale(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "projection-quiet-checkpoint"
+    seed = SQLiteProjection(str(root))
+    seed.create()
+    seed.close()
+    database = Path(seed.db_path)
+    assert _auxiliary_files(root) == []
+
+    writers, events = _commit_between_immutable_connect_and_snapshot(
+        monkeypatch, database,
+        "UPDATE projection_metadata SET last_applied_sequence=12 WHERE id=1",
+        checkpoint_and_close=True,
+    )
+    reader = SQLiteProjection(str(root), read_only=True)
+    try:
+        assert reader.metadata()["last_applied_sequence"] == 12
+        assert events == [
+            "immutable_connected", "committed", "immutable_connected"]
+        assert _auxiliary_files(root) == []
+    finally:
+        reader.close()
+        for writer in writers:
+            writer.close()
+
+
+def test_fts_quiet_to_live_commit_before_snapshot_never_stale(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "fts-quiet-to-live"
+    projection = SQLiteProjection(str(root))
+    projection.create()
+    seed = Fts5DiscoveryIndex(str(root), projection=projection)
+    seed.create()
+    seed.close()
+    projection.close()
+    database = Path(seed.db_path)
+    assert _auxiliary_files(root) == []
+
+    writers, events = _commit_between_immutable_connect_and_snapshot(
+        monkeypatch, database,
+        "UPDATE fts_index_metadata SET last_indexed_sequence=13 WHERE id=1",
+        checkpoint_and_close=False,
+    )
+    reader = Fts5DiscoveryIndex(str(root), read_only=True)
+    try:
+        assert reader.metadata()["last_indexed_sequence"] == 13
+        assert events == ["immutable_connected", "committed"]
+        assert Path(str(database) + "-wal").is_file()
+        assert Path(str(database) + "-shm").is_file()
+    finally:
+        reader.close()
+        for writer in writers:
+            writer.close()
+
+
+def test_fts_quiet_to_checkpoint_disappear_never_stale(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "fts-quiet-checkpoint"
+    projection = SQLiteProjection(str(root))
+    projection.create()
+    seed = Fts5DiscoveryIndex(str(root), projection=projection)
+    seed.create()
+    seed.close()
+    projection.close()
+    database = Path(seed.db_path)
+    assert _auxiliary_files(root) == []
+
+    writers, events = _commit_between_immutable_connect_and_snapshot(
+        monkeypatch, database,
+        "UPDATE fts_index_metadata SET last_indexed_sequence=14 WHERE id=1",
+        checkpoint_and_close=True,
+    )
+    reader = Fts5DiscoveryIndex(str(root), read_only=True)
+    try:
+        assert reader.metadata()["last_indexed_sequence"] == 14
+        assert events == [
+            "immutable_connected", "committed", "immutable_connected"]
+        assert _auxiliary_files(root) == []
+    finally:
+        reader.close()
+        for writer in writers:
+            writer.close()
 
 
 def test_read_only_projection_and_fts_reject_every_write_surface(
