@@ -36,6 +36,7 @@ SOURCE_DIRECTORIES = (
 )
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
+_DEPENDENCY_PROVENANCE_SUFFIXES = {".pyd", ".dll"}
 
 
 class DistributionBuildError(RuntimeError):
@@ -442,7 +443,7 @@ def _validate_installed_metadata(site_packages: Path) -> None:
                     raise DistributionBuildError("absolute .pth entry is forbidden")
 
 
-def _materialize_pywin32_portable(staging: Path) -> None:
+def _materialize_pywin32_portable(staging: Path) -> list[dict[str, str]]:
     """Replace pywin32's executable .pth bootstrap with inert relative paths.
 
     The wheel's two runtime DLLs are copied byte-for-byte beside python.exe,
@@ -463,15 +464,96 @@ def _materialize_pywin32_portable(staging: Path) -> None:
                 and not re.match(r"^import(?:\s|\t)", line.strip())]
     if relative != ["win32", "win32\\lib", "pythonwin"]:
         raise DistributionBuildError("unexpected pywin32 .pth paths")
+    relocations = []
     for name in ("pywintypes311.dll", "pythoncom311.dll"):
         source = system32 / name
         if not source.is_file():
             raise DistributionBuildError("pywin32 runtime DLL is missing")
         (staging / name).write_bytes(source.read_bytes())
+        relocations.append({
+            "source_member": "pywin32_system32/" + name,
+            "materialized_member": name,
+        })
     pth.write_text(
         "# Inert relative paths; runtime DLLs are materialized beside python.exe.\n"
         "win32\nwin32\\lib\npythonwin\n",
         encoding="utf-8", newline="\n")
+    return relocations
+
+
+def _dependency_member_provenance(manifest: dict,
+                                  verified_wheels: list[Path],
+                                  staging: Path,
+                                  relocations: list[dict[str, str]]) -> list[dict]:
+    """Bind final dependency binaries to exact members in verified wheels."""
+    if len(verified_wheels) != len(manifest["dependencies"]):
+        raise DistributionBuildError("member provenance wheel count mismatch")
+    sources: dict[str, list[dict]] = {}
+    for dependency, raw_path in zip(manifest["dependencies"], verified_wheels):
+        wheel = Path(raw_path).resolve()
+        if (not wheel.is_file()
+                or wheel.name != dependency["artifact_filename"]
+                or sha256_file(wheel) != dependency["sha256"]):
+            raise DistributionBuildError("member provenance wheel identity mismatch")
+        with zipfile.ZipFile(wheel) as archive:
+            for info, source_member in _archive_members(archive):
+                if (info.is_dir()
+                        or PurePosixPath(source_member).suffix.casefold()
+                        not in _DEPENDENCY_PROVENANCE_SUFFIXES):
+                    continue
+                value = archive.read(info)
+                sources.setdefault(source_member.casefold(), []).append({
+                    "dependency": _normalize_name(dependency["normalized_name"]),
+                    "wheel_filename": dependency["artifact_filename"],
+                    "wheel_sha256": dependency["sha256"],
+                    "source_member": source_member,
+                    "source_member_sha256": sha256_bytes(value),
+                })
+
+    requested = []
+    site_packages = staging / "Lib" / "site-packages"
+    for path in sorted(
+            (item for item in site_packages.rglob("*")
+             if item.is_file() and item.suffix.casefold()
+             in _DEPENDENCY_PROVENANCE_SUFFIXES),
+            key=lambda item: item.relative_to(site_packages).as_posix()):
+        source_member = path.relative_to(site_packages).as_posix()
+        requested.append((source_member, path.relative_to(staging).as_posix(),
+                          "EXACT_BYTES"))
+    for relocation in relocations:
+        requested.append((relocation["source_member"],
+                          relocation["materialized_member"],
+                          "RELOCATE_EXACT_BYTES"))
+
+    records = []
+    seen_materialized = set()
+    for source_member, materialized_member, materialization in requested:
+        target = staging.joinpath(*PurePosixPath(materialized_member).parts)
+        if not target.is_file():
+            raise DistributionBuildError("materialized dependency member is missing")
+        materialized_sha = sha256_file(target)
+        candidates = [
+            item for item in sources.get(source_member.casefold(), [])
+            if item["source_member_sha256"] == materialized_sha]
+        if not candidates:
+            raise DistributionBuildError(
+                "materialized dependency member has no exact wheel source")
+        if len(candidates) != 1:
+            raise DistributionBuildError(
+                "ambiguous materialized dependency member ownership")
+        key = materialized_member.casefold()
+        if key in seen_materialized:
+            raise DistributionBuildError("duplicate member provenance target")
+        seen_materialized.add(key)
+        record = dict(candidates[0])
+        record.update({
+            "materialized_member": materialized_member,
+            "materialized_member_sha256": materialized_sha,
+            "materialization": materialization,
+        })
+        records.append(record)
+    return sorted(records, key=lambda item: (
+        item["materialized_member"], item["dependency"], item["source_member"]))
 
 
 def _remove_installer_direct_url_metadata(site_packages: Path) -> None:
@@ -637,7 +719,7 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
             manifest, verified_wheels, staging / "Lib" / "site-packages")
         _remove_installer_direct_url_metadata(
             staging / "Lib" / "site-packages")
-        _materialize_pywin32_portable(staging)
+        relocations = _materialize_pywin32_portable(staging)
         _remove_generated_console_scripts(staging / "Lib" / "site-packages")
         _remove_dependency_test_trees(staging / "Lib" / "site-packages")
         _synchronize_record_entry(
@@ -647,6 +729,8 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
         _materialize_source(source_root, expected_commit, manifest, staging)
         _configure_embedded_python(staging)
         _scan_staging(staging, manifest)
+        dependency_member_provenance = _dependency_member_provenance(
+            manifest, verified_wheels, staging, relocations)
         builder_bytes = _git_file(
             source_root, expected_commit, "scripts/phase2_build_private_runtime.py")
         runtime_manifest = {
@@ -661,6 +745,7 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
                 "normalized_name", "version", "artifact_filename", "sha256",
                 "platform_tag")} for item in manifest["dependencies"]],
             "dependency_provenance": dependency_provenance,
+            "dependency_member_provenance": dependency_member_provenance,
             "record_integrity": record_integrity,
             "files": _file_manifest(staging),
             "self_reference_policy": (

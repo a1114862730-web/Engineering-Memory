@@ -65,6 +65,15 @@ _JWT_VALUE = re.compile(
 _NON_PRODUCTION_PROJECT_MARKERS = (
     b"example", b"sandbox", b"synthetic", b"test")
 _NATIVE_SUFFIXES = {".pyd", ".dll"}
+_MEMBER_PROVENANCE_FIELDS = {
+    "dependency", "wheel_filename", "wheel_sha256", "source_member",
+    "source_member_sha256", "materialized_member",
+    "materialized_member_sha256", "materialization",
+}
+_EXACT_RELOCATIONS = {
+    "pywin32_system32/pywintypes311.dll": "pywintypes311.dll",
+    "pywin32_system32/pythoncom311.dll": "pythoncom311.dll",
+}
 
 
 class ArtifactAcceptanceError(RuntimeError):
@@ -127,8 +136,10 @@ def verify_artifact(*, artifact, descriptor, expected_commit,
             raise ArtifactAcceptanceError("SOURCE_PROVENANCE", "SOURCE_IDENTITY_MISMATCH")
         dependencies = manifest.get("dependencies")
         provenance = manifest.get("dependency_provenance") or {}
+        member_provenance = manifest.get("dependency_member_provenance")
         record_claim = manifest.get("record_integrity") or {}
         if (not isinstance(dependencies, list)
+                or not isinstance(member_provenance, list)
                 or provenance != {
                     "exact_path_binding": True,
                     "installer_input_wheels": len(dependencies),
@@ -470,6 +481,125 @@ def _dependency_member_owners(artifact_root: Path,
     return owners
 
 
+def _relative_member(value) -> str | None:
+    if not isinstance(value, str) or not value or "\\" in value:
+        return None
+    path = PurePosixPath(value)
+    if path.is_absolute() or "." in path.parts or ".." in path.parts:
+        return None
+    if ":" in path.parts[0]:
+        return None
+    return path.as_posix()
+
+
+def _verified_member_provenance(artifact_root: Path, runtime_manifest: dict,
+                                owners: dict[str, str]) -> tuple[dict, list[dict]]:
+    """Validate every claimed source-to-final dependency member binding."""
+    dependencies = {}
+    for item in runtime_manifest.get("dependencies") or []:
+        if not isinstance(item, dict):
+            continue
+        name = _normalize_name(str(item.get("normalized_name") or ""))
+        if name:
+            dependencies[name] = item
+    records = runtime_manifest.get("dependency_member_provenance")
+    if not isinstance(records, list):
+        records = []
+    materialized_counts = defaultdict(int)
+    for record in records:
+        if isinstance(record, dict):
+            member = _relative_member(record.get("materialized_member"))
+            if member is not None:
+                materialized_counts[member.casefold()] += 1
+
+    valid = {}
+    failures = []
+
+    def fail(member: str, reason: str) -> None:
+        failures.append({"member": member, "reason": reason})
+
+    for record in records:
+        if not isinstance(record, dict) or set(record) != _MEMBER_PROVENANCE_FIELDS:
+            fail("<invalid>", "MEMBER_PROVENANCE_FIELDS_INVALID")
+            continue
+        source = _relative_member(record["source_member"])
+        materialized = _relative_member(record["materialized_member"])
+        if source is None or materialized is None:
+            fail("<invalid>", "MEMBER_PROVENANCE_PATH_INVALID")
+            continue
+        if materialized_counts[materialized.casefold()] != 1:
+            fail(materialized, "DUPLICATE_MEMBER_PROVENANCE")
+            continue
+        dependency = _normalize_name(str(record["dependency"]))
+        declared = dependencies.get(dependency)
+        if declared is None:
+            fail(materialized, "DEPENDENCY_OWNER_UNKNOWN")
+            continue
+        if (record["wheel_filename"] != declared.get("artifact_filename")
+                or record["wheel_sha256"] != declared.get("sha256")):
+            fail(materialized, "WHEEL_IDENTITY_MISMATCH")
+            continue
+        source_sha = record["source_member_sha256"]
+        materialized_sha = record["materialized_member_sha256"]
+        if (not isinstance(source_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", source_sha)
+                or not isinstance(materialized_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", materialized_sha)
+                or source_sha != materialized_sha):
+            fail(materialized, "SOURCE_MATERIALIZED_IDENTITY_MISMATCH")
+            continue
+        target = artifact_root.joinpath(*PurePosixPath(materialized).parts)
+        if not target.is_file() or sha256_file(target) != materialized_sha:
+            fail(materialized, "MATERIALIZED_MEMBER_HASH_MISMATCH")
+            continue
+        source_owner_member = "Lib/site-packages/" + source
+        if owners.get(source_owner_member) != dependency:
+            fail(materialized, "SOURCE_MEMBER_OWNER_MISMATCH")
+            continue
+        kind = record["materialization"]
+        if kind == "EXACT_BYTES":
+            if (materialized.casefold() != source_owner_member.casefold()
+                    or owners.get(materialized) != dependency):
+                fail(materialized, "EXACT_BYTES_PATH_MISMATCH")
+                continue
+        elif kind == "RELOCATE_EXACT_BYTES":
+            if (_EXACT_RELOCATIONS.get(source) != materialized
+                    or "/" in materialized):
+                fail(materialized, "RELOCATION_CONTRACT_MISMATCH")
+                continue
+        else:
+            fail(materialized, "MATERIALIZATION_KIND_UNSUPPORTED")
+            continue
+        valid[materialized] = record
+
+    required = {
+        member for member in owners
+        if PurePosixPath(member).suffix.casefold() in _NATIVE_SUFFIXES}
+    for source, materialized in _EXACT_RELOCATIONS.items():
+        if (artifact_root / materialized).is_file():
+            required.add(materialized)
+    valid_casefold = {member.casefold() for member in valid}
+    for member in sorted(required):
+        if member.casefold() not in valid_casefold:
+            fail(member, "MEMBER_PROVENANCE_MISSING_OR_INVALID")
+    order = [
+        (record.get("materialized_member"), record.get("dependency"),
+         record.get("source_member"))
+        for record in records if isinstance(record, dict)]
+    if (len(order) == len(records)
+            and all(all(isinstance(value, str) for value in item)
+                    for item in order)
+            and order != sorted(order)):
+        fail("<manifest>", "MEMBER_PROVENANCE_ORDER_INVALID")
+    failures = [
+        {"member": member, "reason": reason}
+        for member, reason in sorted({
+            (item["member"], item["reason"]) for item in failures})]
+    if failures:
+        valid = {}
+    return valid, failures
+
+
 def _private_needles(*paths: Path) -> list[bytes]:
     values = set()
     for path in paths:
@@ -502,7 +632,8 @@ def _distinct_pattern_matches(payload: bytes, patterns: tuple[re.Pattern, ...]) 
 
 def _payload_classification(payload: bytes, *, member: str,
                             dependency_owner: str | None,
-                            private_needles: list[bytes]) -> dict:
+                            private_needles: list[bytes],
+                            member_provenance_verified: bool = False) -> dict:
     lowered = payload.lower()
     first_party_private = 0
     sensitive_matches = _distinct_pattern_matches(
@@ -515,6 +646,7 @@ def _payload_classification(payload: bytes, *, member: str,
 
     native_third_party = (
         dependency_owner is not None
+        and member_provenance_verified
         and PurePosixPath(member).suffix.casefold() in _NATIVE_SUFFIXES)
     path_occurrences = (
         len(list(_WINDOWS_USER_PATH.finditer(payload)))
@@ -523,13 +655,14 @@ def _payload_classification(payload: bytes, *, member: str,
     upstream_observations = 0
     package_literal_observations = 0
     if path_occurrences:
-        if native_third_party and not exact_private:
+        if native_third_party:
             upstream_observations = path_occurrences
         elif dependency_owner is not None and not exact_private:
             package_literal_observations += path_occurrences
         else:
             first_party_private += path_occurrences
-    first_party_private += exact_private
+    if not (native_third_party and path_occurrences):
+        first_party_private += exact_private
     if sensitive_matches and dependency_owner is not None and not exact_private:
         package_literal_observations += sensitive_matches
         sensitive = 0
@@ -548,6 +681,8 @@ def scan_artifact_privacy(*, artifact: Path, descriptor: dict,
                           runtime_manifest: dict, artifact_root: Path,
                           evidence_document: dict) -> dict:
     owners = _dependency_member_owners(artifact_root, runtime_manifest)
+    member_provenance, provenance_failures = _verified_member_provenance(
+        artifact_root, runtime_manifest, owners)
     needles = _private_needles(
         Path(__file__).resolve().parents[1], artifact.parent,
         artifact_root.parent)
@@ -556,16 +691,20 @@ def scan_artifact_privacy(*, artifact: Path, descriptor: dict,
     package_observations = defaultdict(int)
 
     def classify(payload: bytes, member: str):
+        provenance = member_provenance.get(member)
+        dependency_owner = (provenance or {}).get(
+            "dependency", owners.get(member))
         result = _payload_classification(
-            payload, member=member, dependency_owner=owners.get(member),
-            private_needles=needles)
+            payload, member=member, dependency_owner=dependency_owner,
+            private_needles=needles,
+            member_provenance_verified=provenance is not None)
         for key, value in result.items():
             totals[key] += value
         if result["upstream_observations"]:
-            observations[(owners[member], member)] += result[
+            observations[(dependency_owner, member)] += result[
                 "upstream_observations"]
         if result["package_literal_observations"]:
-            package_observations[(owners[member], member)] += result[
+            package_observations[(dependency_owner, member)] += result[
                 "package_literal_observations"]
 
     with zipfile.ZipFile(artifact) as archive:
@@ -574,8 +713,11 @@ def scan_artifact_privacy(*, artifact: Path, descriptor: dict,
             member = item["path"]
             payload = archive.read(member)
             result = _payload_classification(
-                payload, member=member, dependency_owner=owners.get(member),
-                private_needles=needles)
+                payload, member=member,
+                dependency_owner=(member_provenance.get(member) or {}).get(
+                    "dependency", owners.get(member)),
+                private_needles=needles,
+                member_provenance_verified=member in member_provenance)
             archive_results[member] = result
             classify(payload, member)
         manifest_payload = archive.read(RUNTIME_MANIFEST_NAME)
@@ -586,8 +728,11 @@ def scan_artifact_privacy(*, artifact: Path, descriptor: dict,
         member = item["path"]
         payload = artifact_root.joinpath(*PurePosixPath(member).parts).read_bytes()
         extracted_results[member] = _payload_classification(
-            payload, member=member, dependency_owner=owners.get(member),
-            private_needles=needles)
+            payload, member=member,
+            dependency_owner=(member_provenance.get(member) or {}).get(
+                "dependency", owners.get(member)),
+            private_needles=needles,
+            member_provenance_verified=member in member_provenance)
     if extracted_results != archive_results:
         raise ArtifactAcceptanceError("PRIVACY", "EXTRACTED_SCAN_MISMATCH")
 
@@ -603,8 +748,16 @@ def scan_artifact_privacy(*, artifact: Path, descriptor: dict,
         "first_party_private_findings": totals["first_party_private"],
         "sensitive_value_findings": totals["sensitive"],
         "production_identity_findings": totals["production_identities"],
+        "dependency_member_provenance": {
+            "records_declared": len(
+                runtime_manifest.get("dependency_member_provenance") or []),
+            "records_verified": len(member_provenance),
+            "failures": provenance_failures,
+            "result": "PASS" if not provenance_failures else "FAIL",
+        },
         "third_party_build_provenance_observations": {
             "count": totals["upstream_observations"],
+            "member_provenance_verified": not provenance_failures,
             "members": [
                 {"dependency": dependency,
                  "classification": "THIRD_PARTY_UPSTREAM_BUILD_PATH",
@@ -626,7 +779,8 @@ def scan_artifact_privacy(*, artifact: Path, descriptor: dict,
     report["result"] = "PASS" if not (
         report["first_party_private_findings"]
         or report["sensitive_value_findings"]
-        or report["production_identity_findings"]) else "FAIL"
+        or report["production_identity_findings"]
+        or provenance_failures) else "FAIL"
     return report
 
 

@@ -55,7 +55,25 @@ def _minimal_wheel(directory, marker):
     return wheel
 
 
-def _privacy_fixture(tmp_path, payload, *, member, bind_member=True):
+def _binary_wheel(directory, *, dependency="demo", filename=None,
+                  members=None):
+    directory.mkdir(parents=True, exist_ok=True)
+    filename = filename or "%s-1.0-cp311-cp311-win_amd64.whl" % dependency
+    wheel = directory / filename
+    dist = "%s-1.0.dist-info" % dependency.replace("-", "_")
+    body = dict(members or {"demo/native.pyd": b"native-wheel-bytes"})
+    body[dist + "/METADATA"] = (
+        "Metadata-Version: 2.1\nName: %s\nVersion: 1.0\n" % dependency
+    ).encode("utf-8")
+    body[dist + "/RECORD"] = b""
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for name, value in body.items():
+            archive.writestr(name, value)
+    return wheel
+
+
+def _privacy_fixture(tmp_path, payload, *, member, bind_member=True,
+                     include_member_provenance=True):
     artifact_root = tmp_path / "extracted"
     site = artifact_root / "Lib" / "site-packages"
     target = artifact_root.joinpath(*Path(member).parts)
@@ -80,8 +98,23 @@ def _privacy_fixture(tmp_path, payload, *, member, bind_member=True):
         "dependencies": [{"normalized_name": "demo", "version": "1.0",
                           "artifact_filename": "demo-1.0-py3-none-any.whl",
                           "sha256": "a" * 64, "platform_tag": "py3-none-any"}],
+        "dependency_member_provenance": [],
         "files": [],
     }
+    if (bind_member and include_member_provenance
+            and Path(member).suffix.casefold() in probe._NATIVE_SUFFIXES):
+        source_member = member.removeprefix("Lib/site-packages/")
+        digest = builder.sha256_bytes(payload)
+        runtime_manifest["dependency_member_provenance"].append({
+            "dependency": "demo",
+            "wheel_filename": "demo-1.0-py3-none-any.whl",
+            "wheel_sha256": "a" * 64,
+            "source_member": source_member,
+            "source_member_sha256": digest,
+            "materialized_member": member,
+            "materialized_member_sha256": digest,
+            "materialization": "EXACT_BYTES",
+        })
     for path in sorted(item for item in artifact_root.rglob("*") if item.is_file()):
         runtime_manifest["files"].append({
             "path": path.relative_to(artifact_root).as_posix()})
@@ -109,6 +142,7 @@ def _artifact_fixture(tmp_path, *, extra=None):
             "installer_input_wheels": 0, "exact_path_binding": True,
             "unexpected_install_source": False,
         },
+        "dependency_member_provenance": [],
         "record_integrity": {
             "result": "PASS", "distributions": 0,
             "entries_with_identity": 0, "standard_unhashed_entries": 0,
@@ -226,6 +260,109 @@ def test_exact_wheel_path_install_ignores_hostile_resolution(tmp_path, monkeypat
         "installer_input_wheels": 1, "exact_path_binding": True,
         "unexpected_install_source": False,
     }
+
+
+def test_builder_binds_native_member_to_exact_verified_wheel_bytes(tmp_path):
+    wheel = _binary_wheel(tmp_path / "inputs")
+    manifest = {"dependencies": [{
+        "normalized_name": "demo", "version": "1.0",
+        "artifact_filename": wheel.name,
+        "sha256": builder.sha256_file(wheel),
+        "platform_tag": "cp311-cp311-win_amd64",
+    }]}
+    staging = tmp_path / "staging"
+    target = staging / "Lib/site-packages/demo/native.pyd"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"native-wheel-bytes")
+
+    records = builder._dependency_member_provenance(
+        manifest, [wheel], staging, [])
+
+    digest = builder.sha256_bytes(b"native-wheel-bytes")
+    assert records == [{
+        "dependency": "demo",
+        "wheel_filename": wheel.name,
+        "wheel_sha256": builder.sha256_file(wheel),
+        "source_member": "demo/native.pyd",
+        "source_member_sha256": digest,
+        "materialized_member": "Lib/site-packages/demo/native.pyd",
+        "materialized_member_sha256": digest,
+        "materialization": "EXACT_BYTES",
+    }]
+
+
+def test_builder_binds_authorized_relocation_to_exact_wheel_bytes(tmp_path):
+    payload = b"relocated-wheel-bytes"
+    wheel = _binary_wheel(
+        tmp_path / "inputs", dependency="pywin32",
+        members={"pywin32_system32/pywintypes311.dll": payload})
+    manifest = {"dependencies": [{
+        "normalized_name": "pywin32", "version": "1.0",
+        "artifact_filename": wheel.name,
+        "sha256": builder.sha256_file(wheel),
+        "platform_tag": "cp311-cp311-win_amd64",
+    }]}
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "pywintypes311.dll").write_bytes(payload)
+
+    records = builder._dependency_member_provenance(
+        manifest, [wheel], staging, [{
+            "source_member": "pywin32_system32/pywintypes311.dll",
+            "materialized_member": "pywintypes311.dll",
+        }])
+
+    assert records[0]["source_member"] == (
+        "pywin32_system32/pywintypes311.dll")
+    assert records[0]["materialized_member"] == "pywintypes311.dll"
+    assert records[0]["source_member_sha256"] == (
+        records[0]["materialized_member_sha256"])
+    assert records[0]["materialization"] == "RELOCATE_EXACT_BYTES"
+
+
+def test_builder_rejects_native_member_changed_after_wheel_install(tmp_path):
+    wheel = _binary_wheel(tmp_path / "inputs")
+    manifest = {"dependencies": [{
+        "normalized_name": "demo", "version": "1.0",
+        "artifact_filename": wheel.name,
+        "sha256": builder.sha256_file(wheel),
+        "platform_tag": "cp311-cp311-win_amd64",
+    }]}
+    staging = tmp_path / "staging"
+    target = staging / "Lib/site-packages/demo/native.pyd"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"post-install-mutation")
+
+    with pytest.raises(builder.DistributionBuildError,
+                       match="no exact wheel source"):
+        builder._dependency_member_provenance(
+            manifest, [wheel], staging, [])
+
+
+def test_builder_rejects_ambiguous_native_member_wheel_owner(tmp_path):
+    first = _binary_wheel(
+        tmp_path / "inputs", dependency="demo-one",
+        filename="demo_one-1.0-cp311-cp311-win_amd64.whl")
+    second = _binary_wheel(
+        tmp_path / "inputs", dependency="demo-two",
+        filename="demo_two-1.0-cp311-cp311-win_amd64.whl")
+    manifest = {"dependencies": [
+        {"normalized_name": "demo-one", "version": "1.0",
+         "artifact_filename": first.name, "sha256": builder.sha256_file(first),
+         "platform_tag": "cp311-cp311-win_amd64"},
+        {"normalized_name": "demo-two", "version": "1.0",
+         "artifact_filename": second.name, "sha256": builder.sha256_file(second),
+         "platform_tag": "cp311-cp311-win_amd64"},
+    ]}
+    staging = tmp_path / "staging"
+    target = staging / "Lib/site-packages/demo/native.pyd"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"native-wheel-bytes")
+
+    with pytest.raises(builder.DistributionBuildError,
+                       match="ambiguous materialized dependency"):
+        builder._dependency_member_provenance(
+            manifest, [first, second], staging, [])
 
 
 def test_artifact_writer_uses_existing_canonical_session_open_contract():
@@ -525,6 +662,7 @@ def test_hash_bound_third_party_native_build_path_is_reported_not_hidden(
         artifact_root=root, evidence_document={})
     observations = report["third_party_build_provenance_observations"]
     assert observations["count"] == 1
+    assert observations["member_provenance_verified"] is True
     assert observations["members"] == [{
         "dependency": "demo",
         "classification": "THIRD_PARTY_UPSTREAM_BUILD_PATH",
@@ -534,7 +672,7 @@ def test_hash_bound_third_party_native_build_path_is_reported_not_hidden(
     assert report["result"] == "PASS"
 
 
-def test_current_user_path_inside_bound_third_party_native_member_fails(tmp_path):
+def test_hosted_home_collision_is_exact_wheel_provenance_not_leakage(tmp_path):
     current_user_path = str(Path.home() / "private" / "state").encode("utf-8")
     artifact, root, manifest = _privacy_fixture(
         tmp_path, current_user_path,
@@ -542,7 +680,164 @@ def test_current_user_path_inside_bound_third_party_native_member_fails(tmp_path
     report = probe.scan_artifact_privacy(
         artifact=artifact, descriptor={}, runtime_manifest=manifest,
         artifact_root=root, evidence_document={})
+    assert report["first_party_private_findings"] == 0
+    assert report["third_party_build_provenance_observations"]["count"] == 1
+    assert report["result"] == "PASS"
+
+
+def test_probe_verifies_exact_and_relocated_dependency_members(tmp_path):
+    payload = b"C:\\Users\\upstream-builder\\native\\source.rs"
+    root = tmp_path / "artifact"
+    source_member = "pywin32_system32/pywintypes311.dll"
+    source_path = root / "Lib/site-packages" / source_member
+    source_path.parent.mkdir(parents=True)
+    source_path.write_bytes(payload)
+    (root / "pywintypes311.dll").write_bytes(payload)
+    digest = builder.sha256_bytes(payload)
+    wheel_sha = "a" * 64
+    base = {
+        "dependency": "pywin32",
+        "wheel_filename": "pywin32-1.0-cp311-cp311-win_amd64.whl",
+        "wheel_sha256": wheel_sha,
+        "source_member": source_member,
+        "source_member_sha256": digest,
+        "materialized_member_sha256": digest,
+    }
+    manifest = {
+        "dependencies": [{
+            "normalized_name": "pywin32", "version": "1.0",
+            "artifact_filename": base["wheel_filename"],
+            "sha256": wheel_sha, "platform_tag": "cp311-cp311-win_amd64",
+        }],
+        "dependency_member_provenance": [
+            {**base,
+             "materialized_member": "Lib/site-packages/" + source_member,
+             "materialization": "EXACT_BYTES"},
+            {**base, "materialized_member": "pywintypes311.dll",
+             "materialization": "RELOCATE_EXACT_BYTES"},
+        ],
+    }
+    owners = {"Lib/site-packages/" + source_member: "pywin32"}
+
+    verified, failures = probe._verified_member_provenance(
+        root, manifest, owners)
+
+    assert failures == []
+    assert set(verified) == {
+        "Lib/site-packages/" + source_member, "pywintypes311.dll"}
+
+
+def test_same_artifact_is_invariant_across_verifier_home_identity(
+        tmp_path, monkeypatch):
+    payload = b"C:\\Users\\hosted-runner\\native\\source.rs"
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, payload, member="Lib/site-packages/demo/native.pyd")
+    artifact_sha = builder.sha256_file(artifact)
+    monkeypatch.setattr(
+        probe, "_private_needles",
+        lambda *paths: [b"c:\\users\\local-builder"])
+    local = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+    monkeypatch.setattr(
+        probe, "_private_needles",
+        lambda *paths: [b"c:\\users\\hosted-runner"])
+    hosted = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+
+    assert builder.sha256_file(artifact) == artifact_sha
+    assert local["result"] == hosted["result"] == "PASS"
+    assert (local["third_party_build_provenance_observations"]
+            == hosted["third_party_build_provenance_observations"])
+
+
+def test_current_home_injected_after_wheel_install_is_rejected(tmp_path):
+    payload = str(Path.home() / "injected" / "state").encode("utf-8")
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, payload, member="Lib/site-packages/demo/native.pyd")
+    original_sha = builder.sha256_bytes(b"original-wheel-member")
+    record = manifest["dependency_member_provenance"][0]
+    record["source_member_sha256"] = original_sha
+    record["materialized_member_sha256"] = original_sha
+
+    report = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+
+    assert report["dependency_member_provenance"]["result"] == "FAIL"
     assert report["first_party_private_findings"] > 0
+    assert report["third_party_build_provenance_observations"]["count"] == 0
+    assert report["result"] == "FAIL"
+
+
+def test_private_native_member_without_member_provenance_is_rejected(tmp_path):
+    payload = str(Path.home() / "unproven" / "state").encode("utf-8")
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, payload, member="Lib/site-packages/demo/native.pyd",
+        include_member_provenance=False)
+
+    report = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+
+    assert report["dependency_member_provenance"]["result"] == "FAIL"
+    assert report["first_party_private_findings"] > 0
+    assert report["third_party_build_provenance_observations"]["count"] == 0
+    assert report["result"] == "FAIL"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("wheel_sha256", "b" * 64),
+    ("source_member", "demo/other-native.pyd"),
+    ("source_member_sha256", "b" * 64),
+    ("materialized_member_sha256", "b" * 64),
+    ("dependency", "wrong-owner"),
+])
+def test_forged_member_provenance_is_rejected(tmp_path, field, value):
+    payload = b"C:\\Users\\upstream-builder\\native\\source.rs"
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, payload, member="Lib/site-packages/demo/native.pyd")
+    manifest["dependency_member_provenance"][0][field] = value
+
+    report = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+
+    assert report["dependency_member_provenance"]["result"] == "FAIL"
+    assert report["third_party_build_provenance_observations"]["count"] == 0
+    assert report["result"] == "FAIL"
+
+
+def test_duplicate_member_provenance_is_rejected(tmp_path):
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, b"C:\\Users\\upstream-builder\\native\\source.rs",
+        member="Lib/site-packages/demo/native.pyd")
+    manifest["dependency_member_provenance"].append(
+        copy.deepcopy(manifest["dependency_member_provenance"][0]))
+
+    report = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+
+    assert report["dependency_member_provenance"]["result"] == "FAIL"
+    assert report["third_party_build_provenance_observations"]["count"] == 0
+    assert report["result"] == "FAIL"
+
+
+def test_first_party_file_cannot_use_dependency_member_provenance(tmp_path):
+    member = "console/native.pyd"
+    payload = b"C:\\Users\\upstream-builder\\native\\source.rs"
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, payload, member=member)
+
+    report = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+
+    assert report["dependency_member_provenance"]["result"] == "FAIL"
+    assert report["first_party_private_findings"] > 0
+    assert report["third_party_build_provenance_observations"]["count"] == 0
     assert report["result"] == "FAIL"
 
 
