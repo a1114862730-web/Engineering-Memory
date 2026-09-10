@@ -9,6 +9,7 @@ from runtime.ids import ulid
 from .actor_project_bindings import ActorProjectBindings
 from .actor_registry import ActorRegistry, ActorRegistryError, ENABLED
 from .audit import GatewayAudit
+from .candidate_store import CandidateStore
 from .canonical import CanonicalSession
 from .goal_ledger import GoalLedgerStore
 from .goal_projection import GoalTreeProjection
@@ -110,15 +111,16 @@ def _validate_closed_request(action, request, catalog):
 
 class OrchestratorGateway:
     def __init__(self, canonical_root_dir=None, run_dir_path=None,
-                 readmodel_dir_path=None, delegation_mode=None):
+                 readmodel_dir_path=None, delegation_mode=None, *,
+                 read_only=False):
         self.data_dir = str(Path(canonical_root_dir or canonical_root()).resolve())
         self.run_dir = Path(run_dir_path or run_dir())
         self.readmodel_dir = str(Path(readmodel_dir_path or readmodel_dir()).resolve())
+        self.read_only = bool(read_only)
         self.policy = PolicyEngine(delegation_mode)
         self.recall_engine = RecallEngine(self.data_dir)
-        self.write_loop = WriteLoop(
-            canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
-            readmodel_dir_path=self.readmodel_dir)
+        self._write_loop = None
+        self._receipts = None
         self.relations = RelationWork(
             canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
             readmodel_dir_path=self.readmodel_dir)
@@ -128,12 +130,37 @@ class OrchestratorGateway:
         self.goal_ledger = GoalLedgerStore(
             self.run_dir, canonical_root_dir=self.data_dir)
         self.goal_projection = GoalTreeProjection(self.goal_ledger)
-        self.receipts = ReceiptGateway(
-            data_dir=self.data_dir, run_dir=self.run_dir,
-            readmodel_dir=self.readmodel_dir, write_loop=self.write_loop,
-            policy=self.policy, audit=self.audit,
-            goal_ledger=self.goal_ledger, actor_registry=self.actors,
-            actor_project_bindings=self.actor_project_bindings)
+
+    @property
+    def write_loop(self):
+        """Resolve the existing writer only when a write-capable path asks."""
+        if self._write_loop is None:
+            if self.read_only:
+                raise GatewayError(
+                    "READ_ONLY_GATEWAY", "WriteLoop is unavailable for read intent")
+            self._write_loop = WriteLoop(
+                canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
+                readmodel_dir_path=self.readmodel_dir)
+        return self._write_loop
+
+    @property
+    def receipts(self):
+        if self._receipts is None:
+            if self.read_only:
+                raise GatewayError(
+                    "READ_ONLY_GATEWAY", "ReceiptGateway is unavailable for read intent")
+            self._receipts = ReceiptGateway(
+                data_dir=self.data_dir, run_dir=self.run_dir,
+                readmodel_dir=self.readmodel_dir, write_loop=self.write_loop,
+                policy=self.policy, audit=self.audit,
+                goal_ledger=self.goal_ledger, actor_registry=self.actors,
+                actor_project_bindings=self.actor_project_bindings)
+        return self._receipts
+
+    def read_candidate_store(self):
+        """Return an observational Candidate reader with no WriterLock traffic."""
+        return CandidateStore(
+            self.run_dir / "candidates.jsonl", read_only=True)
 
     # ------------------------------------------------------------------
     # Read surface
@@ -397,7 +424,8 @@ class OrchestratorGateway:
             project, scope, snapshot, _result = self._context(project_id)
             report = build_health(
                 canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
-                readmodel_dir_path=self.readmodel_dir, store=self.write_loop.store,
+                readmodel_dir_path=self.readmodel_dir,
+                store=self.read_candidate_store(),
                 project_id=project["project_id"],
                 allowed_room_ids=scope["room_ids"])
             return response(
@@ -526,7 +554,8 @@ class OrchestratorGateway:
             elif kind in ("failures", "projection"):
                 report = build_health(
                     canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
-                    readmodel_dir_path=self.readmodel_dir, store=self.write_loop.store,
+                    readmodel_dir_path=self.readmodel_dir,
+                    store=self.read_candidate_store(),
                     project_id=project["project_id"],
                     allowed_room_ids=scope["room_ids"])
                 if kind == "failures":

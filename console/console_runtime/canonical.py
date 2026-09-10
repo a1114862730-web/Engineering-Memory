@@ -23,7 +23,9 @@ class ProjectRoomBindingError(ValueError):
 class CanonicalSession:
     """一个 read-only canonical 快照会话（engine + projection + fts）。"""
 
-    def __init__(self, data_dir, tokenizer="trigram"):
+    def __init__(self, data_dir, tokenizer="trigram", *, read_only=True):
+        if read_only is not True:
+            raise ValueError("CanonicalSession is a read-only authority surface")
         self.data_dir = data_dir
         self._engine = None
         self._projection = None
@@ -40,10 +42,10 @@ class CanonicalSession:
     def open(self):
         self._engine = JournalEngine(self.data_dir)
         open_canonical(self._engine, read_only=True)
-        self._projection = SQLiteProjection(self.data_dir)
-        self._projection.create()
+        self._projection = SQLiteProjection(self.data_dir, read_only=True)
+        self._projection.open()
         self._fts = Fts5DiscoveryIndex(self.data_dir, projection=self._projection,
-                                       tokenizer=self._tokenizer)
+                                       tokenizer=self._tokenizer, read_only=True)
         return self
 
     def close(self):

@@ -74,6 +74,10 @@ def prepare_world(root):
     from runtime.fts5_discovery import Fts5DiscoveryIndex
     from runtime.readmodel_builder import ReadModelBuilder
     root = Path(root)
+    # The synthetic builder owns its complete disposable layout.  Product
+    # gateway construction is intentionally observational and must not be used
+    # as an implicit run-root initializer.
+    (root / "run").mkdir(parents=True, exist_ok=True)
     projection = SQLiteProjection(str(root / "canonical"))
     fts = Fts5DiscoveryIndex(str(root / "canonical"), projection=projection)
     try:

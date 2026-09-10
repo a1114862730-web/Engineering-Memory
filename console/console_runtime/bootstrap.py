@@ -1,5 +1,7 @@
 """Shared read-only operational Bootstrap for MCP and CLI entries."""
 
+from types import SimpleNamespace
+
 from .current_context_projection import empty_projection, project_from_gateway
 
 
@@ -150,8 +152,14 @@ def _ready_response(gateway, project_context, recall, projection):
     project = dict(project_context["project"])
     project["active_project_room_id"] = project_context["scope"].get(
         "active_project_room_id")
+    read_gateway = gateway
+    read_candidate_store = getattr(gateway, "read_candidate_store", None)
+    if callable(read_candidate_store):
+        read_gateway = SimpleNamespace(
+            data_dir=gateway.data_dir,
+            write_loop=SimpleNamespace(store=read_candidate_store()))
     projected = project_from_gateway(
-        gateway, recall=recall, project_id=project["project_id"],
+        read_gateway, recall=recall, project_id=project["project_id"],
         canonical_revision=project_context["canonical_revision"],
         canonical_decision=latest_decision)
     evidence_gaps.extend(projected["evidence_gaps"])

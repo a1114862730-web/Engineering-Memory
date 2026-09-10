@@ -141,6 +141,14 @@ class CandidateConflictError(ValueError):
     """候选在调用方读取后已被其他 writer 修改（乐观并发冲突）。"""
 
 
+class CandidateStoreCorruptError(ValueError):
+    """Candidate JSONL 不是完整、唯一、可验证的记录集合。"""
+
+
+class CandidateStoreReadOnlyError(ValueError):
+    """Read-only CandidateStore 拒绝任何 mutation surface。"""
+
+
 def _copy(value):
     return json.loads(canonical_json(value))
 
@@ -162,17 +170,16 @@ def _assert_metadata_only(value, path="evidence"):
 class CandidateStore:
     """进程安全 JSONL candidate 队列（排他锁 + 原子全量替换）。"""
 
-    def __init__(self, path=None):
+    def __init__(self, path=None, *, read_only=False):
         self._path = os.fspath(path if path is not None else candidates_path())
+        self._read_only = bool(read_only)
         self._candidates = {}
         self._thread_lock = threading.RLock()
         parent = os.path.dirname(os.path.abspath(self._path))
         self._lock_dir = os.path.join(
             parent, ".%s.lock" % os.path.basename(self._path))
-        # Windows 的 os.replace 与无锁 open 之间可能出现 sharing violation；
-        # 初始化读取也必须与 writer 共用同一 OS 锁。
-        with self._mutation():
-            pass
+        # Construction is observational.  A writer lock is acquired only by a
+        # real mutation; read snapshots never create or refresh lock metadata.
 
     # ---- 持久化 ----
     @contextmanager
@@ -185,26 +192,65 @@ class CandidateStore:
         finally:
             _IO_METRICS.reset(token)
 
-    @_timed_io("load_ms")
     def _load(self):
-        self._candidates = {}
+        self._candidates = self._read_snapshot(retry_sharing=False)
+
+    @staticmethod
+    def _decode_snapshot(lines):
+        records = {}
+        for index, raw_line in enumerate(lines, 1):
+            _record_io("bytes_read", len(raw_line))
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CandidateStoreCorruptError(
+                    "CANDIDATE_STORE_CORRUPT: invalid JSONL record at line %d"
+                    % index) from exc
+            if not isinstance(rec, dict):
+                raise CandidateStoreCorruptError(
+                    "CANDIDATE_STORE_CORRUPT: record %d is not an object" % index)
+            cid = rec.get("candidate_id")
+            if not isinstance(cid, str) or not cid:
+                raise CandidateStoreCorruptError(
+                    "CANDIDATE_STORE_CORRUPT: record %d has no candidate_id"
+                    % index)
+            if cid in records:
+                raise CandidateStoreCorruptError(
+                    "CANDIDATE_STORE_CORRUPT: duplicate candidate_id %s" % cid)
+            records[cid] = rec
+            _record_io("records_loaded")
+        return records
+
+    @_timed_io("load_ms")
+    def _read_snapshot(self, *, retry_sharing=True):
+        """Read one complete atomic-replace generation without writer metadata.
+
+        Writers serialize read-modify-replace under WriterLock and publish with
+        os.replace.  A reader therefore accepts only a complete old or new
+        generation.  Windows sharing races are retried without creating a lock;
+        malformed or partial JSONL always fails closed.
+        """
         _record_io("load_operations")
-        if not os.path.exists(self._path):
-            return
-        with open(self._path, "rb") as f:
-            for raw_line in f:
-                _record_io("bytes_read", len(raw_line))
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line.decode("utf-8"))
-                except json.JSONDecodeError:
-                    continue
-                cid = rec.get("candidate_id")
-                if cid:
-                    self._candidates[cid] = rec
-                    _record_io("records_loaded")
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                with open(self._path, "rb") as handle:
+                    return self._decode_snapshot(handle)
+            except FileNotFoundError:
+                if not os.path.exists(self._path):
+                    return {}
+            except CandidateStoreCorruptError:
+                raise
+            except OSError:
+                if not retry_sharing or time.monotonic() >= deadline:
+                    raise
+            if not retry_sharing or time.monotonic() >= deadline:
+                raise CandidateStoreCorruptError(
+                    "CANDIDATE_STORE_SNAPSHOT_UNAVAILABLE")
+            time.sleep(0.01)
 
     @_timed_io("rewrite_ms")
     def _save(self):
@@ -228,7 +274,18 @@ class CandidateStore:
                     f.flush()
                     os.fsync(f.fileno())
             with _io_duration("replace_ms"):
-                os.replace(tmp_path, self._path)
+                deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+                while True:
+                    try:
+                        os.replace(tmp_path, self._path)
+                        break
+                    except PermissionError:
+                        # A lock-free Windows reader may briefly hold the old
+                        # generation open.  Keep the writer lock and retry the
+                        # same atomic publish; never expose the temp generation.
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)
             _record_io("atomic_replace_operations")
         except BaseException:
             try:
@@ -254,6 +311,9 @@ class CandidateStore:
     @contextmanager
     def _mutation(self):
         """串行化 snapshot/read-modify-replace；reload 防止 lost update。"""
+        if self._read_only:
+            raise CandidateStoreReadOnlyError(
+                "CANDIDATE_STORE_READ_ONLY: mutation is forbidden")
         with self._thread_lock:
             lock = self._acquire_process_lock()
             try:
@@ -265,51 +325,47 @@ class CandidateStore:
     # ---- 查询 ----
     def get(self, candidate_id):
         _record_io("get_operations")
-        with self._mutation():
-            rec = self._candidates.get(candidate_id)
-            return None if rec is None else _copy(rec)
+        rec = self._read_snapshot().get(candidate_id)
+        return None if rec is None else _copy(rec)
 
     def all(self, status=None, candidate_type=None):
         _record_io("all_operations")
-        with self._mutation():
-            out = [self._candidates[cid] for cid in sorted(self._candidates)]
-            if status is not None:
-                out = [c for c in out if c["status"] == status]
-            if candidate_type is not None:
-                out = [c for c in out if c["candidate_type"] == candidate_type]
-            return [detach_json_snapshot(c) for c in out]
+        records = self._read_snapshot()
+        out = [records[cid] for cid in sorted(records)]
+        if status is not None:
+            out = [c for c in out if c["status"] == status]
+        if candidate_type is not None:
+            out = [c for c in out if c["candidate_type"] == candidate_type]
+        return [detach_json_snapshot(c) for c in out]
 
     def by_receipt_id(self, receipt_id):
         """Return exact Candidate bindings for one Receipt identity."""
-        with self._mutation():
-            out = []
-            for candidate in self._candidates.values():
-                fetch = (candidate.get("intake_source") or {}).get("fetch") or {}
-                if fetch.get("report_id") == receipt_id:
-                    out.append(candidate)
-            return [_copy(candidate) for candidate in sorted(
-                out, key=lambda item: item.get("candidate_id") or "")]
+        out = []
+        for candidate in self._read_snapshot().values():
+            fetch = (candidate.get("intake_source") or {}).get("fetch") or {}
+            if fetch.get("report_id") == receipt_id:
+                out.append(candidate)
+        return [_copy(candidate) for candidate in sorted(
+            out, key=lambda item: item.get("candidate_id") or "")]
 
     def needs_review(self):
         return self.all(status="READY_FOR_REVIEW")
 
     def pending_count(self):
-        with self._mutation():
-            return len([c for c in self._candidates.values()
-                        if c["status"] in (
-                            "DETECTED", "PREPARED", "READY_FOR_REVIEW")])
+        return len([c for c in self._read_snapshot().values()
+                    if c["status"] in (
+                        "DETECTED", "PREPARED", "READY_FOR_REVIEW")])
 
     def find_by_material_set_digest(self, digest, *, project_id, room_id):
         """Idempotent lookup scoped to the exact project and Room identity."""
-        with self._mutation():
-            matches = [item for item in self._candidates.values()
-                       if (item.get("material_set_digest") == digest
-                           and item.get("project_id") == project_id
-                           and item.get("room_id") == room_id)]
-            if not matches:
-                return None
-            matches.sort(key=lambda item: item["candidate_id"])
-            return _copy(matches[0])
+        matches = [item for item in self._read_snapshot().values()
+                   if (item.get("material_set_digest") == digest
+                       and item.get("project_id") == project_id
+                       and item.get("room_id") == room_id)]
+        if not matches:
+            return None
+        matches.sort(key=lambda item: item["candidate_id"])
+        return _copy(matches[0])
 
     # ---- 变更 ----
     def create(self, *, candidate_type, project_id, room_id, claim, claim_domain,

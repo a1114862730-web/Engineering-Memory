@@ -273,7 +273,8 @@ def cmd_discover(_args):
 
 def cmd_bootstrap(args):
     """Shared operational Bootstrap entry; always read-only."""
-    result = restore_engineering_context(OrchestratorGateway(), args.project)
+    result = restore_engineering_context(
+        OrchestratorGateway(read_only=True), args.project)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("status") == ENGINEERING_CONTEXT_READY else 2
 

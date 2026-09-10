@@ -30,6 +30,7 @@ import json
 import os
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .envelope import (
     ENTITY_TYPES,
@@ -67,6 +68,10 @@ class ProjectionError(Exception):
     """SQLite Projection 层错误基类。"""
 
 
+class ProjectionReadOnlyError(ProjectionError):
+    """Read-only projection cannot obtain a safe snapshot or perform writes."""
+
+
 class ProjectionSequenceMismatchError(ProjectionError):
     """PROJECTION_SEQUENCE_MISMATCH：期望 last_applied_sequence + 1 但收到其他值。"""
 
@@ -102,12 +107,13 @@ def _now_iso():
 class SQLiteProjection:
     """可丢弃、可重建的 SQLite 物化投影（Journal -> SQLite 单向派生）。"""
 
-    def __init__(self, data_dir, journal_mode="WAL"):
+    def __init__(self, data_dir, journal_mode="WAL", *, read_only=False):
         self.data_dir = data_dir
         self.db_path = os.path.join(data_dir, DEFAULT_DB_FILENAME)
         if journal_mode not in ("WAL", "DELETE"):
             raise ProjectionError("不支持的 SQLite journal_mode: %r（仅 WAL / DELETE）" % journal_mode)
         self._journal_mode = journal_mode
+        self._read_only = bool(read_only)
         self._conn = None
         self._schema_gate = SchemaGate()
         self._state = CanonicalState(schema_gate=self._schema_gate)
@@ -122,6 +128,9 @@ class SQLiteProjection:
         SQLite WAL 只是 SQLite 自身事务实现细节，≠ Canonical Event Journal。
         """
         if self._conn is not None:
+            return
+        if self._read_only:
+            self._open_read_only()
             return
         os.makedirs(self.data_dir, exist_ok=True)
         try:
@@ -143,6 +152,51 @@ class SQLiteProjection:
         self._conn = conn
         self._restore_state()
 
+    def _open_read_only(self):
+        """Open an existing consistent SQLite snapshot without creating state.
+
+        A quiet database is opened as an immutable read-only main-file snapshot
+        with no journal-mode PRAGMA.  For a live WAL database, both WAL and SHM
+        must already be owned by the legitimate writer; SQLite may then
+        coordinate through that SHM and the reader sees committed WAL frames.
+        A lone WAL/SHM or rollback journal is ambiguous and fails before
+        sqlite3.connect can create a recovery sidecar.  immutable=1 is never
+        used when live WAL frames exist because it can silently ignore them.
+        """
+        database = Path(self.db_path)
+        wal = Path(self.db_path + "-wal")
+        shm = Path(self.db_path + "-shm")
+        rollback = Path(self.db_path + "-journal")
+        if not database.is_file():
+            raise ProjectionReadOnlyError(
+                "DERIVED_STORE_UNAVAILABLE: projection database does not exist")
+        if rollback.exists() or wal.exists() != shm.exists():
+            raise ProjectionReadOnlyError(
+                "READ_SNAPSHOT_UNAVAILABLE: unsafe SQLite recovery sidecar state")
+        # A quiet WAL-mode database can make SQLite create fresh WAL/SHM even
+        # for mode=ro.  With no sidecars there are no committed WAL frames to
+        # ignore, so immutable pins that already-checkpointed main-file
+        # snapshot.  Live WAL always uses ordinary mode=ro and therefore sees
+        # its latest committed frames through the writer-owned SHM.
+        query = "?mode=ro" if wal.exists() else "?mode=ro&immutable=1"
+        try:
+            conn = sqlite3.connect(database.resolve().as_uri() + query, uri=True)
+        except sqlite3.Error as exc:
+            raise ProjectionReadOnlyError(
+                "READ_SNAPSHOT_UNAVAILABLE: SQLite read-only open failed: %s" % exc
+            ) from exc
+        conn.row_factory = sqlite3.Row
+        conn.isolation_level = None
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=2000")
+            self._conn = conn
+            self._restore_state()
+        except BaseException:
+            conn.close()
+            self._conn = None
+            raise
+
     def _restore_state(self, conn=None):
         """从 canonical_entities 表恢复 in-memory 域状态（行已通过 gate/digest 验证）。
 
@@ -157,6 +211,9 @@ class SQLiteProjection:
         except sqlite3.OperationalError as exc:
             if "no such table" not in str(exc):
                 raise
+            if self._read_only:
+                raise ProjectionReadOnlyError(
+                    "DERIVED_STORE_UNAVAILABLE: projection schema does not exist") from exc
             rows = []  # 表尚未创建（全新文件）
         for row in rows:
             try:
@@ -173,6 +230,7 @@ class SQLiteProjection:
         幂等：表已存在则不动；metadata 行缺失则创建 EMPTY 行。绝不生成
         Canonical Event（初始化 SQLite 本身不是 engineering memory event）。
         """
+        self._assert_writable("create")
         self.open()
         type_check = ", ".join("'%s'" % t for t in ENTITY_TYPES)
         self._conn.execute(
@@ -219,6 +277,7 @@ class SQLiteProjection:
 
         SQLite 不是 canonical asset——删除后必须能由 Journal 重建。
         """
+        self._assert_writable("discard")
         self.close()
         for suffix in ("", "-wal", "-shm", "-journal"):
             path = self.db_path + suffix
@@ -267,6 +326,11 @@ class SQLiteProjection:
         self.open()
         return self._conn.execute("PRAGMA journal_mode").fetchone()[0]
 
+    def _assert_writable(self, operation):
+        if self._read_only:
+            raise ProjectionReadOnlyError(
+                "PROJECTION_READ_ONLY: %s is forbidden" % operation)
+
     # ======================================================================
     # Journal -> Projection Apply（§8 流程）
     # ======================================================================
@@ -279,6 +343,7 @@ class SQLiteProjection:
         读取 metadata 校验后再进事务。信封校验（_validate_event）在 BEGIN 前
         纯校验事件自身（不依赖投影状态、不占用写锁）。
         """
+        self._assert_writable("apply_event")
         self.open()
         self._validate_event(event)
         try:
@@ -292,6 +357,7 @@ class SQLiteProjection:
     def apply_events(self, events):
         """批量严格增量应用；任一事件失败即停止并抛错（前面已提交的事件保留，
         §9 语义：失败后 STOP / REBUILD_REQUIRED，不静默继续）。"""
+        self._assert_writable("apply_events")
         for event in events:
             self.apply_event(event)
 
@@ -470,6 +536,7 @@ class SQLiteProjection:
 
         source_canonical_revision = "journal:" + checkpoint_digest（纯派生）。
         """
+        self._assert_writable("bind_checkpoint")
         self.open()
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
@@ -611,6 +678,7 @@ class SQLiteProjection:
         只验证逻辑 Projection State（canonical_json / entity_digest / state_digest），
         不要求 SQLite 二进制文件 hash 一致。绝不触碰 Journal 文件。
         """
+        self._assert_writable("rebuild")
         if checkpoint["last_event_sequence"] > len(events):
             raise ProjectionError(
                 "rebuild 失败：checkpoint seq=%d 但事件流仅 %d 个事件"

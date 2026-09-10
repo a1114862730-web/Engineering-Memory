@@ -51,6 +51,7 @@ import os
 import sqlite3
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .envelope import ENTITY_TYPES
 from .ids import SHA256_RE
@@ -132,6 +133,10 @@ class FtsDiscoveryError(Exception):
     """FTS Discovery 层错误基类。"""
 
 
+class FtsReadOnlyError(FtsDiscoveryError):
+    """Read-only FTS cannot obtain a safe snapshot or perform writes."""
+
+
 class FtsUnavailableError(FtsDiscoveryError):
     """FTS5 不可用 / 依赖的 Projection 不健康 -> UNAVAILABLE。"""
 
@@ -187,15 +192,18 @@ def probe_fts5_capability():
 class Fts5DiscoveryIndex:
     """可丢弃、可重建的 FTS5 Discovery Index（SQLite Projection -> FTS 单向派生）。"""
 
-    def __init__(self, data_dir, projection=None, tokenizer=TOKENIZER_TRIGRAM):
+    def __init__(self, data_dir, projection=None, tokenizer=TOKENIZER_TRIGRAM,
+                 *, read_only=False):
         self.data_dir = data_dir
         self.db_path = os.path.join(data_dir, DEFAULT_FTS_FILENAME)
         if tokenizer not in (TOKENIZER_TRIGRAM, TOKENIZER_UNICODE61):
             raise FtsDiscoveryError("不支持的 tokenizer: %r" % (tokenizer,))
         self._tokenizer = tokenizer
+        self._read_only = bool(read_only)
         # 复用 SQLiteProjection 已验证的读取器（entities/metadata/state_digest/health），
         # 不复制第二套投影读取逻辑
-        self._projection = projection if projection is not None else SQLiteProjection(data_dir)
+        self._projection = (projection if projection is not None
+                            else SQLiteProjection(data_dir, read_only=read_only))
         self._conn = None
 
     # ======================================================================
@@ -204,6 +212,9 @@ class Fts5DiscoveryIndex:
     def open(self):
         """连接 FTS 文件（不存在则创建空文件）+ PRAGMA 配置。"""
         if self._conn is not None:
+            return
+        if self._read_only:
+            self._open_read_only()
             return
         os.makedirs(self.data_dir, exist_ok=True)
         try:
@@ -222,12 +233,46 @@ class Fts5DiscoveryIndex:
             raise
         self._conn = conn
 
+    def _open_read_only(self):
+        """Open an existing FTS snapshot without creating recovery sidecars."""
+        database = Path(self.db_path)
+        wal = Path(self.db_path + "-wal")
+        shm = Path(self.db_path + "-shm")
+        rollback = Path(self.db_path + "-journal")
+        if not database.is_file():
+            raise FtsReadOnlyError(
+                "DERIVED_STORE_UNAVAILABLE: FTS database does not exist")
+        if rollback.exists() or wal.exists() != shm.exists():
+            raise FtsReadOnlyError(
+                "READ_SNAPSHOT_UNAVAILABLE: unsafe FTS recovery sidecar state")
+        query = "?mode=ro" if wal.exists() else "?mode=ro&immutable=1"
+        try:
+            conn = sqlite3.connect(database.resolve().as_uri() + query, uri=True)
+        except sqlite3.Error as exc:
+            raise FtsReadOnlyError(
+                "READ_SNAPSHOT_UNAVAILABLE: FTS read-only open failed: %s" % exc
+            ) from exc
+        conn.row_factory = sqlite3.Row
+        conn.isolation_level = None
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=2000")
+        except BaseException:
+            conn.close()
+            raise
+        self._conn = conn
+
+    def _assert_writable(self, operation):
+        if self._read_only:
+            raise FtsReadOnlyError("FTS_READ_ONLY: %s is forbidden" % operation)
+
     def create(self):
         """初始化：projection 就绪检查 -> 建表 -> EMPTY metadata 行。
 
         FTS5 / 所选 tokenizer 不可用时抛 FtsUnavailableError（如实报告，
         不静默退回弱 tokenizer）。
         """
+        self._assert_writable("create")
         self._assert_projection_usable()
         capability = probe_fts5_capability()
         if not capability["fts5"]:
@@ -291,6 +336,7 @@ class Fts5DiscoveryIndex:
         FTS 是派生资产——删除后必须能由 SQLite Projection 重建；绝不触碰
         Journal 与 Projection 文件。
         """
+        self._assert_writable("discard")
         self.close()
         for suffix in ("", "-wal", "-shm", "-journal"):
             path = self.db_path + suffix
@@ -305,7 +351,10 @@ class Fts5DiscoveryIndex:
     def _assert_projection_usable(self):
         """Projection 自身不健康时 FTS 不得建立/同步/搜索（§10）。"""
         try:
-            self._projection.create()  # 幂等：确保投影表存在（空投影=EMPTY 合法）
+            if self._read_only:
+                self._projection.open()
+            else:
+                self._projection.create()  # 空投影=EMPTY 合法
             health = self._projection.health()
         except Exception as exc:
             raise FtsUnavailableError("Projection 不可用 -> FTS UNAVAILABLE: %s" % exc) from exc
@@ -564,6 +613,7 @@ class Fts5DiscoveryIndex:
 
         插入顺序按 entity_id 排序 -> 确定性 rowid / bm25；单一事务原子。
         """
+        self._assert_writable("rebuild")
         self._assert_projection_usable()
         self.create()
         conn = self._conn
@@ -615,6 +665,7 @@ class Fts5DiscoveryIndex:
         单事务；任何失败 -> ROLLBACK，FTS 保持原状态（health 显示 LAGGING /
         REBUILD_REQUIRED），Projection 文件与状态完全不受影响（独立文件）。
         """
+        self._assert_writable("sync")
         self._assert_projection_usable()
         self.create()
         conn = self._conn
@@ -812,7 +863,10 @@ class Fts5DiscoveryIndex:
         if not capability["fts5"] or not capability["tokenizers"].get(self._tokenizer):
             return FTS_HEALTH_UNAVAILABLE
         try:
-            self._projection.create()
+            if self._read_only:
+                self._projection.open()
+            else:
+                self._projection.create()
             projection_health = self._projection.health()
         except Exception:
             return FTS_HEALTH_UNAVAILABLE
@@ -886,7 +940,10 @@ class Fts5DiscoveryIndex:
         queries = tuple(queries)
         if not queries:
             return []
-        self._projection.create()
+        if self._read_only:
+            self._projection.open()
+        else:
+            self._projection.create()
         self.open()
         connections = ((self._projection._conn, self._projection.db_path),
                        (self._conn, self.db_path))

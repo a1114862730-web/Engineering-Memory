@@ -51,7 +51,7 @@ def build_health(canonical_root_dir=None, run_dir_path=None,
     run_path = Path(run_dir_path or run_dir())
     rm_dir = Path(readmodel_dir_path or readmodel_dir())
     store = (store if store is not None
-             else CandidateStore(run_path / "candidates.jsonl"))
+             else CandidateStore(run_path / "candidates.jsonl", read_only=True))
     report = {"canonical_root": data_dir}
     with CanonicalSession(data_dir) as canon:
         report["canonical"] = {
