@@ -9,6 +9,8 @@
 import json
 import os
 import subprocess
+from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,15 +21,72 @@ from .paths import run_dir
 # working-directory 解析的唯一外部来源是 Project Registry。
 PROJECT_DIR_MAP = {}
 
-# query -> project 机械别名（Recall 输入中检测项目；子串匹配，禁止语义猜测）
-PROJECT_QUERY_ALIASES = {
-    "project:engineering-memory": (
-        "emh", "engineering memory", "engineering-memory",
-        "本地记忆",
-    ),
-    "project:quant-research-workbench": ("quant", "量化"),
+# Built-in aliases are limited to the schema's synthetic compatibility project.
+# Real product identities and their aliases come from the external Project
+# Registry or Canonical project titles; source code never owns those identities.
+_BUILTIN_PROJECT_QUERY_ALIASES = {
     "project:sandbox-alpha": ("sandbox", "alpha"),
 }
+_EXTERNAL_PROJECT_QUERY_ALIASES = ContextVar(
+    "emh_external_project_query_aliases", default={})
+
+
+def _title_aliases(entry):
+    aliases = set()
+    if isinstance(entry, dict):
+        title = entry.get("title")
+        if isinstance(title, str) and title.strip():
+            normalized = " ".join(title.casefold().replace("-", " ").split())
+            aliases.update({normalized, normalized.replace(" ", "-")})
+            words = [word for word in normalized.split() if word]
+            if len(words) > 1:
+                aliases.add("".join(word[0] for word in words))
+            # Product-name vocabulary is compatibility metadata; the Registry
+            # still supplies the authoritative project identity.
+            if "engineering memory" in normalized:
+                aliases.update({"emh", "engineering memory hub", "本地记忆"})
+            if "quant" in words:
+                aliases.add("量化")
+        configured = entry.get("aliases")
+        if isinstance(configured, list):
+            aliases.update(
+                value.casefold() for value in configured
+                if isinstance(value, str) and value.strip())
+    return tuple(sorted(aliases))
+
+
+def _set_external_query_aliases(projects):
+    aliases = {}
+    if isinstance(projects, dict):
+        for project_id, entry in projects.items():
+            if isinstance(project_id, str) and project_id.startswith("project:"):
+                values = _title_aliases(entry)
+                if values:
+                    aliases[project_id] = values
+    _EXTERNAL_PROJECT_QUERY_ALIASES.set(aliases)
+
+
+class _ProjectQueryAliasView(Mapping):
+    def _snapshot(self):
+        return {
+            **_BUILTIN_PROJECT_QUERY_ALIASES,
+            **_EXTERNAL_PROJECT_QUERY_ALIASES.get(),
+        }
+
+    def __iter__(self):
+        return iter(self._snapshot())
+
+    def __getitem__(self, project_id):
+        return self._snapshot()[project_id]
+
+    def __len__(self):
+        return len(self._snapshot())
+
+    def get(self, project_id, default=None):
+        return self._snapshot().get(project_id, default)
+
+
+PROJECT_QUERY_ALIASES = _ProjectQueryAliasView()
 
 REGISTRY_FILENAME = "project-registry.json"
 PROJECT_REGISTRY_VERSION = "EMH_PROJECT_REGISTRY_V1"
@@ -82,16 +141,22 @@ def load_registry(run_dir_path=None):
     """Load PROJECT_REGISTRY_V1, accepting the pre-versioned map read-only."""
     path = Path(run_dir_path or run_dir()) / REGISTRY_FILENAME
     if not path.exists():
+        _set_external_query_aliases({})
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        _set_external_query_aliases({})
         return {}
     if not isinstance(data, dict):
+        _set_external_query_aliases({})
         return {}
     if data.get("registry_version") == PROJECT_REGISTRY_VERSION:
         projects = data.get("projects")
-        return projects if isinstance(projects, dict) else {}
+        projects = projects if isinstance(projects, dict) else {}
+        _set_external_query_aliases(projects)
+        return projects
+    _set_external_query_aliases(data)
     return data
 
 
@@ -350,4 +415,5 @@ def known_projects(canonical=None):
                 projects[pid] = {"project_id": pid,
                                  "title": room.get("title") or pid,
                                  "directories": []}
+    _set_external_query_aliases(projects)
     return sorted(projects.values(), key=lambda p: p["project_id"])

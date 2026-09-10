@@ -7,10 +7,14 @@ Network acquisition is a separate command; ``build`` is offline.
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
 from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
+import io
 import json
+import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
@@ -240,6 +244,17 @@ def _verify_inputs(manifest: dict, input_dir: Path):
     return archive, wheels
 
 
+def _isolated_pip_environment() -> dict[str, str]:
+    """Retain the process carrier while disabling host pip/Python policy."""
+    environment = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith("PIP_")
+        and key.upper() not in {"PYTHONHOME", "PYTHONPATH"}
+    }
+    environment["PIP_CONFIG_FILE"] = os.devnull
+    return environment
+
+
 def fetch_inputs(*, source_root, expected_commit, expected_tree, output_dir):
     source_root = Path(source_root).resolve()
     _source_identity(source_root, expected_commit, expected_tree)
@@ -257,12 +272,14 @@ def fetch_inputs(*, source_root, expected_commit, expected_tree, output_dir):
         for item in manifest["dependencies"]:
             requirement = "%s==%s" % (item["normalized_name"], item["version"])
             completed = subprocess.run([
-                sys.executable, "-m", "pip", "download",
+                sys.executable, "-m", "pip", "--isolated", "download",
                 "--disable-pip-version-check", "--only-binary=:all:", "--no-deps",
+                "--no-cache-dir",
                 "--platform", "win_amd64", "--python-version", "311",
                 "--implementation", "cp", "--abi", "cp311",
                 "--dest", str(output_dir), requirement,
-            ], shell=False, capture_output=True, text=True, check=False, timeout=300)
+            ], shell=False, capture_output=True, text=True, check=False, timeout=300,
+                env=_isolated_pip_environment())
             if completed.returncode != 0:
                 raise DistributionBuildError(
                     "binary dependency input unavailable: %s" % requirement)
@@ -274,17 +291,26 @@ def fetch_inputs(*, source_root, expected_commit, expected_tree, output_dir):
         raise
 
 
-def _install_dependencies(manifest: dict, input_dir: Path,
-                          site_packages: Path) -> None:
+def _install_dependencies(manifest: dict, verified_wheels: list[Path],
+                          site_packages: Path) -> dict:
     site_packages.mkdir(parents=True)
-    requirements = ["%s==%s" % (item["normalized_name"], item["version"])
-                    for item in manifest["dependencies"]]
+    if len(verified_wheels) != len(manifest["dependencies"]):
+        raise DistributionBuildError("installer wheel input count mismatch")
+    installer_inputs = []
+    for item, raw_path in zip(manifest["dependencies"], verified_wheels):
+        path = Path(raw_path).resolve()
+        if (not path.is_file()
+                or path.name != item["artifact_filename"]
+                or sha256_file(path) != item["sha256"]):
+            raise DistributionBuildError("installer wheel input identity mismatch")
+        installer_inputs.append(str(path))
     completed = subprocess.run([
-        sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-        "--no-index", "--no-deps", "--no-compile", "--no-warn-script-location",
-        "--find-links", str(input_dir), "--target", str(site_packages),
-        *requirements,
-    ], shell=False, capture_output=True, text=True, check=False, timeout=600)
+        sys.executable, "-m", "pip", "--isolated", "install",
+        "--disable-pip-version-check", "--no-index", "--no-deps",
+        "--no-compile", "--no-cache-dir", "--no-warn-script-location",
+        "--target", str(site_packages), *installer_inputs,
+    ], shell=False, capture_output=True, text=True, check=False, timeout=600,
+        env=_isolated_pip_environment())
     if completed.returncode != 0:
         raise DistributionBuildError("offline wheel installation failed")
     installed = {}
@@ -296,6 +322,87 @@ def _install_dependencies(manifest: dict, input_dir: Path,
                 for item in manifest["dependencies"]}
     if installed != expected:
         raise DistributionBuildError("installed dependency closure mismatch")
+    return {
+        "manifest_wheels": len(manifest["dependencies"]),
+        "verified_wheels": len(verified_wheels),
+        "installer_input_wheels": len(installer_inputs),
+        "exact_path_binding": True,
+        "unexpected_install_source": False,
+    }
+
+
+def _read_record(path: Path) -> list[list[str]]:
+    try:
+        rows = list(csv.reader(io.StringIO(path.read_text(
+            encoding="utf-8", errors="strict"), newline="")))
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        raise DistributionBuildError("invalid dist-info RECORD") from exc
+    if any(len(row) != 3 for row in rows):
+        raise DistributionBuildError("invalid dist-info RECORD row")
+    return rows
+
+
+def _write_record(path: Path, rows: list[list[str]]) -> None:
+    output = io.StringIO(newline="")
+    csv.writer(output, lineterminator="\n").writerows(rows)
+    path.write_text(output.getvalue(), encoding="utf-8", newline="\n")
+
+
+def _record_digest(value: bytes) -> str:
+    encoded = base64.urlsafe_b64encode(hashlib.sha256(value).digest())
+    return "sha256=" + encoded.rstrip(b"=").decode("ascii")
+
+
+def _synchronize_record_entry(site_packages: Path, relative_path: str) -> None:
+    target = site_packages.joinpath(*PurePosixPath(relative_path).parts)
+    if not target.is_file():
+        raise DistributionBuildError("transformed runtime file is missing")
+    matches = 0
+    for record in sorted(site_packages.glob("*.dist-info/RECORD")):
+        rows = _read_record(record)
+        changed = False
+        for row in rows:
+            if row[0].replace("\\", "/") == relative_path:
+                value = target.read_bytes()
+                row[1], row[2] = _record_digest(value), str(len(value))
+                matches += 1
+                changed = True
+        if changed:
+            _write_record(record, rows)
+    if matches != 1:
+        raise DistributionBuildError("transformed runtime RECORD entry mismatch")
+
+
+def _validate_record_integrity(site_packages: Path,
+                               expected_distributions: int) -> dict:
+    records = sorted(site_packages.glob("*.dist-info/RECORD"))
+    if len(records) != expected_distributions:
+        raise DistributionBuildError("dist-info RECORD distribution count mismatch")
+    checked = unhashed = 0
+    for record in records:
+        for record_path, recorded_digest, recorded_size in _read_record(record):
+            if (not record_path or "\\" in record_path
+                    or PurePosixPath(record_path).is_absolute()
+                    or ".." in PurePosixPath(record_path).parts):
+                raise DistributionBuildError("unsafe dist-info RECORD path")
+            target = site_packages.joinpath(*PurePosixPath(record_path).parts)
+            if not target.is_file():
+                raise DistributionBuildError("dist-info RECORD path is missing")
+            if not recorded_digest and not recorded_size:
+                unhashed += 1
+                continue
+            if (not recorded_digest.startswith("sha256=")
+                    or not recorded_size.isdecimal()):
+                raise DistributionBuildError("unsupported dist-info RECORD identity")
+            value = target.read_bytes()
+            if (_record_digest(value) != recorded_digest
+                    or str(len(value)) != recorded_size):
+                raise DistributionBuildError("dist-info RECORD identity mismatch")
+            checked += 1
+    return {"result": "PASS", "distributions": len(records),
+            "entries_with_identity": checked,
+            "standard_unhashed_entries": unhashed,
+            "stale_entries": 0}
 
 
 def _materialize_source(source_root: Path, commit: str, manifest: dict,
@@ -367,6 +474,25 @@ def _materialize_pywin32_portable(staging: Path) -> None:
         encoding="utf-8", newline="\n")
 
 
+def _remove_installer_direct_url_metadata(site_packages: Path) -> None:
+    """Remove local-wheel path metadata; the manifest owns provenance."""
+    paths = sorted(site_packages.glob("*.dist-info/direct_url.json"))
+    if not paths:
+        raise DistributionBuildError("installer direct_url boundary was not materialized")
+    relative_paths = {
+        path.relative_to(site_packages).as_posix() for path in paths}
+    for path in paths:
+        path.unlink()
+    removed_records = 0
+    for record in site_packages.glob("*.dist-info/RECORD"):
+        rows = _read_record(record)
+        retained = [row for row in rows if row[0] not in relative_paths]
+        removed_records += len(rows) - len(retained)
+        _write_record(record, retained)
+    if removed_records != len(relative_paths):
+        raise DistributionBuildError("installer direct_url RECORD mismatch")
+
+
 def _remove_generated_console_scripts(site_packages: Path) -> None:
     """Remove pip's build-root-bound launchers and their RECORD entries.
 
@@ -382,10 +508,10 @@ def _remove_generated_console_scripts(site_packages: Path) -> None:
     shutil.rmtree(scripts)
     removed_records = 0
     for record in site_packages.glob("*.dist-info/RECORD"):
-        lines = record.read_text(encoding="utf-8", errors="strict").splitlines()
-        retained = [line for line in lines if not line.startswith("../../bin/")]
-        removed_records += len(lines) - len(retained)
-        record.write_text("\n".join(retained) + "\n", encoding="utf-8", newline="\n")
+        rows = _read_record(record)
+        retained = [row for row in rows if not row[0].startswith("../../bin/")]
+        removed_records += len(rows) - len(retained)
+        _write_record(record, retained)
     if removed_records == 0:
         raise DistributionBuildError("console-script RECORD entries were not found")
 
@@ -404,16 +530,16 @@ def _remove_dependency_test_trees(site_packages: Path) -> None:
             shutil.rmtree(directory)
     removed_records = 0
     for record in site_packages.glob("*.dist-info/RECORD"):
-        lines = record.read_text(encoding="utf-8", errors="strict").splitlines()
+        rows = _read_record(record)
         retained = []
-        for line in lines:
-            record_path = line.split(",", 1)[0].replace("\\", "/")
+        for row in rows:
+            record_path = row[0].replace("\\", "/")
             components = {item.casefold() for item in PurePosixPath(record_path).parts}
             if components & forbidden_components:
                 removed_records += 1
             else:
-                retained.append(line)
-        record.write_text("\n".join(retained) + "\n", encoding="utf-8", newline="\n")
+                retained.append(row)
+        _write_record(record, retained)
     if removed_records == 0:
         raise DistributionBuildError("dependency test-tree RECORD entries were not found")
 
@@ -498,7 +624,7 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
     manifest, manifest_raw = load_committed_manifest(source_root, expected_commit)
     _validate_source_closure(source_root, expected_commit, manifest)
     input_dir = Path(input_dir).resolve()
-    python_archive, _wheels = _verify_inputs(manifest, input_dir)
+    python_archive, verified_wheels = _verify_inputs(manifest, input_dir)
     output_dir = Path(output_dir).resolve()
     if output_dir.exists():
         raise DistributionBuildError("output directory already exists")
@@ -507,10 +633,17 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
     staging.mkdir()
     try:
         _extract_safe_zip(python_archive, staging)
-        _install_dependencies(manifest, input_dir, staging / "Lib" / "site-packages")
+        dependency_provenance = _install_dependencies(
+            manifest, verified_wheels, staging / "Lib" / "site-packages")
+        _remove_installer_direct_url_metadata(
+            staging / "Lib" / "site-packages")
         _materialize_pywin32_portable(staging)
         _remove_generated_console_scripts(staging / "Lib" / "site-packages")
         _remove_dependency_test_trees(staging / "Lib" / "site-packages")
+        _synchronize_record_entry(
+            staging / "Lib" / "site-packages", "pywin32.pth")
+        record_integrity = _validate_record_integrity(
+            staging / "Lib" / "site-packages", len(manifest["dependencies"]))
         _materialize_source(source_root, expected_commit, manifest, staging)
         _configure_embedded_python(staging)
         _scan_staging(staging, manifest)
@@ -527,6 +660,8 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
             "dependencies": [{key: item[key] for key in (
                 "normalized_name", "version", "artifact_filename", "sha256",
                 "platform_tag")} for item in manifest["dependencies"]],
+            "dependency_provenance": dependency_provenance,
+            "record_integrity": record_integrity,
             "files": _file_manifest(staging),
             "self_reference_policy": (
                 "runtime-manifest.json is excluded from its own file digest list; "

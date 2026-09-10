@@ -280,7 +280,7 @@ DEEP_HISTORY_INTENTS = ("WHY", "HISTORY", "EVIDENCE", "PROVENANCE", "TIMELINE")
 
 RECALL_REQUEST_FIELDS = (
     "query",
-    "project_id",       # 显式 project id（如 project:quant-research-workbench）
+    "project_id",       # 显式 project id（如 project:example）
     "intent",           # RECALL_INTENTS 之一
     "budget",           # 最大上下文字符数（context_chars 上限）
     "include_history",  # bool：显式要求历史（等价 intent=HISTORY 作用域）

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import hashlib
 import json
 import os
@@ -24,6 +25,9 @@ from scripts.phase2_build_private_runtime import (
     _extract_safe_zip,
     _forbidden_artifact_path,
     _json_bytes,
+    _normalize_name,
+    _read_record,
+    _validate_record_integrity,
     sha256_bytes,
     sha256_file,
 )
@@ -45,6 +49,22 @@ NATIVE_EXPECTATIONS = {
     "_ssl": "artifact-root",
 }
 _ABSOLUTE_WINDOWS = re.compile(r"[A-Za-z]:[\\/]")
+_WINDOWS_USER_PATH = re.compile(
+    rb"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\", re.IGNORECASE)
+_POSIX_USER_PATH = re.compile(
+    rb"/(?:Users|home)/[A-Za-z0-9._-]+/", re.IGNORECASE)
+_PROJECT_ID_VALUE = re.compile(
+    rb"\bproject:[a-z0-9][a-z0-9._-]*", re.IGNORECASE)
+_BEARER_VALUE = re.compile(
+    rb"\bBearer[ \t]+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE)
+_AUTHORIZATION_VALUE = re.compile(
+    rb"\bAuthorization:[ \t]+(?:Bearer[ \t]+)?"
+    rb"[A-Za-z0-9._~+/=-]{16,}\b", re.IGNORECASE)
+_JWT_VALUE = re.compile(
+    rb"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_NON_PRODUCTION_PROJECT_MARKERS = (
+    b"example", b"sandbox", b"synthetic", b"test")
+_NATIVE_SUFFIXES = {".pyd", ".dll"}
 
 
 class ArtifactAcceptanceError(RuntimeError):
@@ -105,6 +125,22 @@ def verify_artifact(*, artifact, descriptor, expected_commit,
                 "commit": expected_commit,
                 "tree": expected_tree}:
             raise ArtifactAcceptanceError("SOURCE_PROVENANCE", "SOURCE_IDENTITY_MISMATCH")
+        dependencies = manifest.get("dependencies")
+        provenance = manifest.get("dependency_provenance") or {}
+        record_claim = manifest.get("record_integrity") or {}
+        if (not isinstance(dependencies, list)
+                or provenance != {
+                    "exact_path_binding": True,
+                    "installer_input_wheels": len(dependencies),
+                    "manifest_wheels": len(dependencies),
+                    "unexpected_install_source": False,
+                    "verified_wheels": len(dependencies),
+                }
+                or record_claim.get("result") != "PASS"
+                or record_claim.get("distributions") != len(dependencies)
+                or record_claim.get("stale_entries") != 0):
+            raise ArtifactAcceptanceError(
+                "DEPENDENCY_PROVENANCE", "DEPENDENCY_PROVENANCE_MISMATCH")
         files = manifest.get("files")
         if not isinstance(files, list):
             raise ArtifactAcceptanceError("RUNTIME_MANIFEST", "FILES_REQUIRED")
@@ -384,12 +420,214 @@ def _value_strings(value):
 def privacy_findings(*documents: dict) -> list[str]:
     findings = []
     for value in (item for document in documents for item in _value_strings(document)):
-        lowered = value.lower()
-        if (_ABSOLUTE_WINDOWS.search(value) or "/users/" in lowered
-                or "/home/" in lowered or "authorization:" in lowered
-                or "bearer " in lowered or re.search(r"\beyj[a-z0-9_-]+\.", lowered)):
+        encoded = value.encode("utf-8", errors="ignore")
+        if (_WINDOWS_USER_PATH.search(encoded)
+                or _POSIX_USER_PATH.search(encoded)
+                or _BEARER_VALUE.search(encoded)
+                or _AUTHORIZATION_VALUE.search(encoded)
+                or _JWT_VALUE.search(encoded)):
             findings.append("forbidden_actual_value")
     return findings
+
+
+def _dependency_member_owners(artifact_root: Path,
+                              runtime_manifest: dict) -> dict[str, str]:
+    site_packages = artifact_root / "Lib" / "site-packages"
+    declared = {
+        _normalize_name(item["normalized_name"]): item
+        for item in runtime_manifest["dependencies"]
+    }
+    owners = {}
+    for metadata in sorted(site_packages.glob("*.dist-info/METADATA")):
+        name = None
+        for line in metadata.read_text(
+                encoding="utf-8", errors="strict").splitlines():
+            if line.startswith("Name:"):
+                name = _normalize_name(line.split(":", 1)[1].strip())
+                break
+        if name not in declared:
+            raise ArtifactAcceptanceError(
+                "DEPENDENCY_PROVENANCE", "UNDECLARED_DISTRIBUTION")
+        record = metadata.parent / "RECORD"
+        if not record.is_file():
+            raise ArtifactAcceptanceError(
+                "DEPENDENCY_PROVENANCE", "RECORD_MISSING")
+        for record_path, _digest, _size in _read_record(record):
+            path = PurePosixPath(record_path)
+            if path.is_absolute() or ".." in path.parts or "\\" in record_path:
+                raise ArtifactAcceptanceError(
+                    "DEPENDENCY_PROVENANCE", "UNSAFE_RECORD_PATH")
+            relative = (Path("Lib/site-packages")
+                        .joinpath(*path.parts).as_posix())
+            previous = owners.get(relative)
+            if previous is not None and previous != name:
+                raise ArtifactAcceptanceError(
+                    "DEPENDENCY_PROVENANCE", "AMBIGUOUS_MEMBER_OWNER")
+            owners[relative] = name
+    if len({owner for owner in owners.values()}) != len(declared):
+        raise ArtifactAcceptanceError(
+            "DEPENDENCY_PROVENANCE", "DISTRIBUTION_OWNER_SET_MISMATCH")
+    return owners
+
+
+def _private_needles(*paths: Path) -> list[bytes]:
+    values = set()
+    for path in paths:
+        if path is None:
+            continue
+        text = str(Path(path).resolve())
+        if len(text) >= 4:
+            values.update({text.casefold(), text.replace("\\", "/").casefold()})
+    home = str(Path.home().resolve())
+    values.update({home.casefold(), home.replace("\\", "/").casefold()})
+    for name in ("RUNNER_TEMP", "GITHUB_WORKSPACE"):
+        if os.environ.get(name):
+            text = os.environ[name]
+            values.update({text.casefold(), text.replace("\\", "/").casefold()})
+    return [value.encode("utf-8", errors="ignore") for value in sorted(values)]
+
+
+def _distinct_pattern_matches(payload: bytes, patterns: tuple[re.Pattern, ...]) -> int:
+    spans = sorted(
+        match.span() for pattern in patterns for match in pattern.finditer(payload))
+    distinct: list[tuple[int, int]] = []
+    for start, end in spans:
+        if distinct and start < distinct[-1][1]:
+            previous_start, previous_end = distinct[-1]
+            distinct[-1] = (previous_start, max(previous_end, end))
+        else:
+            distinct.append((start, end))
+    return len(distinct)
+
+
+def _payload_classification(payload: bytes, *, member: str,
+                            dependency_owner: str | None,
+                            private_needles: list[bytes]) -> dict:
+    lowered = payload.lower()
+    first_party_private = 0
+    sensitive_matches = _distinct_pattern_matches(
+        payload, (_BEARER_VALUE, _AUTHORIZATION_VALUE, _JWT_VALUE))
+    production_identities = 0
+    for match in _PROJECT_ID_VALUE.finditer(payload):
+        value = match.group(0).lower()
+        if not any(marker in value for marker in _NON_PRODUCTION_PROJECT_MARKERS):
+            production_identities += 1
+
+    native_third_party = (
+        dependency_owner is not None
+        and PurePosixPath(member).suffix.casefold() in _NATIVE_SUFFIXES)
+    path_occurrences = (
+        len(list(_WINDOWS_USER_PATH.finditer(payload)))
+        + len(list(_POSIX_USER_PATH.finditer(payload))))
+    exact_private = sum(1 for value in private_needles if value and value in lowered)
+    upstream_observations = 0
+    package_literal_observations = 0
+    if path_occurrences:
+        if native_third_party and not exact_private:
+            upstream_observations = path_occurrences
+        elif dependency_owner is not None and not exact_private:
+            package_literal_observations += path_occurrences
+        else:
+            first_party_private += path_occurrences
+    first_party_private += exact_private
+    if sensitive_matches and dependency_owner is not None and not exact_private:
+        package_literal_observations += sensitive_matches
+        sensitive = 0
+    else:
+        sensitive = sensitive_matches
+    return {
+        "first_party_private": first_party_private,
+        "sensitive": sensitive,
+        "production_identities": production_identities,
+        "upstream_observations": upstream_observations,
+        "package_literal_observations": package_literal_observations,
+    }
+
+
+def scan_artifact_privacy(*, artifact: Path, descriptor: dict,
+                          runtime_manifest: dict, artifact_root: Path,
+                          evidence_document: dict) -> dict:
+    owners = _dependency_member_owners(artifact_root, runtime_manifest)
+    needles = _private_needles(
+        Path(__file__).resolve().parents[1], artifact.parent,
+        artifact_root.parent)
+    totals = defaultdict(int)
+    observations = defaultdict(int)
+    package_observations = defaultdict(int)
+
+    def classify(payload: bytes, member: str):
+        result = _payload_classification(
+            payload, member=member, dependency_owner=owners.get(member),
+            private_needles=needles)
+        for key, value in result.items():
+            totals[key] += value
+        if result["upstream_observations"]:
+            observations[(owners[member], member)] += result[
+                "upstream_observations"]
+        if result["package_literal_observations"]:
+            package_observations[(owners[member], member)] += result[
+                "package_literal_observations"]
+
+    with zipfile.ZipFile(artifact) as archive:
+        archive_results = {}
+        for item in runtime_manifest["files"]:
+            member = item["path"]
+            payload = archive.read(member)
+            result = _payload_classification(
+                payload, member=member, dependency_owner=owners.get(member),
+                private_needles=needles)
+            archive_results[member] = result
+            classify(payload, member)
+        manifest_payload = archive.read(RUNTIME_MANIFEST_NAME)
+        classify(manifest_payload, RUNTIME_MANIFEST_NAME)
+
+    extracted_results = {}
+    for item in runtime_manifest["files"]:
+        member = item["path"]
+        payload = artifact_root.joinpath(*PurePosixPath(member).parts).read_bytes()
+        extracted_results[member] = _payload_classification(
+            payload, member=member, dependency_owner=owners.get(member),
+            private_needles=needles)
+    if extracted_results != archive_results:
+        raise ArtifactAcceptanceError("PRIVACY", "EXTRACTED_SCAN_MISMATCH")
+
+    for name, document in (("descriptor", descriptor),
+                           ("acceptance-evidence", evidence_document)):
+        classify(_json_bytes(document), name)
+
+    report = {
+        "archive_member_payloads_scanned": True,
+        "extracted_member_payloads_scanned": True,
+        "materialized_runtime_manifest_scanned": True,
+        "descriptor_and_evidence_scanned": True,
+        "first_party_private_findings": totals["first_party_private"],
+        "sensitive_value_findings": totals["sensitive"],
+        "production_identity_findings": totals["production_identities"],
+        "third_party_build_provenance_observations": {
+            "count": totals["upstream_observations"],
+            "members": [
+                {"dependency": dependency,
+                 "classification": "THIRD_PARTY_UPSTREAM_BUILD_PATH",
+                 "member": member, "occurrences": count}
+                for (dependency, member), count in sorted(observations.items())
+            ],
+        },
+        "third_party_package_literal_observations": {
+            "count": totals["package_literal_observations"],
+            "members": [
+                {"dependency": dependency,
+                 "classification": "THIRD_PARTY_PACKAGE_LITERAL",
+                 "member": member, "occurrences": count}
+                for (dependency, member), count
+                in sorted(package_observations.items())
+            ],
+        },
+    }
+    report["result"] = "PASS" if not (
+        report["first_party_private_findings"]
+        or report["sensitive_value_findings"]
+        or report["production_identity_findings"]) else "FAIL"
+    return report
 
 
 def _write_json_new(path: Path, body: dict) -> None:
@@ -419,6 +657,13 @@ def accept_artifact(*, artifact, descriptor, scratch_root, evidence_output,
     scratch.mkdir(parents=True)
     artifact_root = scratch / "artifact"
     _extract_safe_zip(Path(artifact), artifact_root)
+    try:
+        record_integrity = _validate_record_integrity(
+            artifact_root / "Lib" / "site-packages",
+            len(verified["runtime_manifest"]["dependencies"]))
+    except DistributionBuildError as exc:
+        raise ArtifactAcceptanceError(
+            "DEPENDENCY_PROVENANCE", "RECORD_INTEGRITY_FAILED") from exc
     foreign = scratch / "foreign-cwd"; foreign.mkdir()
     hostile = scratch / "hostile-pythonpath"; hostile.mkdir()
     (hostile / "console_runtime.py").write_text(
@@ -447,7 +692,7 @@ def accept_artifact(*, artifact, descriptor, scratch_root, evidence_output,
             or recovery["exact_task"] != "FOUND"):
         raise ArtifactAcceptanceError("FRESH_PROCESS", "RECOVERY_ASSERTION_FAILED")
     evidence = {
-        "evidence_version": EVIDENCE_VERSION, "result": "PASS",
+        "evidence_version": EVIDENCE_VERSION, "result": "PENDING_PRIVACY",
         "source": {"commit": expected_commit, "tree": expected_tree},
         "artifact": {"archive_sha256": verified["archive_sha256"],
                      "descriptor_sha256": sha256_file(descriptor),
@@ -474,12 +719,21 @@ def accept_artifact(*, artifact, descriptor, scratch_root, evidence_output,
             "repository_required_after_build": False,
             "hostile_python_environment_ignored": True, **origin_checks},
         "state_leakage": {"findings": 0},
-        "privacy": {"findings": 0},
+        "dependency_provenance": verified["runtime_manifest"][
+            "dependency_provenance"],
+        "record_integrity": record_integrity,
         "limitations": verified["descriptor"]["limitations"],
     }
-    findings = privacy_findings(verified["descriptor"], evidence)
-    if findings:
+    privacy = scan_artifact_privacy(
+        artifact=Path(artifact).resolve(), descriptor=verified["descriptor"],
+        runtime_manifest=verified["runtime_manifest"],
+        artifact_root=artifact_root, evidence_document=evidence)
+    if privacy["result"] != "PASS":
         raise ArtifactAcceptanceError("PRIVACY", "PRIVATE_VALUE_LEAKAGE")
+    evidence["privacy"] = privacy
+    evidence["result"] = "PASS"
+    if privacy_findings(evidence):
+        raise ArtifactAcceptanceError("PRIVACY", "EVIDENCE_VALUE_LEAKAGE")
     _write_json_new(Path(evidence_output).resolve(), evidence)
     return evidence
 

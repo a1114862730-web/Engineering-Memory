@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -10,6 +11,7 @@ import pytest
 
 from scripts import phase2_build_private_runtime as builder
 from scripts import phase2_probe_private_runtime as probe
+from console.console_runtime import projects as project_resolution
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -29,6 +31,70 @@ def _zip_info(name, executable=False):
     return info
 
 
+def _minimal_wheel(directory, marker):
+    directory.mkdir(parents=True, exist_ok=True)
+    wheel = directory / "exact_binding_demo-1.0-py3-none-any.whl"
+    package = "exact_binding_demo/__init__.py"
+    dist = "exact_binding_demo-1.0.dist-info"
+    members = {
+        package: ("ORIGIN = %r\n" % marker).encode("utf-8"),
+        dist + "/METADATA": (
+            "Metadata-Version: 2.1\nName: exact-binding-demo\nVersion: 1.0\n"
+        ).encode("utf-8"),
+        dist + "/WHEEL": (
+            "Wheel-Version: 1.0\nGenerator: EMH regression\n"
+            "Root-Is-Purelib: true\nTag: py3-none-any\n"
+        ).encode("utf-8"),
+    }
+    members[dist + "/RECORD"] = (
+        "\n".join("%s,," % name for name in [*members, dist + "/RECORD"])
+        + "\n").encode("utf-8")
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for name, value in members.items():
+            archive.writestr(name, value)
+    return wheel
+
+
+def _privacy_fixture(tmp_path, payload, *, member, bind_member=True):
+    artifact_root = tmp_path / "extracted"
+    site = artifact_root / "Lib" / "site-packages"
+    target = artifact_root.joinpath(*Path(member).parts)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(payload)
+    dist = site / "demo-1.0.dist-info"
+    dist.mkdir(parents=True)
+    metadata = dist / "METADATA"
+    metadata.write_text(
+        "Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n", encoding="utf-8")
+    record = dist / "RECORD"
+    rows = [
+        ["demo-1.0.dist-info/METADATA",
+         builder._record_digest(metadata.read_bytes()), str(metadata.stat().st_size)],
+        ["demo-1.0.dist-info/RECORD", "", ""],
+    ]
+    if bind_member:
+        rows.insert(0, [member.removeprefix("Lib/site-packages/"),
+                        builder._record_digest(payload), str(len(payload))])
+    builder._write_record(record, rows)
+    runtime_manifest = {
+        "dependencies": [{"normalized_name": "demo", "version": "1.0",
+                          "artifact_filename": "demo-1.0-py3-none-any.whl",
+                          "sha256": "a" * 64, "platform_tag": "py3-none-any"}],
+        "files": [],
+    }
+    for path in sorted(item for item in artifact_root.rglob("*") if item.is_file()):
+        runtime_manifest["files"].append({
+            "path": path.relative_to(artifact_root).as_posix()})
+    artifact = tmp_path / "runtime.zip"
+    with zipfile.ZipFile(artifact, "w") as archive:
+        for item in runtime_manifest["files"]:
+            path = artifact_root.joinpath(*Path(item["path"]).parts)
+            archive.writestr(item["path"], path.read_bytes())
+        archive.writestr(builder.RUNTIME_MANIFEST_NAME,
+                         builder._json_bytes(runtime_manifest))
+    return artifact, artifact_root, runtime_manifest
+
+
 def _artifact_fixture(tmp_path, *, extra=None):
     payload = {"python.exe": b"private-python"}
     files = [{"path": "python.exe", "sha256": hashlib.sha256(
@@ -37,6 +103,17 @@ def _artifact_fixture(tmp_path, *, extra=None):
     runtime_manifest = {
         "runtime_manifest_version": "EMH_PRIVATE_RUNTIME_MATERIALIZED_V1",
         "source": {"repository": "Engineering-Memory", "commit": COMMIT, "tree": TREE},
+        "dependencies": [],
+        "dependency_provenance": {
+            "manifest_wheels": 0, "verified_wheels": 0,
+            "installer_input_wheels": 0, "exact_path_binding": True,
+            "unexpected_install_source": False,
+        },
+        "record_integrity": {
+            "result": "PASS", "distributions": 0,
+            "entries_with_identity": 0, "standard_unhashed_entries": 0,
+            "stale_entries": 0,
+        },
         "files": files,
     }
     runtime_bytes = builder._json_bytes(runtime_manifest)
@@ -80,6 +157,31 @@ def test_product_source_has_no_baked_quant_project_mapping_or_default():
     assert "D:\\\\quant-research-workbench" not in projects
     assert "DEFAULT_PROJECT_ID" not in contracts
     assert "PROJECT_DIR_MAP = {}" in projects
+    assert "project:engineering-memory" not in projects
+    assert "project:quant-research-workbench" not in projects
+    assert "project:quant-research-workbench" not in contracts
+
+
+def test_product_query_alias_identity_comes_from_external_registry(tmp_path):
+    registry = {
+        "registry_version": project_resolution.PROJECT_REGISTRY_VERSION,
+        "projects": {
+            "project:external-memory": {
+                "title": "Engineering Memory", "directories": []},
+            "project:external-quant": {
+                "title": "Quant Research Workbench", "directories": []},
+        },
+    }
+    (tmp_path / project_resolution.REGISTRY_FILENAME).write_text(
+        json.dumps(registry), encoding="utf-8")
+    try:
+        project_resolution.load_registry(tmp_path)
+        assert project_resolution.detect_project_from_query(
+            "继续 EMH") == "project:external-memory"
+        assert project_resolution.detect_project_from_query(
+            "继续量化项目") == "project:external-quant"
+    finally:
+        project_resolution._set_external_query_aliases({})
 
 
 def test_builder_has_no_recursive_source_or_host_site_packages_copy():
@@ -88,7 +190,42 @@ def test_builder_has_no_recursive_source_or_host_site_packages_copy():
     assert "--no-index" in source
     assert "--no-deps" in source
     assert "--no-compile" in source
+    assert "--isolated" in source
+    assert "--no-cache-dir" in source
     assert "GIT_BLOB_AT_SOURCE_COMMIT" in source
+
+
+def test_exact_wheel_path_install_ignores_hostile_resolution(tmp_path, monkeypatch):
+    approved = _minimal_wheel(tmp_path / "approved", "approved")
+    hostile = _minimal_wheel(tmp_path / "hostile", "hostile")
+    config = tmp_path / "pip.ini"
+    config.write_text(
+        "[global]\nno-index = true\nfind-links = %s\n" % hostile.parent,
+        encoding="utf-8")
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(config))
+    monkeypatch.setenv("PIP_FIND_LINKS", str(hostile.parent))
+    monkeypatch.setenv("PIP_REQUIRE_VIRTUALENV", "1")
+    manifest = {"dependencies": [{
+        "normalized_name": "exact-binding-demo", "version": "1.0",
+        "artifact_filename": approved.name,
+        "sha256": builder.sha256_file(approved),
+        "platform_tag": "py3-none-any",
+    }]}
+    target = tmp_path / "target"
+    provenance = builder._install_dependencies(manifest, [approved], target)
+    installed = (target / "exact_binding_demo/__init__.py").read_text(
+        encoding="utf-8")
+    assert "approved" in installed
+    assert "hostile" not in installed
+    assert list(target.glob("*.dist-info/direct_url.json"))
+    builder._remove_installer_direct_url_metadata(target)
+    assert not list(target.glob("*.dist-info/direct_url.json"))
+    assert builder._validate_record_integrity(target, 1)["result"] == "PASS"
+    assert provenance == {
+        "manifest_wheels": 1, "verified_wheels": 1,
+        "installer_input_wheels": 1, "exact_path_binding": True,
+        "unexpected_install_source": False,
+    }
 
 
 def test_artifact_writer_uses_existing_canonical_session_open_contract():
@@ -207,13 +344,44 @@ def test_pywin32_bootstrap_is_materialized_without_executable_pth(tmp_path):
         "import pywin32_bootstrap\n", encoding="utf-8")
     (dlls / "pywintypes311.dll").write_bytes(b"types")
     (dlls / "pythoncom311.dll").write_bytes(b"com")
+    dist = site / "pywin32-312.dist-info"; dist.mkdir()
+    record = dist / "RECORD"
+    original = (site / "pywin32.pth").read_bytes()
+    builder._write_record(record, [
+        ["pywin32.pth", builder._record_digest(original), str(len(original))],
+        ["pywin32-312.dist-info/RECORD", "", ""],
+    ])
 
     builder._materialize_pywin32_portable(staging)
+    builder._synchronize_record_entry(site, "pywin32.pth")
     builder._validate_installed_metadata(site)
+    integrity = builder._validate_record_integrity(site, 1)
 
     assert (staging / "pywintypes311.dll").read_bytes() == b"types"
     assert (staging / "pythoncom311.dll").read_bytes() == b"com"
     assert "import " not in (site / "pywin32.pth").read_text(encoding="utf-8")
+    assert integrity["result"] == "PASS"
+    row = builder._read_record(record)[0]
+    assert row[1] == builder._record_digest((site / "pywin32.pth").read_bytes())
+    assert row[2] == str((site / "pywin32.pth").stat().st_size)
+
+
+def test_full_remaining_record_integrity_fails_on_rewritten_file(tmp_path):
+    site = tmp_path / "site-packages"
+    package = site / "package"; package.mkdir(parents=True)
+    payload = package / "data.bin"; payload.write_bytes(b"approved")
+    dist = site / "package-1.0.dist-info"; dist.mkdir()
+    record = dist / "RECORD"
+    builder._write_record(record, [
+        ["package/data.bin", builder._record_digest(payload.read_bytes()),
+         str(payload.stat().st_size)],
+        ["package-1.0.dist-info/RECORD", "", ""],
+    ])
+    assert builder._validate_record_integrity(site, 1)["result"] == "PASS"
+    payload.write_bytes(b"rewritten-without-record-update")
+    with pytest.raises(builder.DistributionBuildError,
+                       match="RECORD identity mismatch"):
+        builder._validate_record_integrity(site, 1)
 
 
 def test_build_root_bound_console_scripts_and_records_are_removed(tmp_path):
@@ -320,6 +488,80 @@ def test_privacy_scan_detects_actual_paths_and_secret_carriers():
     assert not probe.privacy_findings({
         "field_name": "token", "schema_literal": "Authorization",
         "relative": "console/console_runtime/security.py"})
+
+
+def test_raw_and_extracted_first_party_private_payload_fails(tmp_path):
+    payload = (str(REPOSITORY) + os.sep + "private-state").encode("utf-8")
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, payload, member="console/console_runtime/private_sentinel.py")
+    report = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+    assert report["archive_member_payloads_scanned"] is True
+    assert report["extracted_member_payloads_scanned"] is True
+    assert report["first_party_private_findings"] > 0
+    assert report["result"] == "FAIL"
+
+
+def test_production_project_identity_in_first_party_payload_fails(tmp_path):
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, b"project:real-production", member="console/project.py")
+    report = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+    assert report["production_identity_findings"] == 1
+    assert report["result"] == "FAIL"
+
+
+def test_hash_bound_third_party_native_build_path_is_reported_not_hidden(
+        tmp_path):
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, b"C:\\Users\\upstream-builder\\native\\source.rs",
+        member="Lib/site-packages/demo/native.pyd")
+    assert builder._validate_record_integrity(
+        root / "Lib/site-packages", 1)["result"] == "PASS"
+    report = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+    observations = report["third_party_build_provenance_observations"]
+    assert observations["count"] == 1
+    assert observations["members"] == [{
+        "dependency": "demo",
+        "classification": "THIRD_PARTY_UPSTREAM_BUILD_PATH",
+        "member": "Lib/site-packages/demo/native.pyd",
+        "occurrences": 1,
+    }]
+    assert report["result"] == "PASS"
+
+
+def test_current_user_path_inside_bound_third_party_native_member_fails(tmp_path):
+    current_user_path = str(Path.home() / "private" / "state").encode("utf-8")
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, current_user_path,
+        member="Lib/site-packages/demo/native.pyd")
+    report = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+    assert report["first_party_private_findings"] > 0
+    assert report["result"] == "FAIL"
+
+
+def test_hash_bound_third_party_documentation_literals_are_reported(tmp_path):
+    artifact, root, manifest = _privacy_fixture(
+        tmp_path, b"Authorization: Bearer public-documentation-example",
+        member="Lib/site-packages/demo/documentation.txt")
+    report = probe.scan_artifact_privacy(
+        artifact=artifact, descriptor={}, runtime_manifest=manifest,
+        artifact_root=root, evidence_document={})
+    observations = report["third_party_package_literal_observations"]
+    assert observations["count"] == 1
+    assert observations["members"] == [{
+        "dependency": "demo",
+        "classification": "THIRD_PARTY_PACKAGE_LITERAL",
+        "member": "Lib/site-packages/demo/documentation.txt",
+        "occurrences": 1,
+    }]
+    assert report["result"] == "PASS"
 
 
 def test_wrong_source_commit_fails_before_clean_checkout_requirement():
