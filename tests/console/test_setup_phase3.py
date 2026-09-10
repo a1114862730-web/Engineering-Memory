@@ -36,6 +36,11 @@ from console_runtime.candidate_store import (
 from console_runtime.canonical import CanonicalSession
 from console_runtime.health import build_health
 from console_runtime.orchestrator import OrchestratorGateway
+from console_runtime.paths import ResolvedEmhRoots
+from console_runtime.setup import classify_setup_state
+from console_runtime.actor_registry import AGENT_REGISTRY_VERSION
+from console_runtime.actor_project_bindings import BINDING_REGISTRY_VERSION
+from console_runtime.projects import PROJECT_REGISTRY_VERSION
 from runtime.fts5_discovery import Fts5DiscoveryIndex, FtsReadOnlyError
 from runtime.sqlite_projection import ProjectionReadOnlyError, SQLiteProjection
 from tools import sqlite_restore_lab
@@ -530,3 +535,292 @@ def test_fixture_owns_run_root_and_gateway_construction_is_observational(
     monkeypatch.setattr(sqlite_restore_lab, "gateway_for", observe_gateway)
     sqlite_restore_lab.freeze_seed(fixture_root)
     assert observed == [fixture_root]
+
+
+# ---------------------------------------------------------------------------
+# Package 2: explicit root routing and strict Setup state classification
+# ---------------------------------------------------------------------------
+
+def _setup_roots(base: Path, *, state: Path | None = None,
+                 install: Path | None = None,
+                 resource: Path | None = None,
+                 data: Path | None = None, config: Path | None = None,
+                 run: Path | None = None) -> ResolvedEmhRoots:
+    install = install or base / "product" / "install"
+    resource = resource or base / "product" / "resources"
+    install.mkdir(parents=True, exist_ok=True)
+    resource.mkdir(parents=True, exist_ok=True)
+    return ResolvedEmhRoots.resolve(
+        state_root=state or base / "state",
+        install_root=install,
+        resource_root=resource,
+        data_root=data,
+        config_root=config,
+        run_root=run,
+    )
+
+
+def _write_setup_registries(roots: ResolvedEmhRoots, *, conflict=False) -> None:
+    roots.config_root.mkdir(parents=True, exist_ok=True)
+    projects = {
+        PROJECT: {"project_id": PROJECT, "title": "Sandbox Alpha",
+                  "directories": [str(roots.install_root)]},
+    }
+    if conflict:
+        projects["project:conflict"] = {
+            "project_id": "project:conflict", "title": "Conflict",
+            "directories": [str(roots.install_root)],
+        }
+    actors = {
+        "CODEX": {"agent_id": "CODEX", "actor_id": "CODEX",
+                  "onboarding_status": "ENABLED",
+                  "registration_source": "SYNTHETIC_TEST"},
+    }
+    (roots.config_root / "project-registry.json").write_text(
+        json.dumps({"registry_version": PROJECT_REGISTRY_VERSION,
+                    "projects": projects}), encoding="utf-8")
+    (roots.config_root / "actor-registry.json").write_text(
+        json.dumps({"registry_version": AGENT_REGISTRY_VERSION,
+                    "actors": actors}), encoding="utf-8")
+    (roots.config_root / "actor-project-bindings.json").write_text(
+        json.dumps({"registry_version": BINDING_REGISTRY_VERSION,
+                    "bindings": [{"actor_id": "CODEX", "project_id": PROJECT,
+                                  "bound_at": "2026-01-01T00:00:00Z"}]}),
+        encoding="utf-8")
+
+
+def _complete_setup_world(base: Path, roots: ResolvedEmhRoots,
+                          *, conflict=False) -> None:
+    seed = base / "fixture-seed"
+    freeze_seed(seed)
+    roots.canonical_root.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(seed / "canonical", roots.canonical_root)
+    _write_setup_registries(roots, conflict=conflict)
+
+
+def _run_setup_status(
+        roots: ResolvedEmhRoots, observation_root: Path,
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, dict[str, object]]]]:
+    args = [
+        sys.executable, "-B", str(WORKSPACE / "console" / "emh.py"),
+        "setup", "status",
+        "--state-root", str(roots.state_root),
+        "--install-root", str(roots.install_root),
+        "--resource-root", str(roots.resource_root),
+        "--data-root", str(roots.data_root),
+        "--config-root", str(roots.config_root),
+        "--run-root", str(roots.run_root),
+    ]
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(("EMH_", "PYTHON", "GIT_"))}
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+    foreign = observation_root / "foreign-cwd"
+    foreign.mkdir(exist_ok=True)
+    before = _snapshot(observation_root)
+    observed = []
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdout_file, \
+            tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr_file:
+        process = subprocess.Popen(
+            args, cwd=str(foreign), env=env, stdout=stdout_file,
+            stderr=stderr_file, text=True, encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        deadline = time.monotonic() + 60
+        while process.poll() is None:
+            observed.append(_snapshot(observation_root))
+            if time.monotonic() >= deadline:
+                process.kill()
+                raise subprocess.TimeoutExpired(args, 60)
+            time.sleep(0.001)
+        process.wait(timeout=5)
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        stdout, stderr = stdout_file.read(), stderr_file.read()
+    observed.append(_snapshot(observation_root))
+    assert all(sample == before for sample in observed), (stdout, stderr)
+    return subprocess.CompletedProcess(
+        args, process.returncode, stdout, stderr), observed
+
+
+@pytest.mark.parametrize(
+    "world, expected_class, expected_reason, setup_allowed, resume_allowed",
+    [
+        ("absent", "ABSENT", "STATE_ROOT_ABSENT", True, False),
+        ("empty", "EMPTY", "STATE_ROOT_EMPTY", True, False),
+        ("complete", "RECOGNIZED_COMPLETE_EMH",
+         "MINIMUM_AUTHORITY_SET_COMPLETE", False, False),
+        ("partial", "RECOGNIZED_PARTIAL_EMH",
+         "RECOGNIZED_AUTHORITY_INCOMPLETE", False, True),
+        ("unknown", "UNKNOWN_CONTENT", "UNKNOWN_STATE_CONTENT", False, False),
+        ("mixed", "MIXED_RUNTIME_AND_STATE",
+         "PRODUCT_RUNTIME_IN_STATE_ROOT", False, False),
+        ("invalid-json", "INVALID_REGISTRY",
+         "REGISTRY_INVALID_JSON", False, False),
+        ("invalid-shape", "INVALID_REGISTRY",
+         "REGISTRY_WRONG_TOP_LEVEL_SHAPE", False, False),
+        ("conflict", "CONFLICTING_CANONICAL_IDENTITY",
+         "PROJECT_DIRECTORY_IDENTITY_CONFLICT", False, False),
+    ],
+)
+def test_setup_classifier_matrix_is_exact_and_has_no_transient_or_final_delta(
+        tmp_path: Path, world: str, expected_class: str,
+        expected_reason: str, setup_allowed: bool, resume_allowed: bool) -> None:
+    base = tmp_path / world
+    base.mkdir()
+    roots = _setup_roots(base)
+    if world == "empty":
+        roots.state_root.mkdir()
+    elif world == "complete":
+        _complete_setup_world(base, roots)
+    elif world == "partial":
+        (roots.data_root / "candidates").mkdir(parents=True)
+    elif world == "unknown":
+        roots.state_root.mkdir()
+        (roots.state_root / "random-user-file.txt").write_text(
+            "not EMH", encoding="utf-8")
+    elif world == "mixed":
+        roots.state_root.mkdir()
+        (roots.state_root / "runtime-manifest.json").write_text(
+            "{}", encoding="utf-8")
+    elif world in ("invalid-json", "invalid-shape"):
+        roots.config_root.mkdir(parents=True)
+        (roots.config_root / "project-registry.json").write_text(
+            "{" if world == "invalid-json" else "[]", encoding="utf-8")
+    elif world == "conflict":
+        _complete_setup_world(base, roots, conflict=True)
+
+    result, _observed = _run_setup_status(roots, base)
+    body = json.loads(result.stdout)
+    assert body["state_class"] == expected_class
+    assert body["reason_codes"] == [expected_reason]
+    assert body["setup_allowed"] is setup_allowed
+    assert body["resume_allowed"] is resume_allowed
+    assert result.returncode == (0 if body["status"] == "OK" else 2)
+
+
+def test_setup_classifier_root_overlap_fails_closed_without_mutation(
+        tmp_path: Path) -> None:
+    base = tmp_path / "overlap"
+    base.mkdir()
+    install = base / "product"
+    state = install / "state"
+    roots = _setup_roots(base, state=state, install=install,
+                         resource=base / "resources")
+    before = _snapshot(base)
+    body = classify_setup_state(roots)
+    assert body["state_class"] == "MIXED_RUNTIME_AND_STATE"
+    assert body["reason_codes"] == ["ROOT_OVERLAP"]
+    assert not body["setup_allowed"]
+    assert _snapshot(base) == before
+
+
+def test_setup_classifier_existing_root_alias_fails_closed_without_mutation(
+        tmp_path: Path) -> None:
+    base = tmp_path / "alias"
+    state = base / "state"
+    data = state / "data"
+    data.mkdir(parents=True)
+    alias = state / "config-alias"
+    try:
+        os.symlink(data, alias, target_is_directory=True)
+    except OSError as exc:  # Environment inability is a test failure, not a skip.
+        pytest.fail(f"System Temp root alias fixture unavailable: {type(exc).__name__}")
+    roots = _setup_roots(
+        base, state=state, data=data, config=alias, run=state / "run")
+    before = _snapshot(base)
+    body = classify_setup_state(roots)
+    assert body["state_class"] == "MIXED_RUNTIME_AND_STATE"
+    assert body["reason_codes"] == ["ROOT_ALIAS_AMBIGUOUS"]
+    assert not body["setup_allowed"]
+    assert _snapshot(base) == before
+
+
+def test_setup_classifier_rejects_legacy_persistent_state_in_run_root(
+        tmp_path: Path) -> None:
+    base = tmp_path / "legacy-run"
+    base.mkdir()
+    roots = _setup_roots(base)
+    roots.run_root.mkdir(parents=True)
+    (roots.run_root / "actor-registry.json").write_text(
+        json.dumps({"registry_version": AGENT_REGISTRY_VERSION, "actors": {}}),
+        encoding="utf-8")
+    before = _snapshot(base)
+    body = classify_setup_state(roots)
+    assert body["state_class"] == "MIXED_RUNTIME_AND_STATE"
+    assert body["reason_codes"] == ["PERSISTENT_STATE_IN_RUN_ROOT"]
+    assert _snapshot(base) == before
+
+
+def test_routed_gateway_owners_separate_persistent_stores_and_run_locks(
+        tmp_path: Path) -> None:
+    base = tmp_path / "routing"
+    base.mkdir()
+    roots = _setup_roots(base)
+    before = _snapshot(base)
+    gateway = OrchestratorGateway(root_routes=roots)
+    assert gateway.data_dir == str(roots.canonical_root)
+    assert gateway.config_root == roots.config_root
+    assert gateway.run_dir == roots.run_root
+    assert Path(gateway.readmodel_dir) == roots.readmodel_root
+    assert Path(gateway.read_candidate_store()._path) == roots.candidate_store_path
+    assert Path(gateway.read_candidate_store()._lock_dir) == roots.lock_path("candidates")
+    assert gateway.goal_ledger.path == roots.goal_ledger_path
+    assert gateway.goal_ledger._lock.data_dir == str(roots.lock_path("goal-ledger"))
+    assert gateway.audit.root == roots.audit_root
+    assert gateway.audit.lock_root == roots.lock_path("gateway-audit")
+    assert gateway.relations.store_root == roots.relation_root
+    assert gateway.relations._lock.data_dir == str(roots.lock_path("relation-work"))
+    assert gateway.actors.root == roots.config_root
+    assert gateway.actors._lock.data_dir == str(roots.lock_path("actor-registry"))
+    assert gateway.actor_project_bindings.root == roots.config_root
+    assert gateway.actor_project_bindings._lock.data_dir == str(
+        roots.lock_path("actor-project-bindings"))
+    receipts = gateway.receipts
+    assert receipts.config_root == roots.config_root
+    assert receipts.handoffs.root == roots.handoff_root
+    assert receipts.handoffs._lock.data_dir == str(roots.lock_path("handoff"))
+    assert gateway.write_loop.store._path == str(roots.candidate_store_path)
+    assert gateway.write_loop.store._lock_dir == str(roots.lock_path("candidates"))
+    assert _snapshot(base) == before
+
+
+def test_setup_complete_does_not_require_run_or_rebuildable_readmodel(
+        tmp_path: Path) -> None:
+    base = tmp_path / "minimum-authority"
+    base.mkdir()
+    roots = _setup_roots(base)
+    _complete_setup_world(base, roots)
+    assert not roots.run_root.exists()
+    assert not roots.readmodel_root.exists()
+    before = _snapshot(base)
+    first = classify_setup_state(roots)
+    second = classify_setup_state(roots)
+    assert first == second
+    assert first["state_class"] == "RECOGNIZED_COMPLETE_EMH"
+    assert first["recommended_action"] == "SAFE_NO_OP_OR_STATUS"
+    assert _snapshot(base) == before
+
+
+def test_routed_gateway_write_chain_uses_data_config_and_run_by_ownership(
+        tmp_path: Path) -> None:
+    base = tmp_path / "routed-write"
+    base.mkdir()
+    roots = _setup_roots(base)
+    _complete_setup_world(base, roots)
+    gateway = OrchestratorGateway(root_routes=roots)
+    result = gateway.submit_engineering_receipt(
+        receipt_for("TASK-SETUP-PHASE3-ROUTED-WRITE"), transport="CLI")
+    assert result["transport_status"] == "OK"
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert result["canonical_effect"] == "CANONICAL_COMMITTED"
+    assert roots.candidate_store_path.is_file()
+    assert (roots.audit_root / "receipts.jsonl").is_file()
+    assert roots.handoff_root.is_dir()
+    assert roots.config_root.joinpath("project-registry.json").is_file()
+    assert roots.lock_path("candidates").joinpath("writer.lock").is_file()
+    assert roots.lock_path("gateway-audit").joinpath("writer.lock").is_file()
+    assert roots.lock_path("handoff").joinpath("writer.lock").is_file()
+    assert all(path.name not in {
+        "candidates.jsonl", "goal-ledger.jsonl", "actor-registry.json",
+        "actor-project-bindings.json", "project-registry.json",
+    } for path in roots.run_root.rglob("*"))

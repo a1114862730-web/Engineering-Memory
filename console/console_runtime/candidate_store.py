@@ -170,14 +170,14 @@ def _assert_metadata_only(value, path="evidence"):
 class CandidateStore:
     """进程安全 JSONL candidate 队列（排他锁 + 原子全量替换）。"""
 
-    def __init__(self, path=None, *, read_only=False):
+    def __init__(self, path=None, *, read_only=False, lock_root=None):
         self._path = os.fspath(path if path is not None else candidates_path())
         self._read_only = bool(read_only)
         self._candidates = {}
         self._thread_lock = threading.RLock()
         parent = os.path.dirname(os.path.abspath(self._path))
-        self._lock_dir = os.path.join(
-            parent, ".%s.lock" % os.path.basename(self._path))
+        self._lock_dir = os.fspath(lock_root) if lock_root is not None else \
+            os.path.join(parent, ".%s.lock" % os.path.basename(self._path))
         # Construction is observational.  A writer lock is acquired only by a
         # real mutation; read snapshots never create or refresh lock metadata.
 

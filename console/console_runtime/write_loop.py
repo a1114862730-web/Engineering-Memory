@@ -237,12 +237,17 @@ class WriteLoop:
     """
 
     def __init__(self, canonical_root_dir=None, run_dir_path=None,
-                 readmodel_dir_path=None, store=None):
+                 readmodel_dir_path=None, store=None, *,
+                 candidate_store_path=None, candidate_lock_root=None,
+                 project_registry_root=None):
         self.data_dir = str(Path(canonical_root_dir or canonical_root()).resolve())
         self.run_dir = Path(run_dir_path or run_dir())
         self.readmodel_dir = readmodel_dir_path or readmodel_dir()
         self.store = store if store is not None else CandidateStore(
-            self.run_dir / "candidates.jsonl")
+            candidate_store_path or self.run_dir / "candidates.jsonl",
+            lock_root=candidate_lock_root)
+        self.project_registry_root = Path(
+            project_registry_root) if project_registry_root is not None else self.run_dir
         self._pipeline = None
 
     # ======================================================================
@@ -323,7 +328,8 @@ class WriteLoop:
         else:
             raise WriteLoopError("inline AgentReport 必须为 str 或 bytes")
         _preflight_structured_material(
-            raw, project_roots=self._known_project_roots())
+            raw, project_roots=self._known_project_roots(
+                str(self.project_registry_root)))
         claim = claim.strip()
         if not claim:
             raise WriteLoopError("claim 必须为非空字符串")
@@ -427,7 +433,8 @@ class WriteLoop:
         else:
             raise WriteLoopError("runtime receipt 必须为 str 或 bytes")
         _preflight_structured_material(
-            raw, project_roots=self._known_project_roots())
+            raw, project_roots=self._known_project_roots(
+                str(self.project_registry_root)))
         claim = claim.strip()
         if not claim:
             raise WriteLoopError("claim 必须为非空字符串")
@@ -610,7 +617,9 @@ class WriteLoop:
     def _resolve_project_room(self, project_id, working_dir,
                               resolved_binding=None):
         with CanonicalSession(self.data_dir) as canon:
-            project = resolve_project(project_id, working_dir, canonical=canon)
+            project = resolve_project(
+                project_id, working_dir, canonical=canon,
+                run_dir_path=str(self.project_registry_root))
             if not project["verified"]:
                 raise WriteLoopError(
                     "%s: canonical 中无 ACTIVE PROJECT Room（%s）"
@@ -1173,7 +1182,8 @@ class WriteLoop:
                 data_dir=self.data_dir,
                 root=os.path.join(self.data_dir, "ingestion"),
                 readmodel_dir=self.readmodel_dir,
-                project_roots=self._known_project_roots(),
+                project_roots=self._known_project_roots(
+                    str(self.project_registry_root)),
                 observed_at=observed_at)
         if not isinstance(binding, ResolvedRoomBinding):
             raise WriteLoopError("CONTROLLED_ROOM_BINDING_REQUIRED")
@@ -1181,7 +1191,8 @@ class WriteLoop:
             data_dir=self.data_dir,
             root=os.path.join(self.data_dir, "ingestion"),
             readmodel_dir=self.readmodel_dir,
-            project_roots=self._known_project_roots(),
+            project_roots=self._known_project_roots(
+                str(self.project_registry_root)),
             resolved_binding=binding,
             observed_at=observed_at)
 
@@ -1192,14 +1203,15 @@ class WriteLoop:
                 data_dir=self.data_dir,
                 root=os.path.join(self.data_dir, "ingestion"),
                 readmodel_dir=self.readmodel_dir,
-                project_roots=self._known_project_roots())
+                project_roots=self._known_project_roots(
+                    str(self.project_registry_root)))
         return self._pipeline
 
     @staticmethod
-    def _known_project_roots():
+    def _known_project_roots(run_dir_path=None):
         """已知项目根路径（PROJECT_DIR_MAP + registry），供 sensitivity 掩蔽。"""
         from .projects import PROJECT_DIR_MAP, load_registry
         roots = set(PROJECT_DIR_MAP)
-        for entry in load_registry().values():
+        for entry in load_registry(run_dir_path).values():
             roots.update(entry.get("directories") or [])
         return sorted(r for r in roots if r)

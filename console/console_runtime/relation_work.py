@@ -81,15 +81,20 @@ def _room_scope(entity):
 
 class RelationWork:
     def __init__(self, canonical_root_dir=None, run_dir_path=None,
-                 readmodel_dir_path=None):
+                 readmodel_dir_path=None, *, store_root=None, lock_root=None,
+                 project_registry_root=None):
         self.data_dir = str(Path(canonical_root_dir or canonical_root()).resolve())
         self.run_dir = Path(run_dir_path or run_dir())
         self.readmodel_dir = str(Path(readmodel_dir_path or readmodel_dir()).resolve())
-        self.store_root = self.run_dir / "relation-work"
+        self.store_root = (Path(store_root) if store_root is not None else
+                           self.run_dir / "relation-work")
         self.store_path = self.store_root / "operations.json"
         self.receipts_dir = self.store_root / "receipts"
         self.confirmations_path = self.store_root / "local-confirmations.jsonl"
-        self._lock = WriterLock(str(self.store_root))
+        self._lock = WriterLock(str(
+            Path(lock_root) if lock_root is not None else self.store_root))
+        self.project_registry_root = Path(
+            project_registry_root) if project_registry_root is not None else self.run_dir
 
     def prepare(self, *, project_id, from_entity_id, to_entity_id,
                 relation_type, provenance_refs, valid_from=None, valid_to=None):
@@ -99,7 +104,9 @@ class RelationWork:
                 not isinstance(ref, str) for ref in provenance_refs):
             raise RelationWorkError("provenance_refs invalid or exceeds 32")
         with CanonicalSession(self.data_dir) as canon:
-            project = resolve_project(project_id, canonical=canon)
+            project = resolve_project(
+                project_id, canonical=canon,
+                run_dir_path=str(self.project_registry_root))
             if not project["verified"]:
                 raise RelationWorkError("PROJECT_CONTEXT_REQUIRED")
             active = canon.active_project_room(project["project_id"])

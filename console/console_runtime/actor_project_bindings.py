@@ -35,10 +35,13 @@ def _normalize_project_id(project_id):
 
 
 class ActorProjectBindings:
-    def __init__(self, run_dir_path=None):
-        self.root = Path(run_dir_path or run_dir())
+    def __init__(self, run_dir_path=None, *, config_root=None, lock_root=None):
+        self.root = Path(config_root if config_root is not None else
+                         (run_dir_path or run_dir()))
         self.path = self.root / BINDING_FILENAME
-        self._lock = WriterLock(str(self.root / "actor-project-bindings-lock"))
+        self._lock = WriterLock(str(
+            Path(lock_root) if lock_root is not None else
+            self.root / "actor-project-bindings-lock"))
 
     def _load(self):
         if not self.path.exists():

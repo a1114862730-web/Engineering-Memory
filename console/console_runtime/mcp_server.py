@@ -1525,12 +1525,13 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      auth_mode=LEGACY_FIXED, external_verifier=None,
                      auth_issuer=None, auth_resource=None,
                      auth_required_scope=None,
-                     projection_restore_enabled=False):
+                     projection_restore_enabled=False, root_routes=None):
     loopback_only(host)
     validate_auth_mode(auth_mode)
     gateway = OrchestratorGateway(
         canonical_root_dir=canonical_root_dir, run_dir_path=run_dir_path,
-        readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode)
+        readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode,
+        root_routes=root_routes)
     runtime_diagnostics = McpRuntimeDiagnostics(projection_restore_enabled)
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -1555,7 +1556,10 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             issuer_url=auth_issuer, resource_server_url=auth_resource,
             required_scopes=[auth_required_scope])
         transport_bindings = TransportPrincipalBindings(
-            run_dir_path or gateway.run_dir, actor_registry=gateway.actors)
+            run_dir_path or gateway.run_dir, actor_registry=gateway.actors,
+            config_root=gateway.config_root,
+            lock_root=(None if gateway.root_routes is None else
+                       gateway.root_routes.lock_path("transport-principal-bindings")))
     mcp = FastMCP(
         "EMH Engineering Orchestrator Gateway",
         instructions=(

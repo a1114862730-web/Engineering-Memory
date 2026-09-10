@@ -40,14 +40,16 @@ def _safe(value, key=""):
 
 
 class GatewayAudit:
-    def __init__(self, run_dir):
-        self.root = Path(run_dir) / "gateway-audit"
+    def __init__(self, run_dir=None, *, store_root=None, lock_root=None):
+        self.root = (Path(store_root) if store_root is not None else
+                     Path(run_dir) / "gateway-audit")
         self.path = self.root / "receipts.jsonl"
+        self.lock_root = Path(lock_root) if lock_root is not None else self.root
 
     def _acquire_process_lock(self):
         deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
         while True:
-            lock = WriterLock(str(self.root))
+            lock = WriterLock(str(self.lock_root))
             try:
                 lock.acquire(writer_id="gateway-audit-%d" % os.getpid())
                 return lock

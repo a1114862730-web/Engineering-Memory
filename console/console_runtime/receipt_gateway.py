@@ -177,19 +177,28 @@ class ReceiptGateway:
 
     def __init__(self, *, data_dir, run_dir, readmodel_dir, write_loop,
                  policy, audit, goal_ledger=None, actor_registry=None,
-                 actor_project_bindings=None):
+                 actor_project_bindings=None, config_root=None,
+                 handoff_store_root=None, handoff_lock_root=None,
+                 goal_ledger_path=None, goal_ledger_lock_root=None,
+                 candidate_store_path=None):
         self.data_dir = str(Path(data_dir).resolve())
         self.run_dir = Path(run_dir)
+        self.config_root = Path(config_root or self.run_dir)
         self.readmodel_dir = str(Path(readmodel_dir).resolve())
         self.write_loop = write_loop
         self.policy = policy
         self.audit = audit
-        self.actor_registry = actor_registry or ActorRegistry(self.run_dir)
+        self.actor_registry = actor_registry or ActorRegistry(
+            self.run_dir, config_root=self.config_root)
         self.actor_project_bindings = actor_project_bindings or \
-            ActorProjectBindings(self.run_dir)
-        self.handoffs = HandoffSnapshotStore(self.run_dir)
+            ActorProjectBindings(self.run_dir, config_root=self.config_root)
+        self.handoffs = HandoffSnapshotStore(
+            self.run_dir, store_root=handoff_store_root,
+            lock_root=handoff_lock_root)
         self.goal_ledger = goal_ledger or GoalLedgerStore(
-            self.run_dir, canonical_root_dir=self.data_dir)
+            self.run_dir, canonical_root_dir=self.data_dir,
+            path=goal_ledger_path, candidates_path=candidate_store_path,
+            lock_root=goal_ledger_lock_root)
 
     def submit(self, raw_receipt, *, transport="MCP",
                submission_scope=SUBMISSION_SCOPE_PROJECT,
@@ -720,10 +729,10 @@ class ReceiptGateway:
                 resolved, room, resolved_binding = \
                     resolve_global_governance_binding(
                         project_id, canonical=canon,
-                        run_dir_path=self.run_dir)
+                        run_dir_path=self.config_root)
             else:
                 resolved = resolve_project(project_id, canonical=canon,
-                                           run_dir_path=self.run_dir)
+                                           run_dir_path=self.config_root)
                 if not resolved["verified"]:
                     raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
                 room = canon.active_project_room(project_id)
@@ -922,7 +931,7 @@ class ReceiptGateway:
         try:
             binding = validate_project_worktree(
                 project_id, working_dir=working_dir,
-                run_dir_path=self.run_dir)
+                run_dir_path=self.config_root)
         except ProjectResolutionError:
             if working_dir is not None:
                 return {"status": "CONFLICT", "machine_checked": False,

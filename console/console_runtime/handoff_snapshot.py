@@ -16,9 +16,11 @@ HANDOFF_SNAPSHOT_VERSION = "EMH_HANDOFF_SNAPSHOT_V1"
 
 
 class HandoffSnapshotStore:
-    def __init__(self, run_dir):
-        self.root = Path(run_dir) / "handoff-snapshots"
-        self._lock = WriterLock(str(self.root))
+    def __init__(self, run_dir=None, *, store_root=None, lock_root=None):
+        self.root = (Path(store_root) if store_root is not None else
+                     Path(run_dir) / "handoff-snapshots")
+        self._lock = WriterLock(str(
+            Path(lock_root) if lock_root is not None else self.root))
 
     def save(self, *, receipt, receipt_digest, candidate_id,
              canonical_revision, canonical_effect):

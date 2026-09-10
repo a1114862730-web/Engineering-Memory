@@ -20,7 +20,7 @@ from .gateway_contracts import (
     validate_payload_shape,
 )
 from .health import build_health
-from .paths import canonical_root, readmodel_dir, run_dir
+from .paths import ResolvedEmhRoots, canonical_root, readmodel_dir, run_dir
 from .policy import PolicyEngine
 from .projects import (
     ProjectResolutionError, detect_project_from_query, known_projects,
@@ -112,10 +112,34 @@ def _validate_closed_request(action, request, catalog):
 class OrchestratorGateway:
     def __init__(self, canonical_root_dir=None, run_dir_path=None,
                  readmodel_dir_path=None, delegation_mode=None, *,
-                 read_only=False):
-        self.data_dir = str(Path(canonical_root_dir or canonical_root()).resolve())
-        self.run_dir = Path(run_dir_path or run_dir())
-        self.readmodel_dir = str(Path(readmodel_dir_path or readmodel_dir()).resolve())
+                 read_only=False, root_routes=None):
+        if root_routes is not None and not isinstance(root_routes, ResolvedEmhRoots):
+            raise TypeError("root_routes must be ResolvedEmhRoots")
+        if root_routes is not None and any(
+                value is not None for value in (
+                    canonical_root_dir, run_dir_path, readmodel_dir_path)):
+            raise ValueError("root_routes cannot be combined with legacy path inputs")
+        self.root_routes = root_routes
+        if root_routes is None:
+            self.data_dir = str(Path(
+                canonical_root_dir or canonical_root()).resolve())
+            self.run_dir = Path(run_dir_path or run_dir())
+            self.readmodel_dir = str(Path(
+                readmodel_dir_path or readmodel_dir()).resolve())
+            self.config_root = self.run_dir
+            self.candidate_store_path = self.run_dir / "candidates.jsonl"
+            self.candidate_lock_root = None
+            self.goal_ledger_path = None
+            self.goal_ledger_lock_root = None
+        else:
+            self.data_dir = str(root_routes.canonical_root)
+            self.run_dir = root_routes.run_root
+            self.readmodel_dir = str(root_routes.readmodel_root)
+            self.config_root = root_routes.config_root
+            self.candidate_store_path = root_routes.candidate_store_path
+            self.candidate_lock_root = root_routes.lock_path("candidates")
+            self.goal_ledger_path = root_routes.goal_ledger_path
+            self.goal_ledger_lock_root = root_routes.lock_path("goal-ledger")
         self.read_only = bool(read_only)
         self.policy = PolicyEngine(delegation_mode)
         self.recall_engine = RecallEngine(self.data_dir)
@@ -123,12 +147,29 @@ class OrchestratorGateway:
         self._receipts = None
         self.relations = RelationWork(
             canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
-            readmodel_dir_path=self.readmodel_dir)
-        self.audit = GatewayAudit(self.run_dir)
-        self.actors = ActorRegistry(self.run_dir)
-        self.actor_project_bindings = ActorProjectBindings(self.run_dir)
+            readmodel_dir_path=self.readmodel_dir,
+            store_root=(None if root_routes is None else root_routes.relation_root),
+            lock_root=(None if root_routes is None else
+                       root_routes.lock_path("relation-work")),
+            project_registry_root=self.config_root)
+        self.audit = GatewayAudit(
+            self.run_dir,
+            store_root=(None if root_routes is None else root_routes.audit_root),
+            lock_root=(None if root_routes is None else
+                       root_routes.lock_path("gateway-audit")))
+        self.actors = ActorRegistry(
+            self.run_dir, config_root=self.config_root,
+            lock_root=(None if root_routes is None else
+                       root_routes.lock_path("actor-registry")))
+        self.actor_project_bindings = ActorProjectBindings(
+            self.run_dir, config_root=self.config_root,
+            lock_root=(None if root_routes is None else
+                       root_routes.lock_path("actor-project-bindings")))
         self.goal_ledger = GoalLedgerStore(
-            self.run_dir, canonical_root_dir=self.data_dir)
+            self.run_dir, canonical_root_dir=self.data_dir,
+            path=self.goal_ledger_path,
+            candidates_path=self.candidate_store_path,
+            lock_root=self.goal_ledger_lock_root)
         self.goal_projection = GoalTreeProjection(self.goal_ledger)
 
     @property
@@ -140,7 +181,10 @@ class OrchestratorGateway:
                     "READ_ONLY_GATEWAY", "WriteLoop is unavailable for read intent")
             self._write_loop = WriteLoop(
                 canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
-                readmodel_dir_path=self.readmodel_dir)
+                readmodel_dir_path=self.readmodel_dir,
+                candidate_store_path=self.candidate_store_path,
+                candidate_lock_root=self.candidate_lock_root,
+                project_registry_root=self.config_root)
         return self._write_loop
 
     @property
@@ -154,13 +198,22 @@ class OrchestratorGateway:
                 readmodel_dir=self.readmodel_dir, write_loop=self.write_loop,
                 policy=self.policy, audit=self.audit,
                 goal_ledger=self.goal_ledger, actor_registry=self.actors,
-                actor_project_bindings=self.actor_project_bindings)
+                actor_project_bindings=self.actor_project_bindings,
+                config_root=self.config_root,
+                handoff_store_root=(None if self.root_routes is None else
+                                    self.root_routes.handoff_root),
+                handoff_lock_root=(None if self.root_routes is None else
+                                   self.root_routes.lock_path("handoff")),
+                goal_ledger_path=self.goal_ledger_path,
+                goal_ledger_lock_root=self.goal_ledger_lock_root,
+                candidate_store_path=self.candidate_store_path)
         return self._receipts
 
     def read_candidate_store(self):
         """Return an observational Candidate reader with no WriterLock traffic."""
         return CandidateStore(
-            self.run_dir / "candidates.jsonl", read_only=True)
+            self.candidate_store_path, read_only=True,
+            lock_root=self.candidate_lock_root)
 
     # ------------------------------------------------------------------
     # Read surface
@@ -246,7 +299,7 @@ class OrchestratorGateway:
         try:
             with CanonicalSession(self.data_dir) as canon:
                 resolved = resolve_project(project_id, canonical=canon,
-                                           run_dir_path=str(self.run_dir))
+                                           run_dir_path=str(self.config_root))
         except ProjectResolutionError as exc:
             raise GatewayError("PROJECT_NOT_FOUND", "project is not resolved") from exc
         if not resolved["verified"]:
@@ -271,7 +324,7 @@ class OrchestratorGateway:
             raise GatewayError("ACTOR_DISABLED", "actor is disabled")
         with CanonicalSession(self.data_dir) as canon:
             resolved = resolve_project(
-                project_id, canonical=canon, run_dir_path=str(self.run_dir))
+                project_id, canonical=canon, run_dir_path=str(self.config_root))
         if not resolved["verified"]:
             raise GatewayError("PROJECT_NOT_FOUND", "project is not resolved")
         return self.actor_project_bindings.bind(actor["actor_id"], project_id)
@@ -285,7 +338,7 @@ class OrchestratorGateway:
     def list_project_actors(self, project_id):
         with CanonicalSession(self.data_dir) as canon:
             resolved = resolve_project(
-                project_id, canonical=canon, run_dir_path=str(self.run_dir))
+                project_id, canonical=canon, run_dir_path=str(self.config_root))
         if not resolved["verified"]:
             raise GatewayError("PROJECT_NOT_FOUND", "project is not resolved")
         return self.actor_project_bindings.list_for_project(project_id)
@@ -311,7 +364,7 @@ class OrchestratorGateway:
                 if project_id is not None:
                     explicit = resolve_project(
                         project_id, canonical=canon,
-                        run_dir_path=str(self.run_dir))
+                        run_dir_path=str(self.config_root))
                 workspace = None
                 if working_dir is not None:
                     workspace = self._resolve_workspace_project(
@@ -322,7 +375,7 @@ class OrchestratorGateway:
                     if query_project_id is not None:
                         query_resolved = resolve_project(
                             query_project_id, canonical=canon,
-                            run_dir_path=str(self.run_dir))
+                            run_dir_path=str(self.config_root))
                         query_resolved["method"] = "query_alias"
                 resolved_options = [item for item in (
                     explicit, workspace, query_resolved) if item is not None]
@@ -1225,7 +1278,9 @@ class OrchestratorGateway:
         with CanonicalSession(self.data_dir) as canon:
             if project_id is None:
                 project_id = self._only_active_project_id(canon)
-            resolved = resolve_project(project_id, canonical=canon)
+            resolved = resolve_project(
+                project_id, canonical=canon,
+                run_dir_path=str(self.config_root))
             if not resolved["verified"]:
                 raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
             active = canon.active_project_room(resolved["project_id"])
@@ -1283,7 +1338,7 @@ class OrchestratorGateway:
     def _resolve_workspace_project(self, working_dir, canon, candidates):
         resolved = resolve_project(
             working_dir=working_dir, canonical=canon,
-            run_dir_path=str(self.run_dir))
+            run_dir_path=str(self.config_root))
         known_ids = {item.get("project_id") for item in candidates}
         if resolved["project_id"] not in known_ids:
             raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
@@ -1292,7 +1347,7 @@ class OrchestratorGateway:
     def _known_projects(self, canon):
         projects = {item["project_id"]: dict(item)
                     for item in known_projects(canon)}
-        for project_id, entry in load_registry(str(self.run_dir)).items():
+        for project_id, entry in load_registry(str(self.config_root)).items():
             projects[project_id] = {
                 "project_id": project_id,
                 "title": entry.get("title", project_id),

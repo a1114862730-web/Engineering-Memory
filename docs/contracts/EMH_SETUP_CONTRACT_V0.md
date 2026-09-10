@@ -128,3 +128,75 @@ reader connection can create recovery state.
 The inverse regression is mandatory: Receipt to Candidate to Canonical commit
 must remain available through the existing authority path, with WriterLock and
 duplicate-writer protection preserved.
+
+## 8. Package 2 root routing
+
+`STATE_ROOT` is only a Setup parent locator. It derives the existing `DATA_ROOT`,
+`CONFIG_ROOT`, and `RUNTIME_ROOT` (shown to users as Run Root); it is not a
+sixth Distribution root. Install and Resource remain replaceable product roots.
+
+Future Setup uses one explicit, deterministic `ResolvedEmhRoots` value. It does
+not consult the current directory, source checkout, current user's Production
+state, or legacy files. Its ownership is:
+
+- Canonical, Projection/FTS/Read Model, Candidate, Goal ledger, Audit, Relation,
+  and Handoff persistent stores: Data Root;
+- Project Registry, Actor Registry including credential verifiers,
+  Actor-to-Project bindings, and Transport Principal bindings: Config Root;
+- operational WriterLock files, PID/listener metadata, retry/backoff, and
+  ephemeral diagnostics/logs: Run Root;
+- the Canonical Journal's own writer lock remains within Canonical Root under
+  the existing frozen single-writer authority contract.
+
+Owners receive persistent store paths and operational lock roots separately.
+The existing `WriterLock` interface remains unchanged. The legacy source and
+Production path is retained only when callers omit the explicit root-routing
+object; there is no new-to-old fallback, merge, or priority rule inside Setup.
+Package 2 performs no Production migration, copy, repair, deletion, or instance
+binding creation. If persistent files exist in Run Root, or both product and
+state ownership are mixed, Setup fails closed.
+
+## 9. Package 2 state classifier
+
+`emh setup status` requires explicit State, Install, and Resource roots; Data,
+Config, and Run may be explicitly supplied or mechanically derived below State.
+It only resolves and classifies paths, emits JSON, and returns a blocked exit
+status for fail-closed classes. It never initializes, resumes, repairs, starts,
+migrates, registers, binds, or generates identity or credentials.
+
+The closed classification set is:
+
+- `ABSENT` and `EMPTY`: `OK`, initialization may be allowed by a later package;
+- `RECOGNIZED_COMPLETE_EMH`: `OK`, safe no-op/status candidate;
+- `RECOGNIZED_PARTIAL_EMH`: `OK`, bounded resume candidate only;
+- `UNKNOWN_CONTENT`, `MIXED_RUNTIME_AND_STATE`, `INVALID_REGISTRY`, and
+  `CONFLICTING_CANONICAL_IDENTITY`: `BLOCKED`, fail closed.
+
+Every existing recognized Registry is parsed before missing Registry files are
+treated as Partial. Invalid JSON, wrong top-level shape, unsupported version,
+and unreadable Registry state are never converted to an empty mapping. Identity
+or binding contradictions are a conflicting-authority result. No automatic
+repair is permitted.
+
+The complete minimum authority set is a valid, non-empty Canonical Journal with
+a matching committed Checkpoint, plus valid Project, Actor, and
+Actor-to-Project registries. Transport Principal bindings are validated when
+present but are optional. Run artifacts, Projection, FTS, and Read Model are
+not required because they are ephemeral or rebuildable rather than the minimum
+persistent authority.
+
+Root comparison uses resolved absolute paths, platform case semantics, ancestor
+checks, and existing filesystem identity. Product/State overlap returns
+`ROOT_OVERLAP`; aliased Data/Config/Run roots return
+`ROOT_ALIAS_AMBIGUOUS`. Unknown or unreadable identity fails closed.
+
+## 10. Package 2 verification
+
+Verification uses disposable System Temp worlds for Absent, Empty, Complete,
+Partial, Unknown, mixed runtime/state, invalid Registry JSON, invalid Registry
+shape, conflicting identity, root overlap, and root alias. Each classification
+is exact and is observed for both transient and final filesystem delta. Package
+1 read-surface tests and Phase II Distribution/Preflight tests remain mandatory.
+The shipped private Runtime manifest includes the classifier, and Artifact-only
+probing must use the Artifact's Python and CLI from a foreign working directory
+without a source checkout or repository virtual environment.

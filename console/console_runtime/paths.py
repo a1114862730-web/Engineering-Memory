@@ -8,6 +8,7 @@
   <workspace>/console/run/candidates.jsonl   Candidate Operational Store
   <workspace>/readmodel/generated-v0.1/      Read Model（现有 Builder 输出，只读）
 """
+from dataclasses import dataclass
 import os
 from pathlib import Path
 
@@ -25,6 +26,95 @@ GOAL_LEDGER_FILENAME = "goal-ledger.jsonl"
 TOKEN_FILENAME = "write_token"
 PID_FILENAME = "console.pid"
 LOG_FILENAME = "console.log"
+
+
+def _explicit_absolute(value, field):
+    if value is None:
+        raise ValueError("%s is required" % field)
+    path = Path(value)
+    if not path.is_absolute():
+        raise ValueError("%s must be an absolute path" % field)
+    return path.resolve(strict=False)
+
+
+@dataclass(frozen=True)
+class ResolvedEmhRoots:
+    """Explicit future-Setup routing; resolution never creates a path.
+
+    ``state_root`` is a parent locator only.  The five Distribution roots remain
+    the public ownership model, and existing source/Production defaults are not
+    consulted by this explicit Setup path.
+    """
+
+    state_root: Path
+    install_root: Path
+    resource_root: Path
+    data_root: Path
+    config_root: Path
+    run_root: Path
+
+    @classmethod
+    def resolve(cls, *, state_root, install_root, resource_root,
+                data_root=None, config_root=None, run_root=None):
+        state = _explicit_absolute(state_root, "state_root")
+        return cls(
+            state_root=state,
+            install_root=_explicit_absolute(install_root, "install_root"),
+            resource_root=_explicit_absolute(resource_root, "resource_root"),
+            data_root=_explicit_absolute(
+                data_root if data_root is not None else state / "data",
+                "data_root"),
+            config_root=_explicit_absolute(
+                config_root if config_root is not None else state / "config",
+                "config_root"),
+            run_root=_explicit_absolute(
+                run_root if run_root is not None else state / "run",
+                "run_root"),
+        )
+
+    @property
+    def canonical_root(self):
+        return self.data_root / CANONICAL_ROOT_NAME
+
+    @property
+    def readmodel_root(self):
+        return self.data_root / "readmodel" / "generated-v0.1"
+
+    @property
+    def candidate_store_path(self):
+        return self.data_root / "candidates" / CANDIDATES_FILENAME
+
+    @property
+    def goal_ledger_path(self):
+        return self.data_root / "goal-ledger" / GOAL_LEDGER_FILENAME
+
+    @property
+    def audit_root(self):
+        return self.data_root / "audit"
+
+    @property
+    def relation_root(self):
+        return self.data_root / "relation-work"
+
+    @property
+    def handoff_root(self):
+        return self.data_root / "handoff"
+
+    @property
+    def lock_root(self):
+        return self.run_root / "locks"
+
+    def lock_path(self, owner):
+        return self.lock_root / str(owner)
+
+    def as_dict(self):
+        return {
+            "install_root": str(self.install_root),
+            "resource_root": str(self.resource_root),
+            "data_root": str(self.data_root),
+            "config_root": str(self.config_root),
+            "run_root": str(self.run_root),
+        }
 
 
 def console_root() -> Path:

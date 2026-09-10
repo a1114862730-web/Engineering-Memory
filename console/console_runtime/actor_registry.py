@@ -86,10 +86,13 @@ def _public(record, *, registered):
 class ActorRegistry:
     """Runtime-local Actor lifecycle with verifier-only credential storage."""
 
-    def __init__(self, run_dir_path=None):
-        self.root = Path(run_dir_path or run_dir())
+    def __init__(self, run_dir_path=None, *, config_root=None, lock_root=None):
+        self.root = Path(config_root if config_root is not None else
+                         (run_dir_path or run_dir()))
         self.path = self.root / REGISTRY_FILENAME
-        self._lock = WriterLock(str(self.root / "actor-registry-lock"))
+        self._lock = WriterLock(str(
+            Path(lock_root) if lock_root is not None else
+            self.root / "actor-registry-lock"))
 
     def _load(self):
         if not self.path.exists():

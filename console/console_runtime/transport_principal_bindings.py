@@ -90,11 +90,15 @@ def _validate_record(value):
 class TransportPrincipalBindings:
     """Atomic runtime store; never contains tokens, roles, or memberships."""
 
-    def __init__(self, run_dir_path=None, actor_registry=None):
-        self.root = Path(run_dir_path or run_dir())
+    def __init__(self, run_dir_path=None, actor_registry=None, *,
+                 config_root=None, lock_root=None):
+        self.root = Path(config_root if config_root is not None else
+                         (run_dir_path or run_dir()))
         self.path = self.root / BINDING_FILENAME
         self.actors = actor_registry or ActorRegistry(self.root)
-        self._lock = WriterLock(str(self.root / "transport-principal-bindings-lock"))
+        self._lock = WriterLock(str(
+            Path(lock_root) if lock_root is not None else
+            self.root / "transport-principal-bindings-lock"))
         self._thread_lock = Lock()
 
     def _load(self):

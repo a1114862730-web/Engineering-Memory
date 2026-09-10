@@ -149,13 +149,16 @@ def validate_event(event):
 class GoalLedgerStore:
     """Append-only Goal ledger with deterministic idempotency and rebuild."""
 
-    def __init__(self, run_dir_path=None, canonical_root_dir=None, path=None):
+    def __init__(self, run_dir_path=None, canonical_root_dir=None, path=None,
+                 candidates_path=None, lock_root=None):
         runtime = Path(run_dir_path or run_dir())
         self.path = Path(path) if path is not None else runtime / GOAL_LEDGER_FILENAME
-        self.candidates_path = runtime / CANDIDATES_FILENAME
+        self.candidates_path = (Path(candidates_path) if candidates_path is not None
+                                else runtime / CANDIDATES_FILENAME)
         self.canonical_root = Path(canonical_root_dir or canonical_root())
-        self._lock = WriterLock(str(
-            self.path.parent / (".%s.lock" % self.path.name)))
+        lock_path = (Path(lock_root) if lock_root is not None else
+                     self.path.parent / (".%s.lock" % self.path.name))
+        self._lock = WriterLock(str(lock_path))
 
     @staticmethod
     def validate_event(event):
