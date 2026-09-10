@@ -12,7 +12,7 @@ import json
 import sys
 from pathlib import Path
 
-# 引导：工作区根（D:\Engineering-Memory）加入 sys.path（runtime/ingestion 包所在）
+# 引导：将包含 runtime/ingestion 包的工作区根加入 sys.path
 _WORKSPACE = str(Path(__file__).resolve().parents[1])
 if _WORKSPACE not in sys.path:
     sys.path.insert(0, _WORKSPACE)
