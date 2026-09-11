@@ -106,8 +106,42 @@ def _run_init(python: Path, cli: Path, artifact_root: Path, foreign: Path,
     }
 
 
+def _run_product(python: Path, cli: Path, artifact_root: Path, foreign: Path,
+                 state_root: Path, credential: str, *, project_id: str,
+                 actor_id: str) -> dict:
+    args = [
+        str(python), "-B", str(cli), "setup", "run",
+        "--state-root", str(state_root),
+        "--project-id", project_id,
+        "--actor-id", actor_id,
+        "--credential-stdin",
+    ]
+    env = _clean_env()
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    env["PATH"] = os.pathsep.join(
+        (str(artifact_root), str(Path(system_root) / "System32")))
+    completed = subprocess.run(
+        args, cwd=str(foreign), env=env, input=credential + "\n",
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", shell=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=120, check=False)
+    if credential in completed.stdout or credential in completed.stderr:
+        raise RuntimeError("ARTIFACT_PRODUCT_CREDENTIAL_DISCLOSURE")
+    try:
+        body = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("ARTIFACT_PRODUCT_RESULT_NOT_JSON") from exc
+    return {
+        "returncode": completed.returncode,
+        "body": body,
+        "stderr_type": "EMPTY" if not completed.stderr else "NONEMPTY",
+    }
+
+
 def _run_bootstrap(python: Path, cli: Path, foreign: Path,
-                   state_root: Path) -> dict:
+                   state_root: Path,
+                   project_id: str = "project:artifact-genesis") -> dict:
     env = _clean_env()
     env.update(
         EMH_DATA_ROOT=str(state_root / "data"),
@@ -120,7 +154,7 @@ def _run_bootstrap(python: Path, cli: Path, foreign: Path,
     )
     completed = subprocess.run(
         [str(python), "-B", str(cli), "bootstrap",
-         "--project", "project:artifact-genesis"],
+         "--project", project_id],
         cwd=str(foreign), env=env, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, encoding="utf-8", shell=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -220,6 +254,94 @@ def probe(artifact_root: Path, scratch_root: Path) -> dict:
             or bootstrap["project_id"] != "project:artifact-genesis"
             or bootstrap["stderr_type"] != "EMPTY"):
         raise RuntimeError("ARTIFACT_GENESIS_BOOTSTRAP_NOT_READY")
+
+    product_worlds = {
+        "ABSENT": scratch_root / "product-absent" / "state",
+        "EMPTY": scratch_root / "product-empty" / "state",
+        "PARTIAL": scratch_root / "product-partial" / "state",
+    }
+    product_worlds["EMPTY"].mkdir(parents=True)
+    product_results = {}
+    credentials = {
+        name: secrets.token_urlsafe(32) for name in product_worlds
+    }
+    for name in ("ABSENT", "EMPTY", "PARTIAL"):
+        first = _run_product(
+            python, cli, artifact_root, foreign, product_worlds[name],
+            credentials[name], project_id="project:artifact-product-" + name.lower(),
+            actor_id="ARTIFACT_PRODUCT_" + name)
+        if (first["returncode"] != 0
+                or first["stderr_type"] != "EMPTY"
+                or first["body"].get("result") != "EMH_READY"
+                or first["body"].get("state_class")
+                != "RECOGNIZED_COMPLETE_EMH"
+                or first["body"].get("gateway", {}).get(
+                    "startable_from_artifact") is not True):
+            raise RuntimeError("ARTIFACT_PRODUCT_INITIALIZATION_FAILED")
+        product_results[name] = first["body"]
+
+    complete_root = product_worlds["ABSENT"]
+    complete_before = _snapshot(complete_root)
+    complete_rerun = _run_product(
+        python, cli, artifact_root, foreign, complete_root,
+        credentials["ABSENT"], project_id="project:artifact-product-absent",
+        actor_id="ARTIFACT_PRODUCT_ABSENT")
+    if (complete_rerun["returncode"] != 0
+            or complete_rerun["body"].get("action") != "VERIFY_AND_NO_OP"
+            or complete_rerun["body"].get("authority_changed") is not False
+            or complete_rerun["body"].get("credential_delivery") != "NOT_REISSUED"
+            or _snapshot(complete_root) != complete_before):
+        raise RuntimeError("ARTIFACT_PRODUCT_COMPLETE_RERUN_MUTATED")
+
+    partial_root = product_worlds["PARTIAL"]
+    binding_path = partial_root / "config" / "actor-project-bindings.json"
+    binding_path.unlink()
+    preserved = {
+        path.relative_to(partial_root).as_posix(): hashlib.sha256(
+            path.read_bytes()).hexdigest()
+        for path in (
+            partial_root / "data" / "canonical-main" / "events.jsonl",
+            partial_root / "data" / "canonical-main" / "checkpoint_head.json",
+            partial_root / "config" / "project-registry.json",
+            partial_root / "config" / "actor-registry.json",
+        )
+    }
+    partial_resume = _run_product(
+        python, cli, artifact_root, foreign, partial_root,
+        credentials["PARTIAL"], project_id="project:artifact-product-partial",
+        actor_id="ARTIFACT_PRODUCT_PARTIAL")
+    preserved_after = {
+        path.relative_to(partial_root).as_posix(): hashlib.sha256(
+            path.read_bytes()).hexdigest()
+        for path in (
+            partial_root / "data" / "canonical-main" / "events.jsonl",
+            partial_root / "data" / "canonical-main" / "checkpoint_head.json",
+            partial_root / "config" / "project-registry.json",
+            partial_root / "config" / "actor-registry.json",
+        )
+    }
+    if (partial_resume["returncode"] != 0
+            or partial_resume["body"].get("action") != "BOUNDED_RESUME"
+            or partial_resume["body"].get("result") != "EMH_READY"
+            or preserved_after != preserved):
+        raise RuntimeError("ARTIFACT_PRODUCT_PARTIAL_RESUME_FAILED")
+
+    conflict_before = _snapshot(complete_root)
+    conflict = _run_product(
+        python, cli, artifact_root, foreign, complete_root,
+        credentials["ABSENT"], project_id="project:artifact-conflict",
+        actor_id="ARTIFACT_PRODUCT_ABSENT")
+    if (conflict["returncode"] == 0
+            or conflict["body"].get("result") != "EMH_NOT_READY"
+            or conflict["body"].get("failure_class") != "IDENTITY_CONFLICT"
+            or _snapshot(complete_root) != conflict_before):
+        raise RuntimeError("ARTIFACT_PRODUCT_CONFLICT_NOT_FAIL_CLOSED")
+    product_bootstrap = _run_bootstrap(
+        python, cli, foreign, complete_root,
+        project_id="project:artifact-product-absent")
+    if (product_bootstrap["returncode"] != 0
+            or product_bootstrap["status"] != "ENGINEERING_CONTEXT_READY"):
+        raise RuntimeError("ARTIFACT_PRODUCT_BOOTSTRAP_NOT_READY")
     return {
         "schema_version": "EMH_ARTIFACT_SETUP_PROBE_V1",
         "status": "PASS",
@@ -239,6 +361,22 @@ def probe(artifact_root: Path, scratch_root: Path) -> dict:
             "repository_venv_required": False,
             "five_reruns": reruns,
             "bootstrap": bootstrap,
+        },
+        "product_orchestrator": {
+            "ABSENT_setup": "PASS",
+            "EMPTY_setup": "PASS",
+            "COMPLETE_rerun": "PASS",
+            "PARTIAL_resume": "PASS",
+            "conflict_fail_closed": "PASS",
+            "bootstrap_READY_after_success": "PASS",
+            "source_checkout_required": False,
+            "repository_venv_required": False,
+            "git_required": False,
+            "system_python_required": False,
+            "results": product_results,
+            "complete_rerun": complete_rerun["body"],
+            "partial_resume": partial_resume["body"],
+            "conflict_failure_class": conflict["body"].get("failure_class"),
         },
     }
 

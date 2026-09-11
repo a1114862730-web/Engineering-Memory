@@ -286,3 +286,63 @@ binding bytes, verifier, and final filesystem snapshot. A different Project,
 Actor, or credential fails closed with zero mutation. Run Root may contain only
 operational lock state created by existing owners; persistent authority files
 remain routed to Data or Config Root.
+
+## 15. Package 4 Setup Product Orchestrator
+
+`emh setup run` is the single product-level Setup path. It composes the existing
+root classifier, State Genesis, Project Registry, Actor Registry,
+Actor-to-Project binding, Health, Bootstrap, and MCP Gateway start primitive. It
+does not implement a second classifier, Genesis path, Registry writer, root
+resolver, Health evaluator, Bootstrap, Canonical writer, or resident lifecycle.
+
+State Root is required. Install and Resource default only to the artifact that
+is executing the command; explicit values remain available for a non-artifact
+carrier. Data, Config, and Run may be explicit or mechanically derived below
+State Root. Environment variables and the current working directory never
+override these roots. The project input is exactly one of an explicit
+`project_id` or a working directory already bound to one stable Project in the
+target Project Registry. A working directory is not converted into a guessed or
+new Project identity.
+
+The product action matrix is closed:
+
+- `ABSENT` and `EMPTY` use `INITIALIZE`;
+- `RECOGNIZED_PARTIAL_EMH` uses `BOUNDED_RESUME` only after the existing State
+  Genesis identity proof passes;
+- `RECOGNIZED_COMPLETE_EMH` uses `VERIFY_AND_NO_OP` at the authority layer;
+- `UNKNOWN_CONTENT`, `MIXED_RUNTIME_AND_STATE`, `INVALID_REGISTRY`, and
+  `CONFLICTING_CANONICAL_IDENTITY` fail closed before product mutation.
+
+An exact completed and healthy rerun preserves the entire State Root snapshot:
+Canonical, Registries, credential verifier, binding, derived products, and Run
+artifacts do not change. If a prior Setup was interrupted after authority became
+complete but before the existing Genesis-derived materialization and acceptance
+step, the existing Genesis contract may finish that non-authority step; it may
+not recreate authority or rotate/reissue the credential. Product output reports
+`credential_delivery=NOT_REISSUED` for a completed rerun.
+
+Registry operations remain individually durable; cross-Registry ACID is not
+claimed. If a Registry owner reports a failure after atomic replace, the product
+layer reclassifies authoritative state before deciding. It may continue only
+when re-read proves the complete desired authority; otherwise it returns a
+structured, rerunnable partial outcome and never blindly repeats a credential
+mutation.
+
+The product result is `EMH_READY` only when the final state is
+`RECOGNIZED_COMPLETE_EMH`, Project/Actor/binding authority revalidates, Health is
+OK, Bootstrap returns `ENGINEERING_CONTEXT_READY`, and the shipped loopback MCP
+Gateway start surface is mechanically verified. Setup verifies Gateway
+startability but does not start or manage a resident process. It writes no
+Scheduled Task, service, tunnel, startup registration, ChatGPT Connector, or
+Trae configuration. AUTH-3 is not required for Base Setup.
+
+Expected product failures are structured and bounded as `INVALID_INPUT`,
+`ROOT_CONFLICT`, `UNKNOWN_STATE`, `INVALID_REGISTRY`, `IDENTITY_CONFLICT`,
+`PARTIAL_STATE_UNSAFE_TO_RESUME`, `CREDENTIAL_SETUP_FAILED`,
+`GATEWAY_START_OR_STARTABILITY_FAILED`, `HEALTH_NOT_READY`, or
+`BOOTSTRAP_NOT_READY`. A post-replace Registry error whose durable result is not
+yet complete returns the additional `DURABLE_STEP_OUTCOME_AMBIGUOUS` class with
+re-read state and safe-rerun evidence. Expected failures emit no internal stack trace and no raw
+credential. Setup does not auto-delete, reset Canonical, rewrite a conflicting
+Registry, silently rebind identity, rotate credentials, rebuild source, or make
+Health green outside an existing Genesis/Resume contract.

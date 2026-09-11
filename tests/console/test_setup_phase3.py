@@ -31,6 +31,7 @@ for entry in (WORKSPACE, WORKSPACE / "console", WORKSPACE / "tests" / "runtime")
 
 import emh as emh_cli
 import console_runtime.health as health_runtime
+import console_runtime.setup as setup_runtime
 from console_runtime.bootstrap import (
     ENGINEERING_CONTEXT_NOT_READY,
     restore_engineering_context,
@@ -45,13 +46,14 @@ from console_runtime.health import build_health
 from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.paths import ResolvedEmhRoots
 from console_runtime.setup import (
-    StateGenesisError, classify_setup_state, initialize_setup_state,
+    SetupProductError, StateGenesisError, classify_setup_state,
+    initialize_setup_state, orchestrate_setup_product,
 )
 from console_runtime.actor_registry import (
     AGENT_REGISTRY_VERSION, ActorRegistry, ActorRegistryError,
 )
 from console_runtime.actor_project_bindings import (
-    BINDING_REGISTRY_VERSION, ActorProjectBindings,
+    BINDING_REGISTRY_VERSION, ActorProjectBindingError, ActorProjectBindings,
 )
 from console_runtime.projects import (
     PROJECT_REGISTRY_VERSION, ProjectRegistry,
@@ -1208,6 +1210,311 @@ def test_genesis_cli_stdin_is_redacted_and_noninteractive_requires_flag(
         "COMPLETED_REDACTED"
     assert credential not in completed.stdout
     assert credential not in completed.stderr
+
+
+# ---------------------------------------------------------------------------
+# Package 4: Setup Product Orchestrator
+# ---------------------------------------------------------------------------
+
+
+def _gateway_ready(_roots: ResolvedEmhRoots) -> dict[str, object]:
+    return {
+        "startability_verified": True,
+        "startable_from_artifact": True,
+        "resident_lifecycle_managed_by_orchestrator": False,
+        "source_checkout_required": False,
+        "system_python_required": False,
+        "source_commit": "a" * 40,
+        "source_tree": "b" * 40,
+    }
+
+
+def _product(
+        roots: ResolvedEmhRoots, credential: str, *,
+        project_id: str | None = "project:product-setup",
+        working_dir: str | None = None, actor_id: str = "PRODUCT_OWNER",
+        **kwargs):
+    return orchestrate_setup_product(
+        roots, project_id=project_id, working_dir=working_dir,
+        actor_id=actor_id, actor_role="OWNER", credential=credential,
+        _gateway_probe=_gateway_ready, **kwargs)
+
+
+@pytest.mark.parametrize("world", ["ABSENT", "EMPTY"])
+def test_product_orchestrator_absent_and_empty_reach_emh_ready(
+        tmp_path: Path, world: str) -> None:
+    roots = _setup_roots(tmp_path / world.lower())
+    if world == "EMPTY":
+        roots.state_root.mkdir(parents=True)
+    result = _product(roots, secrets.token_urlsafe(32))
+    assert result["setup_status"] == "OK"
+    assert result["result"] == "EMH_READY"
+    assert result["state_before"] == world
+    assert result["action"] == "INITIALIZE"
+    assert result["state_class"] == "RECOGNIZED_COMPLETE_EMH"
+    assert result["project_ready"] is True
+    assert result["actor_ready"] is True
+    assert result["actor_project_binding_ready"] is True
+    assert result["health"] == "OK"
+    assert result["bootstrap"] == "ENGINEERING_CONTEXT_READY"
+    assert result["credential_delivery"] == "COMPLETED_REDACTED"
+    assert result["auth3_required"] is False
+    assert result["trae_integration_started"] is False
+    assert result["cross_registry_transactionality_claimed"] is False
+
+
+def test_product_orchestrator_complete_rerun_is_true_no_op(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+    first = _product(roots, credential)
+    before = _snapshot(roots.state_root)
+    authority = _authority_files(roots)
+    repeated = _product(roots, credential)
+    assert repeated["result"] == "EMH_READY"
+    assert repeated["action"] == "VERIFY_AND_NO_OP"
+    assert repeated["authority_changed"] is False
+    assert repeated["runtime_materialization_changed"] is False
+    assert repeated["credential_delivery"] == "NOT_REISSUED"
+    assert repeated["canonical_revision"] == first["canonical_revision"]
+    assert _snapshot(roots.state_root) == before
+    assert _authority_files(roots) == authority
+
+
+@pytest.mark.parametrize("completed_step", ["project_registry", "actor_registry"])
+def test_product_orchestrator_resumes_only_missing_authority(
+        tmp_path: Path, completed_step: str) -> None:
+    roots = _setup_roots(tmp_path / completed_step)
+    credential = secrets.token_urlsafe(32)
+
+    def interrupt(step):
+        if step == completed_step:
+            raise RuntimeError("INJECTED_PRODUCT_INTERRUPTION")
+
+    with pytest.raises(RuntimeError, match="INJECTED_PRODUCT_INTERRUPTION"):
+        initialize_setup_state(
+            roots, project_id="project:product-setup",
+            actor_id="PRODUCT_OWNER", actor_role="OWNER",
+            credential=credential, _after_step=interrupt)
+    authority_paths = [
+        roots.canonical_root / "events.jsonl",
+        roots.canonical_root / "checkpoint_head.json",
+        roots.config_root / "project-registry.json",
+        roots.config_root / "actor-registry.json",
+        roots.config_root / "actor-project-bindings.json",
+    ]
+    preserved = {
+        str(path.relative_to(roots.state_root)): hashlib.sha256(
+            path.read_bytes()).hexdigest()
+        for path in authority_paths if path.is_file()
+    }
+    result = _product(roots, credential)
+    assert result["action"] == "BOUNDED_RESUME"
+    assert result["state_class"] == "RECOGNIZED_COMPLETE_EMH"
+    after = _authority_files(roots)
+    assert all(after[name] == digest for name, digest in preserved.items())
+    assert len((roots.canonical_root / "events.jsonl").read_text(
+        encoding="utf-8").splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    "world, expected_failure",
+    [
+        ("unknown", "UNKNOWN_STATE"),
+        ("invalid_registry", "INVALID_REGISTRY"),
+        ("root_conflict", "ROOT_CONFLICT"),
+    ],
+)
+def test_product_orchestrator_fail_closed_worlds_are_zero_mutation(
+        tmp_path: Path, world: str, expected_failure: str) -> None:
+    base = tmp_path / world
+    if world == "root_conflict":
+        state = base / "state"
+        roots = _setup_roots(base, state=state, data=state)
+    else:
+        roots = _setup_roots(base)
+        roots.config_root.mkdir(parents=True)
+        if world == "unknown":
+            (roots.state_root / "unknown-authority.json").write_text(
+                "{}", encoding="utf-8")
+        else:
+            (roots.config_root / "project-registry.json").write_text(
+                "{broken", encoding="utf-8")
+    before = _snapshot(base)
+    with pytest.raises(SetupProductError) as blocked:
+        _product(roots, secrets.token_urlsafe(32))
+    assert blocked.value.failure_class == expected_failure
+    assert _snapshot(base) == before
+
+
+def test_product_orchestrator_identity_and_credential_conflicts_are_zero_mutation(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+    _product(roots, credential)
+    before = _snapshot(roots.state_root)
+    with pytest.raises(SetupProductError) as identity:
+        _product(roots, credential, project_id="project:different")
+    assert identity.value.failure_class == "IDENTITY_CONFLICT"
+    assert _snapshot(roots.state_root) == before
+    with pytest.raises(SetupProductError) as secret:
+        _product(roots, secrets.token_urlsafe(32))
+    assert secret.value.failure_class == "CREDENTIAL_SETUP_FAILED"
+    assert _snapshot(roots.state_root) == before
+
+
+def test_product_orchestrator_registered_working_directory_resolution(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+    _product(roots, credential)
+    project_dir = tmp_path / "user-project"
+    project_dir.mkdir()
+    registry_path = roots.config_root / "project-registry.json"
+    body = json.loads(registry_path.read_text(encoding="utf-8"))
+    body["projects"]["project:product-setup"]["directories"] = [
+        str(project_dir)]
+    registry_path.write_text(
+        json.dumps(body, ensure_ascii=False, sort_keys=True,
+                   separators=(",", ":")) + "\n",
+        encoding="utf-8")
+    before = _snapshot(roots.state_root)
+    result = _product(
+        roots, credential, project_id=None, working_dir=str(project_dir))
+    assert result["project_id"] == "project:product-setup"
+    assert result["project_resolution"] == "REGISTERED_WORKING_DIRECTORY"
+    assert result["action"] == "VERIFY_AND_NO_OP"
+    assert _snapshot(roots.state_root) == before
+
+
+@pytest.mark.parametrize(
+    "hook_kind, step",
+    [
+        ("after", "project_registry"),
+        ("after", "actor_registry"),
+        ("before", "actor_project_binding"),
+        ("before", "final_readiness"),
+    ],
+)
+def test_product_orchestrator_interrupted_setup_rerun_recovers_monotonically(
+        tmp_path: Path, hook_kind: str, step: str) -> None:
+    roots = _setup_roots(tmp_path / step)
+    credential = secrets.token_urlsafe(32)
+
+    def interrupt(observed):
+        if observed == step:
+            raise RuntimeError("INJECTED_PRODUCT_INTERRUPTION")
+
+    hook = {"_before_step": interrupt} if hook_kind == "before" else {
+        "_after_step": interrupt}
+    with pytest.raises(RuntimeError, match="INJECTED_PRODUCT_INTERRUPTION"):
+        _product(roots, credential, **hook)
+    result = _product(roots, credential)
+    assert result["result"] == "EMH_READY"
+    assert result["state_class"] == "RECOGNIZED_COMPLETE_EMH"
+    assert len((roots.canonical_root / "events.jsonl").read_text(
+        encoding="utf-8").splitlines()) == 1
+    assert _product(roots, credential)["authority_changed"] is False
+
+
+def test_product_orchestrator_post_commit_binding_error_rereads_before_continue(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+    original = ActorProjectBindings._write_locked
+    injected = {"raised": False}
+
+    def committed_then_failed(self, bindings):
+        original(self, bindings)
+        if not injected["raised"]:
+            injected["raised"] = True
+            raise ActorProjectBindingError(
+                "ACTOR_PROJECT_BINDINGS_POSTCONDITION_FAILED", "redacted")
+
+    monkeypatch.setattr(
+        ActorProjectBindings, "_write_locked", committed_then_failed)
+    result = _product(roots, credential)
+    assert injected["raised"] is True
+    assert result["result"] == "EMH_READY"
+    assert result["state_class"] == "RECOGNIZED_COMPLETE_EMH"
+    assert len(ActorProjectBindings(
+        config_root=roots.config_root,
+        lock_root=roots.lock_path("actor-project-bindings"))._load()) == 1
+
+
+def test_product_orchestrator_gateway_failure_is_layered_and_rerunnable(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+
+    def not_startable(_roots):
+        raise SetupProductError(
+            "GATEWAY_STARTABILITY_NOT_VERIFIED",
+            "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
+
+    with pytest.raises(SetupProductError) as blocked:
+        orchestrate_setup_product(
+            roots, project_id="project:product-setup", working_dir=None,
+            actor_id="PRODUCT_OWNER", actor_role="OWNER",
+            credential=credential, _gateway_probe=not_startable)
+    assert blocked.value.failure_class == \
+        "GATEWAY_START_OR_STARTABILITY_FAILED"
+    assert _product(roots, credential)["result"] == "EMH_READY"
+
+
+@pytest.mark.parametrize(
+    "reason_code, expected_failure",
+    [
+        ("HEALTH_NOT_READY", "HEALTH_NOT_READY"),
+        ("BOOTSTRAP_NOT_READY", "BOOTSTRAP_NOT_READY"),
+    ],
+)
+def test_product_orchestrator_health_and_bootstrap_failures_are_distinct(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        reason_code: str, expected_failure: str) -> None:
+    roots = _setup_roots(tmp_path / reason_code.lower())
+    credential = secrets.token_urlsafe(32)
+    original = setup_runtime._acceptance
+
+    def fail_readiness(_roots, _project_id):
+        raise StateGenesisError(reason_code, "redacted")
+
+    monkeypatch.setattr(setup_runtime, "_acceptance", fail_readiness)
+    with pytest.raises(SetupProductError) as blocked:
+        _product(roots, credential)
+    assert blocked.value.failure_class == expected_failure
+    monkeypatch.setattr(setup_runtime, "_acceptance", original)
+    assert _product(roots, credential)["result"] == "EMH_READY"
+
+
+def test_product_cli_expected_failure_is_structured_redacted_without_traceback(
+        tmp_path: Path) -> None:
+    base = tmp_path / "cli-product-failure"
+    roots = _setup_roots(base)
+    roots.state_root.mkdir(parents=True)
+    (roots.state_root / "unknown-authority.json").write_text(
+        "{}", encoding="utf-8")
+    credential = secrets.token_urlsafe(32)
+    completed = subprocess.run(
+        [
+            sys.executable, "-B", str(WORKSPACE / "console" / "emh.py"),
+            "setup", "run", "--state-root", str(roots.state_root),
+            "--install-root", str(roots.install_root),
+            "--resource-root", str(roots.resource_root),
+            "--project-id", "project:cli-product",
+            "--actor-id", "CLI_PRODUCT_OWNER", "--credential-stdin",
+        ],
+        input=credential + "\n", stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8", check=False,
+    )
+    body = json.loads(completed.stdout)
+    assert completed.returncode == 2
+    assert completed.stderr == ""
+    assert body["result"] == "EMH_NOT_READY"
+    assert body["failure_class"] == "UNKNOWN_STATE"
+    assert body["credential_delivery"] == "NOT_COMPLETED_REDACTED"
+    assert "Traceback" not in completed.stdout
+    assert credential not in completed.stdout
 
 
 def _registry_writer_process(operation, config_root, run_root, payload,

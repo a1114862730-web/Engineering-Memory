@@ -33,7 +33,8 @@ from console_runtime.mcp_server import read_discovery_locator
 from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.paths import ResolvedEmhRoots, canonical_root, run_dir
 from console_runtime.setup import (
-    StateGenesisError, classify_setup_state, initialize_setup_state,
+    SetupProductError, StateGenesisError, classify_setup_state,
+    initialize_setup_state, orchestrate_setup_product,
 )
 from console_runtime.distribution import DistributionMode, DistributionRoots
 from console_runtime.preflight import evaluate_preflight
@@ -158,6 +159,65 @@ def cmd_setup_init(args):
         credential = None
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return 0 if result.get("status") == "OK" else 2
+
+
+def cmd_setup_run(args):
+    """Single product path from explicit user inputs to verified EMH Ready."""
+    credential = None
+    exit_code = 2
+    try:
+        carrier_root = Path(__file__).resolve().parents[1]
+        install_root = args.install_root or carrier_root
+        resource_root = args.resource_root or install_root
+        roots = ResolvedEmhRoots.resolve(
+            state_root=args.state_root,
+            install_root=install_root,
+            resource_root=resource_root,
+            data_root=args.data_root,
+            config_root=args.config_root,
+            run_root=args.run_root,
+        )
+        credential = _setup_credential(args)
+        result = orchestrate_setup_product(
+            roots, project_id=args.project_id, working_dir=args.working_dir,
+            actor_id=args.actor_id, actor_role=args.actor_role,
+            credential=credential)
+        exit_code = 0
+    except SetupProductError as exc:
+        exit_code = exc.exit_code
+        result = {
+            "schema_version": "EMH_SETUP_PRODUCT_RESULT_V1",
+            "setup_status": "BLOCKED",
+            "result": "EMH_NOT_READY",
+            "failure_class": exc.failure_class,
+            "reason_code": exc.code,
+            "credential_delivery": "NOT_COMPLETED_REDACTED",
+            "evidence": exc.evidence,
+        }
+    except StateGenesisError as exc:
+        result = {
+            "schema_version": "EMH_SETUP_PRODUCT_RESULT_V1",
+            "setup_status": "BLOCKED",
+            "result": "EMH_NOT_READY",
+            "failure_class": "CREDENTIAL_SETUP_FAILED",
+            "reason_code": exc.code,
+            "credential_delivery": "NOT_COMPLETED_REDACTED",
+            "evidence": exc.evidence,
+        }
+    except (OSError, TypeError, ValueError) as exc:
+        result = {
+            "schema_version": "EMH_SETUP_PRODUCT_RESULT_V1",
+            "setup_status": "BLOCKED",
+            "result": "EMH_NOT_READY",
+            "failure_class": "INVALID_INPUT",
+            "reason_code": "SETUP_PRODUCT_INPUT_INVALID",
+            "credential_delivery": "NOT_COMPLETED_REDACTED",
+            "evidence": {"error_type": type(exc).__name__},
+        }
+    finally:
+        credential = None
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return exit_code
 
 
 def cmd_preflight(args):
@@ -739,6 +799,23 @@ def build_parser():
         "--credential-stdin", action="store_true",
         help="从显式 stdin 读取一次 credential；不回显、不进入 JSON")
     setup_init.set_defaults(fn=cmd_setup_init)
+    setup_run = setup_sub.add_parser(
+        "run", help="单一路径初始化/续跑并验证 EMH Ready")
+    setup_run.add_argument("--state-root", required=True)
+    setup_run.add_argument("--install-root", default=None)
+    setup_run.add_argument("--resource-root", default=None)
+    setup_run.add_argument("--data-root", default=None)
+    setup_run.add_argument("--config-root", default=None)
+    setup_run.add_argument("--run-root", default=None)
+    project_input = setup_run.add_mutually_exclusive_group(required=True)
+    project_input.add_argument("--project-id")
+    project_input.add_argument("--working-dir")
+    setup_run.add_argument("--actor-id", required=True)
+    setup_run.add_argument("--actor-role", default="OWNER")
+    setup_run.add_argument(
+        "--credential-stdin", action="store_true",
+        help="从显式 stdin 读取一次 credential；不回显、不进入 JSON")
+    setup_run.set_defaults(fn=cmd_setup_run)
     p = sub.add_parser(
         "preflight", help="Zero-to-Ready 只读、零副作用目标检查")
     p.add_argument("--mode", choices=[item.value for item in DistributionMode],

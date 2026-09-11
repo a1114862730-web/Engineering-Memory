@@ -1,9 +1,11 @@
 """Pure read-only Setup root routing and state classification."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from datetime import datetime, timezone
 
 from runtime.checkpoint import CheckpointStore
@@ -15,7 +17,7 @@ from runtime.readmodel_builder import ReadModelBuilder
 from runtime.sqlite_projection import SQLiteProjection
 
 from .actor_project_bindings import BINDING_FILENAME, BINDING_REGISTRY_VERSION
-from .actor_project_bindings import ActorProjectBindings
+from .actor_project_bindings import ActorProjectBindingError, ActorProjectBindings
 from .actor_registry import (
     AGENT_REGISTRY_VERSION, REGISTRY_FILENAME as ACTOR_REGISTRY,
     ActorRegistry, ActorRegistryError, normalize_actor_id,
@@ -23,7 +25,8 @@ from .actor_registry import (
 from .paths import ResolvedEmhRoots
 from .projects import (
     PROJECT_REGISTRY_VERSION, REGISTRY_FILENAME as PROJECT_REGISTRY,
-    ProjectRegistry, ProjectRegistryError,
+    ProjectRegistry, ProjectRegistryError, ProjectResolutionError,
+    resolve_project,
 )
 from .transport_principal_bindings import (
     BINDING_FILENAME as TRANSPORT_BINDING_REGISTRY,
@@ -33,6 +36,7 @@ from .transport_principal_bindings import (
 
 SCHEMA_VERSION = "EMH_SETUP_STATE_CLASSIFICATION_V1"
 GENESIS_SCHEMA_VERSION = "EMH_STATE_GENESIS_V1"
+PRODUCT_SCHEMA_VERSION = "EMH_SETUP_PRODUCT_RESULT_V1"
 STATE_CLASSES = (
     "ABSENT", "EMPTY", "RECOGNIZED_COMPLETE_EMH",
     "RECOGNIZED_PARTIAL_EMH", "UNKNOWN_CONTENT",
@@ -81,6 +85,17 @@ class StateGenesisError(ValueError):
         super().__init__(message)
         self.code = code
         self.evidence = evidence or {}
+
+
+class SetupProductError(ValueError):
+    """Bounded product failure without raw exception or secret payloads."""
+
+    def __init__(self, code, failure_class, *, evidence=None, exit_code=2):
+        super().__init__(code)
+        self.code = code
+        self.failure_class = failure_class
+        self.evidence = evidence or {}
+        self.exit_code = exit_code
 
 
 def _key(path):
@@ -703,10 +718,12 @@ def _acceptance(roots, project_id):
         and health.get("fts") == "CURRENT_AT_PROJECTION"
         and health.get("read_model", {}).get("status") == "OK"
     )
-    if not safe or bootstrap.get("status") != ENGINEERING_CONTEXT_READY:
+    if not safe:
         raise StateGenesisError(
-            "STATE_GENESIS_ACCEPTANCE_NOT_READY",
-            "synthetic state health or bootstrap is not ready")
+            "HEALTH_NOT_READY", "synthetic state health is not ready")
+    if bootstrap.get("status") != ENGINEERING_CONTEXT_READY:
+        raise StateGenesisError(
+            "BOOTSTRAP_NOT_READY", "synthetic state bootstrap is not ready")
     return {
         "health_safe": True,
         "bootstrap_status": bootstrap["status"],
@@ -814,6 +831,8 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
             "minimum authority set did not classify complete")
     identity = _assert_complete_identity(roots, project_id, actor_id, credential)
     canonical_revision = canonical_revision or identity["revision"]
+    if _before_step is not None:
+        _before_step("final_readiness")
     _ensure_derived(roots)
     acceptance = _acceptance(roots, project_id)
     return {
@@ -831,4 +850,256 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
         "authority_changed": True,
         "completed_steps": completed,
         **acceptance,
+    }
+
+
+_PRODUCT_FAILURE_CLASS = {
+    "MIXED_RUNTIME_AND_STATE": "ROOT_CONFLICT",
+    "ROOT_OVERLAP": "ROOT_CONFLICT",
+    "ROOT_ALIAS_AMBIGUOUS": "ROOT_CONFLICT",
+    "PERSISTENT_STATE_IN_PRODUCT_ROOT": "ROOT_CONFLICT",
+    "PERSISTENT_STATE_IN_RUN_ROOT": "ROOT_CONFLICT",
+    "PRODUCT_RUNTIME_IN_STATE_ROOT": "ROOT_CONFLICT",
+    "UNKNOWN_CONTENT": "UNKNOWN_STATE",
+    "UNKNOWN_STATE_CONTENT": "UNKNOWN_STATE",
+    "STATE_ROOT_NOT_DIRECTORY": "UNKNOWN_STATE",
+    "INVALID_REGISTRY": "INVALID_REGISTRY",
+    "REGISTRY_INVALID_JSON": "INVALID_REGISTRY",
+    "REGISTRY_UNREADABLE": "INVALID_REGISTRY",
+    "REGISTRY_WRONG_TOP_LEVEL_SHAPE": "INVALID_REGISTRY",
+    "REGISTRY_UNSUPPORTED_VERSION": "INVALID_REGISTRY",
+    "CONFLICTING_CANONICAL_IDENTITY": "IDENTITY_CONFLICT",
+    "PROJECT_IDENTITY_CONFLICT": "IDENTITY_CONFLICT",
+    "ACTOR_IDENTITY_CONFLICT": "IDENTITY_CONFLICT",
+    "ACTOR_PROJECT_BINDING_CONFLICT": "IDENTITY_CONFLICT",
+    "BINDING_IDENTITY_CONFLICT": "IDENTITY_CONFLICT",
+    "ACTOR_CREDENTIAL_CONFLICT": "CREDENTIAL_SETUP_FAILED",
+    "ACTOR_CREDENTIAL_INVALID": "CREDENTIAL_SETUP_FAILED",
+    "ACTOR_CREDENTIAL_REQUIRED": "CREDENTIAL_SETUP_FAILED",
+    "STATE_GENESIS_INSTANCE_BINDING_CONTRACT_REQUIRED": (
+        "PARTIAL_STATE_UNSAFE_TO_RESUME"),
+    "STATE_GENESIS_ACCEPTANCE_NOT_READY": "HEALTH_NOT_READY",
+    "HEALTH_NOT_READY": "HEALTH_NOT_READY",
+    "BOOTSTRAP_NOT_READY": "BOOTSTRAP_NOT_READY",
+}
+
+
+def _product_failure(code, *, evidence=None, exit_code=2):
+    return SetupProductError(
+        code, _PRODUCT_FAILURE_CLASS.get(code, "INVALID_INPUT"),
+        evidence=evidence, exit_code=exit_code)
+
+
+def _resolve_product_project(roots, *, project_id, working_dir):
+    if (project_id is None) == (working_dir is None):
+        raise SetupProductError(
+            "EXACTLY_ONE_PROJECT_INPUT_REQUIRED", "INVALID_INPUT")
+    if project_id is not None:
+        if (not isinstance(project_id, str)
+                or not project_id.startswith("project:")
+                or project_id != project_id.strip()):
+            raise SetupProductError("INVALID_PROJECT_ID", "INVALID_INPUT")
+        return project_id, "EXPLICIT_PROJECT_ID"
+    try:
+        resolved = resolve_project(
+            working_dir=str(working_dir),
+            run_dir_path=str(roots.config_root))
+    except (OSError, ProjectResolutionError, ValueError) as exc:
+        raise SetupProductError(
+            "WORKING_DIRECTORY_PROJECT_NOT_RESOLVED", "INVALID_INPUT",
+            evidence={"error_type": type(exc).__name__}) from exc
+    return resolved["project_id"], "REGISTERED_WORKING_DIRECTORY"
+
+
+def _file_sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _gateway_startability(roots):
+    """Verify the existing artifact Gateway start surface without starting it."""
+    install = roots.install_root.resolve(strict=False)
+    resource = roots.resource_root.resolve(strict=False)
+    executing_install = Path(__file__).resolve().parents[2]
+    if install != executing_install:
+        raise SetupProductError(
+            "INSTALL_ROOT_NOT_EXECUTING_CARRIER",
+            "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
+    gateway = install / "console" / "console_runtime" / "mcp_server.py"
+    cli = install / "console" / "emh.py"
+    schema = resource / "schema" / "v0.1" / "manifest.json"
+    required = (gateway, cli, schema)
+    if not all(path.is_file() for path in required):
+        raise SetupProductError(
+            "PRODUCT_CARRIER_INCOMPLETE",
+            "GATEWAY_START_OR_STARTABILITY_FAILED",
+            evidence={"missing_count": sum(not path.is_file() for path in required)},
+            exit_code=3)
+
+    runtime_manifest_path = install / "runtime-manifest.json"
+    artifact_bound = runtime_manifest_path.is_file()
+    source_commit = None
+    source_tree = None
+    if artifact_bound:
+        if resource != install or not (install / "python.exe").is_file():
+            raise SetupProductError(
+                "ARTIFACT_ROOT_BINDING_INVALID",
+                "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
+        try:
+            manifest = json.loads(runtime_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SetupProductError(
+                "ARTIFACT_MANIFEST_INVALID",
+                "GATEWAY_START_OR_STARTABILITY_FAILED",
+                evidence={"error_type": type(exc).__name__}, exit_code=3) from exc
+        source = manifest.get("source") if isinstance(manifest, dict) else None
+        source_commit = source.get("commit") if isinstance(source, dict) else None
+        source_tree = source.get("tree") if isinstance(source, dict) else None
+        files = manifest.get("files") if isinstance(manifest, dict) else None
+        indexed = {
+            item.get("path"): item for item in files or []
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        }
+        critical = (
+            "console/emh.py", "console/console_runtime/setup.py",
+            "console/console_runtime/mcp_server.py", "python.exe",
+        )
+        valid_identity = (
+            manifest.get("runtime_manifest_version")
+            == "EMH_PRIVATE_RUNTIME_MATERIALIZED_V1"
+            and isinstance(source_commit, str)
+            and re.fullmatch(r"[0-9a-f]{40}", source_commit)
+            and isinstance(source_tree, str)
+            and re.fullmatch(r"[0-9a-f]{40}", source_tree)
+            and all(
+                name in indexed
+                and indexed[name].get("sha256")
+                == _file_sha256(install.joinpath(*name.split("/")))
+                for name in critical)
+        )
+        dependency_names = {
+            item.get("normalized_name") for item in manifest.get("dependencies", [])
+            if isinstance(item, dict)
+        }
+        if not valid_identity or not {"mcp", "uvicorn"}.issubset(dependency_names):
+            raise SetupProductError(
+                "ARTIFACT_IDENTITY_NOT_VERIFIED",
+                "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
+    return {
+        "startability_verified": True,
+        "startable_from_artifact": artifact_bound,
+        "resident_lifecycle_managed_by_orchestrator": False,
+        "source_checkout_required": not artifact_bound,
+        "system_python_required": not artifact_bound,
+        "source_commit": source_commit,
+        "source_tree": source_tree,
+    }
+
+
+def _product_error_from_exception(exc, roots):
+    code = getattr(exc, "code", "SETUP_PRODUCT_FAILED")
+    current = classify_setup_state(roots)
+    evidence = {
+        "error_type": type(exc).__name__,
+        "observed_state_class": current.get("state_class"),
+        "safe_rerun": current.get("status") == "OK",
+    }
+    if isinstance(exc, (ProjectRegistryError, ActorRegistryError,
+                        ActorProjectBindingError)):
+        return SetupProductError(
+            "DURABLE_STEP_OUTCOME_REQUIRES_REREAD",
+            "DURABLE_STEP_OUTCOME_AMBIGUOUS",
+            evidence=evidence)
+    return _product_failure(code, evidence=evidence)
+
+
+def orchestrate_setup_product(
+        roots, *, project_id=None, working_dir=None, actor_id, actor_role,
+        credential, _before_step=None, _after_step=None, _gateway_probe=None):
+    """Compose verified Setup primitives into one bounded EMH Ready product path."""
+    if not isinstance(roots, ResolvedEmhRoots):
+        raise SetupProductError("ROOT_ARGUMENT_INVALID", "INVALID_INPUT")
+    inspected = classify_setup_state(roots)
+    state_before = inspected["state_class"]
+    if inspected["status"] != "OK":
+        code = (inspected.get("reason_codes") or [state_before])[0]
+        raise SetupProductError(
+            code, _PRODUCT_FAILURE_CLASS.get(
+                state_before, _PRODUCT_FAILURE_CLASS.get(code, "INVALID_INPUT")),
+            evidence={"state_class": state_before})
+    resolved_project, resolution_method = _resolve_product_project(
+        roots, project_id=project_id, working_dir=working_dir)
+    action = {
+        "ABSENT": "INITIALIZE",
+        "EMPTY": "INITIALIZE",
+        "RECOGNIZED_PARTIAL_EMH": "BOUNDED_RESUME",
+        "RECOGNIZED_COMPLETE_EMH": "VERIFY_AND_NO_OP",
+    }.get(state_before)
+    if action is None:
+        raise SetupProductError(
+            "SETUP_STATE_ACTION_UNAVAILABLE",
+            "PARTIAL_STATE_UNSAFE_TO_RESUME",
+            evidence={"state_class": state_before})
+
+    try:
+        genesis = initialize_setup_state(
+            roots, project_id=resolved_project, actor_id=actor_id,
+            actor_role=actor_role, credential=credential,
+            _before_step=_before_step, _after_step=_after_step)
+    except (StateGenesisError, ProjectRegistryError, ActorRegistryError,
+            ActorProjectBindingError, OSError, TypeError, ValueError) as exc:
+        current = classify_setup_state(roots)
+        if (isinstance(exc, (ProjectRegistryError, ActorRegistryError,
+                            ActorProjectBindingError))
+                and current.get("state_class") == "RECOGNIZED_COMPLETE_EMH"):
+            try:
+                genesis = initialize_setup_state(
+                    roots, project_id=resolved_project, actor_id=actor_id,
+                    actor_role=actor_role, credential=credential)
+            except (StateGenesisError, ProjectRegistryError, ActorRegistryError,
+                    ActorProjectBindingError, OSError, TypeError, ValueError) as retry:
+                raise _product_error_from_exception(retry, roots) from retry
+        else:
+            raise _product_error_from_exception(exc, roots) from exc
+
+    final = classify_setup_state(roots)
+    if final.get("state_class") != "RECOGNIZED_COMPLETE_EMH":
+        raise SetupProductError(
+            "FINAL_STATE_NOT_COMPLETE", "PARTIAL_STATE_UNSAFE_TO_RESUME",
+            evidence={"state_class": final.get("state_class")})
+    if genesis.get("health_safe") is not True:
+        raise SetupProductError("HEALTH_NOT_READY", "HEALTH_NOT_READY", exit_code=3)
+    if genesis.get("bootstrap_status") != "ENGINEERING_CONTEXT_READY":
+        raise SetupProductError(
+            "BOOTSTRAP_NOT_READY", "BOOTSTRAP_NOT_READY", exit_code=3)
+    gateway = (_gateway_probe or _gateway_startability)(roots)
+    if gateway.get("startability_verified") is not True:
+        raise SetupProductError(
+            "GATEWAY_STARTABILITY_NOT_VERIFIED",
+            "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
+    return {
+        "schema_version": PRODUCT_SCHEMA_VERSION,
+        "setup_status": "OK",
+        "result": "EMH_READY",
+        "state_before": state_before,
+        "state_class": final["state_class"],
+        "action": action,
+        "project_id": resolved_project,
+        "project_resolution": resolution_method,
+        "actor_id": normalize_actor_id(actor_id),
+        "project_ready": True,
+        "actor_ready": True,
+        "actor_project_binding_ready": True,
+        "health": "OK",
+        "bootstrap": "ENGINEERING_CONTEXT_READY",
+        "gateway": gateway,
+        "credential_delivery": (
+            "NOT_REISSUED" if state_before == "RECOGNIZED_COMPLETE_EMH"
+            else genesis.get("credential_delivery")),
+        "authority_changed": genesis.get("authority_changed"),
+        "runtime_materialization_changed": bool(
+            genesis.get("changed") and not genesis.get("authority_changed")),
+        "canonical_revision": genesis.get("canonical_revision"),
+        "auth3_required": False,
+        "trae_integration_started": False,
+        "cross_registry_transactionality_claimed": False,
     }
