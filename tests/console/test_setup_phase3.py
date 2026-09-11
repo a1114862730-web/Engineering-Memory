@@ -27,7 +27,12 @@ for entry in (WORKSPACE, WORKSPACE / "console", WORKSPACE / "tests" / "runtime")
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
-from console_runtime.bootstrap import restore_engineering_context
+import emh as emh_cli
+import console_runtime.health as health_runtime
+from console_runtime.bootstrap import (
+    ENGINEERING_CONTEXT_NOT_READY,
+    restore_engineering_context,
+)
 from console_runtime.candidate_store import (
     CandidateStore,
     CandidateStoreCorruptError,
@@ -41,6 +46,7 @@ from console_runtime.setup import classify_setup_state
 from console_runtime.actor_registry import AGENT_REGISTRY_VERSION
 from console_runtime.actor_project_bindings import BINDING_REGISTRY_VERSION
 from console_runtime.projects import PROJECT_REGISTRY_VERSION
+from runtime.engine import JournalEngine
 from runtime.fts5_discovery import Fts5DiscoveryIndex, FtsReadOnlyError
 from runtime.sqlite_projection import ProjectionReadOnlyError, SQLiteProjection
 from tools import sqlite_restore_lab
@@ -130,6 +136,54 @@ def _commit_between_immutable_connect_and_snapshot(
 
     monkeypatch.setattr(sqlite3, "connect", racing_connect)
     return open_writers, events
+
+
+def _checkpoint_projection_generation(root: Path) -> None:
+    """Perform one real writable bind + checkpoint on the isolated fixture."""
+    engine = JournalEngine(str(root / "canonical"))
+    engine.open()
+    writer = SQLiteProjection(str(root / "canonical"))
+    try:
+        writer.open()
+        writer.bind_checkpoint(engine.checkpoints.latest)
+        writer._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    finally:
+        writer.close()
+        engine.close()
+
+
+def _install_build_health_databaseerror_race(
+        monkeypatch: pytest.MonkeyPatch, root: Path,
+) -> dict[str, object]:
+    """Advance after the first health read, then fail the next SQLite read."""
+    original = health_runtime.CanonicalSession
+    observed: dict[str, object] = {
+        "first_read": False,
+        "writer_transition": False,
+        "databaseerror_raised": False,
+        "after_writer": None,
+    }
+
+    class RacingCanonicalSession(original):
+        def canonical_revision(self):
+            revision = super().canonical_revision()
+            if not observed["writer_transition"]:
+                observed["first_read"] = True
+                _checkpoint_projection_generation(root)
+                observed["writer_transition"] = True
+                observed["after_writer"] = _snapshot(root)
+            return revision
+
+        def rooms(self):
+            if not observed["databaseerror_raised"]:
+                observed["databaseerror_raised"] = True
+                raise sqlite3.DatabaseError(
+                    "post-guard generation transition")
+            return super().rooms()
+
+    monkeypatch.setattr(
+        health_runtime, "CanonicalSession", RacingCanonicalSession)
+    return observed
 
 
 def _run_surface(
@@ -242,6 +296,95 @@ def test_recognized_state_process_surfaces_are_repeatably_non_mutating(
         surface, second.stdout, second.stderr)
     assert middle == before, (surface, first.stdout, first.stderr)
     assert _snapshot(root) == before, (surface, second.stdout, second.stderr)
+    assert _auxiliary_files(root) == []
+
+
+def test_build_health_databaseerror_race_is_structured_fail_closed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "build-health-databaseerror"
+    freeze_seed(root)
+    observed = _install_build_health_databaseerror_race(monkeypatch, root)
+
+    report = build_health(
+        canonical_root_dir=str(root / "canonical"),
+        run_dir_path=str(root / "run"),
+        readmodel_dir_path=str(root / "readmodel"),
+    )
+
+    assert observed["first_read"] is True
+    assert observed["writer_transition"] is True
+    assert observed["databaseerror_raised"] is True
+    assert report["canonical"]["health"] == "ERROR"
+    assert "DatabaseError" in report["canonical"]["error"]
+    assert report["sqlite"]["health"] == "ERROR"
+    assert report["fts"]["health"] == "ERROR"
+    assert report["sqlite"] != "CURRENT_AT_CHECKPOINT"
+    assert report["fts"] != "CURRENT_AT_PROJECTION"
+    assert _snapshot(root) == observed["after_writer"]
+    assert _auxiliary_files(root) == []
+
+
+def test_build_health_databaseerror_race_does_not_latch_false_red(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "build-health-recovery"
+    freeze_seed(root)
+    observed = _install_build_health_databaseerror_race(monkeypatch, root)
+
+    first = build_health(
+        canonical_root_dir=str(root / "canonical"),
+        run_dir_path=str(root / "run"),
+        readmodel_dir_path=str(root / "readmodel"),
+    )
+    after_first = _snapshot(root)
+    second = build_health(
+        canonical_root_dir=str(root / "canonical"),
+        run_dir_path=str(root / "run"),
+        readmodel_dir_path=str(root / "readmodel"),
+    )
+
+    assert first["canonical"]["health"] == "ERROR"
+    assert second["sqlite"] == "CURRENT_AT_CHECKPOINT"
+    assert second["fts"] == "CURRENT_AT_PROJECTION"
+    assert second["read_model"]["status"] == "OK"
+    assert "health" not in second["canonical"]
+    assert after_first == observed["after_writer"]
+    assert _snapshot(root) == after_first
+    assert _auxiliary_files(root) == []
+
+
+@pytest.mark.parametrize("surface", ["cli_status", "mcp_health", "bootstrap"])
+def test_build_health_databaseerror_surfaces_fail_closed_without_traceback(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str], surface: str) -> None:
+    root = tmp_path / surface
+    freeze_seed(root)
+    observed = _install_build_health_databaseerror_race(monkeypatch, root)
+
+    if surface == "cli_status":
+        monkeypatch.setenv("EMH_CANONICAL_ROOT", str(root / "canonical"))
+        monkeypatch.setenv("EMH_RUN_DIR", str(root / "run"))
+        monkeypatch.setenv("EMH_READMODEL_DIR", str(root / "readmodel"))
+        assert emh_cli.cmd_status(None) == 0
+        captured = capsys.readouterr()
+        assert "Traceback" not in captured.out + captured.err
+        assert "sqlite         : ERROR" in captured.out
+        assert "fts            : ERROR" in captured.out
+    elif surface == "mcp_health":
+        body = gateway_for(root).health(PROJECT)
+        assert body["status"] == "OK"
+        assert body["result"]["canonical"]["health"] == "ERROR"
+        assert body["result"]["sqlite"]["health"] == "ERROR"
+        assert body["result"]["fts"]["health"] == "ERROR"
+    else:
+        body = restore_engineering_context(gateway_for(root), PROJECT)
+        assert body["status"] == ENGINEERING_CONTEXT_NOT_READY
+        assert body["failed_step"] == "emh_inspect"
+        assert body["reason"] == "PROJECTION_NOT_READY"
+
+    assert observed["first_read"] is True
+    assert observed["writer_transition"] is True
+    assert observed["databaseerror_raised"] is True
+    assert _snapshot(root) == observed["after_writer"]
     assert _auxiliary_files(root) == []
 
 

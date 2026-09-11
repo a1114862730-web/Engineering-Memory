@@ -9,6 +9,7 @@
 """
 import json
 import os
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +26,8 @@ from ingestion.registry import (
 from .candidate_store import CandidateStore
 from .canonical import CanonicalSession
 from .paths import canonical_root, readmodel_dir, run_dir
+from runtime.fts5_discovery import FtsDiscoveryError
+from runtime.sqlite_projection import ProjectionError
 
 
 _PENDING_CANDIDATE_STATUSES = frozenset({
@@ -41,6 +44,28 @@ FAILURE_STATUSES = frozenset(
         STATUS_AUDIT_PERSISTENCE_FAILED,
     })
 STALE_CANDIDATE_AGE_SECONDS = 7 * 24 * 60 * 60
+_HEALTH_READ_ERRORS = (
+    sqlite3.DatabaseError,
+    ProjectionError,
+    FtsDiscoveryError,
+)
+
+
+def _read_error(exc):
+    return {"health": "ERROR", "error": repr(exc)}
+
+
+def _unavailable_canonical(partial, exc):
+    """Preserve safe scalar facts while making an interrupted read explicit."""
+    return {
+        "revision": partial.get("revision"),
+        "sequence": partial.get("sequence", -1),
+        "state_digest": partial.get("state_digest"),
+        "rooms": None,
+        "entities": {},
+        "health": "ERROR",
+        "error": repr(exc),
+    }
 
 
 def build_health(canonical_root_dir=None, run_dir_path=None,
@@ -53,23 +78,31 @@ def build_health(canonical_root_dir=None, run_dir_path=None,
     store = (store if store is not None
              else CandidateStore(run_path / "candidates.jsonl", read_only=True))
     report = {"canonical_root": data_dir}
-    with CanonicalSession(data_dir) as canon:
-        report["canonical"] = {
-            "revision": canon.canonical_revision(),
-            "sequence": canon.sequence(),
-            "state_digest": canon.state_digest(),
-            "rooms": len(canon.rooms()),
-            "entities": self_entity_count(canon),
-        }
-        try:
-            report["sqlite"] = canon.projection.health(
-                journal_head=canon.engine.head)
-        except Exception as exc:
-            report["sqlite"] = {"health": "ERROR", "error": repr(exc)}
-        try:
-            report["fts"] = canon.fts.health()
-        except Exception as exc:
-            report["fts"] = {"health": "ERROR", "error": repr(exc)}
+    canonical_report = {}
+    try:
+        with CanonicalSession(data_dir) as canon:
+            canonical_report["revision"] = canon.canonical_revision()
+            canonical_report["sequence"] = canon.sequence()
+            canonical_report["state_digest"] = canon.state_digest()
+            canonical_report["rooms"] = len(canon.rooms())
+            canonical_report["entities"] = self_entity_count(canon)
+            report["canonical"] = canonical_report
+            try:
+                report["sqlite"] = canon.projection.health(
+                    journal_head=canon.engine.head)
+            except Exception as exc:
+                report["sqlite"] = _read_error(exc)
+            try:
+                report["fts"] = canon.fts.health()
+            except Exception as exc:
+                report["fts"] = _read_error(exc)
+    except _HEALTH_READ_ERRORS as exc:
+        # A generation transition can invalidate any later read on the shared
+        # immutable connection.  Do not publish partial cross-generation facts
+        # as current, and do not turn this known read race into a traceback.
+        report["canonical"] = _unavailable_canonical(canonical_report, exc)
+        report["sqlite"] = _read_error(exc)
+        report["fts"] = _read_error(exc)
     report["read_model"] = readmodel_health(
         rm_dir,
         expected_canonical_revision=report["canonical"]["revision"])
