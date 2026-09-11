@@ -900,6 +900,12 @@ _DURABLE_POSTCONDITION_CODES = frozenset({
     "ACTOR_PROJECT_BINDINGS_POSTCONDITION_FAILED",
 })
 
+_REGISTRY_UNAVAILABLE_AFTER_DURABLE_WRITER_CODES = frozenset({
+    "PROJECT_REGISTRY_UNAVAILABLE",
+    "ACTOR_REGISTRY_UNAVAILABLE",
+    "ACTOR_PROJECT_BINDINGS_UNAVAILABLE",
+})
+
 
 def _normalize_actor_role(actor_role):
     """Keep State Genesis and the product front door on one role validator."""
@@ -1116,8 +1122,13 @@ def _product_error_from_exception(exc, roots, stage):
     }
     ambiguous = (
         code in _DURABLE_POSTCONDITION_CODES
-        or (isinstance(exc, OSError)
-            and stage.get("durable_write_entered") is True)
+        or (
+            stage.get("durable_write_entered") is True
+            and (
+                isinstance(exc, OSError)
+                or code in _REGISTRY_UNAVAILABLE_AFTER_DURABLE_WRITER_CODES
+            )
+        )
     )
     if ambiguous:
         evidence["cause_reason_code"] = code

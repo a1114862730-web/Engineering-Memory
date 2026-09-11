@@ -1280,18 +1280,26 @@ def test_product_orchestrator_short_credential_is_prewrite_invalid_input(
     assert _snapshot(roots.state_root) == before
 
 
+@pytest.mark.parametrize(
+    "error_type, reason_code",
+    [
+        (ProjectRegistryError, "PROJECT_REGISTRY_UNAVAILABLE"),
+        (ActorRegistryError, "ACTOR_REGISTRY_UNAVAILABLE"),
+    ],
+)
 def test_product_orchestrator_prewrite_registry_unavailable_is_not_ambiguity(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        error_type: type[Exception], reason_code: str) -> None:
     roots = _setup_roots(tmp_path)
 
     def unavailable(*_args, **_kwargs):
-        raise ProjectRegistryError(
-            "PROJECT_REGISTRY_UNAVAILABLE", "redacted")
+        raise error_type(reason_code, "redacted")
 
     monkeypatch.setattr(setup_runtime, "initialize_setup_state", unavailable)
     with pytest.raises(SetupProductError) as blocked:
         _product(roots, secrets.token_urlsafe(32))
     assert blocked.value.failure_class == "INVALID_REGISTRY"
+    assert blocked.value.code == reason_code
     assert blocked.value.evidence["durable_write_entered"] is False
     assert blocked.value.evidence["safe_rerun"] is False
 
@@ -1315,6 +1323,96 @@ def test_product_orchestrator_real_postcommit_failure_is_ambiguous_and_rerunnabl
     assert blocked.value.evidence["durable_step"] == "project_registry"
     assert blocked.value.evidence["durable_write_entered"] is True
     assert blocked.value.evidence["safe_rerun"] is True
+
+
+def test_product_orchestrator_bare_oserror_after_writer_entered_is_ambiguous(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    roots = _setup_roots(tmp_path)
+
+    def fail_after_entering_writer(*_args, _enter_durable_step=None, **_kwargs):
+        _enter_durable_step("project_registry")
+        raise OSError("injected post-entry read failure")
+
+    monkeypatch.setattr(
+        setup_runtime, "initialize_setup_state", fail_after_entering_writer)
+    with pytest.raises(SetupProductError) as blocked:
+        _product(roots, secrets.token_urlsafe(32))
+    assert blocked.value.failure_class == "DURABLE_STEP_OUTCOME_AMBIGUOUS"
+    assert blocked.value.evidence["cause_reason_code"] == "SETUP_PRODUCT_FAILED"
+    assert blocked.value.evidence["durable_step"] == "project_registry"
+    assert blocked.value.evidence["durable_write_entered"] is True
+    assert blocked.value.evidence["safe_rerun"] is True
+
+
+@pytest.mark.parametrize(
+    "registry_type, filename, reason_code, durable_step, expected_next_action",
+    [
+        (ProjectRegistry, "project-registry.json",
+         "PROJECT_REGISTRY_UNAVAILABLE", "project_registry", "BOUNDED_RESUME"),
+        (ActorRegistry, "actor-registry.json",
+         "ACTOR_REGISTRY_UNAVAILABLE", "actor_registry", "BOUNDED_RESUME"),
+        (ActorProjectBindings, "actor-project-bindings.json",
+         "ACTOR_PROJECT_BINDINGS_UNAVAILABLE", "actor_project_binding",
+         "VERIFY_AND_NO_OP"),
+    ],
+)
+def test_product_orchestrator_wrapped_registry_unavailable_after_writer_entered(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registry_type: type,
+        filename: str, reason_code: str, durable_step: str,
+        expected_next_action: str) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+    target = roots.config_root / filename
+    original_read_text = Path.read_text
+    original_write_locked = registry_type._write_locked
+    failure = {"enabled": True, "read_failures": 0, "writes": 0}
+
+    def fail_committed_registry_read(self, *args, **kwargs):
+        if failure["enabled"] and self == target and self.exists():
+            failure["read_failures"] += 1
+            raise OSError("injected committed registry read failure")
+        return original_read_text(self, *args, **kwargs)
+
+    def count_write(self, values):
+        failure["writes"] += 1
+        return original_write_locked(self, values)
+
+    monkeypatch.setattr(Path, "read_text", fail_committed_registry_read)
+    monkeypatch.setattr(registry_type, "_write_locked", count_write)
+    with pytest.raises(SetupProductError) as blocked:
+        _product(roots, credential)
+    observed = {
+        "reason_code": blocked.value.code,
+        "failure_class": blocked.value.failure_class,
+        "cause_reason_code": blocked.value.evidence.get("cause_reason_code"),
+        "durable_step": blocked.value.evidence["durable_step"],
+        "durable_write_entered": blocked.value.evidence[
+            "durable_write_entered"],
+        "safe_rerun": blocked.value.evidence["safe_rerun"],
+        "registry_committed_on_disk": target.is_file(),
+        "blind_retry_writes": failure["writes"],
+        "read_failure_observed": failure["read_failures"] >= 1,
+    }
+
+    failure["enabled"] = False
+    result = _product(roots, credential)
+    observed["next_same_input_action"] = result["action"]
+    observed["next_same_input_result"] = result["result"]
+    observed["writes_after_reread"] = failure["writes"]
+    assert observed == {
+        "reason_code": "DURABLE_STEP_OUTCOME_REQUIRES_REREAD",
+        "failure_class": "DURABLE_STEP_OUTCOME_AMBIGUOUS",
+        "cause_reason_code": reason_code,
+        "durable_step": durable_step,
+        "durable_write_entered": True,
+        "safe_rerun": True,
+        "registry_committed_on_disk": True,
+        "blind_retry_writes": 1,
+        "read_failure_observed": True,
+        "next_same_input_action": expected_next_action,
+        "next_same_input_result": "EMH_READY",
+        "writes_after_reread": 1,
+    }
 
 
 def test_gateway_application_probe_uses_real_constructor_and_artifact_python(
