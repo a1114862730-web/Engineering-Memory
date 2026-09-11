@@ -29,8 +29,6 @@ from console_runtime.intake_authorization import (
     INTAKE_NOT_AUTHORIZED, check_manifest_intake_authorization,
 )
 from console_runtime.material_mainline import MaterialMainline
-from console_runtime.mcp_server import read_discovery_locator
-from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.paths import ResolvedEmhRoots, canonical_root, run_dir
 from console_runtime.setup import (
     SetupProductError, StateGenesisError, classify_setup_state,
@@ -44,9 +42,6 @@ from console_runtime.projects import (ProjectResolutionError, known_projects,
                                       SUBMISSION_SCOPE_PROJECT)
 from console_runtime.recall import RecallEngine
 from console_runtime.relation_work import RelationWork, RelationWorkError
-from console_runtime.transport_principal_bindings import (
-    TransportPrincipalBindings, TransportPrincipalBindingError,
-)
 from console_runtime.receipt_producer import (ReceiptProducer,
                                               ReceiptProducerError,
                                               write_receipt)
@@ -71,11 +66,14 @@ def _relations():
     return RelationWork()
 
 
-def _gateway():
-    return OrchestratorGateway()
+def _gateway(**kwargs):
+    from console_runtime.orchestrator import OrchestratorGateway
+    return OrchestratorGateway(**kwargs)
 
 
 def _transport_bindings():
+    from console_runtime.transport_principal_bindings import \
+        TransportPrincipalBindings
     return TransportPrincipalBindings()
 
 
@@ -293,6 +291,8 @@ def cmd_project_actor(args):
 
 def cmd_transport_principal(args):
     """Owner-only local transport-principal binding control surface."""
+    from console_runtime.transport_principal_bindings import \
+        TransportPrincipalBindingError
     store = _transport_bindings()
     try:
         if args.transport_principal_action == "list":
@@ -412,6 +412,7 @@ def cmd_context(args):
 
 def cmd_discover(_args):
     """Return the closed, non-secret machine-level EMH locator contract."""
+    from console_runtime.mcp_server import read_discovery_locator
     result = read_discovery_locator()
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return 0 if result.get("installed") is True else 2
@@ -420,7 +421,7 @@ def cmd_discover(_args):
 def cmd_bootstrap(args):
     """Shared operational Bootstrap entry; always read-only."""
     result = restore_engineering_context(
-        OrchestratorGateway(read_only=True), args.project)
+        _gateway(read_only=True), args.project)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("status") == ENGINEERING_CONTEXT_READY else 2
 
@@ -756,7 +757,7 @@ def cmd_submit_receipt(args):
                           "reason_code": "RECEIPT_FILE_INVALID",
                           "message": type(exc).__name__}, ensure_ascii=False))
         return 2
-    result = OrchestratorGateway().submit_engineering_receipt(
+    result = _gateway().submit_engineering_receipt(
         receipt, transport="CLI", submission_scope=args.submission_scope)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result.get("transport_status") != "OK":

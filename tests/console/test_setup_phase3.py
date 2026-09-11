@@ -56,7 +56,7 @@ from console_runtime.actor_project_bindings import (
     BINDING_REGISTRY_VERSION, ActorProjectBindingError, ActorProjectBindings,
 )
 from console_runtime.projects import (
-    PROJECT_REGISTRY_VERSION, ProjectRegistry,
+    PROJECT_REGISTRY_VERSION, ProjectRegistry, ProjectRegistryError,
 )
 from console_runtime.transport_auth import REMOTE_OAUTH
 from console_runtime.transport_principal_bindings import (
@@ -1221,6 +1221,8 @@ def _gateway_ready(_roots: ResolvedEmhRoots) -> dict[str, object]:
     return {
         "startability_verified": True,
         "startable_from_artifact": True,
+        "interpreter": "ARTIFACT_OWNED",
+        "preflight": "IMPORT_AND_APPLICATION_CONSTRUCTION",
         "resident_lifecycle_managed_by_orchestrator": False,
         "source_checkout_required": False,
         "system_python_required": False,
@@ -1238,6 +1240,123 @@ def _product(
         roots, project_id=project_id, working_dir=working_dir,
         actor_id=actor_id, actor_role="OWNER", credential=credential,
         _gateway_probe=_gateway_ready, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "actor_id", ["alice-bob", "ALICE-BOB", "ALICE BOB",
+                 "alice.bob@example.com", "A"])
+def test_product_orchestrator_invalid_actor_is_prewrite_invalid_input(
+        tmp_path: Path, actor_id: str) -> None:
+    roots = _setup_roots(tmp_path / actor_id.replace("@", "_").replace(" ", "_"))
+    before = _snapshot(roots.state_root)
+    with pytest.raises(SetupProductError) as blocked:
+        _product(roots, secrets.token_urlsafe(32), actor_id=actor_id)
+    assert blocked.value.failure_class == "INVALID_INPUT"
+    assert blocked.value.code == "INVALID_ACTOR_ID"
+    assert blocked.value.evidence["durable_write_entered"] is False
+    assert blocked.value.evidence["safe_rerun"] is False
+    assert _snapshot(roots.state_root) == before
+
+
+def test_product_orchestrator_valid_actor_reaches_next_stage(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    result = _product(
+        roots, secrets.token_urlsafe(32), actor_id="ALICE_BOB")
+    assert result["result"] == "EMH_READY"
+    assert result["actor_id"] == "ALICE_BOB"
+
+
+def test_product_orchestrator_short_credential_is_prewrite_invalid_input(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    before = _snapshot(roots.state_root)
+    with pytest.raises(SetupProductError) as blocked:
+        _product(roots, "too-short")
+    assert blocked.value.failure_class == "INVALID_INPUT"
+    assert blocked.value.code == "INVALID_ACTOR_CREDENTIAL"
+    assert blocked.value.evidence["durable_write_entered"] is False
+    assert blocked.value.evidence["safe_rerun"] is False
+    assert _snapshot(roots.state_root) == before
+
+
+def test_product_orchestrator_prewrite_registry_unavailable_is_not_ambiguity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    roots = _setup_roots(tmp_path)
+
+    def unavailable(*_args, **_kwargs):
+        raise ProjectRegistryError(
+            "PROJECT_REGISTRY_UNAVAILABLE", "redacted")
+
+    monkeypatch.setattr(setup_runtime, "initialize_setup_state", unavailable)
+    with pytest.raises(SetupProductError) as blocked:
+        _product(roots, secrets.token_urlsafe(32))
+    assert blocked.value.failure_class == "INVALID_REGISTRY"
+    assert blocked.value.evidence["durable_write_entered"] is False
+    assert blocked.value.evidence["safe_rerun"] is False
+
+
+def test_product_orchestrator_real_postcommit_failure_is_ambiguous_and_rerunnable(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    roots = _setup_roots(tmp_path)
+    original = ProjectRegistry._write_locked
+
+    def committed_then_failed(self, projects):
+        original(self, projects)
+        raise ProjectRegistryError(
+            "PROJECT_REGISTRY_POSTCONDITION_FAILED", "redacted")
+
+    monkeypatch.setattr(ProjectRegistry, "_write_locked", committed_then_failed)
+    with pytest.raises(SetupProductError) as blocked:
+        _product(roots, secrets.token_urlsafe(32))
+    assert blocked.value.failure_class == "DURABLE_STEP_OUTCOME_AMBIGUOUS"
+    assert blocked.value.evidence["cause_reason_code"] == \
+        "PROJECT_REGISTRY_POSTCONDITION_FAILED"
+    assert blocked.value.evidence["durable_step"] == "project_registry"
+    assert blocked.value.evidence["durable_write_entered"] is True
+    assert blocked.value.evidence["safe_rerun"] is True
+
+
+def test_gateway_application_probe_uses_real_constructor_and_artifact_python(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    roots = _setup_roots(tmp_path / "state")
+    interpreter = tmp_path / "artifact" / "python.exe"
+    interpreter.parent.mkdir()
+    interpreter.write_bytes(b"synthetic")
+    observed = {}
+
+    def run(args, **kwargs):
+        observed["args"] = args
+        observed["kwargs"] = kwargs
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(setup_runtime.subprocess, "run", run)
+    setup_runtime._construct_gateway_with_artifact_python(roots, interpreter)
+    assert observed["args"][0] == str(interpreter)
+    assert "console_runtime.mcp_server" in observed["args"][4]
+    assert "build_mcp_application" in observed["args"][4]
+    assert observed["kwargs"]["shell"] is False
+
+
+def test_gateway_application_probe_failure_is_structured_without_traceback(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    roots = _setup_roots(tmp_path / "state")
+    interpreter = tmp_path / "artifact" / "python.exe"
+    interpreter.parent.mkdir()
+    interpreter.write_bytes(b"synthetic")
+
+    def run(args, **_kwargs):
+        return subprocess.CompletedProcess(
+            args, 1, "", "Traceback: raw internal detail")
+
+    monkeypatch.setattr(setup_runtime.subprocess, "run", run)
+    with pytest.raises(SetupProductError) as blocked:
+        setup_runtime._construct_gateway_with_artifact_python(
+            roots, interpreter)
+    assert blocked.value.failure_class == \
+        "GATEWAY_START_OR_STARTABILITY_FAILED"
+    assert blocked.value.code == "GATEWAY_APPLICATION_CONSTRUCTION_FAILED"
+    assert "Traceback" not in json.dumps(blocked.value.evidence)
 
 
 @pytest.mark.parametrize("world", ["ABSENT", "EMPTY"])
@@ -1356,10 +1475,14 @@ def test_product_orchestrator_identity_and_credential_conflicts_are_zero_mutatio
     with pytest.raises(SetupProductError) as identity:
         _product(roots, credential, project_id="project:different")
     assert identity.value.failure_class == "IDENTITY_CONFLICT"
+    assert identity.value.evidence["safe_rerun"] is False
+    assert identity.value.evidence["durable_write_entered"] is False
     assert _snapshot(roots.state_root) == before
     with pytest.raises(SetupProductError) as secret:
         _product(roots, secrets.token_urlsafe(32))
     assert secret.value.failure_class == "CREDENTIAL_SETUP_FAILED"
+    assert secret.value.evidence["safe_rerun"] is False
+    assert secret.value.evidence["durable_write_entered"] is False
     assert _snapshot(roots.state_root) == before
 
 
@@ -1446,6 +1569,7 @@ def test_product_orchestrator_gateway_failure_is_layered_and_rerunnable(
         tmp_path: Path) -> None:
     roots = _setup_roots(tmp_path)
     credential = secrets.token_urlsafe(32)
+    before = _snapshot(roots.state_root)
 
     def not_startable(_roots):
         raise SetupProductError(
@@ -1459,6 +1583,7 @@ def test_product_orchestrator_gateway_failure_is_layered_and_rerunnable(
             credential=credential, _gateway_probe=not_startable)
     assert blocked.value.failure_class == \
         "GATEWAY_START_OR_STARTABILITY_FAILED"
+    assert _snapshot(roots.state_root) == before
     assert _product(roots, credential)["result"] == "EMH_READY"
 
 

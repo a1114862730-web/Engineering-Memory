@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 from datetime import datetime, timezone
 
 from runtime.checkpoint import CheckpointStore
@@ -28,15 +30,11 @@ from .projects import (
     ProjectRegistry, ProjectRegistryError, ProjectResolutionError,
     resolve_project,
 )
-from .transport_principal_bindings import (
-    BINDING_FILENAME as TRANSPORT_BINDING_REGISTRY,
-    BINDING_STORE_VERSION as TRANSPORT_BINDING_STORE_VERSION,
-)
-
-
 SCHEMA_VERSION = "EMH_SETUP_STATE_CLASSIFICATION_V1"
 GENESIS_SCHEMA_VERSION = "EMH_STATE_GENESIS_V1"
 PRODUCT_SCHEMA_VERSION = "EMH_SETUP_PRODUCT_RESULT_V1"
+TRANSPORT_BINDING_REGISTRY = "transport-principal-bindings.json"
+TRANSPORT_BINDING_STORE_VERSION = "EMH_TRANSPORT_PRINCIPAL_BINDINGS_V1"
 STATE_CLASSES = (
     "ABSENT", "EMPTY", "RECOGNIZED_COMPLETE_EMH",
     "RECOGNIZED_PARTIAL_EMH", "UNKNOWN_CONTENT",
@@ -732,16 +730,15 @@ def _acceptance(roots, project_id):
 
 
 def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
-                           credential, _before_step=None, _after_step=None):
+                           credential, _before_step=None, _after_step=None,
+                           _enter_durable_step=None):
     """Build or monotonically resume one explicitly routed empty EMH state."""
     if not isinstance(roots, ResolvedEmhRoots):
         raise TypeError("roots must be ResolvedEmhRoots")
     if not isinstance(project_id, str) or not project_id.startswith("project:"):
         raise StateGenesisError("INVALID_PROJECT_ID", "project_id is required")
     actor_id = normalize_actor_id(actor_id)
-    if not isinstance(actor_role, str) or not actor_role.strip() \
-            or len(actor_role.strip()) > 64:
-        raise StateGenesisError("INVALID_ACTOR_ROLE", "actor_role is required")
+    actor_role = _normalize_actor_role(actor_role)
     ActorRegistry._validate_credential(credential)
     initial = classify_setup_state(roots)
     state_before = initial["state_class"]
@@ -764,7 +761,7 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
             "state_after": state_before,
             "project_id": project_id,
             "actor_id": actor_id,
-            "actor_role": actor_role.strip(),
+            "actor_role": actor_role,
             "credential_delivery": "COMPLETED_REDACTED",
             "canonical_revision": identity["revision"],
             "changed": derived_changed,
@@ -784,6 +781,8 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
         if _before_step is not None:
             _before_step("canonical")
         _guard_for_step(roots, project_id, actor_id, credential, {"ABSENT", "EMPTY"})
+        if _enter_durable_step is not None:
+            _enter_durable_step("canonical")
         canonical = _create_canonical_genesis(roots, project_id, actor_id)
         canonical_revision = canonical["canonical_revision"]
         completed.append("CANONICAL_GENESIS")
@@ -799,6 +798,8 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
         return result
 
     prepare("project_registry")
+    if _enter_durable_step is not None:
+        _enter_durable_step("project_registry")
     ProjectRegistry(
         roots.config_root,
         lock_root=roots.lock_path("project-registry")).register(project_id)
@@ -807,6 +808,8 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
         _after_step("project_registry")
 
     prepare("actor_registry")
+    if _enter_durable_step is not None:
+        _enter_durable_step("actor_registry")
     ActorRegistry(
         config_root=roots.config_root,
         lock_root=roots.lock_path("actor-registry")).provision_owner_credential(
@@ -816,6 +819,8 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
         _after_step("actor_registry")
 
     prepare("actor_project_binding")
+    if _enter_durable_step is not None:
+        _enter_durable_step("actor_project_binding")
     ActorProjectBindings(
         config_root=roots.config_root,
         lock_root=roots.lock_path("actor-project-bindings")).bind(
@@ -843,7 +848,7 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
         "state_after": final["state_class"],
         "project_id": project_id,
         "actor_id": actor_id,
-        "actor_role": actor_role.strip(),
+        "actor_role": actor_role,
         "credential_delivery": "COMPLETED_REDACTED",
         "canonical_revision": canonical_revision,
         "changed": True,
@@ -868,6 +873,12 @@ _PRODUCT_FAILURE_CLASS = {
     "REGISTRY_UNREADABLE": "INVALID_REGISTRY",
     "REGISTRY_WRONG_TOP_LEVEL_SHAPE": "INVALID_REGISTRY",
     "REGISTRY_UNSUPPORTED_VERSION": "INVALID_REGISTRY",
+    "PROJECT_REGISTRY_UNAVAILABLE": "INVALID_REGISTRY",
+    "PROJECT_REGISTRY_INVALID": "INVALID_REGISTRY",
+    "ACTOR_REGISTRY_UNAVAILABLE": "INVALID_REGISTRY",
+    "ACTOR_REGISTRY_INVALID": "INVALID_REGISTRY",
+    "ACTOR_PROJECT_BINDINGS_UNAVAILABLE": "INVALID_REGISTRY",
+    "ACTOR_PROJECT_BINDINGS_INVALID": "INVALID_REGISTRY",
     "CONFLICTING_CANONICAL_IDENTITY": "IDENTITY_CONFLICT",
     "PROJECT_IDENTITY_CONFLICT": "IDENTITY_CONFLICT",
     "ACTOR_IDENTITY_CONFLICT": "IDENTITY_CONFLICT",
@@ -883,6 +894,42 @@ _PRODUCT_FAILURE_CLASS = {
     "BOOTSTRAP_NOT_READY": "BOOTSTRAP_NOT_READY",
 }
 
+_DURABLE_POSTCONDITION_CODES = frozenset({
+    "PROJECT_REGISTRY_POSTCONDITION_FAILED",
+    "ACTOR_REGISTRY_POSTCONDITION_FAILED",
+    "ACTOR_PROJECT_BINDINGS_POSTCONDITION_FAILED",
+})
+
+
+def _normalize_actor_role(actor_role):
+    """Keep State Genesis and the product front door on one role validator."""
+    if (not isinstance(actor_role, str) or not actor_role.strip()
+            or len(actor_role.strip()) > 64):
+        raise StateGenesisError("INVALID_ACTOR_ROLE", "actor_role is required")
+    return actor_role.strip()
+
+
+def _invalid_product_input(exc):
+    return SetupProductError(
+        getattr(exc, "code", "SETUP_PRODUCT_INPUT_INVALID"),
+        "INVALID_INPUT",
+        evidence={
+            "error_type": type(exc).__name__,
+            "durable_write_entered": False,
+            "safe_rerun": False,
+        })
+
+
+def _prevalidate_product_actor(*, actor_id, actor_role, credential):
+    """Invoke the existing Actor/Genesis authorities before any durable step."""
+    try:
+        normalized_actor = normalize_actor_id(actor_id)
+        normalized_role = _normalize_actor_role(actor_role)
+        ActorRegistry._validate_credential(credential)
+    except (ActorRegistryError, StateGenesisError, TypeError, ValueError) as exc:
+        raise _invalid_product_input(exc) from exc
+    return normalized_actor, normalized_role
+
 
 def _product_failure(code, *, evidence=None, exit_code=2):
     return SetupProductError(
@@ -893,12 +940,17 @@ def _product_failure(code, *, evidence=None, exit_code=2):
 def _resolve_product_project(roots, *, project_id, working_dir):
     if (project_id is None) == (working_dir is None):
         raise SetupProductError(
-            "EXACTLY_ONE_PROJECT_INPUT_REQUIRED", "INVALID_INPUT")
+            "EXACTLY_ONE_PROJECT_INPUT_REQUIRED", "INVALID_INPUT",
+            evidence={"durable_write_entered": False,
+                      "safe_rerun": False})
     if project_id is not None:
         if (not isinstance(project_id, str)
                 or not project_id.startswith("project:")
                 or project_id != project_id.strip()):
-            raise SetupProductError("INVALID_PROJECT_ID", "INVALID_INPUT")
+            raise SetupProductError(
+                "INVALID_PROJECT_ID", "INVALID_INPUT",
+                evidence={"durable_write_entered": False,
+                          "safe_rerun": False})
         return project_id, "EXPLICIT_PROJECT_ID"
     try:
         resolved = resolve_project(
@@ -907,7 +959,9 @@ def _resolve_product_project(roots, *, project_id, working_dir):
     except (OSError, ProjectResolutionError, ValueError) as exc:
         raise SetupProductError(
             "WORKING_DIRECTORY_PROJECT_NOT_RESOLVED", "INVALID_INPUT",
-            evidence={"error_type": type(exc).__name__}) from exc
+            evidence={"error_type": type(exc).__name__,
+                      "durable_write_entered": False,
+                      "safe_rerun": False}) from exc
     return resolved["project_id"], "REGISTERED_WORKING_DIRECTORY"
 
 
@@ -915,8 +969,54 @@ def _file_sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+_GATEWAY_APPLICATION_PROBE = """\
+import sys
+from console_runtime.paths import ResolvedEmhRoots
+from console_runtime.mcp_server import build_mcp_application
+roots = ResolvedEmhRoots.resolve(
+    state_root=sys.argv[1], install_root=sys.argv[2], resource_root=sys.argv[3],
+    data_root=sys.argv[4], config_root=sys.argv[5], run_root=sys.argv[6])
+application, gateway, server = build_mcp_application(root_routes=roots)
+if application is None or gateway is None or server is None:
+    raise SystemExit(4)
+"""
+
+
+def _construct_gateway_with_artifact_python(roots, interpreter):
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith(("EMH_", "PYTHON", "GIT_"))
+    }
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+    try:
+        completed = subprocess.run(
+            [str(interpreter), "-I", "-B", "-c", _GATEWAY_APPLICATION_PROBE,
+             str(roots.state_root), str(roots.install_root),
+             str(roots.resource_root), str(roots.data_root),
+             str(roots.config_root), str(roots.run_root)],
+            cwd=str(roots.install_root), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SetupProductError(
+            "GATEWAY_APPLICATION_CONSTRUCTION_FAILED",
+            "GATEWAY_START_OR_STARTABILITY_FAILED",
+            evidence={"error_type": type(exc).__name__,
+                      "probe_stage": "IMPORT_AND_APPLICATION_CONSTRUCTION"},
+            exit_code=3) from exc
+    if completed.returncode != 0:
+        raise SetupProductError(
+            "GATEWAY_APPLICATION_CONSTRUCTION_FAILED",
+            "GATEWAY_START_OR_STARTABILITY_FAILED",
+            evidence={"probe_stage": "IMPORT_AND_APPLICATION_CONSTRUCTION",
+                      "probe_returncode": completed.returncode},
+            exit_code=3)
+
+
 def _gateway_startability(roots):
-    """Verify the existing artifact Gateway start surface without starting it."""
+    """Import and construct the real Gateway with the artifact interpreter."""
     install = roots.install_root.resolve(strict=False)
     resource = roots.resource_root.resolve(strict=False)
     executing_install = Path(__file__).resolve().parents[2]
@@ -940,7 +1040,9 @@ def _gateway_startability(roots):
     source_commit = None
     source_tree = None
     if artifact_bound:
-        if resource != install or not (install / "python.exe").is_file():
+        interpreter = install / "python.exe"
+        if (resource != install or not interpreter.is_file()
+                or _key(interpreter) != _key(sys.executable)):
             raise SetupProductError(
                 "ARTIFACT_ROOT_BINDING_INVALID",
                 "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
@@ -984,27 +1086,42 @@ def _gateway_startability(roots):
             raise SetupProductError(
                 "ARTIFACT_IDENTITY_NOT_VERIFIED",
                 "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
+        _construct_gateway_with_artifact_python(roots, interpreter)
+    else:
+        raise SetupProductError(
+            "ARTIFACT_RUNTIME_REQUIRED",
+            "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
     return {
         "startability_verified": True,
-        "startable_from_artifact": artifact_bound,
+        "startable_from_artifact": True,
+        "interpreter": "ARTIFACT_OWNED",
+        "preflight": "IMPORT_AND_APPLICATION_CONSTRUCTION",
         "resident_lifecycle_managed_by_orchestrator": False,
-        "source_checkout_required": not artifact_bound,
-        "system_python_required": not artifact_bound,
+        "source_checkout_required": False,
+        "system_python_required": False,
         "source_commit": source_commit,
         "source_tree": source_tree,
     }
 
 
-def _product_error_from_exception(exc, roots):
+def _product_error_from_exception(exc, roots, stage):
     code = getattr(exc, "code", "SETUP_PRODUCT_FAILED")
     current = classify_setup_state(roots)
     evidence = {
         "error_type": type(exc).__name__,
         "observed_state_class": current.get("state_class"),
-        "safe_rerun": current.get("status") == "OK",
+        "durable_step": stage.get("name"),
+        "durable_write_entered": stage.get("durable_write_entered", False),
+        "safe_rerun": False,
     }
-    if isinstance(exc, (ProjectRegistryError, ActorRegistryError,
-                        ActorProjectBindingError)):
+    ambiguous = (
+        code in _DURABLE_POSTCONDITION_CODES
+        or (isinstance(exc, OSError)
+            and stage.get("durable_write_entered") is True)
+    )
+    if ambiguous:
+        evidence["cause_reason_code"] = code
+        evidence["safe_rerun"] = True
         return SetupProductError(
             "DURABLE_STEP_OUTCOME_REQUIRES_REREAD",
             "DURABLE_STEP_OUTCOME_AMBIGUOUS",
@@ -1017,7 +1134,14 @@ def orchestrate_setup_product(
         credential, _before_step=None, _after_step=None, _gateway_probe=None):
     """Compose verified Setup primitives into one bounded EMH Ready product path."""
     if not isinstance(roots, ResolvedEmhRoots):
-        raise SetupProductError("ROOT_ARGUMENT_INVALID", "INVALID_INPUT")
+        raise SetupProductError(
+            "ROOT_ARGUMENT_INVALID", "INVALID_INPUT",
+            evidence={"durable_write_entered": False,
+                      "safe_rerun": False})
+    actor_id, actor_role = _prevalidate_product_actor(
+        actor_id=actor_id, actor_role=actor_role, credential=credential)
+    resolved_project, resolution_method = _resolve_product_project(
+        roots, project_id=project_id, working_dir=working_dir)
     inspected = classify_setup_state(roots)
     state_before = inspected["state_class"]
     if inspected["status"] != "OK":
@@ -1025,9 +1149,9 @@ def orchestrate_setup_product(
         raise SetupProductError(
             code, _PRODUCT_FAILURE_CLASS.get(
                 state_before, _PRODUCT_FAILURE_CLASS.get(code, "INVALID_INPUT")),
-            evidence={"state_class": state_before})
-    resolved_project, resolution_method = _resolve_product_project(
-        roots, project_id=project_id, working_dir=working_dir)
+            evidence={"state_class": state_before,
+                      "durable_write_entered": False,
+                      "safe_rerun": False})
     action = {
         "ABSENT": "INITIALIZE",
         "EMPTY": "INITIALIZE",
@@ -1040,11 +1164,32 @@ def orchestrate_setup_product(
             "PARTIAL_STATE_UNSAFE_TO_RESUME",
             evidence={"state_class": state_before})
 
+    gateway = (_gateway_probe or _gateway_startability)(roots)
+    if gateway.get("startability_verified") is not True:
+        raise SetupProductError(
+            "GATEWAY_STARTABILITY_NOT_VERIFIED",
+            "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
+
+    stage = {"name": "PREWRITE_VALIDATION", "durable_write_entered": False}
+
+    def before_step(name):
+        stage.update(name=name, durable_write_entered=False)
+        if _before_step is not None:
+            _before_step(name)
+
+    def enter_durable_step(name):
+        stage.update(name=name, durable_write_entered=True)
+
+    def after_step(name):
+        if _after_step is not None:
+            _after_step(name)
+
     try:
         genesis = initialize_setup_state(
             roots, project_id=resolved_project, actor_id=actor_id,
             actor_role=actor_role, credential=credential,
-            _before_step=_before_step, _after_step=_after_step)
+            _before_step=before_step, _after_step=after_step,
+            _enter_durable_step=enter_durable_step)
     except (StateGenesisError, ProjectRegistryError, ActorRegistryError,
             ActorProjectBindingError, OSError, TypeError, ValueError) as exc:
         current = classify_setup_state(roots)
@@ -1057,9 +1202,9 @@ def orchestrate_setup_product(
                     actor_role=actor_role, credential=credential)
             except (StateGenesisError, ProjectRegistryError, ActorRegistryError,
                     ActorProjectBindingError, OSError, TypeError, ValueError) as retry:
-                raise _product_error_from_exception(retry, roots) from retry
+                raise _product_error_from_exception(retry, roots, stage) from retry
         else:
-            raise _product_error_from_exception(exc, roots) from exc
+            raise _product_error_from_exception(exc, roots, stage) from exc
 
     final = classify_setup_state(roots)
     if final.get("state_class") != "RECOGNIZED_COMPLETE_EMH":
@@ -1071,11 +1216,6 @@ def orchestrate_setup_product(
     if genesis.get("bootstrap_status") != "ENGINEERING_CONTEXT_READY":
         raise SetupProductError(
             "BOOTSTRAP_NOT_READY", "BOOTSTRAP_NOT_READY", exit_code=3)
-    gateway = (_gateway_probe or _gateway_startability)(roots)
-    if gateway.get("startability_verified") is not True:
-        raise SetupProductError(
-            "GATEWAY_STARTABILITY_NOT_VERIFIED",
-            "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
     return {
         "schema_version": PRODUCT_SCHEMA_VERSION,
         "setup_status": "OK",
@@ -1085,7 +1225,7 @@ def orchestrate_setup_product(
         "action": action,
         "project_id": resolved_project,
         "project_resolution": resolution_method,
-        "actor_id": normalize_actor_id(actor_id),
+        "actor_id": actor_id,
         "project_ready": True,
         "actor_ready": True,
         "actor_project_binding_ready": True,

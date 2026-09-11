@@ -224,6 +224,14 @@ replacement, or Canonical reset is permitted.
 
 ## 12. Owner-supplied Actor credential contract
 
+The Actor ID is normalized by the Actor Registry authority and MUST match
+`[A-Z][A-Z0-9_]{1,63}` after trimming and uppercasing. The resulting ID is 2 to
+64 characters long, starts with an uppercase ASCII letter, and otherwise uses
+only uppercase ASCII letters, digits, or underscore. Hyphens, spaces, periods,
+email-address punctuation, and one-character IDs are invalid. Setup applies
+this same Registry validator before any durable mutation; it does not maintain
+a second CLI or product regex.
+
 State Genesis credentials are `OWNER_SUPPLIED_ONLY`. State Genesis never
 generates, rotates, reconstructs, or reissues an Actor credential. The only
 authorized carriers are:
@@ -236,6 +244,10 @@ Command-line credential values, environment variables, stdout, stderr, JSON
 results, logs, files, Receipts, Candidates, and Canonical are forbidden secret
 carriers. The machine-readable result reports only
 `credential_delivery=COMPLETED_REDACTED` or a redacted failure state.
+The existing Actor Registry authority requires an Owner credential of at least
+16 characters. A malformed credential is rejected as `INVALID_INPUT` before a
+durable step; it is distinct from a well-formed credential that does not match
+an existing verifier.
 
 The Actor Registry persists only the existing random salt and verifier fields.
 When the Actor already exists, the supplied credential is checked against the
@@ -328,11 +340,29 @@ when re-read proves the complete desired authority; otherwise it returns a
 structured, rerunnable partial outcome and never blindly repeats a credential
 mutation.
 
+`DURABLE_STEP_OUTCOME_AMBIGUOUS` is reserved for a durable step whose atomic
+replace may have committed but whose postcondition/readback did not establish
+the outcome. Registry exception type alone is not sufficient. Classification
+uses the reason code, the entered durable-step stage, and an authoritative state
+re-read. Invalid Actor IDs, malformed credentials, invalid Project inputs,
+identity conflicts, and Registry unavailability observed before a durable
+writer starts are not durable ambiguity. `safe_rerun` answers whether repeating
+the command with the same inputs is both safe and meaningful: it is false for
+invalid input, a mismatched existing credential, or an identity conflict, and
+true for a valid interrupted Partial or genuine post-commit ambiguity only
+because the next run authoritatively re-reads before mutation.
+
 The product result is `EMH_READY` only when the final state is
 `RECOGNIZED_COMPLETE_EMH`, Project/Actor/binding authority revalidates, Health is
 OK, Bootstrap returns `ENGINEERING_CONTEXT_READY`, and the shipped loopback MCP
-Gateway start surface is mechanically verified. Setup verifies Gateway
-startability but does not start or manage a resident process. It writes no
+Gateway start surface is mechanically verified. Before the first persistent
+Setup mutation, the artifact's own `python.exe` imports
+`console_runtime.mcp_server` and constructs the actual ASGI application through
+`build_mcp_application`. Manifest dependency names and selected member hashes
+remain necessary identity gates but are not startability evidence by
+themselves. The probe neither uses repository/system Python nor falls back to a
+source checkout, starts a listener, or writes persistent state. Setup verifies
+Gateway startability but does not start or manage a resident process. It writes no
 Scheduled Task, service, tunnel, startup registration, ChatGPT Connector, or
 Trae configuration. AUTH-3 is not required for Base Setup.
 
@@ -340,9 +370,10 @@ Expected product failures are structured and bounded as `INVALID_INPUT`,
 `ROOT_CONFLICT`, `UNKNOWN_STATE`, `INVALID_REGISTRY`, `IDENTITY_CONFLICT`,
 `PARTIAL_STATE_UNSAFE_TO_RESUME`, `CREDENTIAL_SETUP_FAILED`,
 `GATEWAY_START_OR_STARTABILITY_FAILED`, `HEALTH_NOT_READY`, or
-`BOOTSTRAP_NOT_READY`. A post-replace Registry error whose durable result is not
-yet complete returns the additional `DURABLE_STEP_OUTCOME_AMBIGUOUS` class with
-re-read state and safe-rerun evidence. Expected failures emit no internal stack trace and no raw
-credential. Setup does not auto-delete, reset Canonical, rewrite a conflicting
-Registry, silently rebind identity, rotate credentials, rebuild source, or make
-Health green outside an existing Genesis/Resume contract.
+`BOOTSTRAP_NOT_READY`. A genuinely unresolved post-replace Registry outcome
+returns the additional `DURABLE_STEP_OUTCOME_AMBIGUOUS` class with bounded
+stage, re-read, and safe-rerun evidence. Expected failures emit no internal
+stack trace and no raw credential. Setup does not auto-delete, reset Canonical,
+rewrite a conflicting Registry, silently rebind identity, rotate credentials,
+rebuild source, or make Health green outside an existing Genesis/Resume
+contract.

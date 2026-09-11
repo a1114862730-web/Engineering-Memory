@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -265,6 +267,45 @@ def probe(artifact_root: Path, scratch_root: Path) -> dict:
     credentials = {
         name: secrets.token_urlsafe(32) for name in product_worlds
     }
+
+    invalid_input_results = {}
+    for label, actor_id, supplied_credential in (
+            ("alice-bob", "alice-bob", secrets.token_urlsafe(32)),
+            ("A", "A", secrets.token_urlsafe(32)),
+            ("short_credential", "ALICE_BOB", "too-short")):
+        invalid_root = scratch_root / ("invalid-input-" + label) / "state"
+        invalid_before = _snapshot(invalid_root)
+        invalid = _run_product(
+            python, cli, artifact_root, foreign, invalid_root,
+            supplied_credential, project_id="project:artifact-invalid-input",
+            actor_id=actor_id)
+        if (invalid["returncode"] == 0
+                or invalid["stderr_type"] != "EMPTY"
+                or invalid["body"].get("failure_class") != "INVALID_INPUT"
+                or invalid["body"].get("evidence", {}).get("safe_rerun") is not False
+                or invalid["body"].get("evidence", {}).get(
+                    "durable_write_entered") is not False
+                or _snapshot(invalid_root) != invalid_before):
+            raise RuntimeError("ARTIFACT_PRODUCT_INVALID_INPUT_GATE_FAILED")
+        invalid_input_results[label] = {
+            "failure_class": invalid["body"].get("failure_class"),
+            "reason_code": invalid["body"].get("reason_code"),
+            "safe_rerun": invalid["body"].get("evidence", {}).get(
+                "safe_rerun"),
+            "persistent_delta": 0,
+        }
+
+    valid_actor_root = scratch_root / "valid-actor" / "state"
+    valid_actor_credential = secrets.token_urlsafe(32)
+    valid_actor = _run_product(
+        python, cli, artifact_root, foreign, valid_actor_root,
+        valid_actor_credential, project_id="project:artifact-valid-actor",
+        actor_id="ALICE_BOB")
+    if (valid_actor["returncode"] != 0
+            or valid_actor["body"].get("result") != "EMH_READY"
+            or valid_actor["body"].get("actor_id") != "ALICE_BOB"):
+        raise RuntimeError("ARTIFACT_PRODUCT_VALID_ACTOR_GATE_FAILED")
+
     for name in ("ABSENT", "EMPTY", "PARTIAL"):
         first = _run_product(
             python, cli, artifact_root, foreign, product_worlds[name],
@@ -336,6 +377,44 @@ def probe(artifact_root: Path, scratch_root: Path) -> dict:
             or conflict["body"].get("failure_class") != "IDENTITY_CONFLICT"
             or _snapshot(complete_root) != conflict_before):
         raise RuntimeError("ARTIFACT_PRODUCT_CONFLICT_NOT_FAIL_CLOSED")
+
+    wrong_credential_before = _snapshot(complete_root)
+    wrong_credential = _run_product(
+        python, cli, artifact_root, foreign, complete_root,
+        secrets.token_urlsafe(32),
+        project_id="project:artifact-product-absent",
+        actor_id="ARTIFACT_PRODUCT_ABSENT")
+    if (wrong_credential["returncode"] == 0
+            or wrong_credential["body"].get("failure_class")
+            != "CREDENTIAL_SETUP_FAILED"
+            or wrong_credential["body"].get("evidence", {}).get(
+                "safe_rerun") is not False
+            or _snapshot(complete_root) != wrong_credential_before):
+        raise RuntimeError("ARTIFACT_PRODUCT_WRONG_CREDENTIAL_GATE_FAILED")
+
+    mutant_root = scratch_root / "gateway-mutant-artifact"
+    shutil.copytree(artifact_root, mutant_root)
+    removed_dependency = mutant_root / "Lib" / "site-packages" / "httpx"
+    if not removed_dependency.is_dir():
+        raise RuntimeError("ARTIFACT_GATEWAY_MUTANT_DEPENDENCY_NOT_FOUND")
+    shutil.rmtree(removed_dependency)
+    mutant_state = scratch_root / "gateway-mutant-state"
+    mutant_before = _snapshot(mutant_state)
+    mutant = _run_product(
+        mutant_root / "python.exe", mutant_root / "console" / "emh.py",
+        mutant_root, foreign, mutant_state, secrets.token_urlsafe(32),
+        project_id="project:artifact-gateway-mutant",
+        actor_id="ARTIFACT_GATEWAY_MUTANT")
+    if (mutant["returncode"] == 0
+            or mutant["stderr_type"] != "EMPTY"
+            or mutant["body"].get("result") != "EMH_NOT_READY"
+            or mutant["body"].get("failure_class")
+            != "GATEWAY_START_OR_STARTABILITY_FAILED"
+            or mutant["body"].get("reason_code")
+            != "GATEWAY_APPLICATION_CONSTRUCTION_FAILED"
+            or _snapshot(mutant_state) != mutant_before):
+        raise RuntimeError("ARTIFACT_GATEWAY_MUTANT_NOT_REJECTED")
+
     product_bootstrap = _run_bootstrap(
         python, cli, foreign, complete_root,
         project_id="project:artifact-product-absent")
@@ -373,6 +452,31 @@ def probe(artifact_root: Path, scratch_root: Path) -> dict:
             "repository_venv_required": False,
             "git_required": False,
             "system_python_required": False,
+            "invalid_input_matrix": invalid_input_results,
+            "valid_actor_reaches_ready": True,
+            "wrong_existing_credential": {
+                "failure_class": wrong_credential["body"].get(
+                    "failure_class"),
+                "safe_rerun": wrong_credential["body"].get(
+                    "evidence", {}).get("safe_rerun"),
+                "credential_rotated": False,
+                "persistent_delta": 0,
+            },
+            "gateway_positive_preflight": {
+                "status": "PASS",
+                "interpreter": product_results["ABSENT"].get(
+                    "gateway", {}).get("interpreter"),
+                "preflight": product_results["ABSENT"].get(
+                    "gateway", {}).get("preflight"),
+                "resident_lifecycle_managed": False,
+            },
+            "gateway_missing_transitive_dependency": {
+                "removed_dependency": "httpx",
+                "failure_class": mutant["body"].get("failure_class"),
+                "structured_failure": True,
+                "emh_ready": False,
+                "persistent_delta": 0,
+            },
             "results": product_results,
             "complete_rerun": complete_rerun["body"],
             "partial_resume": partial_resume["body"],
@@ -389,8 +493,12 @@ def main(argv=None) -> int:
     try:
         result = probe(Path(args.artifact_root), Path(args.scratch_root))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        reason_code = str(exc)
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", reason_code):
+            reason_code = "ARTIFACT_SETUP_PROBE_FAILED"
         print(json.dumps({"schema_version": "EMH_ARTIFACT_SETUP_PROBE_V1",
                           "status": "FAIL",
+                          "reason_code": reason_code,
                           "error_type": type(exc).__name__},
                          indent=2, sort_keys=True))
         return 2
