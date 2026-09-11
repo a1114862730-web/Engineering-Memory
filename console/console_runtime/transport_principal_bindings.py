@@ -4,11 +4,12 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from tempfile import NamedTemporaryFile
 from threading import Lock
 
 from runtime.ids import ulid
-from runtime.writer_lock import WriterLock
+from runtime.writer_lock import WriterAlreadyActiveError, WriterLock
 
 from .actor_registry import ActorRegistry, ENABLED, normalize_actor_id
 from .candidate_store import now_iso
@@ -21,6 +22,7 @@ BINDING_STORE_VERSION = "EMH_TRANSPORT_PRINCIPAL_BINDINGS_V1"
 BINDING_FILENAME = "transport-principal-bindings.json"
 BINDING_ENABLED = "ENABLED"
 BINDING_DISABLED = "DISABLED"
+_LOCK_TIMEOUT_SECONDS = 10.0
 _BINDING_ID = re.compile(r"^TPB-[A-Z0-9]{26}$")
 _FIELDS = frozenset((
     "binding_id", "transport_profile_id", "normalized_issuer", "subject",
@@ -92,13 +94,15 @@ class TransportPrincipalBindings:
 
     def __init__(self, run_dir_path=None, actor_registry=None, *,
                  config_root=None, lock_root=None):
+        runtime = Path(run_dir_path or run_dir())
         self.root = Path(config_root if config_root is not None else
-                         (run_dir_path or run_dir()))
+                         runtime)
         self.path = self.root / BINDING_FILENAME
-        self.actors = actor_registry or ActorRegistry(self.root)
+        self.actors = actor_registry or ActorRegistry(
+            runtime, config_root=self.root)
         self._lock = WriterLock(str(
             Path(lock_root) if lock_root is not None else
-            self.root / "transport-principal-bindings-lock"))
+            runtime / "locks" / "transport-principal-bindings"))
         self._thread_lock = Lock()
 
     def _load(self):
@@ -144,14 +148,29 @@ class TransportPrincipalBindings:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.path)
+            if self._load() != body["bindings"]:
+                raise TransportPrincipalBindingError(
+                    "TRANSPORT_BINDING_POSTCONDITION_FAILED",
+                    "transport binding persistence postcondition failed")
         finally:
             if temporary is not None and temporary.exists():
                 temporary.unlink()
 
+    def _acquire_lock(self):
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                self._lock.acquire(
+                    writer_id="transport-principal-bindings-%d" % os.getpid())
+                return
+            except WriterAlreadyActiveError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
     def _write_transaction(self, operation):
         with self._thread_lock:
-            self._lock.acquire(
-                writer_id="transport-principal-bindings-%d" % os.getpid())
+            self._acquire_lock()
             try:
                 bindings = self._load()
                 result = operation(bindings)

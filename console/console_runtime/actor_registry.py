@@ -13,9 +13,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import time
 from tempfile import NamedTemporaryFile
 
-from runtime.writer_lock import WriterLock
+from runtime.writer_lock import WriterAlreadyActiveError, WriterLock
 
 from .candidate_store import now_iso
 from .paths import run_dir
@@ -23,6 +24,7 @@ from .paths import run_dir
 
 AGENT_REGISTRY_VERSION = "EMH_AI_PARTNER_IDENTITY_REGISTRY_V3"
 REGISTRY_FILENAME = "actor-registry.json"
+_LOCK_TIMEOUT_SECONDS = 10.0
 ENABLED = "ENABLED"
 DISABLED = "DISABLED"
 PENDING_AUTHORIZATION = "PENDING_AUTHORIZATION"
@@ -87,12 +89,13 @@ class ActorRegistry:
     """Runtime-local Actor lifecycle with verifier-only credential storage."""
 
     def __init__(self, run_dir_path=None, *, config_root=None, lock_root=None):
+        runtime = Path(run_dir_path or run_dir())
         self.root = Path(config_root if config_root is not None else
-                         (run_dir_path or run_dir()))
+                         runtime)
         self.path = self.root / REGISTRY_FILENAME
         self._lock = WriterLock(str(
             Path(lock_root) if lock_root is not None else
-            self.root / "actor-registry-lock"))
+            runtime / "locks" / "actor-registry"))
 
     def _load(self):
         if not self.path.exists():
@@ -111,13 +114,24 @@ class ActorRegistry:
                 "actor registry has an unsupported structure")
         return value["actors"]
 
-    def _write(self, actors):
+    def _acquire_lock(self):
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                self._lock.acquire(
+                    writer_id="actor-registry-%d" % os.getpid())
+                return
+            except WriterAlreadyActiveError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+    def _write_locked(self, actors):
         self.root.mkdir(parents=True, exist_ok=True)
         body = {
             "registry_version": AGENT_REGISTRY_VERSION,
             "actors": {key: actors[key] for key in sorted(actors)},
         }
-        self._lock.acquire(writer_id="actor-registry-%d" % os.getpid())
         temporary = None
         try:
             with NamedTemporaryFile(
@@ -131,9 +145,23 @@ class ActorRegistry:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.path)
+            if self._load() != actors:
+                raise ActorRegistryError(
+                    "ACTOR_REGISTRY_POSTCONDITION_FAILED",
+                    "actor registry persistence postcondition failed")
         finally:
             if temporary is not None and temporary.exists():
                 temporary.unlink()
+
+    def _write_transaction(self, operation):
+        self._acquire_lock()
+        try:
+            actors = self._load()
+            result, changed = operation(actors)
+            if changed:
+                self._write_locked(actors)
+            return result
+        finally:
             self._lock.release()
 
     @staticmethod
@@ -168,90 +196,94 @@ class ActorRegistry:
         """Create or revalidate one owner-supplied credential without returning it."""
         actor_id = normalize_actor_id(actor_id)
         self._validate_credential(credential)
-        actors = self._load()
-        existing = actors.get(actor_id)
-        if existing is not None:
-            if not self._credential_matches(existing, credential):
-                raise ActorRegistryError(
-                    "ACTOR_CREDENTIAL_CONFLICT",
-                    "owner credential does not match the existing verifier")
-            return {
-                "created": False,
-                "credential_verified": True,
-                "actor": _public(existing, registered=True),
+        def operation(actors):
+            existing = actors.get(actor_id)
+            if existing is not None:
+                if not self._credential_matches(existing, credential):
+                    raise ActorRegistryError(
+                        "ACTOR_CREDENTIAL_CONFLICT",
+                        "owner credential does not match the existing verifier")
+                return {
+                    "created": False,
+                    "credential_verified": True,
+                    "actor": _public(existing, registered=True),
+                }, False
+            salt, verifier = self._credential_record(credential)
+            now = now_iso()
+            record = {
+                "agent_id": actor_id,
+                "actor_id": actor_id,
+                "onboarding_status": ENABLED,
+                "registration_source": "LOCAL_OWNER",
+                "registered_at": now,
+                "updated_at": now,
+                "credential_salt": salt,
+                "credential_verifier": verifier,
             }
-        salt, verifier = self._credential_record(credential)
-        now = now_iso()
-        record = {
-            "agent_id": actor_id,
-            "actor_id": actor_id,
-            "onboarding_status": ENABLED,
-            "registration_source": "LOCAL_OWNER",
-            "registered_at": now,
-            "updated_at": now,
-            "credential_salt": salt,
-            "credential_verifier": verifier,
-        }
-        actors[actor_id] = record
-        self._write(actors)
-        return {
-            "created": True,
-            "credential_verified": True,
-            "actor": _public(record, registered=True),
-        }
+            actors[actor_id] = record
+            return {
+                "created": True,
+                "credential_verified": True,
+                "actor": _public(record, registered=True),
+            }, True
+
+        return self._write_transaction(operation)
 
     def register(self, actor_id, *, credential=None):
         actor_id = normalize_actor_id(actor_id)
-        actors = self._load()
-        if actor_id in actors:
-            record = actors[actor_id]
-            if record.get("credential_verifier"):
-                return {"created": False, "credential": None,
-                        "actor": _public(record, registered=True)}
-            issued = credential if credential is not None else secrets.token_urlsafe(32)
+        def operation(actors):
+            if actor_id in actors:
+                record = actors[actor_id]
+                if record.get("credential_verifier"):
+                    return {"created": False, "credential": None,
+                            "actor": _public(record, registered=True)}, False
+                issued = (credential if credential is not None
+                          else secrets.token_urlsafe(32))
+                salt, verifier = self._credential_record(issued)
+                record["credential_salt"] = salt
+                record["credential_verifier"] = verifier
+                record["updated_at"] = now_iso()
+                actors[actor_id] = record
+                return {"created": False, "credential_issued": True,
+                        "credential": issued,
+                        "actor": _public(record, registered=True)}, True
+            issued = (credential if credential is not None
+                      else secrets.token_urlsafe(32))
+            salt, verifier = self._credential_record(issued)
+            now = now_iso()
+            record = {
+                "agent_id": actor_id,
+                "actor_id": actor_id,
+                "onboarding_status": ENABLED,
+                "registration_source": "LOCAL_OWNER",
+                "registered_at": now,
+                "updated_at": now,
+                "credential_salt": salt,
+                "credential_verifier": verifier,
+            }
+            actors[actor_id] = record
+            return {"created": True, "credential": issued,
+                    "actor": _public(record, registered=True)}, True
+
+        return self._write_transaction(operation)
+
+    def rotate_credential(self, actor_id):
+        actor_id = normalize_actor_id(actor_id)
+        def operation(actors):
+            record = actors.get(actor_id)
+            if record is None:
+                raise ActorRegistryError(
+                    "ACTOR_NOT_REGISTERED", "actor is not registered")
+            issued = secrets.token_urlsafe(32)
             salt, verifier = self._credential_record(issued)
             record["credential_salt"] = salt
             record["credential_verifier"] = verifier
             record["updated_at"] = now_iso()
             actors[actor_id] = record
-            self._write(actors)
-            return {"created": False, "credential_issued": True,
-                    "credential": issued,
-                    "actor": _public(record, registered=True)}
-        issued = credential if credential is not None else secrets.token_urlsafe(32)
-        salt, verifier = self._credential_record(issued)
-        now = now_iso()
-        record = {
-            "agent_id": actor_id,
-            "actor_id": actor_id,
-            "onboarding_status": ENABLED,
-            "registration_source": "LOCAL_OWNER",
-            "registered_at": now,
-            "updated_at": now,
-            "credential_salt": salt,
-            "credential_verifier": verifier,
-        }
-        actors[actor_id] = record
-        self._write(actors)
-        return {"created": True, "credential": issued,
-                "actor": _public(record, registered=True)}
+            return {"rotated": True, "credential": issued,
+                    "actor": _public(record, registered=True)}, True
 
-    def rotate_credential(self, actor_id):
-        actor_id = normalize_actor_id(actor_id)
-        actors = self._load()
-        record = actors.get(actor_id)
-        if record is None:
-            raise ActorRegistryError(
-                "ACTOR_NOT_REGISTERED", "actor is not registered")
-        issued = secrets.token_urlsafe(32)
-        salt, verifier = self._credential_record(issued)
-        record["credential_salt"] = salt
-        record["credential_verifier"] = verifier
-        record["updated_at"] = now_iso()
-        actors[actor_id] = record
-        self._write(actors)
-        return {"rotated": True, "credential": issued,
-                "actor": _public(record, registered=True)}
+        return self._write_transaction(operation)
 
     def show(self, actor_id):
         try:
@@ -273,24 +305,25 @@ class ActorRegistry:
 
     def set_enabled(self, actor_id, enabled):
         actor_id = normalize_actor_id(actor_id)
-        actors = self._load()
-        record = actors.get(actor_id)
-        if record is None:
-            builtin = _PARTNERS.get(actor_id)
-            if builtin is None:
-                raise ActorRegistryError(
-                    "ACTOR_NOT_REGISTERED", "actor is not registered")
-            record = deepcopy(builtin)
-            record.update({
-                "registered_at": now_iso(),
-                "credential_salt": None,
-                "credential_verifier": None,
-            })
-        record["onboarding_status"] = ENABLED if enabled else DISABLED
-        record["updated_at"] = now_iso()
-        actors[actor_id] = record
-        self._write(actors)
-        return _public(record, registered=True)
+        def operation(actors):
+            record = actors.get(actor_id)
+            if record is None:
+                builtin = _PARTNERS.get(actor_id)
+                if builtin is None:
+                    raise ActorRegistryError(
+                        "ACTOR_NOT_REGISTERED", "actor is not registered")
+                record = deepcopy(builtin)
+                record.update({
+                    "registered_at": now_iso(),
+                    "credential_salt": None,
+                    "credential_verifier": None,
+                })
+            record["onboarding_status"] = ENABLED if enabled else DISABLED
+            record["updated_at"] = now_iso()
+            actors[actor_id] = record
+            return _public(record, registered=True), True
+
+        return self._write_transaction(operation)
 
     def authenticate(self, credential):
         if not isinstance(credential, str) or not credential:

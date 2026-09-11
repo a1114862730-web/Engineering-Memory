@@ -9,13 +9,14 @@
 import json
 import os
 import subprocess
+import time
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from runtime.writer_lock import WriterLock
+from runtime.writer_lock import WriterAlreadyActiveError, WriterLock
 
 from .contracts import PROJECT_CONTEXT_REQUIRED
 from .paths import run_dir
@@ -93,6 +94,7 @@ PROJECT_QUERY_ALIASES = _ProjectQueryAliasView()
 
 REGISTRY_FILENAME = "project-registry.json"
 PROJECT_REGISTRY_VERSION = "EMH_PROJECT_REGISTRY_V1"
+_LOCK_TIMEOUT_SECONDS = 10.0
 
 SUBMISSION_SCOPE_PROJECT = "PROJECT"
 SUBMISSION_SCOPE_GLOBAL_GOVERNANCE = "GLOBAL_GOVERNANCE"
@@ -138,13 +140,24 @@ class ProjectRegistry:
                 "project registry has an unsupported structure")
         return body["projects"]
 
-    def _write(self, projects):
+    def _acquire_lock(self):
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                self._lock.acquire(
+                    writer_id="project-registry-%d" % os.getpid())
+                return
+            except WriterAlreadyActiveError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+    def _write_locked(self, projects):
         self.root.mkdir(parents=True, exist_ok=True)
         body = {
             "registry_version": PROJECT_REGISTRY_VERSION,
             "projects": {key: projects[key] for key in sorted(projects)},
         }
-        self._lock.acquire(writer_id="project-registry-%d" % os.getpid())
         temporary = None
         try:
             with NamedTemporaryFile(
@@ -158,9 +171,23 @@ class ProjectRegistry:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.path)
+            if self._load() != projects:
+                raise ProjectRegistryError(
+                    "PROJECT_REGISTRY_POSTCONDITION_FAILED",
+                    "project registry persistence postcondition failed")
         finally:
             if temporary is not None and temporary.exists():
                 temporary.unlink()
+
+    def _write_transaction(self, operation):
+        self._acquire_lock()
+        try:
+            projects = self._load()
+            result, changed = operation(projects)
+            if changed:
+                self._write_locked(projects)
+            return result
+        finally:
             self._lock.release()
 
     def register(self, project_id, *, title=None, directories=()):
@@ -180,21 +207,22 @@ class ProjectRegistry:
             "title": title,
             "directories": directories,
         }
-        projects = self._load()
-        existing = projects.get(project_id)
-        if existing is not None:
-            if existing != expected:
+        def operation(projects):
+            existing = projects.get(project_id)
+            if existing is not None:
+                if existing != expected:
+                    raise ProjectRegistryError(
+                        "PROJECT_IDENTITY_CONFLICT",
+                        "project registry identity conflicts with setup input")
+                return {"created": False, "project": dict(existing)}, False
+            if projects:
                 raise ProjectRegistryError(
                     "PROJECT_IDENTITY_CONFLICT",
-                    "project registry identity conflicts with setup input")
-            return {"created": False, "project": dict(existing)}
-        if projects:
-            raise ProjectRegistryError(
-                "PROJECT_IDENTITY_CONFLICT",
-                "state genesis registry already owns another project")
-        projects[project_id] = expected
-        self._write(projects)
-        return {"created": True, "project": dict(expected)}
+                    "state genesis registry already owns another project")
+            projects[project_id] = expected
+            return {"created": True, "project": dict(expected)}, True
+
+        return self._write_transaction(operation)
 
     def show(self, project_id):
         value = self._load().get(project_id)

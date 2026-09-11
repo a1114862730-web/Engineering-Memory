@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
 import os
 import secrets
 import shutil
@@ -46,9 +47,19 @@ from console_runtime.paths import ResolvedEmhRoots
 from console_runtime.setup import (
     StateGenesisError, classify_setup_state, initialize_setup_state,
 )
-from console_runtime.actor_registry import AGENT_REGISTRY_VERSION, ActorRegistry
-from console_runtime.actor_project_bindings import BINDING_REGISTRY_VERSION
-from console_runtime.projects import PROJECT_REGISTRY_VERSION
+from console_runtime.actor_registry import (
+    AGENT_REGISTRY_VERSION, ActorRegistry, ActorRegistryError,
+)
+from console_runtime.actor_project_bindings import (
+    BINDING_REGISTRY_VERSION, ActorProjectBindings,
+)
+from console_runtime.projects import (
+    PROJECT_REGISTRY_VERSION, ProjectRegistry,
+)
+from console_runtime.transport_auth import REMOTE_OAUTH
+from console_runtime.transport_principal_bindings import (
+    TransportPrincipalBindings,
+)
 from runtime.engine import JournalEngine
 from runtime.fts5_discovery import Fts5DiscoveryIndex, FtsReadOnlyError
 from runtime.sqlite_projection import ProjectionReadOnlyError, SQLiteProjection
@@ -1197,3 +1208,430 @@ def test_genesis_cli_stdin_is_redacted_and_noninteractive_requires_flag(
         "COMPLETED_REDACTED"
     assert credential not in completed.stdout
     assert credential not in completed.stderr
+
+
+def _registry_writer_process(operation, config_root, run_root, payload,
+                             barrier, queue) -> None:
+    """Spawn-safe writer entrypoint; reports no credentials or raw errors."""
+    try:
+        barrier.wait(timeout=10)
+        config = Path(config_root)
+        run = Path(run_root)
+        if operation == "project":
+            result = ProjectRegistry(
+                config, lock_root=run / "locks" / "project-registry").register(
+                    payload["project_id"], title=payload["title"])
+        elif operation == "actor":
+            result = ActorRegistry(
+                run, config_root=config,
+                lock_root=run / "locks" / "actor-registry",
+            ).provision_owner_credential(
+                payload["actor_id"], payload["credential"])
+        elif operation == "actor_project":
+            result = ActorProjectBindings(
+                run, config_root=config,
+                lock_root=run / "locks" / "actor-project-bindings",
+            ).bind(payload["actor_id"], payload["project_id"])
+        elif operation == "transport":
+            actors = ActorRegistry(
+                run, config_root=config,
+                lock_root=run / "locks" / "actor-registry")
+            result = TransportPrincipalBindings(
+                run, actor_registry=actors, config_root=config,
+                lock_root=run / "locks" / "transport-principal-bindings",
+            ).bind(
+                transport_profile_id=REMOTE_OAUTH,
+                issuer="https://issuer.example",
+                subject=payload["subject"],
+                client_id_or_azp="client-test",
+                actor_id=payload["actor_id"],
+            )
+        else:  # pragma: no cover - helper input is a closed set
+            raise AssertionError("unknown registry operation")
+        queue.put({
+            "label": payload["label"],
+            "pid": os.getpid(),
+            "success": True,
+            "created": result.get("created"),
+        })
+    except BaseException as exc:
+        queue.put({
+            "label": payload["label"],
+            "pid": os.getpid(),
+            "success": False,
+            "error_type": type(exc).__name__,
+            "error_code": getattr(exc, "code", None),
+        })
+
+
+def _ordered_actor_project_writer(config_root, run_root, label,
+                                  first_inside, contender_started, queue) -> None:
+    """Force B to contend while A holds the complete RMW transaction lock."""
+    class OrderedBindings(ActorProjectBindings):
+        def _acquire_lock(self):
+            if label == "b":
+                contender_started.set()
+            return super()._acquire_lock()
+
+        def _write_locked(self, bindings):
+            if label == "a":
+                first_inside.set()
+                if not contender_started.wait(timeout=10):
+                    raise TimeoutError("contending writer did not start")
+            return super()._write_locked(bindings)
+
+    try:
+        if label == "b" and not first_inside.wait(timeout=10):
+            raise TimeoutError("first writer did not enter the transaction")
+        result = OrderedBindings(
+            run_root, config_root=config_root,
+            lock_root=Path(run_root) / "locks" / "actor-project-bindings",
+        ).bind("ACTOR_" + label.upper(), "project:" + label)
+        queue.put({
+            "label": label,
+            "pid": os.getpid(),
+            "success": True,
+            "created": result["created"],
+        })
+    except BaseException as exc:
+        queue.put({
+            "label": label,
+            "pid": os.getpid(),
+            "success": False,
+            "error_type": type(exc).__name__,
+            "error_code": getattr(exc, "code", None),
+        })
+
+
+def _collect_process_reports(processes, queue):
+    for process in processes:
+        process.join(timeout=20)
+    hanging = [process for process in processes if process.is_alive()]
+    for process in hanging:
+        process.kill()
+        process.join(timeout=5)
+    assert hanging == []
+    assert [process.exitcode for process in processes] == [0] * len(processes)
+    reports = [queue.get(timeout=5) for _ in processes]
+    queue.close()
+    queue.join_thread()
+    return sorted(reports, key=lambda item: item["label"])
+
+
+def _run_registry_processes(config_root, run_root, operation, payloads):
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(len(payloads))
+    queue = context.Queue()
+    processes = [
+        context.Process(
+            target=_registry_writer_process,
+            args=(operation, str(config_root), str(run_root), payload,
+                  barrier, queue),
+        )
+        for payload in payloads
+    ]
+    for process in processes:
+        process.start()
+    return _collect_process_reports(processes, queue)
+
+
+def test_registry_rmw_lock_deterministically_prevents_two_process_lost_update(
+        tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    run = tmp_path / "run"
+    context = multiprocessing.get_context("spawn")
+    first_inside = context.Event()
+    contender_started = context.Event()
+    queue = context.Queue()
+    processes = [
+        context.Process(
+            target=_ordered_actor_project_writer,
+            args=(str(config), str(run), label, first_inside,
+                  contender_started, queue),
+        )
+        for label in ("a", "b")
+    ]
+    for process in processes:
+        process.start()
+    reports = _collect_process_reports(processes, queue)
+
+    assert all(report["success"] for report in reports)
+    assert all(report["created"] for report in reports)
+    assert len({report["pid"] for report in reports}) == 2
+    bindings = ActorProjectBindings(
+        run, config_root=config,
+        lock_root=run / "locks" / "actor-project-bindings")._load()
+    assert {(row["actor_id"], row["project_id"]) for row in bindings} == {
+        ("ACTOR_A", "project:a"), ("ACTOR_B", "project:b")}
+
+
+@pytest.mark.parametrize("registry", [
+    "actor", "actor_project", "transport",
+])
+def test_registry_distinct_entries_survive_two_process_writes(
+        tmp_path: Path, registry: str) -> None:
+    config = tmp_path / registry / "config"
+    run = tmp_path / registry / "run"
+    if registry == "actor":
+        payloads = [
+            {"label": label, "actor_id": "ACTOR_" + label.upper(),
+             "credential": secrets.token_urlsafe(24)}
+            for label in ("a", "b")
+        ]
+    elif registry == "actor_project":
+        payloads = [
+            {"label": label, "actor_id": "ACTOR_" + label.upper(),
+             "project_id": "project:" + label}
+            for label in ("a", "b")
+        ]
+    else:
+        actors = ActorRegistry(
+            run, config_root=config,
+            lock_root=run / "locks" / "actor-registry")
+        for label in ("a", "b"):
+            actors.provision_owner_credential(
+                "ACTOR_" + label.upper(), secrets.token_urlsafe(24))
+        payloads = [
+            {"label": label, "actor_id": "ACTOR_" + label.upper(),
+             "subject": "subject-" + label}
+            for label in ("a", "b")
+        ]
+
+    reports = _run_registry_processes(
+        config, run, registry, payloads)
+    assert all(report["success"] for report in reports)
+    assert all(report["created"] for report in reports)
+    assert len({report["pid"] for report in reports}) == 2
+    if registry == "actor":
+        persisted = set(ActorRegistry(
+            run, config_root=config,
+            lock_root=run / "locks" / "actor-registry")._load())
+        assert persisted == {"ACTOR_A", "ACTOR_B"}
+    elif registry == "actor_project":
+        persisted = ActorProjectBindings(
+            run, config_root=config,
+            lock_root=run / "locks" / "actor-project-bindings")._load()
+        assert {row["project_id"] for row in persisted} == {
+            "project:a", "project:b"}
+    else:
+        persisted = TransportPrincipalBindings(
+            run, actor_registry=actors, config_root=config,
+            lock_root=run / "locks" / "transport-principal-bindings").list()
+        assert {row["subject"] for row in persisted} == {
+            "subject-a", "subject-b"}
+
+
+def test_registry_bounded_six_process_pressure_preserves_every_success(
+        tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    run = tmp_path / "run"
+    expected = set()
+    for round_index in range(4):
+        payloads = []
+        for process_index in range(6):
+            actor_id = f"PRESSURE_{round_index}_{process_index}"
+            project_id = f"project:pressure-{round_index}-{process_index}"
+            expected.add((actor_id, project_id))
+            payloads.append({
+                "label": f"{round_index}-{process_index}",
+                "actor_id": actor_id,
+                "project_id": project_id,
+            })
+        reports = _run_registry_processes(
+            config, run, "actor_project", payloads)
+        assert all(report["success"] for report in reports)
+        assert all(report["created"] for report in reports)
+
+    persisted = ActorProjectBindings(
+        run, config_root=config,
+        lock_root=run / "locks" / "actor-project-bindings")._load()
+    assert {(row["actor_id"], row["project_id"]) for row in persisted} \
+        == expected
+
+
+def test_registry_same_key_semantics_remain_idempotent_or_conflict(
+        tmp_path: Path) -> None:
+    project_config = tmp_path / "project-same" / "config"
+    project_run = tmp_path / "project-same" / "run"
+    same_project = [
+        {"label": label, "project_id": "project:same", "title": "Same"}
+        for label in ("a", "b")
+    ]
+    same_reports = _run_registry_processes(
+        project_config, project_run, "project", same_project)
+    assert all(report["success"] for report in same_reports)
+    assert sorted(report["created"] for report in same_reports) == [False, True]
+
+    conflict_config = tmp_path / "project-conflict" / "config"
+    conflict_run = tmp_path / "project-conflict" / "run"
+    project_conflicts = [
+        {"label": label, "project_id": "project:conflict",
+         "title": "Title " + label.upper()}
+        for label in ("a", "b")
+    ]
+    conflict_reports = _run_registry_processes(
+        conflict_config, conflict_run, "project", project_conflicts)
+    assert sum(report["success"] for report in conflict_reports) == 1
+    rejected = next(report for report in conflict_reports
+                    if not report["success"])
+    assert rejected["error_code"] == "PROJECT_IDENTITY_CONFLICT"
+    winner = next(report for report in conflict_reports if report["success"])
+    persisted_project = ProjectRegistry(
+        conflict_config,
+        lock_root=conflict_run / "locks" / "project-registry",
+    ).show("project:conflict")
+    assert persisted_project["title"] == "Title " + winner["label"].upper()
+
+    actor_config = tmp_path / "actor-conflict" / "config"
+    actor_run = tmp_path / "actor-conflict" / "run"
+    credentials = {label: secrets.token_urlsafe(24) for label in ("a", "b")}
+    actor_conflicts = [
+        {"label": label, "actor_id": "ACTOR_CONFLICT",
+         "credential": credentials[label]}
+        for label in ("a", "b")
+    ]
+    actor_reports = _run_registry_processes(
+        actor_config, actor_run, "actor", actor_conflicts)
+    assert sum(report["success"] for report in actor_reports) == 1
+    actor_rejected = next(report for report in actor_reports
+                          if not report["success"])
+    assert actor_rejected["error_code"] == "ACTOR_CREDENTIAL_CONFLICT"
+    actor_winner = next(report for report in actor_reports
+                        if report["success"])
+    actor_store = ActorRegistry(
+        actor_run, config_root=actor_config,
+        lock_root=actor_run / "locks" / "actor-registry")
+    assert actor_store.authenticate(
+        credentials[actor_winner["label"]])["actor_id"] == "ACTOR_CONFLICT"
+    with pytest.raises(ActorRegistryError) as invalid:
+        actor_store.authenticate(credentials[actor_rejected["label"]])
+    assert invalid.value.code == "ACTOR_CREDENTIAL_INVALID"
+
+    binding_config = tmp_path / "binding-same" / "config"
+    binding_run = tmp_path / "binding-same" / "run"
+    same_binding = [
+        {"label": label, "actor_id": "ACTOR_SAME",
+         "project_id": "project:same"}
+        for label in ("a", "b")
+    ]
+    binding_reports = _run_registry_processes(
+        binding_config, binding_run, "actor_project", same_binding)
+    assert all(report["success"] for report in binding_reports)
+    assert sorted(report["created"] for report in binding_reports) == [False, True]
+
+    transport_config = tmp_path / "transport-same" / "config"
+    transport_run = tmp_path / "transport-same" / "run"
+    transport_actors = ActorRegistry(
+        transport_run, config_root=transport_config,
+        lock_root=transport_run / "locks" / "actor-registry")
+    transport_actors.provision_owner_credential(
+        "ACTOR_SAME", secrets.token_urlsafe(24))
+    same_transport = [
+        {"label": label, "actor_id": "ACTOR_SAME",
+         "subject": "subject-same"}
+        for label in ("a", "b")
+    ]
+    transport_reports = _run_registry_processes(
+        transport_config, transport_run, "transport", same_transport)
+    assert sum(report["success"] for report in transport_reports) == 1
+    transport_rejected = next(report for report in transport_reports
+                              if not report["success"])
+    assert transport_rejected["error_code"] == \
+        "TRANSPORT_BINDING_ALREADY_EXISTS"
+    transport_rows = TransportPrincipalBindings(
+        transport_run, actor_registry=transport_actors,
+        config_root=transport_config,
+        lock_root=transport_run / "locks" / "transport-principal-bindings",
+    ).list()
+    assert len(transport_rows) == 1
+    assert transport_rows[0]["actor_id"] == "ACTOR_SAME"
+
+
+def test_registry_reads_create_no_paths_or_writer_locks(
+        tmp_path: Path) -> None:
+    state = tmp_path / "read-only-state"
+    config = state / "config"
+    run = state / "run"
+    project_store = ProjectRegistry(
+        config, lock_root=run / "locks" / "project-registry")
+    actor_store = ActorRegistry(run, config_root=config)
+    binding_store = ActorProjectBindings(run, config_root=config)
+    transport_store = TransportPrincipalBindings(
+        run, actor_registry=actor_store, config_root=config)
+
+    assert project_store.show("project:absent") is None
+    assert actor_store.show("ACTOR_ABSENT")["registered"] is False
+    assert binding_store.check("ACTOR_ABSENT", "project:absent") is False
+    assert binding_store.list_for_actor("ACTOR_ABSENT") == []
+    assert binding_store.list_for_project("project:absent") == []
+    assert transport_store.list() == []
+    assert not state.exists()
+
+
+def test_registry_files_and_independent_locks_follow_five_root_routing(
+        tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    config = state / "config"
+    run = state / "run"
+    credential = secrets.token_urlsafe(24)
+    project_store = ProjectRegistry(
+        config, lock_root=run / "locks" / "project-registry")
+    actor_store = ActorRegistry(run, config_root=config)
+    binding_store = ActorProjectBindings(run, config_root=config)
+    transport_store = TransportPrincipalBindings(
+        run, actor_registry=actor_store, config_root=config)
+
+    project_store.register("project:routing", title="Routing")
+    actor_store.provision_owner_credential("ACTOR_ROUTING", credential)
+    binding_store.bind("ACTOR_ROUTING", "project:routing")
+    transport_store.bind(
+        transport_profile_id=REMOTE_OAUTH,
+        issuer="https://issuer.example",
+        subject="routing-subject",
+        client_id_or_azp="routing-client",
+        actor_id="ACTOR_ROUTING",
+    )
+
+    assert {path.name for path in config.glob("*.json")} == {
+        "project-registry.json", "actor-registry.json",
+        "actor-project-bindings.json", "transport-principal-bindings.json",
+    }
+    lock_owners = {
+        "project-registry", "actor-registry", "actor-project-bindings",
+        "transport-principal-bindings",
+    }
+    assert all(
+        (run / "locks" / owner / "writer.lock").is_file()
+        for owner in lock_owners)
+    assert not list(run.rglob("*.json"))
+    assert not list(config.rglob("writer.lock"))
+    assert not any(config.joinpath(name).exists() for name in (
+        "actor-registry-lock", "actor-project-bindings-lock",
+        "transport-principal-bindings-lock",
+    ))
+    assert all(
+        credential.encode("utf-8") not in path.read_bytes()
+        for root in (config, run)
+        for path in root.rglob("*") if path.is_file())
+
+
+def test_registry_exception_releases_lock_for_next_writer(
+        tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    run = tmp_path / "run"
+    lock_root = run / "locks" / "actor-project-bindings"
+
+    class FailingBindings(ActorProjectBindings):
+        def _write_locked(self, bindings):
+            raise RuntimeError("controlled persistence failure")
+
+    failing = FailingBindings(
+        run, config_root=config, lock_root=lock_root)
+    with pytest.raises(RuntimeError, match="controlled persistence failure"):
+        failing.bind("ACTOR_FAIL", "project:fail")
+    assert failing._lock.held is False
+
+    succeeding = ActorProjectBindings(
+        run, config_root=config, lock_root=lock_root)
+    assert succeeding.bind(
+        "ACTOR_RECOVER", "project:recover")["created"] is True
