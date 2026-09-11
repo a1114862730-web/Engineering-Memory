@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -42,8 +43,10 @@ from console_runtime.canonical import CanonicalSession
 from console_runtime.health import build_health
 from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.paths import ResolvedEmhRoots
-from console_runtime.setup import classify_setup_state
-from console_runtime.actor_registry import AGENT_REGISTRY_VERSION
+from console_runtime.setup import (
+    StateGenesisError, classify_setup_state, initialize_setup_state,
+)
+from console_runtime.actor_registry import AGENT_REGISTRY_VERSION, ActorRegistry
 from console_runtime.actor_project_bindings import BINDING_REGISTRY_VERSION
 from console_runtime.projects import PROJECT_REGISTRY_VERSION
 from runtime.engine import JournalEngine
@@ -967,3 +970,230 @@ def test_routed_gateway_write_chain_uses_data_config_and_run_by_ownership(
         "candidates.jsonl", "goal-ledger.jsonl", "actor-registry.json",
         "actor-project-bindings.json", "project-registry.json",
     } for path in roots.run_root.rglob("*"))
+
+
+# ---------------------------------------------------------------------------
+# Package 3: bounded State Genesis
+# ---------------------------------------------------------------------------
+
+
+def _genesis(
+        roots: ResolvedEmhRoots, credential: str, *,
+        project_id: str = "project:genesis-test",
+        actor_id: str = "GENESIS_OWNER", **kwargs):
+    return initialize_setup_state(
+        roots, project_id=project_id, actor_id=actor_id,
+        actor_role="OWNER", credential=credential, **kwargs)
+
+
+def _authority_files(roots: ResolvedEmhRoots) -> dict[str, str]:
+    names = [
+        roots.canonical_root / "events.jsonl",
+        roots.canonical_root / "checkpoint_head.json",
+        roots.config_root / "project-registry.json",
+        roots.config_root / "actor-registry.json",
+        roots.config_root / "actor-project-bindings.json",
+    ]
+    return {
+        str(path.relative_to(roots.state_root)): hashlib.sha256(
+            path.read_bytes()).hexdigest()
+        for path in names
+    }
+
+
+def test_genesis_owner_supplied_credential_is_verifier_only_and_revalidates(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+    result = _genesis(roots, credential)
+    persisted = (roots.config_root / "actor-registry.json").read_text(
+        encoding="utf-8")
+    assert result["credential_delivery"] == "COMPLETED_REDACTED"
+    assert credential not in persisted
+    record = json.loads(persisted)["actors"]["GENESIS_OWNER"]
+    assert record["credential_salt"]
+    assert record["credential_verifier"]
+    registry = ActorRegistry(
+        config_root=roots.config_root,
+        lock_root=roots.lock_path("actor-registry"))
+    assert registry.authenticate(credential)["actor_id"] == "GENESIS_OWNER"
+    with pytest.raises(Exception) as rejected:
+        registry.authenticate(secrets.token_urlsafe(32))
+    assert getattr(rejected.value, "code", None) == "ACTOR_CREDENTIAL_INVALID"
+    assert credential not in json.dumps(result)
+
+
+def test_genesis_complete_rerun_five_times_is_byte_idempotent(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+    first = _genesis(roots, credential)
+    before = _snapshot(roots.state_root)
+    authority = _authority_files(roots)
+    for _index in range(5):
+        repeated = _genesis(roots, credential)
+        assert repeated["status"] == "OK"
+        assert repeated["authority_changed"] is False
+        assert repeated["canonical_revision"] == first["canonical_revision"]
+    assert _snapshot(roots.state_root) == before
+    assert _authority_files(roots) == authority
+
+
+@pytest.mark.parametrize(
+    "crash_step",
+    ["canonical", "project_registry", "actor_registry", "actor_project_binding"],
+)
+def test_genesis_crash_after_each_durable_step_resumes_monotonically(
+        tmp_path: Path, crash_step: str) -> None:
+    roots = _setup_roots(tmp_path / crash_step)
+    credential = secrets.token_urlsafe(32)
+
+    def crash(step):
+        if step == crash_step:
+            raise RuntimeError("INJECTED_CRASH")
+
+    with pytest.raises(RuntimeError, match="INJECTED_CRASH"):
+        _genesis(roots, credential, _after_step=crash)
+    resumed = _genesis(roots, credential)
+    assert resumed["status"] == "OK"
+    assert resumed["state_after"] == "RECOGNIZED_COMPLETE_EMH"
+    events = (roots.canonical_root / "events.jsonl").read_text(
+        encoding="utf-8").splitlines()
+    assert len(events) == 1
+    assert _genesis(roots, credential)["authority_changed"] is False
+
+
+def test_genesis_crash_after_actor_rejects_wrong_owner_credential_without_delta(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+
+    def crash(step):
+        if step == "actor_registry":
+            raise RuntimeError("INJECTED_CRASH")
+
+    with pytest.raises(RuntimeError, match="INJECTED_CRASH"):
+        _genesis(roots, credential, _after_step=crash)
+    before = _snapshot(roots.state_root)
+    with pytest.raises(StateGenesisError) as rejected:
+        _genesis(roots, secrets.token_urlsafe(32))
+    assert rejected.value.code == "ACTOR_CREDENTIAL_CONFLICT"
+    assert _snapshot(roots.state_root) == before
+
+
+@pytest.mark.parametrize(
+    "project_id, actor_id, expected",
+    [
+        ("project:other", "GENESIS_OWNER", "PROJECT_IDENTITY_CONFLICT"),
+        ("project:genesis-test", "OTHER_OWNER", "ACTOR_IDENTITY_CONFLICT"),
+    ],
+)
+def test_genesis_complete_identity_conflicts_are_zero_mutation(
+        tmp_path: Path, project_id: str, actor_id: str, expected: str) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+    _genesis(roots, credential)
+    before = _snapshot(roots.state_root)
+    with pytest.raises(StateGenesisError) as rejected:
+        _genesis(
+            roots, credential, project_id=project_id, actor_id=actor_id)
+    assert rejected.value.code == expected
+    assert _snapshot(roots.state_root) == before
+
+
+def test_genesis_admission_toctou_unknown_content_is_preserved(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+
+    def insert_unknown(step):
+        if step == "canonical":
+            roots.state_root.mkdir(parents=True)
+            (roots.state_root / "user-file.txt").write_text(
+                "owner content", encoding="utf-8")
+
+    with pytest.raises(StateGenesisError) as rejected:
+        _genesis(roots, credential, _before_step=insert_unknown)
+    assert rejected.value.code == "UNKNOWN_STATE_CONTENT"
+    assert (roots.state_root / "user-file.txt").read_text(
+        encoding="utf-8") == "owner content"
+    assert not roots.canonical_root.exists()
+
+
+def test_genesis_root_alias_change_before_registry_write_fails_closed(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+
+    def alias_config(step):
+        if step == "project_registry":
+            try:
+                os.symlink(
+                    roots.data_root, roots.config_root,
+                    target_is_directory=True)
+            except OSError as exc:
+                pytest.fail(
+                    "System Temp root alias fixture unavailable: "
+                    f"{type(exc).__name__}")
+
+    with pytest.raises(StateGenesisError) as rejected:
+        _genesis(roots, credential, _before_step=alias_config)
+    assert rejected.value.code == "ROOT_ALIAS_AMBIGUOUS"
+    assert not (roots.config_root / "project-registry.json").exists()
+
+
+def test_genesis_unprovable_partial_requires_instance_binding_contract(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    (roots.data_root / "candidates").mkdir(parents=True)
+    before = _snapshot(roots.state_root)
+    with pytest.raises(StateGenesisError) as rejected:
+        _genesis(roots, secrets.token_urlsafe(32))
+    assert rejected.value.code == \
+        "STATE_GENESIS_INSTANCE_BINDING_CONTRACT_REQUIRED"
+    assert _snapshot(roots.state_root) == before
+
+
+def test_genesis_run_root_contains_no_persistent_authority_files(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    _genesis(roots, secrets.token_urlsafe(32))
+    forbidden = {
+        "project-registry.json", "actor-registry.json",
+        "actor-project-bindings.json", "transport-principal-bindings.json",
+        "candidates.jsonl", "goal-ledger.jsonl",
+    }
+    assert not any(
+        path.name in forbidden for path in roots.run_root.rglob("*")
+        if path.is_file())
+
+
+def test_genesis_cli_stdin_is_redacted_and_noninteractive_requires_flag(
+        tmp_path: Path) -> None:
+    roots = _setup_roots(tmp_path)
+    credential = secrets.token_urlsafe(32)
+    common = [
+        sys.executable, "-B", str(WORKSPACE / "console" / "emh.py"),
+        "setup", "init", "--state-root", str(roots.state_root),
+        "--install-root", str(roots.install_root),
+        "--resource-root", str(roots.resource_root),
+        "--project-id", "project:cli-genesis", "--actor-id", "CLI_OWNER",
+        "--actor-role", "OWNER",
+    ]
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith(("EMH_", "PYTHON", "GIT_"))}
+    environment.update(PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+    blocked = subprocess.run(
+        common, input="", text=True, encoding="utf-8", env=environment,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    assert blocked.returncode == 2
+    assert json.loads(blocked.stdout)["reason_code"] == "INTERACTIVE_TTY_REQUIRED"
+    completed = subprocess.run(
+        [*common, "--credential-stdin"], input=credential + "\n",
+        text=True, encoding="utf-8", env=environment,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    assert completed.returncode == 0
+    assert json.loads(completed.stdout)["credential_delivery"] == \
+        "COMPLETED_REDACTED"
+    assert credential not in completed.stdout
+    assert credential not in completed.stderr

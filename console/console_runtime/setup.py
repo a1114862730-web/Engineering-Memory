@@ -4,14 +4,27 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from datetime import datetime, timezone
 
 from runtime.checkpoint import CheckpointStore
+from runtime.engine import JournalEngine
+from runtime.ids import new_event_id, ulid
 from runtime.journal import JournalStore
+from runtime.fts5_discovery import Fts5DiscoveryIndex
+from runtime.readmodel_builder import ReadModelBuilder
+from runtime.sqlite_projection import SQLiteProjection
 
 from .actor_project_bindings import BINDING_FILENAME, BINDING_REGISTRY_VERSION
-from .actor_registry import AGENT_REGISTRY_VERSION, REGISTRY_FILENAME as ACTOR_REGISTRY
+from .actor_project_bindings import ActorProjectBindings
+from .actor_registry import (
+    AGENT_REGISTRY_VERSION, REGISTRY_FILENAME as ACTOR_REGISTRY,
+    ActorRegistry, ActorRegistryError, normalize_actor_id,
+)
 from .paths import ResolvedEmhRoots
-from .projects import PROJECT_REGISTRY_VERSION, REGISTRY_FILENAME as PROJECT_REGISTRY
+from .projects import (
+    PROJECT_REGISTRY_VERSION, REGISTRY_FILENAME as PROJECT_REGISTRY,
+    ProjectRegistry, ProjectRegistryError,
+)
 from .transport_principal_bindings import (
     BINDING_FILENAME as TRANSPORT_BINDING_REGISTRY,
     BINDING_STORE_VERSION as TRANSPORT_BINDING_STORE_VERSION,
@@ -19,6 +32,7 @@ from .transport_principal_bindings import (
 
 
 SCHEMA_VERSION = "EMH_SETUP_STATE_CLASSIFICATION_V1"
+GENESIS_SCHEMA_VERSION = "EMH_STATE_GENESIS_V1"
 STATE_CLASSES = (
     "ABSENT", "EMPTY", "RECOGNIZED_COMPLETE_EMH",
     "RECOGNIZED_PARTIAL_EMH", "UNKNOWN_CONTENT",
@@ -59,6 +73,13 @@ class _ClassificationIssue(Exception):
         super().__init__(reason_code)
         self.state_class = state_class
         self.reason_code = reason_code
+        self.evidence = evidence or {}
+
+
+class StateGenesisError(ValueError):
+    def __init__(self, code, message, *, evidence=None):
+        super().__init__(message)
+        self.code = code
         self.evidence = evidence or {}
 
 
@@ -424,3 +445,390 @@ def classify_setup_state(roots):
     except _ClassificationIssue as issue:
         evidence = [issue.evidence] if issue.evidence else []
         return _decision(roots, issue.state_class, [issue.reason_code], evidence)
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat(
+        timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _project_room(project_id, room_id):
+    return {
+        "room_id": room_id,
+        "room_type": "PROJECT",
+        "title": project_id,
+        "status": "ACTIVE",
+        "project_id": project_id,
+        "parent_room_id": None,
+        "description": "State Genesis V1 project room",
+        "created_at": _now_iso(),
+        "closed_at": None,
+        "archived_at": None,
+        "default_detail_search": True,
+        "catalog_discoverable": True,
+        "summary_readable": True,
+        "sensitivity_class": "PUBLIC",
+        "authority_scope": "ROOM",
+        "schema_version": "0.1",
+        "extensions": {},
+    }
+
+
+def _load_canonical_identity(roots):
+    engine = JournalEngine(str(roots.canonical_root))
+    try:
+        engine.open(read_only=True)
+        events = list(engine.journal.events)
+        rooms = []
+        for event in events:
+            payload = event.get("payload") or {}
+            entity = payload.get("entity") or {}
+            if (event.get("event_type") == "ENTITY_CREATED"
+                    and payload.get("entity_type") == "ROOM"):
+                rooms.append(entity)
+        return {
+            "events": events,
+            "rooms": rooms,
+            "revision": engine.canonical_revision(),
+            "checkpoint": engine.checkpoints.latest,
+        }
+    finally:
+        engine.close()
+
+
+def _assert_genesis_partial_identity(roots, project_id, actor_id):
+    if not _canonical_complete(roots.canonical_root):
+        raise StateGenesisError(
+            "STATE_GENESIS_INSTANCE_BINDING_CONTRACT_REQUIRED",
+            "partial state lacks a complete canonical genesis identity")
+    identity = _load_canonical_identity(roots)
+    events = identity["events"]
+    if len(events) != 1:
+        raise StateGenesisError(
+            "STATE_GENESIS_INSTANCE_BINDING_CONTRACT_REQUIRED",
+            "partial state is not the unique initial genesis event")
+    event = events[0]
+    payload = event.get("payload") or {}
+    room = payload.get("entity") or {}
+    if (event.get("event_type") != "ENTITY_CREATED"
+            or event.get("producer") != "SYSTEM"
+            or payload.get("entity_type") != "ROOM"
+            or room.get("room_type") != "PROJECT"
+            or room.get("status") != "ACTIVE"
+            or room.get("default_detail_search") is not True):
+        raise StateGenesisError(
+            "STATE_GENESIS_INSTANCE_BINDING_CONTRACT_REQUIRED",
+            "partial canonical state is not a State Genesis initial room")
+    if room.get("project_id") != project_id:
+        raise StateGenesisError(
+            "PROJECT_IDENTITY_CONFLICT",
+            "canonical project identity conflicts with setup input")
+    if event.get("actor") != actor_id:
+        raise StateGenesisError(
+            "ACTOR_IDENTITY_CONFLICT",
+            "canonical genesis actor conflicts with setup input")
+    return identity
+
+
+def _assert_complete_identity(roots, project_id, actor_id, credential):
+    identity = _load_canonical_identity(roots)
+    active = [
+        room for room in identity["rooms"]
+        if room.get("room_type") == "PROJECT"
+        and room.get("status") == "ACTIVE"
+        and room.get("default_detail_search") is True
+    ]
+    if len(active) != 1 or active[0].get("project_id") != project_id:
+        raise StateGenesisError(
+            "PROJECT_IDENTITY_CONFLICT",
+            "canonical project identity conflicts with setup input")
+    projects = ProjectRegistry(
+        roots.config_root, lock_root=roots.lock_path("project-registry"))
+    project_records = projects._load()
+    if set(project_records) != {project_id}:
+        raise StateGenesisError(
+            "PROJECT_IDENTITY_CONFLICT",
+            "project registry conflicts with setup input")
+    actors = ActorRegistry(
+        config_root=roots.config_root,
+        lock_root=roots.lock_path("actor-registry"))
+    actor_records = actors._load()
+    if set(actor_records) != {actor_id}:
+        raise StateGenesisError(
+            "ACTOR_IDENTITY_CONFLICT",
+            "actor registry conflicts with setup input")
+    if not actors._credential_matches(actor_records[actor_id], credential):
+        raise StateGenesisError(
+            "ACTOR_CREDENTIAL_CONFLICT",
+            "owner credential does not match the existing verifier")
+    bindings = ActorProjectBindings(
+        config_root=roots.config_root,
+        lock_root=roots.lock_path("actor-project-bindings"))
+    if not bindings.check(actor_id, project_id):
+        raise StateGenesisError(
+            "ACTOR_PROJECT_BINDING_CONFLICT",
+            "actor-project binding conflicts with setup input")
+    return identity
+
+
+def _assert_partial_registries(roots, project_id, actor_id, credential):
+    project_owner = ProjectRegistry(
+        roots.config_root, lock_root=roots.lock_path("project-registry"))
+    projects = project_owner._load()
+    if projects and (set(projects) != {project_id}
+                     or projects[project_id].get("project_id") != project_id):
+        raise StateGenesisError(
+            "PROJECT_IDENTITY_CONFLICT",
+            "partial project registry conflicts with setup input")
+    actor_owner = ActorRegistry(
+        config_root=roots.config_root,
+        lock_root=roots.lock_path("actor-registry"))
+    actors = actor_owner._load()
+    if actors:
+        if set(actors) != {actor_id}:
+            raise StateGenesisError(
+                "ACTOR_IDENTITY_CONFLICT",
+                "partial actor registry conflicts with setup input")
+        if not actor_owner._credential_matches(actors[actor_id], credential):
+            raise StateGenesisError(
+                "ACTOR_CREDENTIAL_CONFLICT",
+                "owner credential does not match the existing verifier")
+    binding_owner = ActorProjectBindings(
+        config_root=roots.config_root,
+        lock_root=roots.lock_path("actor-project-bindings"))
+    existing = binding_owner._load()
+    if existing and not (
+            len(existing) == 1
+            and existing[0].get("actor_id") == actor_id
+            and existing[0].get("project_id") == project_id):
+        raise StateGenesisError(
+            "ACTOR_PROJECT_BINDING_CONFLICT",
+            "partial actor-project binding conflicts with setup input")
+
+
+def _guard_for_step(roots, project_id, actor_id, credential, allowed):
+    result = classify_setup_state(roots)
+    if result["state_class"] not in allowed:
+        code = (result.get("reason_codes") or ["STATE_GENESIS_ADMISSION_BLOCKED"])[0]
+        raise StateGenesisError(code, "state genesis admission re-check failed")
+    if result["state_class"] == "RECOGNIZED_PARTIAL_EMH":
+        _assert_genesis_partial_identity(roots, project_id, actor_id)
+        _assert_partial_registries(roots, project_id, actor_id, credential)
+    return result
+
+
+def _create_canonical_genesis(roots, project_id, actor_id):
+    engine = JournalEngine(str(roots.canonical_root))
+    try:
+        engine.open()
+        room = _project_room(project_id, "ROOM-" + ulid())
+        event = engine.append_event(
+            event_id=new_event_id(), event_type="ENTITY_CREATED",
+            producer="SYSTEM", actor=actor_id,
+            payload={
+                "entity_type": "ROOM",
+                "entity_id": room["room_id"],
+                "entity": room,
+            })
+        checkpoint = engine.create_checkpoint()
+        return {
+            "event_id": event["event_id"],
+            "room_id": room["room_id"],
+            "checkpoint_id": checkpoint["checkpoint_id"],
+            "canonical_revision": "journal:" + checkpoint["checkpoint_digest"],
+        }
+    finally:
+        engine.close()
+
+
+def _derived_current(roots):
+    from .candidate_store import CandidateStore
+    from .health import build_health
+    health = build_health(
+        canonical_root_dir=str(roots.canonical_root),
+        run_dir_path=str(roots.run_root),
+        readmodel_dir_path=str(roots.readmodel_root),
+        store=CandidateStore(
+            roots.candidate_store_path, read_only=True,
+            lock_root=roots.lock_path("candidates")),
+    )
+    return (
+        health.get("canonical", {}).get("health") != "ERROR"
+        and health.get("sqlite") == "CURRENT_AT_CHECKPOINT"
+        and health.get("fts") == "CURRENT_AT_PROJECTION"
+        and health.get("read_model", {}).get("status") == "OK"
+    )
+
+
+def _ensure_derived(roots):
+    if _derived_current(roots):
+        return False
+    identity = _load_canonical_identity(roots)
+    checkpoint = identity["checkpoint"]
+    projection = SQLiteProjection(str(roots.canonical_root))
+    fts = None
+    try:
+        projection.rebuild(identity["events"], checkpoint)
+        fts = Fts5DiscoveryIndex(
+            str(roots.canonical_root), projection=projection)
+        fts.rebuild()
+        ReadModelBuilder(
+            projection, output_dir=str(roots.readmodel_root)).build()
+    finally:
+        if fts is not None:
+            fts.close()
+        projection.close()
+    return True
+
+
+def _acceptance(roots, project_id):
+    from .bootstrap import ENGINEERING_CONTEXT_READY, restore_engineering_context
+    from .candidate_store import CandidateStore
+    from .health import build_health
+    from .orchestrator import OrchestratorGateway
+    health = build_health(
+        canonical_root_dir=str(roots.canonical_root),
+        run_dir_path=str(roots.run_root),
+        readmodel_dir_path=str(roots.readmodel_root),
+        store=CandidateStore(
+            roots.candidate_store_path, read_only=True,
+            lock_root=roots.lock_path("candidates")),
+        project_id=project_id,
+    )
+    bootstrap = restore_engineering_context(
+        OrchestratorGateway(root_routes=roots, read_only=True), project_id)
+    safe = (
+        health.get("canonical", {}).get("health") != "ERROR"
+        and health.get("sqlite") == "CURRENT_AT_CHECKPOINT"
+        and health.get("fts") == "CURRENT_AT_PROJECTION"
+        and health.get("read_model", {}).get("status") == "OK"
+    )
+    if not safe or bootstrap.get("status") != ENGINEERING_CONTEXT_READY:
+        raise StateGenesisError(
+            "STATE_GENESIS_ACCEPTANCE_NOT_READY",
+            "synthetic state health or bootstrap is not ready")
+    return {
+        "health_safe": True,
+        "bootstrap_status": bootstrap["status"],
+        "canonical_revision": bootstrap.get("canonical_revision"),
+    }
+
+
+def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
+                           credential, _before_step=None, _after_step=None):
+    """Build or monotonically resume one explicitly routed empty EMH state."""
+    if not isinstance(roots, ResolvedEmhRoots):
+        raise TypeError("roots must be ResolvedEmhRoots")
+    if not isinstance(project_id, str) or not project_id.startswith("project:"):
+        raise StateGenesisError("INVALID_PROJECT_ID", "project_id is required")
+    actor_id = normalize_actor_id(actor_id)
+    if not isinstance(actor_role, str) or not actor_role.strip() \
+            or len(actor_role.strip()) > 64:
+        raise StateGenesisError("INVALID_ACTOR_ROLE", "actor_role is required")
+    ActorRegistry._validate_credential(credential)
+    initial = classify_setup_state(roots)
+    state_before = initial["state_class"]
+    if initial["status"] == "BLOCKED":
+        code = (initial.get("reason_codes") or ["STATE_GENESIS_ADMISSION_BLOCKED"])[0]
+        raise StateGenesisError(code, "state genesis admission failed")
+    if state_before == "RECOGNIZED_PARTIAL_EMH":
+        _assert_genesis_partial_identity(roots, project_id, actor_id)
+        _assert_partial_registries(roots, project_id, actor_id, credential)
+    elif state_before == "RECOGNIZED_COMPLETE_EMH":
+        identity = _assert_complete_identity(
+            roots, project_id, actor_id, credential)
+        derived_changed = _ensure_derived(roots)
+        acceptance = _acceptance(roots, project_id)
+        return {
+            "schema_version": GENESIS_SCHEMA_VERSION,
+            "status": "OK",
+            "operation": "STATE_GENESIS",
+            "state_before": state_before,
+            "state_after": state_before,
+            "project_id": project_id,
+            "actor_id": actor_id,
+            "actor_role": actor_role.strip(),
+            "credential_delivery": "COMPLETED_REDACTED",
+            "canonical_revision": identity["revision"],
+            "changed": derived_changed,
+            "authority_changed": False,
+            "completed_steps": [],
+            **acceptance,
+        }
+    elif state_before not in ("ABSENT", "EMPTY"):
+        raise StateGenesisError(
+            "STATE_GENESIS_ADMISSION_BLOCKED",
+            "state class is not admitted for genesis")
+
+    completed = []
+    canonical_revision = None
+
+    if state_before in ("ABSENT", "EMPTY"):
+        if _before_step is not None:
+            _before_step("canonical")
+        _guard_for_step(roots, project_id, actor_id, credential, {"ABSENT", "EMPTY"})
+        canonical = _create_canonical_genesis(roots, project_id, actor_id)
+        canonical_revision = canonical["canonical_revision"]
+        completed.append("CANONICAL_GENESIS")
+        if _after_step is not None:
+            _after_step("canonical")
+
+    def prepare(step):
+        if _before_step is not None:
+            _before_step(step)
+        result = _guard_for_step(
+            roots, project_id, actor_id, credential,
+            {"RECOGNIZED_PARTIAL_EMH"})
+        return result
+
+    prepare("project_registry")
+    ProjectRegistry(
+        roots.config_root,
+        lock_root=roots.lock_path("project-registry")).register(project_id)
+    completed.append("PROJECT_REGISTRY")
+    if _after_step is not None:
+        _after_step("project_registry")
+
+    prepare("actor_registry")
+    ActorRegistry(
+        config_root=roots.config_root,
+        lock_root=roots.lock_path("actor-registry")).provision_owner_credential(
+            actor_id, credential)
+    completed.append("ACTOR_REGISTRY_VERIFIER")
+    if _after_step is not None:
+        _after_step("actor_registry")
+
+    prepare("actor_project_binding")
+    ActorProjectBindings(
+        config_root=roots.config_root,
+        lock_root=roots.lock_path("actor-project-bindings")).bind(
+            actor_id, project_id)
+    completed.append("ACTOR_PROJECT_BINDING")
+    if _after_step is not None:
+        _after_step("actor_project_binding")
+
+    final = classify_setup_state(roots)
+    if final["state_class"] != "RECOGNIZED_COMPLETE_EMH":
+        raise StateGenesisError(
+            "STATE_GENESIS_FINAL_CLASSIFICATION_FAILED",
+            "minimum authority set did not classify complete")
+    identity = _assert_complete_identity(roots, project_id, actor_id, credential)
+    canonical_revision = canonical_revision or identity["revision"]
+    _ensure_derived(roots)
+    acceptance = _acceptance(roots, project_id)
+    return {
+        "schema_version": GENESIS_SCHEMA_VERSION,
+        "status": "OK",
+        "operation": "STATE_GENESIS",
+        "state_before": state_before,
+        "state_after": final["state_class"],
+        "project_id": project_id,
+        "actor_id": actor_id,
+        "actor_role": actor_role.strip(),
+        "credential_delivery": "COMPLETED_REDACTED",
+        "canonical_revision": canonical_revision,
+        "changed": True,
+        "authority_changed": True,
+        "completed_steps": completed,
+        **acceptance,
+    }

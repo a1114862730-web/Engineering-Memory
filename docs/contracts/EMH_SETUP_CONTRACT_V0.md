@@ -200,3 +200,89 @@ is exact and is observed for both transient and final filesystem delta. Package
 The shipped private Runtime manifest includes the classifier, and Artifact-only
 probing must use the Artifact's Python and CLI from a foreign working directory
 without a source checkout or repository virtual environment.
+
+## 11. Package 3 State Genesis admission
+
+`emh setup init` is the only Package 3 orchestration entry. It accepts explicit
+State, Install, Resource, Project, Actor, and Actor role inputs. Data, Config,
+and Run may be explicit or derived through the same `ResolvedEmhRoots` used by
+`setup status`. It never consults the current directory, a Production Registry,
+or source-tree state to infer an identity.
+
+Only `ABSENT` and `EMPTY` are initial-write admissions. A completed instance is
+revalidated and returns a no-authority-change result. A Partial instance may be
+resumed only when the existing initial Canonical event mechanically binds the
+same explicit Project and Actor and every present Registry object is consistent
+with them. An arbitrary Partial returns
+`STATE_GENESIS_INSTANCE_BINDING_CONTRACT_REQUIRED`; Setup does not create a
+transaction or instance marker in Package 3.
+
+Before every durable step, Setup repeats root/admission classification. Unknown
+content, changed aliases, mixed roots, invalid Registries, or identity conflicts
+fail closed before that step. No automatic repair, rename, overwrite, identity
+replacement, or Canonical reset is permitted.
+
+## 12. Owner-supplied Actor credential contract
+
+State Genesis credentials are `OWNER_SUPPLIED_ONLY`. State Genesis never
+generates, rotates, reconstructs, or reissues an Actor credential. The only
+authorized carriers are:
+
+- hidden interactive TTY input; and
+- explicit `--credential-stdin` mode for non-interactive execution and Artifact
+  acceptance.
+
+Command-line credential values, environment variables, stdout, stderr, JSON
+results, logs, files, Receipts, Candidates, and Canonical are forbidden secret
+carriers. The machine-readable result reports only
+`credential_delivery=COMPLETED_REDACTED` or a redacted failure state.
+
+The Actor Registry persists only the existing random salt and verifier fields.
+When the Actor already exists, the supplied credential is checked against the
+stored verifier. A match permits monotonic continuation without a write; a
+mismatch returns `ACTOR_CREDENTIAL_CONFLICT` with zero mutation. Automatic
+rotation and verifier overwrite are forbidden.
+
+Because the Owner possesses the credential before Genesis starts, a crash after
+verifier persistence is recoverable by supplying the same credential again.
+The raw value is never needed from persistent state or from a prior process.
+
+## 13. State Genesis authority sequence
+
+Package 3 composes existing authority owners in this order:
+
+1. repeat admission and root identity checks;
+2. use `JournalEngine` under its existing writer lock to create the initial
+   explicit Project Room event and committed Checkpoint;
+3. use the Project Registry owner to atomically register the explicit Project;
+4. use the Actor Registry owner to persist or revalidate the Owner-supplied
+   credential verifier;
+5. use the Actor-to-Project binding owner to establish membership;
+6. re-read the classifier and require `RECOGNIZED_COMPLETE_EMH`;
+7. rebuild the disposable SQLite Projection, FTS index, and Read Model through
+   their existing owner APIs when missing or stale; and
+8. require health and Bootstrap readback readiness.
+
+The initial Canonical event's existing Project identity, `SYSTEM` producer, and
+Actor field form the bounded Partial-resume proof. This is not a second
+Canonical writer or a new instance marker. A Partial that cannot supply that
+proof is not resumed.
+
+Crashes injected after Canonical, Project Registry, Actor Registry, or binding
+must either resume monotonically or fail closed. Rerun never creates a second
+Canonical genesis, changes Project or Actor identity, rotates a
+credential, overwrites a verifier, or clears a Registry.
+
+## 14. Completion and idempotency
+
+The minimum persistent authority set remains the Package 2 definition:
+committed Canonical Journal plus Project, Actor, and Actor-to-Project
+Registries. Projection, FTS, Read Model, locks, PIDs, and logs do not become
+Genesis authority.
+
+Five repeated `setup init` calls against a completed instance with the same
+Project, Actor, and credential must preserve Canonical revision, Registry bytes,
+binding bytes, verifier, and final filesystem snapshot. A different Project,
+Actor, or credential fails closed with zero mutation. Run Root may contain only
+operational lock state created by existing owners; persistent authority files
+remain routed to Data or Config Root.

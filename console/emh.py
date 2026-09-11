@@ -8,6 +8,7 @@
 - 读命令（status/projects/rooms/search/context/candidate show）零副作用。
 """
 import argparse
+import getpass
 import json
 import sys
 from pathlib import Path
@@ -31,7 +32,9 @@ from console_runtime.material_mainline import MaterialMainline
 from console_runtime.mcp_server import read_discovery_locator
 from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.paths import ResolvedEmhRoots, canonical_root, run_dir
-from console_runtime.setup import classify_setup_state
+from console_runtime.setup import (
+    StateGenesisError, classify_setup_state, initialize_setup_state,
+)
 from console_runtime.distribution import DistributionMode, DistributionRoots
 from console_runtime.preflight import evaluate_preflight
 from console_runtime.projects import (ProjectResolutionError, known_projects,
@@ -97,6 +100,62 @@ def cmd_setup_status(args):
             "reason_codes": ["ROOT_ARGUMENT_INVALID"],
             "evidence": [{"error_type": type(exc).__name__}],
         }
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0 if result.get("status") == "OK" else 2
+
+
+def _setup_credential(args):
+    if args.credential_stdin:
+        value = sys.stdin.readline()
+        if value == "":
+            raise StateGenesisError(
+                "CREDENTIAL_STDIN_EMPTY",
+                "explicit credential stdin did not contain a value")
+        return value.rstrip("\r\n")
+    if not sys.stdin.isatty():
+        raise StateGenesisError(
+            "INTERACTIVE_TTY_REQUIRED",
+            "hidden interactive credential input requires a TTY")
+    return getpass.getpass("Credential: ")
+
+
+def cmd_setup_init(args):
+    """Owner-supplied-secret State Genesis; stdout is always redacted JSON."""
+    credential = None
+    try:
+        roots = ResolvedEmhRoots.resolve(
+            state_root=args.state_root,
+            install_root=args.install_root,
+            resource_root=args.resource_root,
+            data_root=args.data_root,
+            config_root=args.config_root,
+            run_root=args.run_root,
+        )
+        credential = _setup_credential(args)
+        result = initialize_setup_state(
+            roots, project_id=args.project_id,
+            actor_id=args.actor_id, actor_role=args.actor_role,
+            credential=credential)
+    except StateGenesisError as exc:
+        result = {
+            "schema_version": "EMH_STATE_GENESIS_V1",
+            "status": "BLOCKED",
+            "operation": "STATE_GENESIS",
+            "reason_code": exc.code,
+            "credential_delivery": "NOT_COMPLETED_REDACTED",
+            "evidence": exc.evidence,
+        }
+    except (OSError, TypeError, ValueError) as exc:
+        result = {
+            "schema_version": "EMH_STATE_GENESIS_V1",
+            "status": "BLOCKED",
+            "operation": "STATE_GENESIS",
+            "reason_code": getattr(exc, "code", "STATE_GENESIS_FAILED"),
+            "credential_delivery": "NOT_COMPLETED_REDACTED",
+            "error_type": type(exc).__name__,
+        }
+    finally:
+        credential = None
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return 0 if result.get("status") == "OK" else 2
 
@@ -654,7 +713,7 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status", help="系统健康").set_defaults(fn=cmd_status)
-    p = sub.add_parser("setup", help="未来 Setup 布局的只读状态分类")
+    p = sub.add_parser("setup", help="显式 Setup 状态分类与初始化")
     setup_sub = p.add_subparsers(dest="setup_action", required=True)
     setup_status = setup_sub.add_parser(
         "status", help="显式 roots 的只读、零副作用分类")
@@ -665,6 +724,21 @@ def build_parser():
     setup_status.add_argument("--config-root", default=None)
     setup_status.add_argument("--run-root", default=None)
     setup_status.set_defaults(fn=cmd_setup_status)
+    setup_init = setup_sub.add_parser(
+        "init", help="Owner-supplied credential 的幂等 State Genesis")
+    setup_init.add_argument("--state-root", required=True)
+    setup_init.add_argument("--install-root", required=True)
+    setup_init.add_argument("--resource-root", required=True)
+    setup_init.add_argument("--data-root", default=None)
+    setup_init.add_argument("--config-root", default=None)
+    setup_init.add_argument("--run-root", default=None)
+    setup_init.add_argument("--project-id", required=True)
+    setup_init.add_argument("--actor-id", required=True)
+    setup_init.add_argument("--actor-role", required=True)
+    setup_init.add_argument(
+        "--credential-stdin", action="store_true",
+        help="从显式 stdin 读取一次 credential；不回显、不进入 JSON")
+    setup_init.set_defaults(fn=cmd_setup_init)
     p = sub.add_parser(
         "preflight", help="Zero-to-Ready 只读、零副作用目标检查")
     p.add_argument("--mode", choices=[item.value for item in DistributionMode],

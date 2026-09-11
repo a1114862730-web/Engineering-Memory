@@ -137,14 +137,68 @@ class ActorRegistry:
             self._lock.release()
 
     @staticmethod
-    def _credential_record(credential):
+    def _validate_credential(credential):
         if not isinstance(credential, str) or len(credential) < 16:
             raise ActorRegistryError(
                 "INVALID_ACTOR_CREDENTIAL",
                 "actor credential must contain at least 16 characters")
+
+    @classmethod
+    def _credential_record(cls, credential):
+        cls._validate_credential(credential)
         salt = secrets.token_bytes(16)
         verifier = hashlib.sha256(salt + credential.encode("utf-8")).hexdigest()
         return salt.hex(), verifier
+
+    @classmethod
+    def _credential_matches(cls, record, credential):
+        cls._validate_credential(credential)
+        salt = record.get("credential_salt")
+        verifier = record.get("credential_verifier")
+        if not isinstance(salt, str) or not isinstance(verifier, str):
+            return False
+        try:
+            expected = hashlib.sha256(
+                bytes.fromhex(salt) + credential.encode("utf-8")).hexdigest()
+        except ValueError:
+            return False
+        return hmac.compare_digest(expected, verifier)
+
+    def provision_owner_credential(self, actor_id, credential):
+        """Create or revalidate one owner-supplied credential without returning it."""
+        actor_id = normalize_actor_id(actor_id)
+        self._validate_credential(credential)
+        actors = self._load()
+        existing = actors.get(actor_id)
+        if existing is not None:
+            if not self._credential_matches(existing, credential):
+                raise ActorRegistryError(
+                    "ACTOR_CREDENTIAL_CONFLICT",
+                    "owner credential does not match the existing verifier")
+            return {
+                "created": False,
+                "credential_verified": True,
+                "actor": _public(existing, registered=True),
+            }
+        salt, verifier = self._credential_record(credential)
+        now = now_iso()
+        record = {
+            "agent_id": actor_id,
+            "actor_id": actor_id,
+            "onboarding_status": ENABLED,
+            "registration_source": "LOCAL_OWNER",
+            "registered_at": now,
+            "updated_at": now,
+            "credential_salt": salt,
+            "credential_verifier": verifier,
+        }
+        actors[actor_id] = record
+        self._write(actors)
+        return {
+            "created": True,
+            "credential_verified": True,
+            "actor": _public(record, registered=True),
+        }
 
     def register(self, actor_id, *, credential=None):
         actor_id = normalize_actor_id(actor_id)

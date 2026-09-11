@@ -13,6 +13,9 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from runtime.writer_lock import WriterLock
 
 from .contracts import PROJECT_CONTEXT_REQUIRED
 from .paths import run_dir
@@ -102,6 +105,100 @@ GLOBAL_GOVERNANCE_RESOLUTION_METHOD = "CANONICAL_GLOBAL_ROOM"
 
 class ProjectResolutionError(ValueError):
     """项目无法机械解析 -> PROJECT_CONTEXT_REQUIRED。"""
+
+
+class ProjectRegistryError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class ProjectRegistry:
+    """Owner for the explicit Project Registry with atomic idempotent create."""
+
+    def __init__(self, config_root, *, lock_root):
+        self.root = Path(config_root)
+        self.path = self.root / REGISTRY_FILENAME
+        self._lock = WriterLock(str(Path(lock_root)))
+
+    def _load(self):
+        if not self.path.exists():
+            return {}
+        try:
+            body = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ProjectRegistryError(
+                "PROJECT_REGISTRY_UNAVAILABLE",
+                "project registry cannot be read") from exc
+        if (not isinstance(body, dict)
+                or body.get("registry_version") != PROJECT_REGISTRY_VERSION
+                or not isinstance(body.get("projects"), dict)):
+            raise ProjectRegistryError(
+                "PROJECT_REGISTRY_INVALID",
+                "project registry has an unsupported structure")
+        return body["projects"]
+
+    def _write(self, projects):
+        self.root.mkdir(parents=True, exist_ok=True)
+        body = {
+            "registry_version": PROJECT_REGISTRY_VERSION,
+            "projects": {key: projects[key] for key in sorted(projects)},
+        }
+        self._lock.acquire(writer_id="project-registry-%d" % os.getpid())
+        temporary = None
+        try:
+            with NamedTemporaryFile(
+                    mode="w", encoding="utf-8", newline="", delete=False,
+                    dir=str(self.root), prefix=".project-registry-",
+                    suffix=".tmp") as handle:
+                temporary = Path(handle.name)
+                json.dump(body, handle, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"))
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
+            self._lock.release()
+
+    def register(self, project_id, *, title=None, directories=()):
+        if not isinstance(project_id, str) or not project_id.startswith("project:"):
+            raise ProjectRegistryError(
+                "INVALID_PROJECT_ID", "project_id must start with project:")
+        title = project_id if title is None else str(title).strip()
+        if not title:
+            raise ProjectRegistryError(
+                "INVALID_PROJECT_TITLE", "project title is required")
+        directories = list(directories)
+        if any(not isinstance(item, str) or not item for item in directories):
+            raise ProjectRegistryError(
+                "INVALID_PROJECT_DIRECTORY", "project directories are invalid")
+        expected = {
+            "project_id": project_id,
+            "title": title,
+            "directories": directories,
+        }
+        projects = self._load()
+        existing = projects.get(project_id)
+        if existing is not None:
+            if existing != expected:
+                raise ProjectRegistryError(
+                    "PROJECT_IDENTITY_CONFLICT",
+                    "project registry identity conflicts with setup input")
+            return {"created": False, "project": dict(existing)}
+        if projects:
+            raise ProjectRegistryError(
+                "PROJECT_IDENTITY_CONFLICT",
+                "state genesis registry already owns another project")
+        projects[project_id] = expected
+        self._write(projects)
+        return {"created": True, "project": dict(expected)}
+
+    def show(self, project_id):
+        value = self._load().get(project_id)
+        return None if value is None else dict(value)
 
 
 @dataclass(frozen=True)
