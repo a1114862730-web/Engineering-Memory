@@ -14,6 +14,7 @@ from console_runtime.mcp_server import (
     _restore_request_summary,
     build_mcp_server,
 )
+from console_runtime.orchestrator import OrchestratorGateway
 from ingestion.projection_restore import restore_enabled
 from runtime.engine import JournalEngine
 from runtime.ids import new_event_id
@@ -87,19 +88,18 @@ def test_restore_summary_distinguishes_zero_fallback_direct_and_exception():
         "chain_scan_ms", "restore_ms", "tail_replay_ms"]
 
 
-def test_concurrent_on_and_off_requests_do_not_leak_context(gateway_world):
+def test_concurrent_on_and_off_requests_do_not_leak_context(gateway_world, monkeypatch):
     on_mcp, on_gateway = _server(gateway_world, True, 8790)
     off_mcp, off_gateway = _server(gateway_world, False, 8791)
 
-    def observed_health(project_id):
+    def observed_health(self, project_id):
         return {
             "status": "OK",
             "project": {"project_id": project_id},
             "result": {"request_restore_enabled": restore_enabled()},
         }
 
-    on_gateway.health = observed_health
-    off_gateway.health = observed_health
+    monkeypatch.setattr(OrchestratorGateway, "health", observed_health)
     results = {}
 
     async def call(name, app, port):
@@ -131,14 +131,14 @@ def test_concurrent_on_and_off_requests_do_not_leak_context(gateway_world):
     assert restore_enabled() is False
 
 
-def test_exception_path_resets_request_context(gateway_world, caplog):
+def test_exception_path_resets_request_context(gateway_world, caplog, monkeypatch):
     mcp, gateway = _server(gateway_world, True, 8790)
 
-    def failed_health(_project_id):
+    def failed_health(self, _project_id):
         assert restore_enabled() is True
         raise RuntimeError("SYNTHETIC_REQUEST_FAILURE")
 
-    gateway.health = failed_health
+    monkeypatch.setattr(OrchestratorGateway, "health", failed_health)
     app = mcp.streamable_http_app()
 
     async def run():

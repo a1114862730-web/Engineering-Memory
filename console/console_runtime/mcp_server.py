@@ -1,6 +1,8 @@
 """Independent loopback-only Streamable HTTP MCP server for EMH."""
 import argparse
+import asyncio
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -44,6 +46,8 @@ _activate_runtime_site_packages(sys.argv)
 _WORKSPACE = str(Path(__file__).resolve().parents[2])
 if _WORKSPACE not in sys.path:
     sys.path.insert(0, _WORKSPACE)
+
+import anyio
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -1519,6 +1523,50 @@ class RequestSizeLimitMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
+class _GatewayExecution:
+    """Keep mutable engineering state serial without occupying the event loop.
+
+    Observation has its own read-only gateway and one worker slot. All other
+    tools share one FIFO work slot, including readers of lazy mutable state.
+    Started work is joined under cancellation; queued work remains cancellable.
+    AnyIO owns worker shutdown with the serving task, so no detached writes or
+    per-request executors are created.
+    """
+
+    def __init__(self):
+        self.work = anyio.CapacityLimiter(1)
+        self.observation = anyio.CapacityLimiter(1)
+        self.workers = anyio.CapacityLimiter(2)
+
+    def run(self, *, observation=False):
+        limiter = self.observation if observation else self.work
+
+        def decorate(fn):
+            @functools.wraps(fn)
+            async def off_loop(*args, **kwargs):
+                async with limiter:
+                    with anyio.CancelScope(shield=True):
+                        worker = asyncio.create_task(anyio.to_thread.run_sync(
+                            functools.partial(fn, *args, **kwargs),
+                            abandon_on_cancel=False, limiter=self.workers))
+                        cancelled = None
+                        while True:
+                            try:
+                                result = await asyncio.shield(worker)
+                                break
+                            except asyncio.CancelledError as exc:
+                                # Also join direct asyncio cancellation (e.g. ASGI
+                                # shutdown), which bypasses AnyIO scope shielding.
+                                if worker.cancelled():
+                                    raise
+                                cancelled = exc
+                        if cancelled is not None:
+                            raise cancelled
+                        return result
+            return off_loop
+        return decorate
+
+
 def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      readmodel_dir_path=None, delegation_mode=None,
                      host="127.0.0.1", port=DEFAULT_MCP_PORT,
@@ -1532,6 +1580,11 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         canonical_root_dir=canonical_root_dir, run_dir_path=run_dir_path,
         readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode,
         root_routes=root_routes)
+    observation_gateway = OrchestratorGateway(
+        canonical_root_dir=canonical_root_dir, run_dir_path=run_dir_path,
+        readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode,
+        root_routes=root_routes, read_only=True)
+    execution = _GatewayExecution()
     runtime_diagnostics = McpRuntimeDiagnostics(projection_restore_enabled)
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -1584,9 +1637,10 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
 
     def authenticated_call(tool_name, ctx, invoke, *, project_id=None,
                            require_membership=False, allow_sole_binding=False,
-                           invoke_with_project=False):
+                           invoke_with_project=False, observation=False):
         return _authenticated_call(
-            tool_name, gateway, ctx, invoke, project_id=project_id,
+            tool_name, observation_gateway if observation else gateway,
+            ctx, invoke, project_id=project_id,
             require_membership=require_membership,
             allow_sole_binding=allow_sole_binding,
             invoke_with_project=invoke_with_project, auth_mode=auth_mode,
@@ -1612,6 +1666,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "explicit project_id and fails closed on any inconsistency."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
+    @execution.run()
     def emh_bootstrap(ctx: Context,
                       project_id: str | None = None) -> dict[str, Any]:
         return authenticated_call(
@@ -1625,6 +1680,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "query alias. Fails closed when neither uniquely resolves."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
+    @execution.run()
     def emh_project_discover(ctx: Context, project_id: str | None = None,
                              query: str | None = None,
                              working_dir: str | None = None) -> dict[str, Any]:
@@ -1640,16 +1696,19 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "project bindings. Does not require an existing project binding."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
+    @execution.run(observation=True)
     def emh_actor_context(ctx: Context) -> dict[str, Any]:
         return authenticated_call(
             "emh_actor_context", ctx,
-            lambda actor: gateway.actor_context(actor))
+            lambda actor: observation_gateway.actor_context(actor),
+            observation=True)
 
     @mcp.tool(
         name="emh_project_context", structured_output=True,
         description="Load the current project's GLOBAL + ACTIVE room context and CLOSED catalog.",
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
+    @execution.run()
     def emh_project_context(ctx: Context,
                             project_id: str | None = None) -> dict[str, Any]:
         return authenticated_call(
@@ -1665,6 +1724,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "DECISION, INCIDENT, EVIDENCE, PROVENANCE, TIMELINE."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
+    @execution.run()
     def emh_recall(query: str, ctx: Context, project_id: str | None = None,
                    intent: str = "CURRENT_CONTEXT", budget: int = 8000,
                    include_history: bool = False,
@@ -1689,6 +1749,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         description="Bounded explicit WHY traversal with evidence-chain gaps reported, never inferred.",
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
+    @execution.run()
     def emh_explain(query: str, ctx: Context, project_id: str | None = None,
                     budget: int = 8000,
                     closed_room_ids: list[str] | None = None) -> dict[str, Any]:
@@ -1708,6 +1769,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "requires no project or chat context."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
+    @execution.run()
     def emh_write_contract(
             ctx: Context,
             section: WriteContractSection = "INDEX") -> dict[str, Any]:
@@ -1733,6 +1795,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "results or friction."),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=False, openWorldHint=False))
+    @execution.run()
     def emh_memory_work(action: str, request: dict,
                         ctx: Context) -> dict[str, Any]:
         return authenticated_call(
@@ -1755,6 +1818,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                       "MANUAL mode retains the review boundary."),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
+    @execution.run()
     def emh_submit_engineering_receipt(receipt: dict,
                                        ctx: Context) -> dict[str, Any]:
         return authenticated_call(
@@ -1770,6 +1834,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "confirm-local`; public confirm fields cannot issue it."),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=False, openWorldHint=False))
+    @execution.run()
     def emh_relation_work(action: str, request: dict,
                           ctx: Context) -> dict[str, Any]:
         return authenticated_call(
@@ -1790,6 +1855,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "Use goal_evidence for deterministic Goal evidence recovery."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
+    @execution.run()
     def emh_inspect(kind: InspectKind, ctx: Context, project_id: str | None = None,
                     limit: int = 50,
                     identifier: str | None = None) -> dict[str, Any]:
@@ -1816,14 +1882,15 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "from completed MCP requests. Diagnostics are not Canonical facts."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
+    @execution.run(observation=True)
     def emh_health(ctx: Context,
                    project_id: str | None = None) -> dict[str, Any]:
         body = authenticated_call(
             "emh_health", ctx,
-            lambda _actor, resolved_project_id: gateway.health(
+            lambda _actor, resolved_project_id: observation_gateway.health(
                 resolved_project_id),
             project_id=project_id, require_membership=True,
-            allow_sole_binding=True, invoke_with_project=True)
+            allow_sole_binding=True, invoke_with_project=True, observation=True)
         if isinstance(body, dict) and body.get("status") == "OK":
             body["result"] = dict(body.get("result") or {})
             body["result"]["mcp_runtime"] = runtime_diagnostics.snapshot()
