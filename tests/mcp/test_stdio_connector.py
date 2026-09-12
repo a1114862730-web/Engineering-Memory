@@ -364,17 +364,119 @@ def test_pre_send_upstream_failure_is_not_mislabeled_as_unknown():
     }
 
 
+def _composed_child_target():
+    artifact_python = os.environ.get("EMH_TEST_ARTIFACT_PYTHON")
+    artifact_root = os.environ.get("EMH_TEST_ARTIFACT_ROOT")
+    source_override = os.environ.get("EMH_TEST_SOURCE_ROOT")
+    if artifact_python:
+        assert artifact_root, (
+            "EMH_TEST_ARTIFACT_ROOT is required with "
+            "EMH_TEST_ARTIFACT_PYTHON")
+        assert source_override is None, (
+            "EMH_TEST_SOURCE_ROOT cannot be combined with the packaged leg")
+        root = Path(artifact_root).resolve(strict=True)
+        executable_path = Path(artifact_python).resolve(strict=True)
+        try:
+            executable_path.relative_to(root)
+        except ValueError:
+            raise AssertionError(
+                "artifact interpreter must be inside EMH_TEST_ARTIFACT_ROOT")
+        executable = str(executable_path)
+        expected_module = (
+            root / "console" / "console_runtime" / "stdio_connector.py")
+        source_prefix = ""
+    else:
+        assert artifact_root is None, (
+            "EMH_TEST_ARTIFACT_ROOT requires EMH_TEST_ARTIFACT_PYTHON")
+        # This documented default is the candidate checkout containing the test.
+        # Callers can bind the same harness to another checkout without copying it.
+        root = Path(source_override or WORKSPACE).resolve(strict=True)
+        executable = sys.executable
+        expected_module = (
+            root / "console" / "console_runtime" / "stdio_connector.py")
+        source_prefix = "import sys; sys.path[:0] = %r\n" % [
+            str(root / "console"), str(root)]
+    expected_module = expected_module.resolve(strict=True)
+    try:
+        expected_module.relative_to(root)
+    except ValueError:
+        raise AssertionError(
+            "expected stdio_connector module must be inside selected root")
+    return executable, root, expected_module, source_prefix
+
+
+_COMPOSED_CHILD_EVIDENCE_PREFIX = "EMH_TEST_CONNECTOR_RUNTIME="
+
+
+def _assert_composed_child_origin(
+        child_stderr_text, expected_module, executable, child_root,
+        host_environment, call_before_list):
+    evidence_lines = [line for line in child_stderr_text.splitlines()
+                      if line.startswith(_COMPOSED_CHILD_EVIDENCE_PREFIX)]
+    reports = [json.loads(line.removeprefix(
+        _COMPOSED_CHILD_EVIDENCE_PREFIX)) for line in evidence_lines]
+    assert len(reports) == 1, (
+        "child must expose exactly one stdio_connector runtime report; got %d"
+        % len(reports))
+    report = reports[0]
+    assert report["host_environment"] == host_environment
+    assert report["call_before_list"] is call_before_list
+    assert Path(report["root"]).resolve(strict=True) == child_root
+    assert Path(report["executable"]).resolve(strict=True) == Path(
+        executable).resolve(strict=True)
+    actual_module = Path(report["origin"]).resolve(strict=True)
+    assert actual_module == expected_module, (
+        "child stdio_connector origin mismatch: expected %s, got %s"
+        % (expected_module, actual_module))
+
+
 @pytest.mark.parametrize("host_environment", [
     "minimal", "inherited_without_proxy", "poisoned_proxy", "poisoned_tls",
 ])
 @pytest.mark.parametrize("call_before_list", [False, True])
 def test_composed_stdio_subprocess_loopback_contract(
-        host_environment, call_before_list):
+        host_environment, call_before_list, tmp_path):
     """Real host pipes, connector identity gate, HTTP and protected result.
 
-    The child uses only synthetic identity material. An optional artifact
-    interpreter exercises the packaged modules without source path injection.
+    The child uses only synthetic identity material and exposes its imported
+    connector path on stderr plus a test-only sidecar before serving MCP. The
+    parent requires that path to equal the selected source/artifact module
+    before this test can pass. Run these in PowerShell from
+    D:\\Engineering-Memory-wt-r4-trae-upstream-recovery.
+
+    TARGETED_4_FILES (candidate source default; expected 111 passed):
+      Remove-Item Env:EMH_TEST_SOURCE_ROOT -ErrorAction SilentlyContinue
+      Remove-Item Env:EMH_TEST_ARTIFACT_PYTHON -ErrorAction SilentlyContinue
+      Remove-Item Env:EMH_TEST_ARTIFACT_ROOT -ErrorAction SilentlyContinue
+      & 'D:\\Engineering-Memory\\.venv\\Scripts\\python.exe' -m pytest -q -s `
+        tests/mcp/test_stdio_connector.py `
+        tests/console/test_local_connector_profiles.py `
+        tests/console/test_private_runtime_distribution.py `
+        tests/console/test_background_process_windowing.py
+
+    COMPOSED_SOURCE (candidate; emits eight bounded runtime JSON records):
+      $env:EMH_TEST_SOURCE_ROOT = 'D:\\Engineering-Memory-wt-r4-trae-upstream-recovery'
+      Remove-Item Env:EMH_TEST_ARTIFACT_PYTHON -ErrorAction SilentlyContinue
+      Remove-Item Env:EMH_TEST_ARTIFACT_ROOT -ErrorAction SilentlyContinue
+      & 'D:\\Engineering-Memory\\.venv\\Scripts\\python.exe' -m pytest -q -s `
+        tests/mcp/test_stdio_connector.py::test_composed_stdio_subprocess_loopback_contract
+
+    Set EMH_TEST_SOURCE_ROOT to D:\\Engineering-Memory and rerun the same
+    command against original 2590878; poisoned proxy and call-before-list
+    cases must produce material failures while retaining the runtime records.
+
+    PACKAGED_COMPOSED (existing candidate artifact; no source injection):
+      Remove-Item Env:EMH_TEST_SOURCE_ROOT -ErrorAction SilentlyContinue
+      $env:EMH_TEST_ARTIFACT_ROOT = 'C:\\Users\\Administrator\\AppData\\Local\\Temp\\emh-r4-correction-7lpy73mn\\probe-a\\artifact'
+      $env:EMH_TEST_ARTIFACT_PYTHON = "$env:EMH_TEST_ARTIFACT_ROOT\\python.exe"
+      & 'D:\\Engineering-Memory\\.venv\\Scripts\\python.exe' -m pytest -q -s `
+        tests/mcp/test_stdio_connector.py::test_composed_stdio_subprocess_loopback_contract
+
+    Repeat PACKAGED_COMPOSED with EMH_TEST_ARTIFACT_PYTHON set to
+    "$env:EMH_TEST_ARTIFACT_ROOT\\pythonw.exe" for the second packaged carrier.
     """
+    executable, child_root, expected_module, source_prefix = (
+        _composed_child_target())
     upstream = FastMCP(
         "Synthetic composed Gateway", host="127.0.0.1",
         streamable_http_path="/mcp", json_response=True, stateless_http=True)
@@ -415,19 +517,28 @@ def test_composed_stdio_subprocess_loopback_contract(
     # Bound, non-listening socket guarantees the synthetic proxy is unreachable.
     poison = socket.socket()
     poison.bind(("127.0.0.1", 0))
-    artifact_python = os.environ.get("EMH_TEST_ARTIFACT_PYTHON")
-    executable = artifact_python or sys.executable
-    source_prefix = "" if artifact_python else (
-        "import sys; sys.path[:0] = %r\n" % [
-            str(WORKSPACE / "console"), str(WORKSPACE)])
     code = source_prefix + """
-import logging, os
+import logging, os, sys
+import json
 logging.disable(logging.CRITICAL)
 if os.environ.get('R4_SYNTHETIC_NO_PROXY_ABSENT') == '1':
     os.environ.pop('NO_PROXY', None)
     os.environ.pop('no_proxy', None)
 from console_runtime import stdio_connector as connector
 from console_runtime.local_connector_profiles import LocalConnectorProfile
+runtime_report = {
+    'call_before_list': %r,
+    'executable': os.path.realpath(sys.executable),
+    'host_environment': %r,
+    'origin': os.path.realpath(connector.__file__),
+    'root': os.path.realpath(%r),
+}
+print('EMH_TEST_CONNECTOR_RUNTIME=' + json.dumps(
+    runtime_report, sort_keys=True), file=sys.stderr, flush=True)
+evidence_path = os.environ.pop('EMH_TEST_CONNECTOR_EVIDENCE_FILE')
+with open(evidence_path, 'x', encoding='utf-8') as evidence_file:
+    evidence_file.write('EMH_TEST_CONNECTOR_RUNTIME=' + json.dumps(
+        runtime_report, sort_keys=True) + '\\n')
 profile = LocalConnectorProfile(
     'EMH_LOCAL_CONNECTOR_PROFILE_V1', 'synthetic',
     'EMH_LOCAL_USER_DEFAULT', 'SYNTHETIC_ACTOR', 'project:synthetic')
@@ -436,12 +547,15 @@ proxy = connector.GatewayProxy(
     credential='SYNTHETIC_COMPOSED_ONLY', profile=profile)
 connector.load_gateway_proxy = lambda profile_id: proxy
 raise SystemExit(connector.main(['--profile-id', 'synthetic']))
-""" % port
+""" % (call_before_list, host_environment, str(child_root), port)
     relevant = {
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
         "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"}
     # Empty overrides also suppress platform proxy discovery in the clean case.
     environment = {key: "" for key in relevant}
+    child_evidence_path = tmp_path / "composed-child-evidence.jsonl"
+    environment["EMH_TEST_CONNECTOR_EVIDENCE_FILE"] = str(
+        child_evidence_path)
     if host_environment == "inherited_without_proxy":
         environment.update({
             key: value for key, value in os.environ.items()
@@ -458,12 +572,28 @@ raise SystemExit(connector.main(['--profile-id', 'synthetic']))
                            SSL_CERT_DIR="synthetic-missing-ca-directory",
                            REQUESTS_CA_BUNDLE="synthetic-missing-ca-bundle.pem")
 
+    async def assert_child_origin_before_protocol():
+        with anyio.fail_after(5):
+            while True:
+                try:
+                    evidence_text = child_evidence_path.read_text(
+                        encoding="utf-8")
+                except OSError:
+                    evidence_text = ""
+                if evidence_text.endswith("\n"):
+                    break
+                await anyio.sleep(.01)
+        _assert_composed_child_origin(
+            evidence_text, expected_module, executable, child_root,
+            host_environment, call_before_list)
+
     async def scenario():
         parameters = StdioServerParameters(
             command=executable, args=["-I", "-B", "-c", code],
-            env=environment)
+            env=environment, cwd=child_root)
         with anyio.fail_after(15):
             async with stdio_client(parameters) as (read, write):
+                await assert_child_origin_before_protocol()
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     if call_before_list:
