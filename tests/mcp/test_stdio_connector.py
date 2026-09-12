@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -15,6 +16,7 @@ from mcp.server.lowlevel.server import NotificationOptions
 from mcp.server.models import InitializationOptions
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 import uvicorn
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
 
 WORKSPACE = Path(__file__).resolve().parents[2]
@@ -360,3 +362,138 @@ def test_pre_send_upstream_failure_is_not_mislabeled_as_unknown():
         "automatic_retry": False,
         "reason_code": "UPSTREAM_UNAVAILABLE",
     }
+
+
+@pytest.mark.parametrize("host_environment", [
+    "minimal", "inherited_without_proxy", "poisoned_proxy", "poisoned_tls",
+])
+@pytest.mark.parametrize("call_before_list", [False, True])
+def test_composed_stdio_subprocess_loopback_contract(
+        host_environment, call_before_list):
+    """Real host pipes, connector identity gate, HTTP and protected result.
+
+    The child uses only synthetic identity material. An optional artifact
+    interpreter exercises the packaged modules without source path injection.
+    """
+    upstream = FastMCP(
+        "Synthetic composed Gateway", host="127.0.0.1",
+        streamable_http_path="/mcp", json_response=True, stateless_http=True)
+    observed = []
+
+    def register(name):
+        async def handler(ctx: Context) -> dict[str, object]:
+            authorized = ctx.request_context.request.headers.get(
+                "authorization") == "Bearer SYNTHETIC_COMPOSED_ONLY"
+            observed.append((name, authorized))
+            if not authorized:
+                return {"status": "ACTOR_CREDENTIAL_INVALID"}
+            if name == "emh_actor_context":
+                return {"status": "OK", "result": {
+                    "actor": {"actor_id": "SYNTHETIC_ACTOR",
+                              "registered": True,
+                              "onboarding_status": "ENABLED"},
+                    "project_bindings": [{
+                        "actor_id": "SYNTHETIC_ACTOR",
+                        "project_id": "project:synthetic"}]}}
+            return {"status": "OK", "authenticated_actor": "SYNTHETIC_ACTOR",
+                    "sentinel": "composed-result"}
+        upstream.tool(name=name, structured_output=True)(handler)
+
+    names = ["emh_actor_context", "synthetic_protected"] + [
+        "composed_%02d" % i for i in range(10)]
+    for name in names:
+        register(name)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(
+        upstream.streamable_http_app(), log_config=None,
+        log_level="critical", access_log=False))
+    thread = threading.Thread(
+        target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    thread.start()
+    # Bound, non-listening socket guarantees the synthetic proxy is unreachable.
+    poison = socket.socket()
+    poison.bind(("127.0.0.1", 0))
+    artifact_python = os.environ.get("EMH_TEST_ARTIFACT_PYTHON")
+    executable = artifact_python or sys.executable
+    source_prefix = "" if artifact_python else (
+        "import sys; sys.path[:0] = %r\n" % [
+            str(WORKSPACE / "console"), str(WORKSPACE)])
+    code = source_prefix + """
+import logging, os
+logging.disable(logging.CRITICAL)
+if os.environ.get('R4_SYNTHETIC_NO_PROXY_ABSENT') == '1':
+    os.environ.pop('NO_PROXY', None)
+    os.environ.pop('no_proxy', None)
+from console_runtime import stdio_connector as connector
+from console_runtime.local_connector_profiles import LocalConnectorProfile
+profile = LocalConnectorProfile(
+    'EMH_LOCAL_CONNECTOR_PROFILE_V1', 'synthetic',
+    'EMH_LOCAL_USER_DEFAULT', 'SYNTHETIC_ACTOR', 'project:synthetic')
+proxy = connector.GatewayProxy(
+    endpoint='http://127.0.0.1:%d/mcp',
+    credential='SYNTHETIC_COMPOSED_ONLY', profile=profile)
+connector.load_gateway_proxy = lambda profile_id: proxy
+raise SystemExit(connector.main(['--profile-id', 'synthetic']))
+""" % port
+    relevant = {
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"}
+    # Empty overrides also suppress platform proxy discovery in the clean case.
+    environment = {key: "" for key in relevant}
+    if host_environment == "inherited_without_proxy":
+        environment.update({
+            key: value for key, value in os.environ.items()
+            if key.upper() in {
+                "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "TEMP", "TMP",
+                "PATH", "PATHEXT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"}})
+    if host_environment == "poisoned_proxy":
+        endpoint = "http://127.0.0.1:%d" % poison.getsockname()[1]
+        environment.update(HTTP_PROXY=endpoint, HTTPS_PROXY=endpoint,
+                           ALL_PROXY=endpoint, NO_PROXY="",
+                           R4_SYNTHETIC_NO_PROXY_ABSENT="1")
+    if host_environment == "poisoned_tls":
+        environment.update(SSL_CERT_FILE="synthetic-missing-ca-file.pem",
+                           SSL_CERT_DIR="synthetic-missing-ca-directory",
+                           REQUESTS_CA_BUNDLE="synthetic-missing-ca-bundle.pem")
+
+    async def scenario():
+        parameters = StdioServerParameters(
+            command=executable, args=["-I", "-B", "-c", code],
+            env=environment)
+        with anyio.fail_after(15):
+            async with stdio_client(parameters) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    if call_before_list:
+                        identity = await session.call_tool(
+                            "emh_actor_context", {})
+                        assert not identity.isError
+                        assert identity.structuredContent["result"][
+                            "actor"]["actor_id"] == "SYNTHETIC_ACTOR"
+                    listed = await session.list_tools()
+                    assert {tool.name for tool in listed.tools} == set(names)
+                    called = await session.call_tool("synthetic_protected", {})
+                    assert not called.isError
+                    assert called.structuredContent == {
+                        "status": "OK", "authenticated_actor": "SYNTHETIC_ACTOR",
+                        "sentinel": "composed-result"}
+                    assert any(json.loads(item.text) == called.structuredContent
+                               for item in called.content
+                               if isinstance(item, TextContent))
+    try:
+        deadline = time.monotonic() + 5
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert server.started
+        anyio.run(scenario)
+        assert observed[0] == ("emh_actor_context", True)
+        assert observed[-1] == ("synthetic_protected", True)
+        assert all(authorized for _, authorized in observed)
+    finally:
+        poison.close()
+        server.should_exit = True
+        thread.join(timeout=5)
+        listener.close()
+    assert not thread.is_alive()

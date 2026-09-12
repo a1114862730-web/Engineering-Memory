@@ -58,8 +58,11 @@ def _gateway_endpoint(locator):
 
 
 def _no_redirect_client(headers=None, timeout=None, auth=None):
+    # The locator permits only loopback; host proxy/TLS settings must not
+    # reroute or prevent this authenticated local transport.
     return httpx.AsyncClient(
-        headers=headers, timeout=timeout, auth=auth, follow_redirects=False)
+        headers=headers, timeout=timeout, auth=auth, follow_redirects=False,
+        trust_env=False)
 
 
 def _semantic_body(result):
@@ -180,7 +183,7 @@ def build_proxy_server(proxy, *, initialized_event=None):
     @server.list_tools()
     async def list_tools(request: ListToolsRequest):
         try:
-            cursor = (None if request.params is None
+            cursor = (None if request is None or request.params is None
                       else request.params.cursor)
             result = await proxy.list_tools(cursor)
         except LocalConnectorError as exc:
