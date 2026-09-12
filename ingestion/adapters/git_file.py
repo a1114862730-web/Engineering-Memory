@@ -117,7 +117,8 @@ class GitFileAdapter:
             proc = subprocess.run(
                 ["git", "-C", str(repo_root), *args],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=self._timeout, shell=False)
+                timeout=self._timeout, shell=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise AdapterError(ERR_SOURCE_NOT_FOUND,
                                "git 调用失败（repo_root=%s）: %r"

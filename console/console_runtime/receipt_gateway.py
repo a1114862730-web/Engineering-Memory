@@ -945,7 +945,8 @@ class ReceiptGateway:
         try:
             proc = subprocess.run(
                 ["git", "-C", str(binding["root"]), "rev-parse", "HEAD"],
-                capture_output=True, text=True, timeout=10, check=False)
+                capture_output=True, text=True, timeout=10, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
             return {"status": "EVIDENCE_GAP", "machine_checked": False,
                     "reason_code": "GIT_PROBE_UNAVAILABLE"}

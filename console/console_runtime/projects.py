@@ -385,7 +385,8 @@ def _git(path, *args):
         result = subprocess.run(
             ["git", "-C", str(path), *args], check=False,
             capture_output=True, text=True, shell=False, timeout=10,
-            encoding="utf-8", errors="replace")
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError) as exc:
         raise ProjectResolutionError("GIT_WORKTREE_PROBE_UNAVAILABLE") from exc
     if result.returncode != 0:

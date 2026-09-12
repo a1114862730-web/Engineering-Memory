@@ -236,7 +236,8 @@ class ReceiptInputCompiler:
             result = subprocess.run(
                 ["git", "-C", str(root), *args], check=False,
                 capture_output=True, text=True, shell=False, timeout=10,
-                encoding="utf-8", errors="replace")
+                encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError) as exc:
             raise ReceiptProducerError(
                 "GIT_FACT_UNAVAILABLE", "Git machine fact is unavailable",
@@ -422,7 +423,8 @@ class ReceiptProducer:
             result = subprocess.run(
                 ["git", "-C", str(self.repo_root), *args],
                 check=False, capture_output=True, text=True, shell=False,
-                encoding="utf-8", errors="replace")
+                encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as exc:
             raise ReceiptProducerError(
                 "GIT_FACT_UNAVAILABLE", type(exc).__name__) from exc
