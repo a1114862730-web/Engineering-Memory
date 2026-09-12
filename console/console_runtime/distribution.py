@@ -127,6 +127,7 @@ class ExecutionSpec:
 _MODULE_CARRIERS = {
     "CONSOLE": "console_runtime.server",
     "GATEWAY": "console_runtime.mcp_server",
+    "STDIO_CONNECTOR": "console_runtime.stdio_connector",
 }
 
 
@@ -135,6 +136,8 @@ def resolve_carrier(carrier, *, roots, interpreter, mode=DistributionMode.RELEAS
     carrier = str(carrier).upper()
     mode = DistributionMode(mode)
     executable = _resolved(interpreter)
+    if carrier == "STDIO_CONNECTOR":
+        executable = executable.with_name("pythonw.exe")
     if mode is DistributionMode.RELEASE and not is_within(executable, roots.install_root):
         raise ValueError("release interpreter must be inside install_root")
     environment = (roots.release_environment()

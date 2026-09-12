@@ -327,8 +327,29 @@
     },
     "connector_transport": {
       "area": "Connector / Transport / Resident",
+      "generic_local_stdio_connector": {
+        "implementation": [
+          "console/console_runtime/stdio_connector.py",
+          "console/console_runtime/local_connector_profiles.py",
+          "console/console_runtime/windows_credentials.py",
+          "console/console_runtime/distribution.py",
+          "console/emh.py"
+        ],
+        "contract": "docs/contracts/EMH_LOCAL_STDIO_CONNECTOR_CONTRACT_V1.md",
+        "template": "console/client_templates/emh-stdio.json",
+        "tests": [
+          "tests/mcp/test_stdio_connector.py",
+          "tests/console/test_local_connector_profiles.py",
+          "tests/console/test_private_runtime_distribution.py",
+          "tests/console/test_background_process_windowing.py"
+        ],
+        "semantics": "Transport-only STDIO to authenticated loopback Gateway proxy with fixed non-secret profiles, protected current-user credential storage, dynamic Gateway tool discovery, no redirect and no automatic tools/call retry."
+      },
       "entry_files": [
         "console/console_runtime/mcp_server.py",
+        "console/console_runtime/stdio_connector.py",
+        "console/console_runtime/local_connector_profiles.py",
+        "console/console_runtime/windows_credentials.py",
         "console/console_runtime/tunnel_resident.py",
         "console/console_runtime/resident.py",
         "console/console_runtime/server.py",
@@ -345,10 +366,15 @@
         "console/emh_runtime_watchdog.ps1"
       ],
       "contracts": [
-        "docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md"
+        "docs/contracts/EMH_MCP_USAGE_PROTOCOL_V1.md",
+        "docs/contracts/EMH_LOCAL_STDIO_CONNECTOR_CONTRACT_V1.md"
       ],
       "tests": [
-        "tests/mcp/test_mcp_protocol.py"
+        "tests/mcp/test_mcp_protocol.py",
+        "tests/mcp/test_stdio_connector.py",
+        "tests/console/test_local_connector_profiles.py",
+        "tests/console/test_private_runtime_distribution.py",
+        "tests/console/test_background_process_windowing.py"
       ],
       "responsibility": "Separate MCP tool exposure, orchestrator handlers, domain capability implementation and transport/resident layers. The ChatGPT Connector is a client/transport surface, not the EMH durable-memory core.",
       "when_to_use": "Use for Connector, MCP transport, resident activation, tunnel or server-lifecycle tasks.",

@@ -34,7 +34,9 @@ from console_runtime.setup import (
     SetupProductError, StateGenesisError, classify_setup_state,
     initialize_setup_state, orchestrate_setup_product,
 )
-from console_runtime.distribution import DistributionMode, DistributionRoots
+from console_runtime.distribution import (
+    DistributionMode, DistributionRoots, resolve_carrier,
+)
 from console_runtime.preflight import evaluate_preflight
 from console_runtime.projects import (ProjectResolutionError, known_projects,
                                       resolve_project,
@@ -416,6 +418,102 @@ def cmd_discover(_args):
     result = read_discovery_locator()
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return 0 if result.get("installed") is True else 2
+
+
+def _connector_credential_stdin(args):
+    if not args.credential_stdin:
+        raise ValueError("CREDENTIAL_STDIN_REQUIRED")
+    value = sys.stdin.readline()
+    if value == "":
+        raise ValueError("CREDENTIAL_STDIN_EMPTY")
+    return value.rstrip("\r\n")
+
+
+def _connector_client_config(profile_id, interpreter):
+    from console_runtime.local_connector_profiles import \
+        LocalConnectorProfileStore
+    store = LocalConnectorProfileStore()
+    store.load(profile_id)
+    roots = DistributionRoots.resolve()
+    spec = resolve_carrier(
+        "STDIO_CONNECTOR", roots=roots, interpreter=interpreter,
+        mode=DistributionMode.RELEASE)
+    return {
+        "mcpServers": {
+            "engineering-memory": {
+                "type": "stdio",
+                "command": str(spec.executable),
+                "args": [*spec.argv, "--profile-id", profile_id],
+            }
+        }
+    }
+
+
+def cmd_local_connector(args):
+    """Owner-only profile/credential setup; never returns secret material."""
+    import anyio
+    from functools import partial
+    from console_runtime.local_connector_profiles import (
+        LocalConnectorProfileError, LocalConnectorProfileStore,
+        credential_target,
+    )
+    from console_runtime.stdio_connector import (
+        LocalConnectorError, validate_and_store_credential,
+    )
+    from console_runtime.windows_credentials import (
+        WindowsCredentialError, WindowsCredentialManager,
+    )
+
+    credential = None
+    try:
+        store = LocalConnectorProfileStore()
+        if args.local_connector_area == "profile":
+            if args.local_connector_action == "provision":
+                result = store.provision(
+                    profile_id=args.profile_id,
+                    expected_instance_id=args.expected_instance_id,
+                    expected_actor_id=args.expected_actor_id,
+                    expected_project_id=args.expected_project_id)
+                body = {"status": "OK", **result}
+            else:
+                profile = store.load(args.profile_id)
+                manager = WindowsCredentialManager()
+                present = manager.exists(credential_target(profile))
+                body = {
+                    "status": "OK",
+                    "profile": profile.as_dict(),
+                    "connector_status": (
+                        "READY" if present else "INCOMPLETE_NOT_READY"),
+                    "credential_present": present,
+                }
+        elif args.local_connector_area == "credential":
+            profile = store.load(args.profile_id)
+            manager = WindowsCredentialManager()
+            if args.local_connector_action in ("set", "replace"):
+                credential = _connector_credential_stdin(args)
+                operation = partial(
+                    validate_and_store_credential,
+                    args.profile_id, credential,
+                    replace=args.local_connector_action == "replace",
+                    profile_store=store, credential_manager=manager)
+                result = anyio.run(operation)
+                body = {"status": "OK", **result}
+            else:
+                result = manager.delete(credential_target(profile))
+                body = {"status": "OK", **result}
+        else:
+            body = {"status": "OK", "config": _connector_client_config(
+                args.profile_id, args.interpreter)}
+    except (LocalConnectorProfileError, LocalConnectorError,
+            WindowsCredentialError, OSError, ValueError) as exc:
+        body = {
+            "status": "BLOCKED",
+            "reason_code": getattr(exc, "code", str(exc)),
+        }
+    finally:
+        credential = None
+    print(json.dumps(body, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0 if body["status"] == "OK" else 2
 
 
 def cmd_bootstrap(args):
@@ -906,6 +1004,47 @@ def build_parser():
     p.add_argument("--project", required=True,
                    help="显式 project:<name>；禁止猜测或自动注册")
     p.set_defaults(fn=cmd_bootstrap)
+
+    p = sub.add_parser(
+        "local-connector", help="Generic local STDIO connector owner 控制面")
+    local_sub = p.add_subparsers(
+        dest="local_connector_area", required=True)
+
+    profile = local_sub.add_parser("profile", help="管理非秘密 fixed profile")
+    profile_sub = profile.add_subparsers(
+        dest="local_connector_action", required=True)
+    provision = profile_sub.add_parser("provision")
+    provision.add_argument("--profile-id", required=True)
+    provision.add_argument("--expected-instance-id", required=True)
+    provision.add_argument("--expected-actor-id", required=True)
+    provision.add_argument("--expected-project-id", required=True)
+    provision.set_defaults(fn=cmd_local_connector)
+    profile_status = profile_sub.add_parser("status")
+    profile_status.add_argument("--profile-id", required=True)
+    profile_status.set_defaults(fn=cmd_local_connector)
+
+    credential = local_sub.add_parser(
+        "credential", help="经 stdin 验证后管理 protected credential")
+    credential_sub = credential.add_subparsers(
+        dest="local_connector_action", required=True)
+    for action in ("set", "replace"):
+        item = credential_sub.add_parser(action)
+        item.add_argument("--profile-id", required=True)
+        item.add_argument("--credential-stdin", action="store_true",
+                          help="必需；credential 仅从当前 stdin 读取")
+        item.set_defaults(fn=cmd_local_connector)
+    credential_delete = credential_sub.add_parser("delete")
+    credential_delete.add_argument("--profile-id", required=True)
+    credential_delete.set_defaults(fn=cmd_local_connector)
+
+    client_config = local_sub.add_parser(
+        "client-config", help="渲染通用、无秘密 STDIO 配置")
+    client_sub = client_config.add_subparsers(
+        dest="local_connector_action", required=True)
+    render = client_sub.add_parser("render")
+    render.add_argument("--profile-id", required=True)
+    render.add_argument("--interpreter", default=sys.executable)
+    render.set_defaults(fn=cmd_local_connector)
 
     p = sub.add_parser(
         "produce-receipt",

@@ -14,6 +14,9 @@ for entry in (WORKSPACE, WORKSPACE / "console"):
         sys.path.insert(0, str(entry))
 
 from console_runtime import projects, receipt_gateway, receipt_producer  # noqa: E402
+from console_runtime.distribution import (  # noqa: E402
+    DistributionMode, DistributionRoots, resolve_carrier,
+)
 from ingestion.adapters import git_file  # noqa: E402
 
 
@@ -106,3 +109,80 @@ def test_git_file_adapter_child_is_background_safe(monkeypatch, tmp_path):
 
     assert result.returncode == 0
     _assert_background_flags(calls)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows launcher contract")
+def test_stdio_connector_carrier_uses_pythonw_with_stdio_pipes(tmp_path):
+    repository = Path(__file__).resolve().parents[2]
+    roots = DistributionRoots.resolve(
+        install_root=repository, resource_root=repository,
+        data_root=tmp_path / "data", runtime_root=tmp_path / "runtime",
+        config_root=tmp_path / "config")
+    spec = resolve_carrier(
+        "STDIO_CONNECTOR", roots=roots, interpreter=sys.executable,
+        mode=DistributionMode.SOURCE_DEVELOPMENT)
+    environment = dict(spec.environment)
+    environment.update({key: value for key, value in __import__(
+        "os").environ.items() if key not in environment})
+    completed = subprocess.run(
+        [*spec.command(), "--help"], input="", text=True,
+        capture_output=True, cwd=tmp_path, env=environment, timeout=30)
+
+    assert spec.executable.name.casefold() == "pythonw.exe"
+    assert completed.returncode == 0
+    assert "--profile-id" in completed.stdout
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows launcher contract")
+def test_pythonw_stdio_has_no_console_from_console_and_gui_like_parents():
+    python = Path(sys.executable)
+    pythonw = python.with_name("pythonw.exe")
+    child = (
+        "import ctypes,sys; data=sys.stdin.buffer.readline(); "
+        "sys.stdout.write('%d:%s' % "
+        "(ctypes.windll.kernel32.GetConsoleWindow(),data.decode().strip())); "
+        "sys.stdout.flush()")
+    console = subprocess.run(
+        [str(pythonw), "-c", child], input="CONSOLE\n", text=True,
+        capture_output=True, timeout=30)
+    gui_parent = (
+        "import ctypes,subprocess,sys; "
+        "p=subprocess.run([sys.argv[1],'-c',sys.argv[2]],"
+        "input='GUI\\n',text=True,capture_output=True,timeout=20); "
+        "sys.stdout.write('%d|%d|%s' % "
+        "(ctypes.windll.kernel32.GetConsoleWindow(),p.returncode,p.stdout)); "
+        "sys.stdout.flush()")
+    gui = subprocess.run(
+        [str(pythonw), "-c", gui_parent, str(pythonw), child],
+        text=True, capture_output=True, timeout=30)
+
+    assert console.returncode == 0
+    assert console.stdout == "0:CONSOLE"
+    assert gui.returncode == 0
+    assert gui.stdout == "0|0|0:GUI"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows launcher contract")
+@pytest.mark.parametrize("forbidden", [
+    "--url", "--host", "--endpoint", "--actor", "--project",
+    "--credential-target",
+])
+def test_stdio_connector_runtime_rejects_caller_authority_overrides(
+        tmp_path, forbidden):
+    repository = Path(__file__).resolve().parents[2]
+    roots = DistributionRoots.resolve(
+        install_root=repository, resource_root=repository,
+        data_root=tmp_path / "data", runtime_root=tmp_path / "runtime",
+        config_root=tmp_path / "config")
+    spec = resolve_carrier(
+        "STDIO_CONNECTOR", roots=roots, interpreter=sys.executable,
+        mode=DistributionMode.SOURCE_DEVELOPMENT)
+    environment = __import__("os").environ.copy()
+    environment.update(spec.environment)
+    completed = subprocess.run(
+        [*spec.command(), "--profile-id", "synthetic", forbidden, "value"],
+        text=True, capture_output=True, cwd=tmp_path, env=environment,
+        timeout=30)
+    assert completed.returncode == 2
+    assert "unrecognized arguments" in completed.stderr

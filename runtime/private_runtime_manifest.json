@@ -20,6 +20,7 @@
     {"path": "console/console_runtime/health.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/intake_authorization.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/json_snapshot.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/local_connector_profiles.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/material_mainline.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/mcp_server.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/orchestrator.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
@@ -36,10 +37,13 @@
     {"path": "console/console_runtime/security.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/server.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/setup.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/stdio_connector.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/transport_auth.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/transport_principal_bindings.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/write_frontdoor_contract.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/write_loop.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/windows_credentials.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/client_templates/emh-stdio.json", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/emh.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "ingestion/__init__.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "ingestion/adapters/__init__.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
@@ -161,7 +165,8 @@
   ],
   "capabilities": [
     "LOCAL_CONSOLE_CORE_WITHOUT_UI_ASSETS", "RECEIPT_PRODUCER", "RECEIPT_GATEWAY",
-    "CANONICAL_JOURNAL", "SQLITE_PROJECTION", "FTS5_RECALL", "MCP_GATEWAY"
+    "CANONICAL_JOURNAL", "SQLITE_PROJECTION", "FTS5_RECALL", "MCP_GATEWAY",
+    "STDIO_CONNECTOR"
   ],
   "limitations": [
     "Private Windows x64 reference-platform candidate only.",

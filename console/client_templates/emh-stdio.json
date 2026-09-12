@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "engineering-memory": {
+      "type": "stdio",
+      "command": "<EMH_INSTALL_ROOT>\\pythonw.exe",
+      "args": [
+        "-I",
+        "-B",
+        "-m",
+        "console_runtime.stdio_connector",
+        "--profile-id",
+        "<PROFILE_ID>"
+      ]
+    }
+  }
+}

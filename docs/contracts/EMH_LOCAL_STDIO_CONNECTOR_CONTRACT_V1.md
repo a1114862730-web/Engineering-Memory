@@ -1,0 +1,161 @@
+# EMH Local STDIO Connector Contract V1
+
+## 1. Purpose
+
+The Generic Local STDIO Connector is a transport-only adapter from a local
+STDIO MCP client to the existing authenticated Streamable HTTP EMH Gateway.
+It does not define EMH tools, interpret tool arguments, authenticate Actors,
+grant Project membership, submit Receipts outside the existing Gateway, or
+write Canonical state.
+
+```text
+local MCP client -> STDIO connector -> authenticated loopback /mcp Gateway
+```
+
+The Gateway, Actor Registry, Actor-to-Project bindings, Receipt Gateway and
+Canonical pipeline remain authoritative.
+
+## 2. Fixed profile
+
+A profile is stored below the standard per-user EMH configuration directory
+and contains exactly:
+
+```yaml
+version: EMH_LOCAL_CONNECTOR_PROFILE_V1
+profile_id: <bounded non-secret identifier>
+expected_instance_id: <bounded EMH instance identifier>
+expected_actor_id: <registered Actor identifier>
+expected_project_id: project:<name>
+```
+
+Profiles contain no Bearer value, Authorization header, upstream URL,
+credential target, provider key or model identity. The Credential Manager
+target is deterministically derived by EMH from profile version, expected
+instance identity and profile ID. A caller cannot provide a target, URL,
+Actor or Project override to the connector process.
+
+## 3. Owner commands
+
+```text
+emh local-connector profile provision \
+  --profile-id <id> \
+  --expected-instance-id <instance> \
+  --expected-actor-id <actor> \
+  --expected-project-id project:<name>
+
+emh local-connector profile status --profile-id <id>
+
+emh local-connector credential set \
+  --profile-id <id> --credential-stdin
+
+emh local-connector credential replace \
+  --profile-id <id> --credential-stdin
+
+emh local-connector credential delete --profile-id <id>
+
+emh local-connector client-config render \
+  --profile-id <id> [--interpreter <installed-python>]
+```
+
+Credential input is stdin-only. `set` refuses an existing entry; `replace`
+requires an existing entry. Neither operation returns or logs credential
+material.
+
+Before `set` or `replace` persists a value, the connector reads the validated
+EMH discovery locator, requires the exact expected instance, refuses redirects,
+calls the existing `emh_actor_context`, verifies the expected enabled Actor and
+verifies the expected Project binding. A failed validation persists nothing.
+
+Profile creation and Actor Registry credential rotation are deliberately
+separate operations. An incomplete combination is `INCOMPLETE_NOT_READY`; it
+never falls back to another Actor or an older credential.
+
+## 4. Credential boundary
+
+The product uses a Windows Generic Credential protected for the current
+Windows user. It does not claim isolation from malicious software that already
+fully controls the same Windows user session.
+
+Plaintext credential material is forbidden from repository files, client JSON,
+command arguments, ordinary environment variables, stdout, stderr, logs,
+Receipts and exception messages. The runtime holds the selected value only in
+process memory for the connector lifetime.
+
+## 5. Gateway binding
+
+The endpoint comes only from the validated `EMH_DISCOVERY_LOCATOR_V1` locator
+and must satisfy all of the following:
+
+```yaml
+scheme: http
+host: 127.0.0.1
+path: /mcp
+redirects: forbidden
+```
+
+HTTP redirects are not followed, so Authorization material is never forwarded
+to a redirect location. No connector command, JSON-RPC request or profile field
+can override the endpoint.
+
+## 6. MCP behavior
+
+The STDIO client leg and upstream HTTP leg negotiate independently; their
+protocol versions need not be equal. `tools/list` is obtained dynamically from
+the Gateway, including pagination. No EMH tool is declared manually by the
+connector.
+
+`tools/call` is forwarded without connector-owned input-schema or business
+interpretation. A legal upstream `CallToolResult` is returned as the same typed
+result, preserving `content`, `structuredContent`, `isError` and the semantic
+body. The connector introduces no application-layer automatic retry.
+
+If a call may have reached the Gateway but no determinate result is obtained,
+the connector returns:
+
+```json
+{
+  "result_state": "UNKNOWN",
+  "automatic_retry": false,
+  "reason_code": "UPSTREAM_RESULT_UNKNOWN"
+}
+```
+
+Existing Receipt idempotency and exact readback are the recovery path. The
+connector never guesses whether a tool is a read or a write.
+
+## 7. Process and launcher
+
+The `STDIO_CONNECTOR` distribution carrier resolves to the sibling
+`pythonw.exe`, not `python.exe`. The selected Windows launcher preserves stdin
+and stdout pipes without allocating a visible console for both console and
+GUI-like parents. EOF, cancellation and upstream failure close the connector
+and its HTTP resources; the connector creates no child worker process.
+
+## 8. Closed failure codes
+
+Setup/runtime failures use bounded, secret-free reason codes including:
+
+```text
+PROFILE_ID_INVALID
+PROFILE_NOT_FOUND
+PROFILE_INVALID
+PROFILE_CONFLICT
+CREDENTIAL_UNAVAILABLE
+CREDENTIAL_ALREADY_EXISTS
+CREDENTIAL_VALUE_INVALID
+EMH_LOCATOR_NOT_AVAILABLE
+EMH_LOCATOR_INVALID
+GATEWAY_TARGET_INVALID
+INSTANCE_MISMATCH
+ACTOR_CREDENTIAL_INVALID
+ACTOR_DISABLED
+PROFILE_ACTOR_MISMATCH
+PROJECT_ACCESS_DENIED
+UPSTREAM_UNAVAILABLE
+UPSTREAM_RESULT_UNKNOWN
+UPSTREAM_PROTOCOL_INVALID
+```
+
+The connector does not add an MCP tool, a Canonical writer, an authentication
+authority, a Project membership source, a tunnel carrier or a brand-specific
+authorization path.
