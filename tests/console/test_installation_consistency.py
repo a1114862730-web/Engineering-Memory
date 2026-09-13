@@ -125,6 +125,18 @@ def coordinator(tmp_path, monkeypatch):
         def observe(self, _name):
             return copy.deepcopy(self.row)
 
+        def assert_folder_boundary(self):
+            pass
+
+        def inspect_security_recovery(self, name, xml, identity, *, allow_inherited_registration=False):
+            if not allow_inherited_registration or self.row['enabled'] or self.row['instances']:
+                raise install.windows.WindowsInstallationError('TASK_SECURITY_RECOVERY_NOT_AUTHORIZED')
+            if self.row['identity'] != 'c' * 64:
+                raise install.windows.WindowsInstallationError('TASK_SECURITY_RECOVERY_PATTERN_UNKNOWN')
+            if self.row['definition_identity'] != identity or identity != self.plan(xml)['identity']:
+                raise install.windows.WindowsInstallationError('TASK_SECURITY_PLAN_CONFLICT')
+            return self.observe(name)
+
         def plan(self, xml):
             return {"identity": install.artifacts.digest_bytes(xml.encode())}
 
@@ -235,7 +247,7 @@ def test_pending_conflicting_task_does_not_self_heal(coordinator):
     manager, backend, kwargs = coordinator
     manager.select(**kwargs)
     backend.row = {"identity": "c" * 64, "enabled": True, "state": 4, "instances": []}
-    with pytest.raises(AssertionError):
+    with pytest.raises(install.InstallationError, match='OWNERSHIP_CONFLICT'):
         manager.resume()
     assert backend.registrations == 0 and backend.starts == 0
 
@@ -438,6 +450,117 @@ def old_selected_pending(coordinator):
     backend.row = {'identity':'c' * 64, 'definition_identity':target['task_identity'],
                    'enabled':False, 'state':1, 'instances':[]}
     return manager, backend, record
+
+
+def test_planner_is_deterministic_zero_mutation_and_resume_consumes_same_model(coordinator, monkeypatch):
+    manager, backend, record = old_selected_pending(coordinator)
+    before = {str(p.relative_to(manager.root)): (p.read_bytes(), p.stat().st_mtime_ns)
+              for p in manager.root.rglob('*') if p.is_file()}
+    events = []
+    original_decision = install.recovery_decision
+    def traced(record, facts):
+        decision = original_decision(record, facts)
+        events.append(copy.deepcopy(decision))
+        return decision
+    monkeypatch.setattr(install, 'recovery_decision', traced)
+    def forbidden(*args, **kwargs): raise AssertionError('PLANNER_MUTATION_ATTEMPT')
+    with monkeypatch.context() as guard:
+        for name in ('register', 'reconcile_security', 'enable', 'start', 'delete'):
+            guard.setattr(backend, name, forbidden)
+        for name in ('save', 'locked', '_assert_no_runtime_owner', '_retire', '_retire_legacy', '_cleanup_locator'):
+            guard.setattr(manager, name, forbidden)
+        guard.setattr(install, 'atomic_record', forbidden)
+        guard.setattr(install.WriterLock, 'acquire', forbidden)
+        guard.setattr(install.windows, 'protect_new_directory', forbidden)
+        guard.setattr(mcp_server, 'publish_discovery_locator', forbidden)
+        guard.setattr(setup.ActorRegistry, 'provision_owner_credential', forbidden)
+        plan = manager.plan(expected_operation_id=record['pending']['id'])
+        assert plan == manager.plan(expected_operation_id=record['pending']['id'])
+    assert plan['status'] == 'RECOVERY_PLAN'
+    assert plan['recovery_class'] == 'SECURITY_RECONCILIATION_REQUIRED'
+    assert plan['required_mutations'][0] == 'APPLY_PLANNED_SECURITY_DESCRIPTOR'
+    assert plan['target']['definition'] == 'EXACT_PENDING_TARGET'
+    assert plan['plan_is_authorization'] is False
+    assert 'REGISTER_TARGET_DEFINITION' in plan['explicitly_not_required']
+    assert 'RETIRE_PREDECESSOR' in plan['explicitly_not_required']
+    assert before == {str(p.relative_to(manager.root)): (p.read_bytes(), p.stat().st_mtime_ns)
+                      for p in manager.root.rglob('*') if p.is_file()}
+    first_decision = len(events)
+    repair = backend.reconcile_security
+    mutations = []
+    def applied(*args, **kwargs):
+        mutations.append('APPLY_PLANNED_SECURITY_DESCRIPTOR')
+        return repair(*args, **kwargs)
+    monkeypatch.setattr(backend, 'reconcile_security', applied)
+    assert manager.resume(expected_operation_id=plan['operation_id'])['status'] == 'RUNNING'
+    assert events[first_decision] == plan
+    assert mutations[0] == plan['required_mutations'][0]
+
+
+@pytest.mark.parametrize('attack', ['replacement', 'enabled', 'descriptor', 'listener',
+    'pending', 'corrupt', 'selection', 'live_old', 'unknown_read', 'runtime_owner'])
+def test_stale_plan_never_authorizes_changed_recovery(coordinator, monkeypatch, attack):
+    manager, backend, record = old_selected_pending(coordinator)
+    plan = manager.plan(expected_operation_id=record['pending']['id'])
+    assert plan['status'] == 'RECOVERY_PLAN'
+    if attack == 'replacement': backend.row['definition_identity'] = 'f' * 64
+    elif attack == 'enabled': backend.row['enabled'] = True
+    elif attack == 'descriptor': backend.row['identity'] = 'f' * 64
+    elif attack == 'listener': monkeypatch.setattr(install.windows, 'listener_pids', lambda _: [123])
+    elif attack == 'pending':
+        record['pending']['id'] = 'f' * 32
+        manager.save(record)
+    elif attack == 'corrupt': (manager.root / install.RECORD).write_bytes(b'{')
+    elif attack == 'selection':
+        record['pending']['target']['selection_id'] = 'f' * 32
+        record['current'] = copy.deepcopy(record['pending']['target'])
+        manager.save(record)
+    elif attack == 'live_old':
+        class Alive:
+            def __init__(self, *_): pass
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def exited(self): return False
+            def identity(self): return record['pending']['retirement']['legacy']['process']
+        monkeypatch.setattr(install.windows, 'ProcessHandle', Alive)
+    elif attack == 'unknown_read':
+        def denied(*_): raise install.windows.WindowsInstallationError('TASK_DESCRIPTOR_UNKNOWN')
+        monkeypatch.setattr(backend, 'observe', denied)
+    elif attack == 'runtime_owner': monkeypatch.setattr(install.windows, 'writer_lock_active', lambda _: True)
+    observed_bytes = (manager.root / install.RECORD).read_bytes()
+    blocked = manager.plan(expected_operation_id=plan['operation_id'])
+    assert blocked['status'] == 'BLOCKED' and blocked['required_mutations'] == [] and blocked['steps'] == []
+    with pytest.raises((install.InstallationError, install.windows.WindowsInstallationError)):
+        manager.resume(expected_operation_id=plan['operation_id'])
+    assert backend.starts == backend.registrations == backend.security_writes == 0
+    assert (manager.root / install.RECORD).read_bytes() == observed_bytes
+
+
+def test_planner_neither_initializes_missing_root_nor_accepts_a_supplied_plan(tmp_path):
+    manager = install.Installation(tmp_path / 'absent', scheduler=object())
+    assert manager.plan()['status'] == 'BLOCKED'
+    assert not manager.root.exists()
+    with pytest.raises(TypeError): manager.resume(plan={'status': 'RECOVERY_PLAN'})
+
+
+def test_cli_plan_projects_product_decision_and_operation_guard(coordinator, monkeypatch, capsys):
+    manager, _, record = old_selected_pending(coordinator)
+    monkeypatch.setattr(install, 'Installation', lambda *_: manager)
+    assert install.main(['plan', '--operation-id', record['pending']['id']]) == 0
+    assert json.loads(capsys.readouterr().out)['recovery_class'] == 'SECURITY_RECONCILIATION_REQUIRED'
+    assert install.main(['plan', '--operation-id', 'f' * 32]) == 2
+    blocked = json.loads(capsys.readouterr().out)
+    assert blocked['reason_code'] == 'PENDING_OPERATION_IDENTITY_CONFLICT'
+    assert blocked['required_mutations'] == []
+
+
+def test_planner_observes_coordinator_lock_without_writing_it(coordinator):
+    manager, _, _ = old_selected_pending(coordinator)
+    with manager.locked():
+        lock = manager.root / 'writer.lock'
+        metadata = lock.read_bytes()[1:] if os.name != 'nt' else None
+        assert manager.plan()['reason_code'] == 'INSTALLATION_OPERATION_ACTIVE'
+        if metadata is not None: assert lock.read_bytes()[1:] == metadata
 
 
 @pytest.mark.parametrize('failure', ['none', 'crash_after_descriptor', 'enable', 'start', 'readiness'])

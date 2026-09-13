@@ -128,9 +128,22 @@ if old_pending == '1':
     assert task['identity'] != pending['target']['task_identity']
     assert task['definition_identity'] == pending['target']['task_identity']
     before_bytes = (root / installation.RECORD).read_bytes()
+    # New artifact owns the planner and executor. No source import or synthetic
+    # recovery-plan generator: read projection must preserve all fixture files.
+    fixture_files = {str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+                     for p in root.rglob('*') if p.is_file()}
+    plan = manager.plan(expected_operation_id=pending['id'])
+    assert plan['status'] == 'RECOVERY_PLAN' and plan['recovery_class'] == 'SECURITY_RECONCILIATION_REQUIRED', plan
+    assert plan['required_mutations'][0] == 'APPLY_PLANNED_SECURITY_DESCRIPTOR'
+    assert not plan['plan_is_authorization']
+    assert fixture_files == {str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+                             for p in root.rglob('*') if p.is_file()}
+    assert manager.scheduler.observe(name) == task
+    print(json.dumps({'phase':'ARTIFACT_PLANNER_ZERO_MUTATION_PASS', 'plan':plan}), flush=True)
     original_reconcile = manager.scheduler.reconcile_security
     class Interrupted(BaseException): pass
     def crash_after_descriptor(*args, **kwargs):
+        assert plan['required_mutations'][0] == 'APPLY_PLANNED_SECURITY_DESCRIPTOR'
         original_reconcile(*args, **kwargs)
         raise Interrupted()
     manager.scheduler.reconcile_security = crash_after_descriptor
@@ -144,6 +157,9 @@ if old_pending == '1':
     assert task['identity'] == pending['target']['task_identity'] and not task['enabled']
     def forbidden_repeat(*args, **kwargs): raise AssertionError('blind repeated descriptor write')
     manager.scheduler.reconcile_security = forbidden_repeat
+    after_crash_plan = manager.plan(expected_operation_id=pending['id'])
+    assert after_crash_plan['status'] == 'RECOVERY_PLAN'
+    assert 'APPLY_PLANNED_SECURITY_DESCRIPTOR' not in after_crash_plan['steps']
     started = manager.resume(timeout=30, expected_operation_id=pending['id'])
     assert manager.read()['current'] == pending['target']
     print(json.dumps({'phase':'OLD_PENDING_RECOVERY_PASS', 'operation_id':pending['id'],
@@ -151,6 +167,7 @@ if old_pending == '1':
         'old_coordinator_fixture':True, 'new_operation_created':False,
         'crash_after_descriptor_recovered_without_second_write':True}), flush=True)
 else:
+    assert manager.plan()['status'] == 'RECOVERY_PLAN'
     started = manager.resume(timeout=30)
 assert started['status'] == 'RUNNING', started
 first = started['process']

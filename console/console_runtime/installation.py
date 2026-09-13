@@ -82,6 +82,113 @@ def default_control_root():
     return Path.home() / ".emh-installation"
 
 
+def recovery_decision(record, facts):
+    """Pure decision over validated pending plus fresh, bounded observations.
+
+    A report is not executable authority. Both plan and resume call this model;
+    resume never accepts a caller-supplied report or an observation cache.
+    Steps after a mutation remain conditional on fresh full-identity/readiness
+    gates. Unknown observations have no mutation plan.
+    """
+    pending = record and record['pending']
+    target = pending and pending['target']
+    result = {'status': 'BLOCKED', 'reason_code': None,
+        'operation_id': pending and pending['id'],
+        'selection_id': target and target['selection_id'],
+        'stage': pending and pending['stage'],
+        'current_state': copy.deepcopy(facts), 'recognized_pending': bool(pending),
+        'expected_target': copy.deepcopy(target), 'preconditions': [],
+        'blockers': [], 'required_mutations': [], 'steps': [],
+        'forbidden_mutations': ['CREATE_NEW_OPERATION', 'CREATE_NEW_SELECTION',
+            'REWRITE_TARGET', 'MOVE_PERSISTENT_ROOTS', 'CHANGE_CREDENTIAL', 'OPERATE_TUNNEL'],
+        'plan_is_authorization': False, 'subsequent_gates_recomputed': True,
+        'security_side_effect_on_execution_conflict': 'POSSIBLE_OR_OBSERVED',
+        'automatic_restore_descriptor': False}
+    def block(reason):
+        result.update(reason_code=reason, blockers=[reason], recovery_class='BLOCKED')
+        return result
+    if facts.get('error'):
+        return block(facts['error'])
+    if not pending:
+        result.update(status='NO_PENDING_OPERATION', recovery_class='NO_PENDING_OPERATION')
+        return result
+    kind, stage = pending['kind'], pending['stage']
+    task = facts['task']
+    target_present = bool(task and (task['identity'] == target['task_identity']
+        or task.get('definition_identity') == target['task_identity']))
+    exact = bool(task and task['identity'] == target['task_identity'])
+    old = pending['before'] or pending['retirement'].get('legacy')
+    old_present = bool(task and old and task['identity'] == old['task_identity'])
+    if kind in ('start', 'transfer') and facts['planned_identity'] != target['task_identity']:
+        return block('TASK_SECURITY_PLAN_CONFLICT')
+    if stage == 'selected' or kind == 'start':
+        if not target_present:
+            return block('OWNERSHIP_CONFLICT')
+    elif not target_present and not old_present and not (task is None and (old is None or kind == 'uninstall')):
+        return block('OWNERSHIP_CONFLICT')
+    if (target_present and kind == 'transfer') or task is None:
+        if facts['old_process'] != 'ABSENT':
+            return block('UNREGISTERED_LIVE_PROCESS')
+    if old_present and not target_present and facts['old_process'] == 'OTHER_INCARNATION':
+        return block('RETIREMENT_INCARNATION_CONFLICT')
+    active = bool(task and (task['instances'] or task['state'] in (2, 4)))
+    if exact and facts['runtime_status'] not in ('RUNNING', 'INSTALLED_STOPPED'):
+        return block('TASK_PROCESS_LISTENER_CORRELATION')
+    if active and facts['runtime_status'] != 'RUNNING':
+        return block('TASK_PROCESS_LISTENER_CORRELATION')
+    if old_present and active and kind != 'start' and not facts['retirement_correlated']:
+        return block('RETIREMENT_INCARNATION_CONFLICT')
+    if facts['listeners'] and facts['runtime_status'] != 'RUNNING':
+        return block('LISTENER_OWNERSHIP_CONFLICT')
+    if not active and facts['runtime_owner_active']:
+        return block('RUNTIME_OWNER_STILL_ACTIVE')
+    if not exact and target_present:
+        if kind != 'transfer' or not facts['security_recovery_approved']:
+            return block('TASK_SECURITY_RECOVERY_NOT_AUTHORIZED')
+    steps = []
+    if stage == 'intent' and kind != 'start':
+        if old_present and (kind != 'transfer' or not target_present):
+            steps.append('RETIRE_PREDECESSOR')
+        if kind == 'uninstall':
+            if task is not None:
+                steps.append('DELETE_TARGET_TASK')
+            steps += ['REMOVE_MATCHING_LOCATOR', 'COMMIT_UNINSTALL']
+        elif kind == 'stop':
+            steps.append('COMMIT_STOP')
+        else:
+            if not target_present:
+                steps.append('REGISTER_TARGET_DEFINITION')
+            if target_present and not exact:
+                steps.append('APPLY_PLANNED_SECURITY_DESCRIPTOR')
+            steps += ['VERIFY_FULL_TARGET_IDENTITY', 'PERSIST_SELECTED']
+    if kind in ('start', 'transfer'):
+        if stage == 'selected' and not exact:
+            steps.append('APPLY_PLANNED_SECURITY_DESCRIPTOR')
+        steps.append('VERIFY_FULL_TARGET_IDENTITY')
+        if not task or not task['enabled']:
+            steps.append('ENABLE_TARGET')
+        if not active:
+            steps.append('START_TARGET')
+        steps += ['VERIFY_READINESS', 'COMMIT_OPERATION']
+    result.update(status='RECOVERY_PLAN', recovery_class=(
+        'SECURITY_RECONCILIATION_REQUIRED' if 'APPLY_PLANNED_SECURITY_DESCRIPTOR' in steps
+        else 'PENDING_RECOVERY'), steps=steps,
+        required_mutations=[step for step in steps if not step.startswith('VERIFY_')],
+        preconditions=['VALIDATED_PENDING', 'FRESH_TASK_OBSERVATION',
+            'PROCESS_LISTENER_CORRELATION', 'PROTECTED_ARTIFACT_AND_ROOTS'],
+        target={'definition': 'EXACT_PENDING_TARGET' if target_present else 'PREDECESSOR_OR_ABSENT',
+            'security': 'EXACT' if exact else ('RECONCILIATION_REQUIRED' if target_present else 'REGISTRATION_REQUIRED'),
+            'enabled': task and task['enabled'], 'running_instances': len(task['instances']) if task else 0},
+        retirement={'old_process_present': facts['old_process'] != 'ABSENT',
+            'legacy_retired': bool(pending['retirement'].get('legacy') and facts['old_process'] == 'ABSENT')})
+    result['explicitly_not_required'] = result['forbidden_mutations'] + [
+        name for name in ('REGISTER_TARGET_DEFINITION', 'RETIRE_PREDECESSOR') if name not in steps]
+    result['conditional_steps'] = (['REOBSERVE_REGISTERED_TARGET',
+        'APPLY_PLANNED_SECURITY_DESCRIPTOR_IF_APPROVED_MISMATCH']
+        if 'REGISTER_TARGET_DEFINITION' in steps else [])
+    return result
+
+
 def selected_cli_routes(carrier_root, *, control_root=None):
     """Read-only route selection for installed CLI; source checkout stays source.
 
@@ -589,6 +696,82 @@ class Installation:
         finally:
             lock.release()
 
+    def _recovery_observation(self, record, *, expected_operation_id=None):
+        """Read-only inputs for BOTH paths; no lock acquisition or lazy stores."""
+        pending = record and record['pending']
+        if expected_operation_id is not None and (not pending or pending['id'] != expected_operation_id):
+            raise InstallationError('PENDING_OPERATION_IDENTITY_CONFLICT')
+        if not pending:
+            return {}
+        target = pending['target']
+        self._verify(target)
+        if pending['kind'] in ('start', 'transfer'):
+            self._verify_stores(target)
+        self.scheduler.assert_folder_boundary()
+        task = self.scheduler.observe(target['task_name'])
+        xml = self._xml(target)
+        planned = self.scheduler.plan(xml)['identity']
+        old = pending['retirement'].get('process') or pending['retirement'].get('legacy', {}).get('process')
+        old_process = 'ABSENT'
+        if old:
+            try:
+                with windows.ProcessHandle(old['pid']) as handle:
+                    if not handle.exited():
+                        old_process = 'EXACT_LIVE' if handle.identity() == old else 'OTHER_INCARNATION'
+            except windows.ProcessNotRunning:
+                pass
+        security_approved = False
+        if task and task['identity'] != target['task_identity'] and task.get('definition_identity') == target['task_identity']:
+            self.scheduler.inspect_security_recovery(target['task_name'], xml, target['task_identity'],
+                allow_inherited_registration=bool(pending['kind'] == 'transfer' and
+                    (pending['before'] or pending['retirement'].get('legacy'))))
+            security_approved = True
+        runtime_status = 'INSTALLED_STOPPED'
+        runtime_observation = {}
+        if task and task['identity'] == target['task_identity']:
+            runtime_observation = self.observe(target)
+            runtime_status = runtime_observation['status']
+        elif task and (task['instances'] or task['state'] in (2, 4)):
+            if pending['before'] and task['identity'] == pending['before']['task_identity']:
+                runtime_observation = self.observe(pending['before'])
+                runtime_status = runtime_observation['status']
+            elif pending['retirement'].get('legacy'):
+                legacy = pending['retirement']['legacy']
+                observed = self.recognize_legacy(task_name=target['task_name'],
+                    data_root=legacy['data_root'], port=legacy['port'])
+                if observed == legacy:
+                    runtime_status = 'RUNNING'
+                else:
+                    runtime_status = 'OWNERSHIP_CONFLICT'
+        listeners = windows.listener_pids(target['port'])
+        owner_active = windows.writer_lock_active(self.root / 'runtime-owner' / 'writer.lock')
+        if self.read() != record or self.scheduler.observe(target['task_name']) != task:
+            raise InstallationError('RECOVERY_OBSERVATION_CHANGED')
+        return {'task': task, 'planned_identity': planned, 'old_process': old_process,
+            'listeners': listeners, 'runtime_owner_active': owner_active,
+            'runtime_status': runtime_status, 'security_recovery_approved': security_approved,
+            'retirement_correlated': (not pending['before'] or all(
+                runtime_observation.get(key) == pending['retirement'].get(key)
+                for key in ('process', 'incarnation')))}
+
+    def _decide_recovery(self, record, *, expected_operation_id=None):
+        return recovery_decision(record, self._recovery_observation(record,
+            expected_operation_id=expected_operation_id))
+
+    def plan(self, *, expected_operation_id=None):
+        """A non-authorizing snapshot. Does not acquire WriterLock or initialize."""
+        record = None
+        try:
+            with windows.path_guard(self.root):
+                if windows.writer_lock_active(self.root / 'writer.lock'):
+                    raise InstallationError('INSTALLATION_OPERATION_ACTIVE')
+                record = self.read()
+                return self._decide_recovery(record, expected_operation_id=expected_operation_id)
+        except (InstallationError, windows.WindowsInstallationError, artifacts.ArtifactVerificationError) as exc:
+            return recovery_decision(record, {'error': exc.code})
+        except Exception:
+            return recovery_decision(record, {'error': 'RECOVERY_OBSERVATION_UNKNOWN'})
+
     def resume(self, *, timeout=30, expected_operation_id=None):
         with self.locked():
             record = self.read()
@@ -597,6 +780,10 @@ class Installation:
                 raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
             if not record or not record["pending"]:
                 return self.status()
+            decision = self._decide_recovery(record, expected_operation_id=expected_operation_id)
+            if decision['status'] == 'BLOCKED':
+                raise InstallationError(decision['reason_code'])
+            steps = decision['steps']
             pending = record["pending"]
             target = pending["target"]
             if pending["kind"] in ("start", "transfer"):
@@ -606,36 +793,11 @@ class Installation:
                 # completed but the selection write did not, recover from exact
                 # target identity, never by assuming the old task still exists.
                 actual = self.scheduler.observe(target["task_name"])
-                target_present = (pending["kind"] == "transfer" and actual
-                                  and (actual["identity"] == target["task_identity"]
-                                       or actual.get("definition_identity") == target["task_identity"]))
-                if target_present:
-                    # A replacement task is not proof that the old process died.
-                    # Persisted intent supplies the exact old birth to reobserve.
-                    old = pending["retirement"].get("process") or pending["retirement"].get("legacy", {}).get("process")
-                    if old:
-                        try:
-                            with windows.ProcessHandle(old["pid"]) as handle:
-                                if handle.identity() == old and not handle.exited():
-                                    raise InstallationError("UNREGISTERED_LIVE_PROCESS")
-                        except windows.ProcessNotRunning:
-                            pass
-                if not target_present and not (pending["kind"] == "uninstall" and actual is None):
+                if 'RETIRE_PREDECESSOR' in steps:
                     self._retire(pending, timeout)
                 self._assert_no_runtime_owner()
                 if pending["kind"] == "uninstall":
                     before = pending["before"]
-                    if actual is None:
-                        old_process = pending["retirement"].get("process")
-                        if old_process:
-                            try:
-                                with windows.ProcessHandle(old_process["pid"]) as handle:
-                                    if handle.identity() == old_process and not handle.exited():
-                                        raise InstallationError("UNREGISTERED_LIVE_PROCESS")
-                            except windows.ProcessNotRunning:
-                                pass
-                        if windows.listener_pids(before["port"]):
-                            raise InstallationError("LISTENER_OWNERSHIP_CONFLICT")
                     self.scheduler.delete(before["task_name"], before["task_identity"])
                     self._cleanup_locator(before)
                     record.update(current=None, pending=None)
@@ -646,7 +808,7 @@ class Installation:
                     self.save(record)
                     return self.observe(record["current"])
                 self._verify(target)
-                if not target_present:
+                if 'REGISTER_TARGET_DEFINITION' in steps:
                     self.scheduler.register(target["task_name"], self._xml(target),
                         expected_identity=((pending["before"] or {}).get("task_identity")
                             or pending["retirement"].get("legacy", {}).get("task_identity")))
@@ -657,11 +819,16 @@ class Installation:
             self._verify(target)
             if pending["kind"] == "transfer":
                 self._reconcile_pending_security(record)
+            decision = self._decide_recovery(record, expected_operation_id=expected_operation_id)
+            if decision['status'] == 'BLOCKED':
+                raise InstallationError(decision['reason_code'])
+            steps = decision['steps']
             actual = self.scheduler.observe(target["task_name"])
             if actual is None or actual["identity"] != target["task_identity"]:
                 raise InstallationError("OWNERSHIP_CONFLICT")
-            self.scheduler.enable(target["task_name"], target["task_identity"], True)
-            if not actual["instances"] and actual["state"] not in (2, 4):
+            if 'ENABLE_TARGET' in steps:
+                self.scheduler.enable(target["task_name"], target["task_identity"], True)
+            if 'START_TARGET' in steps:
                 if windows.listener_pids(target["port"]):
                     raise InstallationError("LISTENER_OWNERSHIP_CONFLICT")
                 self.scheduler.start(target["task_name"], target["task_identity"])
@@ -681,29 +848,13 @@ class Installation:
         """
         pending = record["pending"]
         target = pending["target"]
-        xml = self._xml(target)
-        if pending["kind"] != "transfer" or self.scheduler.plan(xml)["identity"] != target["task_identity"]:
-            raise InstallationError("TASK_SECURITY_PLAN_CONFLICT")
-        if self.read() != record:
-            raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
-        actual = self.scheduler.observe(target["task_name"])
-        if actual and actual["identity"] == target["task_identity"]:
+        decision = self._decide_recovery(record, expected_operation_id=pending['id'])
+        if decision['status'] == 'BLOCKED':
+            raise InstallationError(decision['reason_code'])
+        if 'APPLY_PLANNED_SECURITY_DESCRIPTOR' not in decision['steps']:
             return
-        if not actual or actual.get("definition_identity") != target["task_identity"]:
-            raise InstallationError("OWNERSHIP_CONFLICT")
-        old = pending["retirement"].get("process") or pending["retirement"].get("legacy", {}).get("process")
-        if old:
-            try:
-                with windows.ProcessHandle(old["pid"]) as handle:
-                    if handle.identity() == old and not handle.exited():
-                        raise InstallationError("UNREGISTERED_LIVE_PROCESS")
-            except windows.ProcessNotRunning:
-                pass
         self._assert_no_runtime_owner()
-        if windows.listener_pids(target["port"]):
-            raise InstallationError("LISTENER_OWNERSHIP_CONFLICT")
-        self._verify(target)
-        self.scheduler.reconcile_security(target["task_name"], xml, target["task_identity"],
+        self.scheduler.reconcile_security(target["task_name"], self._xml(target), target["task_identity"],
             allow_inherited_registration=bool(pending["before"] or pending["retirement"].get("legacy")))
 
     def _cleanup_locator(self, selection):
@@ -781,7 +932,7 @@ def run_selected(control_root, selection_id):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-installation")
-    parser.add_argument("action", choices=("status", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy"))
+    parser.add_argument("action", choices=("status", "plan", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
     parser.add_argument("--operation-id", help="Expected existing pending operation for resume")
@@ -819,10 +970,12 @@ def main(argv=None):
             result = installation.request(args.action)
         elif args.action == "resume":
             result = installation.resume(expected_operation_id=args.operation_id)
+        elif args.action == 'plan':
+            result = installation.plan(expected_operation_id=args.operation_id)
         else:
             result = getattr(installation, args.action)()
         print(json.dumps(result, ensure_ascii=True))
-        return 0 if result["status"] not in ("OWNERSHIP_CONFLICT",) else 2
+        return 0 if result["status"] not in ("OWNERSHIP_CONFLICT", "BLOCKED") else 2
     except (InstallationError, artifacts.ArtifactVerificationError,
             windows.WindowsInstallationError) as exc:
         result = {"status": "BLOCKED", "reason_code": exc.code}

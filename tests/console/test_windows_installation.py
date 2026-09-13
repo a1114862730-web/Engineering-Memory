@@ -17,6 +17,124 @@ from console_runtime.gateway_lifecycle import _task_xml
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows platform backend")
 
 
+def test_owner_lock_probe_is_read_only_and_observes_real_os_lock(tmp_path):
+    from runtime.writer_lock import WriterLock
+    path = tmp_path / 'missing' / 'writer.lock'
+    assert windows.writer_lock_active(path) is False and not path.parent.exists()
+    lock = WriterLock(str(tmp_path))
+    path = tmp_path / 'writer.lock'
+    lock.acquire()
+    try:
+        assert windows.writer_lock_active(path) is True
+    finally:
+        lock.release()
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    assert windows.writer_lock_active(path) is False
+    assert before == (path.read_bytes(), path.stat().st_mtime_ns)
+    path.write_bytes(b'')
+    with pytest.raises(windows.WindowsInstallationError, match='UNKNOWN'):
+        windows.writer_lock_active(path)
+
+
+@pytest.mark.skipif(os.environ.get('EMH_WINDOWS_DISPOSABLE_TEST') != '1',
+                    reason='explicit disposable Scheduler gate required')
+@pytest.mark.parametrize('attack', ['none', 'replacement', 'enabled', 'descriptor', 'listener', 'pending'])
+def test_disposable_planner_and_resume_reobserve_same_security_gate(monkeypatch, attack):
+    import copy
+    import socket
+    from console_runtime import installation as install
+    suffix = uuid.uuid4().hex
+    root = Path.home() / ('.emh-r6-planner-test-' + suffix)
+    windows.protect_new_directory(root)
+    name = 'EMH-R6-Test-' + suffix
+    manager = install.Installation(root)
+    scheduler = manager.scheduler
+    # Real Task/SDDL/lock/process/listener; artifact closure is tested separately
+    # by artifact-only acceptance. No executable is launched in this crash probe.
+    monkeypatch.setattr(manager, '_verify', lambda _: None)
+    monkeypatch.setattr(manager, '_verify_stores', lambda _: None)
+    monkeypatch.setattr(install.artifacts, 'materialize', lambda _, **kw:
+        Path(kw['destination_parent']) / kw['archive_sha256'])
+    competitor = socket.socket()
+    competitor.bind(('127.0.0.1', 0))
+    port = competitor.getsockname()[1]
+    assert port != 8790
+    manager.select(archive='synthetic', archive_sha256='a' * 64, manifest_sha256='b' * 64,
+        release_order=1, layout='legacy', data_root=root / 'data',
+        run_root=root / 'data' / 'console' / 'run', config_root=root / 'data' / 'console' / 'run',
+        task_name=name, port=port, locator_path=root / 'locator.json')
+    record = manager.read()
+    pending = record['pending']
+    pending['stage'] = 'selected'
+    target = pending['target']
+    record['current'] = copy.deepcopy(target)
+    pending['retirement'] = {'authorization_ref':'DISPOSABLE_ONLY', 'legacy':{
+        'task_name':name, 'task_identity':'d' * 64, 'instance_guid':'synthetic-retired',
+        'port':port, 'data_root':str(root / 'data'), 'executable_sha256':'e' * 64,
+        'process':{'pid':99999999, 'creation_time':1, 'owner_sid':windows.current_sid(),
+                   'executable':str(root / 'old.exe')}}}
+    manager.save(record)
+    xml = manager._xml(target)
+    scheduler.folder.RegisterTask(name, xml, 2, windows.current_sid(), None, 3, None)
+    try:
+        row = scheduler.observe(name)
+        assert row['definition_identity'] == target['task_identity'] != row['identity']
+        contents = {str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+                    for p in root.rglob('*') if p.is_file()}
+        def forbidden(*args, **kwargs): raise AssertionError('PLANNER_MUTATOR_CALLED')
+        with monkeypatch.context() as guard:
+            for method in ('register', 'reconcile_security', 'enable', 'start', 'delete', 'stop_instance'):
+                guard.setattr(scheduler, method, forbidden)
+            guard.setattr(install.WriterLock, 'acquire', forbidden)
+            guard.setattr(install, 'atomic_record', forbidden)
+            plan = manager.plan(expected_operation_id=pending['id'])
+        assert plan['recovery_class'] == 'SECURITY_RECONCILIATION_REQUIRED', plan
+        assert plan['required_mutations'][0] == 'APPLY_PLANNED_SECURITY_DESCRIPTOR'
+        assert scheduler.observe(name) == row
+        assert contents == {str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+                            for p in root.rglob('*') if p.is_file()}
+        if attack == 'replacement':
+            scheduler.folder.RegisterTask(name, xml.replace('--selection-id', '--foreign-selection'),
+                4, windows.current_sid(), None, 3, None)
+        elif attack == 'enabled': scheduler.task(name).Enabled = True
+        elif attack == 'descriptor':
+            scheduler.task(name).SetSecurityDescriptor(scheduler.security_descriptor().replace('(A;;FA;;;SY)', ''), 0x10)
+        elif attack == 'listener': competitor.listen()
+        elif attack == 'pending':
+            record['pending']['id'] = uuid.uuid4().hex
+            manager.save(record)
+        original = scheduler.reconcile_security
+        writes = []
+        class CrashAfterDescriptor(BaseException): pass
+        def applied(*args, **kwargs):
+            writes.append('APPLY_PLANNED_SECURITY_DESCRIPTOR')
+            original(*args, **kwargs)
+            raise CrashAfterDescriptor()
+        monkeypatch.setattr(scheduler, 'reconcile_security', applied)
+        if attack == 'none':
+            with pytest.raises(CrashAfterDescriptor): manager.resume(expected_operation_id=plan['operation_id'])
+            assert writes == [plan['required_mutations'][0]]
+            assert scheduler.observe(name)['identity'] == target['task_identity']
+            assert not scheduler.observe(name)['enabled']
+            recovered_plan = manager.plan(expected_operation_id=plan['operation_id'])
+            assert recovered_plan['status'] == 'RECOVERY_PLAN'
+            assert 'APPLY_PLANNED_SECURITY_DESCRIPTOR' not in recovered_plan['steps']
+        else:
+            with pytest.raises((install.InstallationError, windows.WindowsInstallationError)):
+                manager.resume(expected_operation_id=plan['operation_id'])
+            assert writes == []
+        print('DISPOSABLE_PLANNER_PARITY', attack, plan['recovery_class'], writes)
+    finally:
+        competitor.close()
+        row = windows.Scheduler().observe(name)
+        assert row and not row['instances']
+        # Cleanup only the random test-owned Task; no production names/roots.
+        cleanup = windows.Scheduler()
+        cleanup.enable(name, row['identity'], False)
+        cleanup.delete(name, row['identity'])
+        assert cleanup.observe(name) is None
+
+
 def test_current_process_incarnation_and_listener():
     with windows.ProcessHandle(os.getpid()) as process:
         assert process.identity()["owner_sid"] == windows.current_sid()

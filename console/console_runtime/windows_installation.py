@@ -111,6 +111,34 @@ def protect_new_directory(path):
     assert_acl(path)
 
 
+def writer_lock_active(path):
+    """Read the existing Windows locked byte, never create or write metadata.
+
+    WriterLock locks [0,1); Windows rejects reads on another handle while it is
+    locked. Missing means no current owner, not a lease against future owners.
+    Empty files and access errors are UNKNOWN, never evidence of quiescence.
+    """
+    import win32file
+    try:
+        handle = win32file.CreateFile(str(path), 0x80000000, 3, None, 3, 0, None)
+    except Exception as exc:
+        if getattr(exc, 'winerror', None) in (2, 3):
+            return False
+        raise WindowsInstallationError('OWNER_LOCK_OBSERVATION_UNKNOWN') from exc
+    try:
+        try:
+            _result, value = win32file.ReadFile(handle, 1)
+        except Exception as exc:
+            if getattr(exc, 'winerror', None) == 33:
+                return True
+            raise WindowsInstallationError('OWNER_LOCK_OBSERVATION_UNKNOWN') from exc
+        if not value:
+            raise WindowsInstallationError('OWNER_LOCK_OBSERVATION_UNKNOWN')
+        return False
+    finally:
+        handle.Close()
+
+
 @contextmanager
 def path_guard(path):
     """Pin existing ancestry against rename/delete for the duration of an action."""
@@ -507,14 +535,8 @@ class Scheduler:
         except Exception as exc:
             raise WindowsInstallationError("TASK_FOLDER_BOUNDARY_UNKNOWN") from exc
 
-    def reconcile_security(self, name, xml, identity, *, allow_inherited_registration=False):
-        """Internal installation-lock operation; no name-only ACL repair.
-
-        No atomic CAS against noncooperating authorized writers is promised.
-        Inspect again immediately before the write; reopen and verify after it.
-        A post-write conflict/unknown result may have security side effects and
-        must never enable/start or trigger automatic descriptor restoration.
-        """
+    def inspect_security_recovery(self, name, xml, identity, *, allow_inherited_registration=False):
+        """Read-only security gate shared by coordinator planning and the setter."""
         if self.plan(xml)["identity"] != identity:
             raise WindowsInstallationError("TASK_SECURITY_PLAN_CONFLICT")
         self.assert_folder_boundary()
@@ -546,6 +568,21 @@ class Scheduler:
                      for owner in (sid, "S-1-5-32-544")]
         if checked["identity"] not in {self.describe(definition, sd)["identity"] for sd in inherited}:
             raise WindowsInstallationError("TASK_SECURITY_RECOVERY_PATTERN_UNKNOWN")
+        return before
+
+    def reconcile_security(self, name, xml, identity, *, allow_inherited_registration=False):
+        """Recheck immediately before path-bound write; never consume an old plan.
+
+        No CAS against noncooperating authorized external writers is promised.
+        Post-write conflicts disclose possible effects and never restore an ACL.
+        """
+        before = self.inspect_security_recovery(name, xml, identity,
+            allow_inherited_registration=allow_inherited_registration)
+        if before['identity'] == identity:
+            return before
+        task = self.task(name)
+        if task is None:
+            raise WindowsInstallationError('TASK_OWNERSHIP_CONFLICT')
         try:
             task.SetSecurityDescriptor(self.security_descriptor(), 0x10)
         except Exception as exc:
