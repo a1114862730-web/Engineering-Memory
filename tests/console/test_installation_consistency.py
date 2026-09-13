@@ -1,0 +1,435 @@
+"""Cross-boundary construction and interruption probes, using synthetic stores."""
+import copy
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from contextlib import nullcontext
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "console"))
+from console_runtime import gateway_lifecycle as lifecycle
+from console_runtime import installation as install
+from console_runtime import mcp_server, setup
+from console_runtime.distribution import DistributionRoots
+from console_runtime.paths import ResolvedEmhRoots
+
+
+@pytest.mark.parametrize("layout", ["legacy", "split_setup"])
+def test_selected_layout_reaches_actual_mcp_application_and_same_stores(tmp_path, monkeypatch, layout):
+    state = tmp_path / "state"
+    product = tmp_path / "artifact"
+    product.mkdir()
+    if layout == "legacy":
+        data, run, config = state, state / "console" / "run", state / "console" / "run"
+    else:
+        data, run, config = state / "data", state / "run", state / "config"
+    roots = DistributionRoots(product, product, data, run, config)
+    # Preserve roots around actual lifecycle -> main -> build_mcp_application.
+    for key in {*roots.release_environment(), "EMH_CANONICAL_ROOT", "EMH_RUN_DIR", "EMH_READMODEL_DIR"}:
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+    observed = {}
+    original = mcp_server.build_mcp_application
+
+    def build(**kwargs):
+        app, gateway, mcp = original(**kwargs)
+        observed["gateway"] = gateway
+        observed["kwargs"] = kwargs
+        return app, gateway, mcp
+
+    monkeypatch.setattr(mcp_server, "build_mcp_application", build)
+    monkeypatch.setattr(mcp_server, "_run_uvicorn", lambda *a, **kw: None)
+    monkeypatch.setattr(mcp_server, "publish_discovery_locator", lambda **kw: None)
+    lifecycle.run(roots=roots, storage_layout=layout, port=18329)
+    gateway = observed["gateway"]
+    assert Path(gateway.data_dir) == data / "canonical-main"
+    assert Path(gateway.readmodel_dir) == data / "readmodel" / "generated-v0.1"
+    assert gateway.config_root == config
+    assert gateway.actors.root == config
+    assert gateway.actor_project_bindings.root == config
+    if layout == "split_setup":
+        assert observed["kwargs"]["root_routes"] is not None
+        assert gateway.candidate_store_path == data / "candidates" / "candidates.jsonl"
+        assert gateway.goal_ledger.path == data / "goal-ledger" / "goal-ledger.jsonl"
+        assert gateway.audit.root == data / "audit"
+        assert gateway.relations.store_root == data / "relation-work"
+        assert not (run / "actor-registry.json").exists()
+        assert not (run / "candidates.jsonl").exists()
+    else:
+        assert observed["kwargs"]["root_routes"] is None
+        assert gateway.candidate_store_path == run / "candidates.jsonl"
+        assert gateway.goal_ledger.path == run / "goal-ledger.jsonl"
+        assert gateway.audit.root == run / "gateway-audit"
+        assert not (data / "candidates").exists()
+
+
+def test_corrupt_and_unsupported_control_are_not_fresh_install(tmp_path):
+    manager = install.Installation(tmp_path, scheduler=object())
+    path = tmp_path / install.RECORD
+    assert manager.read() is None
+    path.write_bytes(b"{")
+    with pytest.raises(install.InstallationError, match="CORRUPT"):
+        manager.read()
+    path.write_text('{"version":"EMH_INSTALLATION_SELECTION_V99"}')
+    with pytest.raises(install.InstallationError, match="UNSUPPORTED"):
+        manager.read()
+
+
+def test_stop_request_matches_operation_and_process_incarnation(tmp_path):
+    operation = "a" * 32
+    runtime = {"selection_id": "b" * 32, "incarnation": "c" * 32,
+               "process": {"pid": 41, "creation_time": "creation-A"},
+               "control_root": str(tmp_path)}
+    request = {"version": install.VERSION, "operation_id": operation,
+               "request": "GRACEFUL_STOP", **{k: runtime[k] for k in
+                                              ("selection_id", "incarnation", "process")}}
+    install.atomic_record(tmp_path / install.RECORD, {"pending": {"id": operation, "kind": "stop"}})
+    path = tmp_path / "stop"
+    install.atomic_record(path, request)
+    assert install.matching_stop_request(path, runtime)
+    for changed in ({"incarnation": "d" * 32}, {"process": {"pid": 41, "creation_time": "creation-B"}},
+                    {"selection_id": "e" * 32}):
+        assert not install.matching_stop_request(path, {**runtime, **changed})
+    install.atomic_record(tmp_path / install.RECORD, {"pending": {"id": "f" * 32, "kind": "stop"}})
+    assert not install.matching_stop_request(path, runtime)
+
+
+def test_setup_recognizes_lifecycle_owned_files(tmp_path):
+    roots = ResolvedEmhRoots.resolve(state_root=tmp_path / "state",
+        install_root=tmp_path / "artifact", resource_root=tmp_path / "artifact")
+    roots.run_root.mkdir(parents=True)
+    (roots.run_root / "gateway-lifecycle").mkdir()
+    install.atomic_record(roots.run_root / "gateway-stop.request", {
+        "version": install.VERSION, "operation_id": "a" * 32,
+        "selection_id": "b" * 32, "incarnation": "c" * 32, "request": "GRACEFUL_STOP",
+        "process": {"pid": 42, "creation_time": 123456789,
+                    "executable": str(tmp_path / "pythonw.exe"), "owner_sid": "synthetic-sid"}})
+    before = {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")}
+    result = setup.classify_setup_state(roots)
+    assert result["state_class"] == "RECOGNIZED_PARTIAL_EMH"
+    assert before == {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")}
+
+
+@pytest.fixture
+def coordinator(tmp_path, monkeypatch):
+    class Scheduler:
+        def __init__(self):
+            self.row = None
+            self.starts = 0
+            self.registrations = 0
+
+        def observe(self, _name):
+            return copy.deepcopy(self.row)
+
+        def plan(self, xml):
+            return {"identity": install.artifacts.digest_bytes(xml.encode())}
+
+        def register(self, name, xml, expected_identity=None):
+            assert (self.row or {}).get("identity") == expected_identity
+            self.registrations += 1
+            self.row = {"identity": self.plan(xml)["identity"], "enabled": False,
+                        "state": 1, "instances": []}
+
+        def enable(self, name, identity, enabled):
+            assert self.row["identity"] == identity
+            self.row["enabled"] = enabled
+
+        def start(self, name, identity):
+            assert self.row["identity"] == identity
+            self.starts += 1
+            self.row["state"] = 4
+            self.row["instances"] = [{"guid": "synthetic-instance", "engine_pid": 42}]
+
+        def delete(self, name, identity):
+            if self.row is None:
+                return
+            assert self.row["identity"] == identity
+            self.row = None
+
+    class Manager(install.Installation):
+        def observe(self, selection):
+            if selection is None:
+                return {"status": "NOT_INSTALLED"}
+            row = self.scheduler.observe(selection["task_name"])
+            if not row or row["identity"] != selection["task_identity"]:
+                return {"status": "OWNERSHIP_CONFLICT"}
+            return {"status": "RUNNING" if row["state"] == 4 else "INSTALLED_STOPPED"}
+
+    monkeypatch.setattr(install.windows, "current_sid", lambda: "synthetic-sid")
+    monkeypatch.setattr(install.windows, "path_guard", lambda *_: nullcontext())
+    monkeypatch.setattr(install.windows, "protect_new_directory", lambda path: path.mkdir())
+    monkeypatch.setattr(install.windows, "listener_pids", lambda _port: [])
+    monkeypatch.setattr(install.artifacts, "materialize", lambda _archive, **kw:
+        Path(kw["destination_parent"]) / kw["archive_sha256"])
+    monkeypatch.setattr(Manager, "_verify", lambda *a: None)
+    monkeypatch.setattr(Manager, "_verify_stores", lambda *a: None)
+    monkeypatch.setattr(install, "_wait", lambda predicate, timeout: predicate())
+    backend = Scheduler()
+    manager = Manager(tmp_path / "control", scheduler=backend)
+    kwargs = dict(archive="synthetic", archive_sha256="a" * 64, manifest_sha256="b" * 64,
+                  release_order=1, layout="split_setup", data_root=tmp_path / "state" / "data",
+                  run_root=tmp_path / "state" / "run", config_root=tmp_path / "state" / "config",
+                  task_name="EMH-R6-Test-Fixture", locator_path=tmp_path / "locator.json")
+    return manager, backend, kwargs
+
+
+def test_task_mutated_selection_write_lost_resumes_without_second_registration(coordinator, monkeypatch):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    save = manager.save
+    def interrupted(record):
+        if record["current"]:
+            raise OSError("synthetic power loss after task registration")
+        save(record)
+    monkeypatch.setattr(manager, "save", interrupted)
+    with pytest.raises(OSError):
+        manager.resume()
+    assert backend.registrations == 1 and backend.starts == 0
+    assert manager.read()["current"] is None
+    monkeypatch.setattr(manager, "save", save)
+    assert manager.resume()["status"] == "RUNNING"
+    assert backend.registrations == 1 and backend.starts == 1
+    assert manager.read()["pending"] is None
+
+
+def test_target_start_failure_retains_selected_intent_not_false_rollback(coordinator, monkeypatch):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    original = backend.start
+    monkeypatch.setattr(backend, "start", lambda *_: None)
+    with pytest.raises(install.InstallationError, match="MAINTENANCE_FORWARD_REPAIR"):
+        manager.resume()
+    record = manager.read()
+    assert record["current"]["artifact"]["archive_sha256"] == kwargs["archive_sha256"]
+    assert record["pending"]["stage"] == "selected"
+    monkeypatch.setattr(backend, "start", original)
+    assert manager.resume()["status"] == "RUNNING"
+
+
+def test_downgrade_unapproved_predecessor_and_data_move_rejected(coordinator):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    manager.resume()
+    for changes, reason in (({}, "DOWNGRADE"),
+            ({"release_order": 2}, "UNAPPROVED"),
+            ({"release_order": 2, "replaces": "a" * 64, "data_root": kwargs["data_root"] / "other"}, "DATA_MOVE")):
+        with pytest.raises(install.InstallationError, match=reason):
+            manager.select(**{**kwargs, **changes})
+    assert backend.registrations == 1
+
+
+def test_pending_conflicting_task_does_not_self_heal(coordinator):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    backend.row = {"identity": "c" * 64, "enabled": True, "state": 4, "instances": []}
+    with pytest.raises(AssertionError):
+        manager.resume()
+    assert backend.registrations == 0 and backend.starts == 0
+
+
+def test_abort_is_not_rollback_and_concurrent_request_preserves_intent(coordinator):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    before = manager.read()
+    with pytest.raises(install.InstallationError, match="PENDING"):
+        manager.select(**kwargs)
+    assert manager.read() == before
+    result = manager.abort()
+    assert result["status"] == "ABORTED_BEFORE_RETIREMENT"
+    assert result["software_rollback"] is False
+    assert manager.read()["pending"] is None
+
+
+@pytest.mark.parametrize("attack", ["none", "pid_reuse", "foreign_listener", "wrong_task", "wrong_action", "wrong_engine", "stale_record"])
+def test_runtime_identity_requires_same_task_process_listener(coordinator, monkeypatch, attack):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    selection = manager.read()["pending"]["target"]
+    executable = install.windows.path_key(Path(selection["roots"]["install_root"]) / "pythonw.exe")
+    process = {"pid": 42, "creation_time": 133700000000000001,
+               "executable": executable, "owner_sid": "synthetic-sid"}
+    runtime = {"version": install.VERSION, "selection_id": selection["selection_id"], "incarnation": "d" * 32, "process": process}
+    if attack == "stale_record":
+        runtime["selection_id"] = "e" * 32
+    install.atomic_record(manager.root / install.RUNTIME_RECORD, runtime)
+    backend.row = {"identity": selection["task_identity"], "enabled": True, "state": 4,
+        "instances": [{"guid": "g", "engine_pid": 42}],
+        "actions": [{"path": executable, "arguments": ["-I", "-B", "-m", "console_runtime.installation"]}]}
+    if attack == "wrong_task":
+        backend.row["identity"] = "f" * 64
+    if attack == "wrong_engine":
+        backend.row["instances"][0]["engine_pid"] = 43
+    if attack == "wrong_action":
+        backend.row["actions"][0]["arguments"] = ["different-module"]
+    class Process:
+        pid, sid = 42, "synthetic-sid"
+        def __init__(self, *_):
+            self.executable = executable
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def exited(self): return False
+        def identity(self):
+            return {**process, "creation_time": process["creation_time"] + int(attack == "pid_reuse")}
+    monkeypatch.setattr(install.windows, "ProcessHandle", Process)
+    monkeypatch.setattr(install.windows, "listener_pids", lambda _port: [43 if attack == "foreign_listener" else 42])
+    monkeypatch.setattr(install.windows, "process_details", lambda _pid:
+        {"argv": [executable, "-I", "-B", "-m", "console_runtime.installation"]})
+    monkeypatch.setattr(mcp_server, "read_discovery_locator", lambda **kw:
+        {"gateway": "http://127.0.0.1:8790/mcp", "cli_entry": str(Path(selection["roots"]["install_root"]) / "console" / "emh.py")})
+    result = install.Installation.observe(manager, selection)
+    assert result["status"] == ("RUNNING" if attack == "none" else "OWNERSHIP_CONFLICT")
+
+
+@pytest.mark.parametrize("attack", ["missing_target", "wrong_current", "nonhex_operation", "unknown_retirement",
+    "invalid_process", "invalid_roots", "wrong_stage", "downgrade", "wrong_task_name"])
+def test_pending_record_corruption_fails_before_any_platform_mutation(coordinator, attack):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    record = manager.read()
+    pending = record['pending']
+    if attack == 'missing_target': pending['target'] = None
+    elif attack == 'wrong_current': record['current'] = pending['target']
+    elif attack == 'nonhex_operation': pending['id'] = 'z' * 32
+    elif attack == 'unknown_retirement': pending['retirement'] = {'stage': 'trust_me'}
+    elif attack == 'invalid_process': pending['retirement'] = {'process': {'pid': 42}, 'incarnation': 'a' * 32}
+    elif attack == 'invalid_roots': pending['target']['roots'] = None
+    elif attack == 'wrong_stage': pending['kind'] = 'stop'
+    elif attack == 'downgrade': record['release_floor'] = 1
+    elif attack == 'wrong_task_name': pending['target']['task_name'] = '../another-task'
+    manager.save(record)
+    original = (manager.root / install.RECORD).read_bytes()
+    with pytest.raises(install.InstallationError): manager.resume()
+    assert (manager.root / install.RECORD).read_bytes() == original
+    assert backend.registrations == backend.starts == 0
+
+
+@pytest.mark.parametrize('name,content', [
+    ('gateway-stop.request', '{}'), ('gateway-stop.request', '{'),
+    ('gateway-lifecycle.json', '{}'), ('gateway-lifecycle.json', '{"schema_version":"future"}'),
+    ('gateway-lifecycle/selection.json', '{}')])
+def test_setup_reentry_rejects_invalid_lifecycle_content_without_repair(tmp_path, name, content):
+    roots = ResolvedEmhRoots.resolve(state_root=tmp_path / 'state',
+        install_root=tmp_path / 'artifact', resource_root=tmp_path / 'artifact')
+    path = roots.run_root / name
+    path.parent.mkdir(parents=True)
+    path.write_text(content)
+    result = setup.classify_setup_state(roots)
+    assert result['status'] == 'BLOCKED'
+    assert result['reason_codes'] == ['LIFECYCLE_CONTENT_INVALID']
+    assert path.read_text() == content
+
+
+def test_task_replaced_but_old_incarnation_alive_is_not_recovery_permission(coordinator, monkeypatch):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    manager.resume()
+    record = manager.read()
+    process = {'pid': 42, 'creation_time': 12345, 'executable': str(manager.root / 'old.exe'), 'owner_sid': 'synthetic-sid'}
+    manager.select(**{**kwargs, 'release_order': 2, 'replaces': 'a' * 64})
+    record = manager.read()
+    record['pending']['retirement'] = {'process': process, 'incarnation': 'a' * 32}
+    manager.save(record)
+    target = record['pending']['target']
+    backend.row = {'identity': target['task_identity'], 'enabled': False, 'state': 1, 'instances': []}
+    class Alive:
+        def __init__(self, *_): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def identity(self): return process
+        def exited(self): return False
+    monkeypatch.setattr(install.windows, 'ProcessHandle', Alive)
+    with pytest.raises(install.InstallationError, match='UNREGISTERED_LIVE_PROCESS'):
+        manager.resume()
+    assert manager.read()['pending']['stage'] == 'intent'
+    assert backend.starts == 1
+
+
+@pytest.mark.parametrize('kind', ['start', 'stop', 'uninstall'])
+def test_commit_write_fault_keeps_operation_recoverable(coordinator, monkeypatch, kind):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    manager.resume()
+    backend.row.update(state=1, instances=[])
+    save = manager.save
+    def fault(record):
+        if record['pending'] is None: raise OSError('synthetic completion write fault')
+        save(record)
+    monkeypatch.setattr(manager, 'save', fault)
+    with pytest.raises(OSError): manager.request(kind)
+    assert manager.read()['pending']['kind'] == kind
+    monkeypatch.setattr(manager, 'save', save)
+    assert manager.resume()['status'] == {'start':'RUNNING','stop':'INSTALLED_STOPPED','uninstall':'UNINSTALLED'}[kind]
+
+
+@pytest.mark.parametrize('kind,stage', [('stop','intent'), ('uninstall','intent'), ('transfer','intent')])
+def test_logon_entry_cannot_resurrect_fenced_selection(coordinator, monkeypatch, kind, stage):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    manager.resume()
+    if kind == 'transfer':
+        manager.select(**{**kwargs, 'release_order':2, 'replaces':'a' * 64})
+    else:
+        record = manager.read()
+        record['pending'] = {'id':'a'*32, 'kind':kind, 'stage':stage,
+            'target':record['current'], 'before':record['current'], 'retirement':{}}
+        manager.save(record)
+    monkeypatch.setattr(install, 'Installation', lambda *_: manager)
+    with pytest.raises(install.InstallationError, match='FENCED'):
+        install.run_selected(manager.root, manager.read()['current']['selection_id'])
+    assert backend.starts == 1
+
+
+def test_entry_in_flight_blocks_transfer_even_before_runtime_publication(coordinator):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    lock = install.WriterLock(str(manager.root / 'runtime-owner'))
+    lock.acquire()
+    try:
+        with pytest.raises(install.InstallationError, match='OWNER_STILL_ACTIVE'):
+            manager.resume()
+        assert backend.registrations == backend.starts == 0
+    finally:
+        lock.release()
+    assert manager.resume()['status'] == 'RUNNING'
+
+
+def test_concurrent_coordinator_cannot_replace_pending_intent(coordinator):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    before = (manager.root / install.RECORD).read_bytes()
+    with manager.locked():
+        with pytest.raises(install.WriterAlreadyActiveError): manager.resume()
+    assert (manager.root / install.RECORD).read_bytes() == before
+    assert backend.starts == backend.registrations == 0
+
+
+def test_cli_read_only_bootstrap_and_write_helpers_keep_selected_routes(tmp_path, monkeypatch):
+    import emh
+    routes = ResolvedEmhRoots.resolve(state_root=tmp_path / 'state',
+        install_root=tmp_path / 'artifact', resource_root=tmp_path / 'artifact')
+    monkeypatch.setattr(emh, '_SELECTED_ROOT_ROUTES', routes)
+    reader = emh._gateway(read_only=True)
+    writer = emh._gateway()
+    for gateway in (reader, writer):
+        assert gateway.config_root == routes.config_root
+        assert gateway.candidate_store_path == routes.candidate_store_path
+        assert gateway.goal_ledger.path == routes.goal_ledger_path
+        assert gateway.audit.root == routes.audit_root
+        assert gateway.relations.store_root == routes.relation_root
+    assert reader.read_only
+    assert not routes.run_root.exists()
+
+
+def test_cli_selection_environment_does_not_leak_into_next_invocation(tmp_path, monkeypatch):
+    import emh
+    before = os.environ.get('EMH_RUN_DIR')
+    def select(_):
+        os.environ['EMH_RUN_DIR'] = str(tmp_path / 'selected')
+        return None
+    monkeypatch.setattr(install, 'selected_cli_routes', select)
+    monkeypatch.setattr(emh, 'cmd_projects', lambda _: 0)
+    assert emh.main(['projects']) == 0
+    assert os.environ.get('EMH_RUN_DIR') == before

@@ -53,6 +53,7 @@ _CONFIG_ENTRIES = frozenset({
 _RUN_ENTRIES = frozenset({
     "locks", "console.pid", "console.log", "mcp-gateway.pid",
     "mcp-gateway.log", "resident-state.json", "resident.log",
+    "gateway-lifecycle.json", "gateway-lifecycle", "gateway-stop.request",
 })
 _CANONICAL_ENTRIES = frozenset({
     "events.jsonl", "journal_head.json", "checkpoints",
@@ -393,6 +394,39 @@ def _decision(roots, state_class, reason_codes, evidence):
     }
 
 
+def _validate_lifecycle_content(roots):
+    """Recognize owned formats, not merely filenames, without repairing them."""
+    from . import gateway_lifecycle as lifecycle
+    from .distribution import DistributionRoots
+    from .installation import read_record, validate_stop_request, InstallationError
+    try:
+        distribution = DistributionRoots(roots.install_root, roots.resource_root,
+            roots.data_root, roots.run_root, roots.config_root)
+        state = roots.run_root / lifecycle.STATE_FILE
+        if state.exists():
+            if state.is_symlink() or state.stat().st_size > 128 * 1024:
+                raise InstallationError("LIFECYCLE_STATE_INVALID")
+            lifecycle._read_state(distribution)
+        stop = roots.run_root / lifecycle.STOP_FILE
+        if stop.exists():
+            if stop.is_symlink():
+                raise InstallationError("STOP_REQUEST_INVALID")
+            validate_stop_request(read_record(stop))
+        directory = roots.run_root / lifecycle.CONTROL_DIR
+        if directory.exists():
+            # Historical lifecycle only owned its OS writer lock in this root.
+            # An unknown nested payload is not an installation control record.
+            if not directory.is_dir() or directory.is_symlink():
+                raise InstallationError("LIFECYCLE_DIRECTORY_INVALID")
+            if any(p.name != "writer.lock" or not p.is_file() or p.is_symlink()
+                   or p.stat().st_size > 4096 for p in directory.iterdir()):
+                raise InstallationError("LIFECYCLE_DIRECTORY_CONTENT_UNKNOWN")
+    except (OSError, ValueError, TypeError, KeyError, InstallationError,
+            lifecycle.GatewayLifecycleError) as exc:
+        raise _ClassificationIssue("UNKNOWN_CONTENT", "LIFECYCLE_CONTENT_INVALID",
+            {"error_code": getattr(exc, "code", type(exc).__name__)}) from exc
+
+
 def classify_setup_state(roots):
     """Classify one explicit Setup layout without creating or repairing it."""
     if not isinstance(roots, ResolvedEmhRoots):
@@ -446,6 +480,7 @@ def classify_setup_state(roots):
                 "UNKNOWN_CONTENT", "UNKNOWN_STATE_CONTENT",
                 {"entries": unknown[:32]})
 
+        _validate_lifecycle_content(roots)
         registries_complete = _validate_registries(roots.config_root)
         canonical_complete = _canonical_complete(roots.canonical_root)
         if canonical_complete and registries_complete:
@@ -1021,7 +1056,7 @@ def _construct_gateway_with_artifact_python(roots, interpreter):
             exit_code=3)
 
 
-def _gateway_startability(roots):
+def _gateway_startability(roots, *, installation_control_root=None):
     """Import and construct the real Gateway with the artifact interpreter."""
     install = roots.install_root.resolve(strict=False)
     resource = roots.resource_root.resolve(strict=False)
@@ -1030,6 +1065,13 @@ def _gateway_startability(roots):
         raise SetupProductError(
             "INSTALL_ROOT_NOT_EXECUTING_CARRIER",
             "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3)
+    from .installation import Installation
+    try:
+        Installation(installation_control_root).verify_setup_target(roots)
+    except Exception as exc:
+        raise SetupProductError(
+            getattr(exc, "code", "SETUP_APPROVED_INSTALLATION_TARGET_REQUIRED"),
+            "GATEWAY_START_OR_STARTABILITY_FAILED", exit_code=3) from exc
     gateway = install / "console" / "console_runtime" / "mcp_server.py"
     cli = install / "console" / "emh.py"
     schema = resource / "schema" / "v0.1" / "manifest.json"
@@ -1142,7 +1184,8 @@ def _product_error_from_exception(exc, roots, stage):
 
 def orchestrate_setup_product(
         roots, *, project_id=None, working_dir=None, actor_id, actor_role,
-        credential, _before_step=None, _after_step=None, _gateway_probe=None):
+        credential, _before_step=None, _after_step=None, _gateway_probe=None,
+        installation_control_root=None):
     """Compose verified Setup primitives into one bounded EMH Ready product path."""
     if not isinstance(roots, ResolvedEmhRoots):
         raise SetupProductError(
@@ -1175,7 +1218,8 @@ def orchestrate_setup_product(
             "PARTIAL_STATE_UNSAFE_TO_RESUME",
             evidence={"state_class": state_before})
 
-    gateway = (_gateway_probe or _gateway_startability)(roots)
+    gateway = (_gateway_probe(roots) if _gateway_probe is not None else
+               _gateway_startability(roots, installation_control_root=installation_control_root))
     if gateway.get("startability_verified") is not True:
         raise SetupProductError(
             "GATEWAY_STARTABILITY_NOT_VERIFIED",

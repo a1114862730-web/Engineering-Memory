@@ -48,43 +48,6 @@ def _write_state(roots, port=8790):
     lifecycle._atomic_json(lifecycle._state_path(roots), _state(roots, port))
 
 
-def test_install_registers_current_user_task_and_external_runtime_state(
-        tmp_path, monkeypatch):
-    roots = _roots(tmp_path)
-    commands = []
-
-    def fake_schtasks(arguments):
-        commands.append(list(arguments))
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(lifecycle.os, "name", "nt")
-    monkeypatch.setattr(lifecycle, "_schtasks", fake_schtasks)
-    monkeypatch.setattr(lifecycle, "_runtime_pid", lambda _roots: None)
-    monkeypatch.setattr(lifecycle, "_listener_ready", lambda _port: False)
-    monkeypatch.setattr(lifecycle, "_locator_snapshot", lambda *_: {
-        "present": False, "matches": False, "instance_id": None})
-    monkeypatch.setattr(lifecycle, "_probe_private_runtime", lambda *_: None)
-    monkeypatch.setenv("USERDOMAIN", "CLEANVM")
-    monkeypatch.setenv("USERNAME", "r6user")
-
-    result = lifecycle.install(
-        roots=roots, interpreter=roots.install_root / "python.exe")
-
-    assert result["status"] == "INSTALLED_STOPPED"
-    assert commands[0][0:2] == ["/Create", "/XML"]
-    assert commands[0][-3:] == ["/TN", lifecycle.TASK_NAME, "/F"]
-    xml_path = lifecycle._control_dir(roots) / "task-mcp-gateway.xml"
-    xml = xml_path.read_text(encoding="utf-16")
-    assert "<RunLevel>LeastPrivilege</RunLevel>" in xml
-    assert "<AllowHardTerminate>false</AllowHardTerminate>" in xml
-    assert "<LogonTrigger>" in xml and "CLEANVM\\r6user" in xml
-    assert "console_runtime.gateway_lifecycle" in xml
-    assert str(roots.runtime_root) in xml
-    assert str(roots.install_root / "pythonw.exe") in xml
-    assert str(roots.install_root / "pythonw.exe") != sys.executable
-    state = json.loads(lifecycle._state_path(roots).read_text(encoding="utf-8"))
-    assert state == _state(roots)
-    assert not lifecycle._state_path(roots).is_relative_to(roots.install_root)
 
 
 def test_private_runtime_probe_uses_only_artifact_pythonw(tmp_path, monkeypatch):
@@ -123,169 +86,20 @@ def test_private_runtime_probe_blocks_before_registration_on_import_failure(
     assert captured.value.code == "PRIVATE_RUNTIME_PROBE_FAILED"
 
 
-def test_status_reports_pid_listener_and_task_as_one_runtime(tmp_path, monkeypatch):
-    roots = _roots(tmp_path)
-    _write_state(roots)
-    monkeypatch.setattr(lifecycle, "_task_exists", lambda: True)
-    monkeypatch.setattr(lifecycle, "_runtime_pid", lambda _roots: 4242)
-    monkeypatch.setattr(lifecycle, "_listener_ready", lambda port: port == 8790)
-    monkeypatch.setattr(lifecycle, "_locator_snapshot", lambda *_: {
-        "present": True, "matches": True,
-        "instance_id": "EMH_LOCAL_USER_DEFAULT"})
-
-    result = lifecycle.status(roots=roots)
-
-    assert result["status"] == "RUNNING"
-    assert result["pid"] == 4242
-    assert result["endpoint"] == "http://127.0.0.1:8790/mcp"
-    assert result["task_registered"] is True
-    assert result["task_name"] == "EMH-MCP-Gateway"
-    assert result["locator_matches"] is True
-    assert result["instance_id"] == "EMH_LOCAL_USER_DEFAULT"
 
 
-def test_fresh_user_absent_state_reports_not_installed(tmp_path, monkeypatch):
-    roots = _roots(tmp_path)
-    monkeypatch.setattr(lifecycle, "_task_exists", lambda: False)
-    monkeypatch.setattr(lifecycle, "_runtime_pid", lambda _roots: None)
-    monkeypatch.setattr(lifecycle, "_locator_snapshot", lambda *_: {
-        "present": False, "matches": False, "instance_id": None})
-
-    result = lifecycle.status(roots=roots)
-
-    assert result["status"] == "NOT_INSTALLED"
-    assert result["installed"] is False
-    assert roots.runtime_root.exists() is False
 
 
-def test_live_pid_and_listener_with_wrong_locator_is_degraded(tmp_path, monkeypatch):
-    roots = _roots(tmp_path)
-    _write_state(roots)
-    monkeypatch.setattr(lifecycle, "_task_exists", lambda: True)
-    monkeypatch.setattr(lifecycle, "_runtime_pid", lambda _roots: 4242)
-    monkeypatch.setattr(lifecycle, "_listener_ready", lambda _port: True)
-    monkeypatch.setattr(lifecycle, "_locator_snapshot", lambda *_: {
-        "present": True, "matches": False, "instance_id": "OTHER"})
-
-    result = lifecycle.status(roots=roots)
-
-    assert result["status"] == "DEGRADED"
-    assert result["locator_matches"] is False
 
 
-def test_start_uses_registered_task_and_waits_for_listener(tmp_path, monkeypatch):
-    roots = _roots(tmp_path)
-    _write_state(roots)
-    calls = []
-    snapshots = iter((
-        {"status": "INSTALLED_STOPPED"},
-        {"status": "RUNNING"},
-        {"status": "RUNNING", "pid": 7},
-    ))
-    monkeypatch.setattr(lifecycle, "_task_exists", lambda: True)
-    monkeypatch.setattr(lifecycle, "_locator_snapshot", lambda *_: {
-        "present": False, "matches": False, "instance_id": None})
-    monkeypatch.setattr(lifecycle, "_runtime_snapshot", lambda *_: next(snapshots))
-    monkeypatch.setattr(
-        lifecycle, "_schtasks",
-        lambda args: calls.append(args) or SimpleNamespace(returncode=0))
-    monkeypatch.setattr(
-        lifecycle, "_wait_for", lambda predicate, _timeout: predicate())
-
-    result = lifecycle.start(roots=roots, wait_seconds=1)
-
-    assert calls == [["/Run", "/TN", lifecycle.TASK_NAME]]
-    assert result["status"] == "RUNNING"
 
 
-def test_stop_requests_graceful_exit_without_task_end_or_process_kill(
-        tmp_path, monkeypatch):
-    roots = _roots(tmp_path)
-    _write_state(roots)
-    pids = iter((4242, None, None))
-    listeners = iter((False, False))
-    task_calls = []
-    monkeypatch.setattr(lifecycle, "_runtime_pid", lambda _roots: next(pids))
-    monkeypatch.setattr(lifecycle, "_listener_ready", lambda _port: next(listeners))
-    monkeypatch.setattr(lifecycle, "_task_exists", lambda: True)
-    monkeypatch.setattr(
-        lifecycle, "_wait_for", lambda predicate, _timeout: predicate())
-    monkeypatch.setattr(
-        lifecycle, "_schtasks",
-        lambda args: task_calls.append(args) or SimpleNamespace(returncode=0))
-
-    result = lifecycle.stop(roots=roots, wait_seconds=1)
-
-    request = json.loads(lifecycle._stop_path(roots).read_text(encoding="utf-8"))
-    assert request["request"] == "GRACEFUL_STOP"
-    assert result["status"] == "INSTALLED_STOPPED"
-    assert task_calls == []
 
 
-def test_stop_timeout_fails_closed_without_forced_termination(tmp_path, monkeypatch):
-    roots = _roots(tmp_path)
-    _write_state(roots)
-    task_calls = []
-    monkeypatch.setattr(lifecycle, "_runtime_pid", lambda _roots: 4242)
-    monkeypatch.setattr(lifecycle, "_listener_ready", lambda _port: True)
-    monkeypatch.setattr(lifecycle, "_wait_for", lambda _predicate, _timeout: False)
-    monkeypatch.setattr(
-        lifecycle, "_schtasks",
-        lambda args: task_calls.append(args) or SimpleNamespace(returncode=0))
-
-    with pytest.raises(lifecycle.GatewayLifecycleError) as captured:
-        lifecycle.stop(roots=roots, wait_seconds=0.01)
-
-    assert captured.value.code == "GRACEFUL_STOP_TIMEOUT"
-    assert task_calls == []
 
 
-def test_uninstall_removes_only_carrier_state_and_preserves_product_data(
-        tmp_path, monkeypatch):
-    roots = _roots(tmp_path)
-    _write_state(roots)
-    control = lifecycle._control_dir(roots)
-    control.mkdir(parents=True)
-    (control / "task-mcp-gateway.xml").write_text("task", encoding="utf-8")
-    canonical = roots.data_root / "canonical-main" / "events.jsonl"
-    credential = roots.config_root / "actor-credential-reference.json"
-    canonical.parent.mkdir(parents=True)
-    credential.parent.mkdir(parents=True)
-    canonical.write_text("canonical", encoding="utf-8")
-    credential.write_text("reference-only", encoding="utf-8")
-    registered = {"value": True}
-
-    monkeypatch.setattr(lifecycle, "stop", lambda **_kwargs: {})
-    monkeypatch.setattr(lifecycle, "_remove_matching_locator", lambda _state: None)
-    monkeypatch.setattr(lifecycle, "_task_exists", lambda: registered["value"])
-    monkeypatch.setattr(lifecycle, "_locator_snapshot", lambda *_: {
-        "present": False, "matches": False, "instance_id": None})
-
-    def fake_schtasks(arguments):
-        if arguments[0] == "/Delete":
-            registered["value"] = False
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(lifecycle, "_schtasks", fake_schtasks)
-
-    result = lifecycle.uninstall(roots=roots, wait_seconds=1)
-
-    assert result["status"] == "NOT_INSTALLED"
-    assert canonical.read_text(encoding="utf-8") == "canonical"
-    assert credential.read_text(encoding="utf-8") == "reference-only"
-    assert not lifecycle._state_path(roots).exists()
-    assert not control.exists()
 
 
-def test_uninstall_fails_closed_for_orphaned_task_without_state(
-        tmp_path, monkeypatch):
-    roots = _roots(tmp_path)
-    monkeypatch.setattr(lifecycle, "_task_exists", lambda: True)
-
-    with pytest.raises(lifecycle.GatewayLifecycleError) as captured:
-        lifecycle.uninstall(roots=roots)
-
-    assert captured.value.code == "LIFECYCLE_STATE_MISSING"
 
 
 def test_runner_applies_release_roots_and_passes_bounded_stop_file(
@@ -298,8 +112,9 @@ def test_runner_applies_release_roots_and_passes_bounded_stop_file(
         # it, so this in-process unit test cannot contaminate later test modules.
         monkeypatch.setenv(name, "TEST_PREVIOUS_VALUE")
 
-    def fake_main(arguments):
+    def fake_main(arguments, **kwargs):
         captured["arguments"] = arguments
+        captured["root_routes"] = kwargs.get("root_routes")
         return 0
 
     monkeypatch.setattr(mcp_server, "main", fake_main)
@@ -351,3 +166,30 @@ def test_cli_exposes_closed_lifecycle_action_set():
         args = parser.parse_args([
             "gateway-lifecycle", action, "--state-root", r"C:\state"])
         assert args.gateway_lifecycle_action == action
+
+@pytest.mark.parametrize("action", ["status", "start", "stop", "uninstall"])
+def test_preselection_api_cannot_claim_or_mutate_an_unbound_owner(tmp_path, monkeypatch, action):
+    from console_runtime import installation
+    class Unselected:
+        def read(self):
+            return None
+    monkeypatch.setattr(installation, "Installation", Unselected)
+    with pytest.raises(lifecycle.GatewayLifecycleError, match="INSTALLATION_SELECTION_REQUIRED"):
+        getattr(lifecycle, action)(roots=_roots(tmp_path))
+
+
+def test_install_requires_external_artifact_anchor_before_any_mutation(tmp_path):
+    roots = _roots(tmp_path)
+    with pytest.raises(lifecycle.GatewayLifecycleError) as caught:
+        lifecycle.install(roots=roots, interpreter=roots.install_root / "python.exe")
+    assert caught.value.code == "EXTERNAL_ARTIFACT_ANCHOR_REQUIRED"
+    assert not roots.runtime_root.exists()
+
+
+def test_corrupt_old_lifecycle_state_is_not_absent(tmp_path):
+    roots = _roots(tmp_path)
+    roots.runtime_root.mkdir(parents=True)
+    lifecycle._state_path(roots).write_text("{", encoding="utf-8")
+    with pytest.raises(lifecycle.GatewayLifecycleError) as caught:
+        lifecycle._read_state(roots)
+    assert caught.value.code == "LIFECYCLE_STATE_CORRUPT"

@@ -1,0 +1,492 @@
+"""Windows observations and exact resource operations; no EMH business authority.
+
+Imports are deferred so pure planning/fixture tests remain portable. A process
+handle, not a PID, is the retirement target. Scheduler names are supplied by the
+installation coordinator, never inferred from a listener or an executable name.
+"""
+from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import xml.etree.ElementTree as ET
+
+
+class WindowsInstallationError(RuntimeError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+class ProcessNotRunning(WindowsInstallationError):
+    def __init__(self):
+        super().__init__("PROCESS_NOT_RUNNING")
+
+
+def current_sid():
+    import win32api
+    import win32security
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), 8)
+    try:
+        return win32security.ConvertSidToStringSid(
+            win32security.GetTokenInformation(token, win32security.TokenUser)[0])
+    finally:
+        token.Close()
+
+
+def path_key(path):
+    # Do not resolve away a reparse point before checking it.
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def account_sid(value):
+    import win32security
+    if value.startswith("S-1-"):
+        return value
+    sid, _domain, _kind = win32security.LookupAccountName(None, value)
+    return win32security.ConvertSidToStringSid(sid)
+
+
+def path_chain(path):
+    value = Path(os.path.abspath(path))
+    return [*reversed(value.parents), value]
+
+
+def assert_regular(path):
+    for item in path_chain(path):
+        info = item.lstat()
+        if info.st_file_attributes & 0x400:
+            raise WindowsInstallationError("REPARSE_POINT_REJECTED")
+
+
+def assert_acl(path, *, ancestor=False):
+    import win32security as security
+    descriptor = security.GetNamedSecurityInfo(
+        str(path), security.SE_FILE_OBJECT,
+        security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION)
+    trusted = {current_sid(), "S-1-5-18", "S-1-5-32-544",
+               "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}
+    owner = security.ConvertSidToStringSid(descriptor.GetSecurityDescriptorOwner())
+    if owner not in trusted:
+        raise WindowsInstallationError("UNTRUSTED_PATH_OWNER")
+    acl = descriptor.GetSecurityDescriptorDacl()
+    if acl is None:
+        raise WindowsInstallationError("NULL_DACL_REJECTED")
+    # Ancestors may permit creating a new unrelated child, but must not permit
+    # deleting/replacing existing children or rewriting their security.
+    mask = 0x10000000 | 0x40000000 | 0x10000 | 0x40000 | 0x80000 | 0x40
+    if not ancestor:
+        mask |= 0x2 | 0x4 | 0x10 | 0x100
+    for index in range(acl.GetAceCount()):
+        ace = acl.GetAce(index)
+        (kind, flags), rights, sid = ace
+        if flags & 0x8:  # INHERIT_ONLY_ACE has no rights on this object.
+            continue
+        if kind not in (0, 1):
+            raise WindowsInstallationError("UNSUPPORTED_ACL_ACE")
+        if kind == 0 and rights & mask and security.ConvertSidToStringSid(sid) not in trusted:
+            raise WindowsInstallationError("CROSS_USER_WRITABLE_PATH")
+
+
+def protect_new_directory(path):
+    """Only create a new leaf beneath already protected ancestry; never repair it."""
+    import win32security as security
+    path = Path(path)
+    assert_regular(path.parent)
+    for ancestor in path_chain(path.parent):
+        assert_acl(ancestor, ancestor=True)
+    # CreateDirectory with an explicit descriptor, not mkdir followed by chmod.
+    import win32file
+    import pywintypes
+    descriptor = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;%s)" % current_sid(), 1)
+    attributes = pywintypes.SECURITY_ATTRIBUTES()
+    attributes.SECURITY_DESCRIPTOR = descriptor
+    win32file.CreateDirectory(str(path), attributes)
+    assert_acl(path)
+
+
+@contextmanager
+def path_guard(path):
+    """Pin existing ancestry against rename/delete for the duration of an action."""
+    import win32file
+    handles = []
+    try:
+        for item in path_chain(path):
+            handle = win32file.CreateFile(
+                str(item), 0x80, 3, None, 3, 0x02000000 | 0x00200000, None)
+            handles.append(handle)
+            assert_regular(item)
+            assert_acl(item, ancestor=item != Path(path))
+        yield tuple((str(item), item.stat().st_dev, item.stat().st_ino)
+                    for item in path_chain(path))
+    finally:
+        for handle in reversed(handles):
+            handle.Close()
+
+
+class ProcessHandle:
+    def __init__(self, pid, *, allow_maintenance=False):
+        import win32api
+        import win32security
+        self.pid = int(pid)
+        try:
+            self.handle = win32api.OpenProcess(
+                0x1000 | 0x100000 | (1 if allow_maintenance else 0), False, self.pid)
+        except Exception as exc:
+            if getattr(exc, "winerror", None) in (87, 1168):
+                raise ProcessNotRunning() from exc
+            raise
+        self.allow_maintenance = allow_maintenance
+        try:
+            if self.exited():
+                raise ProcessNotRunning()
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            times = kernel.GetProcessTimes
+            times.argtypes = [wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4)]
+            times.restype = wintypes.BOOL
+            created, ended, system, user = (wintypes.FILETIME() for _ in range(4))
+            if not times(int(self.handle), ctypes.byref(created), ctypes.byref(ended),
+                         ctypes.byref(system), ctypes.byref(user)):
+                raise WindowsInstallationError("PROCESS_CREATION_TIME_UNAVAILABLE")
+            self.created = (created.dwHighDateTime << 32) | created.dwLowDateTime
+            query = kernel.QueryFullProcessImageNameW
+            query.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                              ctypes.POINTER(wintypes.DWORD)]
+            query.restype = wintypes.BOOL
+            size = wintypes.DWORD(32768)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            if not query(int(self.handle), 0, buffer, ctypes.byref(size)):
+                if self.exited():
+                    raise ProcessNotRunning()
+                raise WindowsInstallationError("PROCESS_IMAGE_UNAVAILABLE")
+            self.executable = path_key(buffer.value)
+            token = win32security.OpenProcessToken(self.handle, 8)
+            try:
+                self.sid = win32security.ConvertSidToStringSid(
+                    win32security.GetTokenInformation(token, win32security.TokenUser)[0])
+            finally:
+                token.Close()
+        except BaseException:
+            self.handle.Close()
+            raise
+
+    def identity(self):
+        return {"pid": self.pid, "creation_time": self.created,
+                "executable": self.executable, "owner_sid": self.sid}
+
+    def exited(self, wait_ms=0):
+        import win32event
+        return win32event.WaitForSingleObject(self.handle, wait_ms) == 0
+
+    def retire_maintenance(self, expected):
+        if (not self.allow_maintenance or self.identity() != expected
+                or self.sid != current_sid()):
+            raise WindowsInstallationError("EXACT_PROCESS_IDENTITY_REQUIRED")
+        if not self.exited():
+            import win32api
+            win32api.TerminateProcess(self.handle, 0xE001)
+
+    def close(self):
+        self.handle.Close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def process_details(pid):
+    import win32com.client
+    wmi = win32com.client.GetObject("winmgmts:")
+    rows = list(wmi.ExecQuery(
+        "SELECT ProcessId,ParentProcessId,CommandLine FROM Win32_Process WHERE ProcessId=%d" % int(pid)))
+    if len(rows) != 1 or rows[0].CommandLine is None:
+        raise WindowsInstallationError("PROCESS_COMMAND_UNAVAILABLE")
+    return {"parent_pid": int(rows[0].ParentProcessId),
+            "argv": split_command(rows[0].CommandLine)}
+
+
+def split_command(command):
+    argc = ctypes.c_int()
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    shell.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    pointer = shell.CommandLineToArgvW(command, ctypes.byref(argc))
+    if not pointer:
+        raise WindowsInstallationError("COMMAND_LINE_INVALID")
+    try:
+        return [pointer[index] for index in range(argc.value)]
+    finally:
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel.LocalFree.restype = ctypes.c_void_p
+        kernel.LocalFree(pointer)
+
+
+def listener_pids(port):
+    """Observe all IPv4 listeners, including wildcard conflicts, without connecting."""
+    iphlp = ctypes.WinDLL("iphlpapi")
+    function = iphlp.GetExtendedTcpTable
+    function.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                         wintypes.BOOL, wintypes.ULONG, ctypes.c_int, wintypes.ULONG]
+    function.restype = wintypes.DWORD
+    size = wintypes.DWORD()
+    if function(None, ctypes.byref(size), False, 2, 3, 0) not in (0, 122):
+        raise WindowsInstallationError("LISTENER_OBSERVATION_FAILED")
+    buffer = ctypes.create_string_buffer(size.value)
+    if function(buffer, ctypes.byref(size), False, 2, 3, 0) != 0:
+        raise WindowsInstallationError("LISTENER_OBSERVATION_FAILED")
+    values = ctypes.cast(buffer, ctypes.POINTER(wintypes.DWORD))
+    return sorted({int(values[1 + index * 6 + 5]) for index in range(values[0])
+                   if socket.ntohs(values[1 + index * 6 + 2] & 0xFFFF) == port})
+
+
+def remove_matching_json(path, matches):
+    """Compare and delete the SAME file object, blocking concurrent replacement."""
+    import win32file
+    try:
+        handle = win32file.CreateFile(str(path), 0x80000000 | 0x10000,
+            1, None, 3, 0x00200000, None)
+    except Exception as exc:
+        if getattr(exc, "winerror", None) in (2, 3):
+            return False
+        raise
+    try:
+        if win32file.GetFileInformationByHandle(handle)[0] & 0x400:
+            raise WindowsInstallationError("LOCATOR_REPARSE_REJECTED")
+        if win32file.GetFileSize(handle) > 32768:
+            return False
+        _code, raw = win32file.ReadFile(handle, 32768)
+        try:
+            value = json.loads(raw)
+        except (ValueError, UnicodeError):
+            return False
+        if not isinstance(value, dict) or not matches(value):
+            return False
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        function = kernel.SetFileInformationByHandle
+        function.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        function.restype = wintypes.BOOL
+        disposition = ctypes.c_ubyte(1)
+        if not function(int(handle), 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
+            raise WindowsInstallationError("LOCATOR_COMPARE_DELETE_FAILED")
+        return True
+    finally:
+        handle.Close()
+
+
+def task_identity(xml):
+    """Canonical configuration identity; running/enabled state is observed separately."""
+    root = ET.fromstring(xml)
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    for path in ("t:RegistrationInfo/t:Date", "t:RegistrationInfo/t:URI"):
+        element = root.find(path, ns)
+        if element is not None:
+            root.find("t:RegistrationInfo", ns).remove(element)
+    enabled = root.find("t:Settings/t:Enabled", ns)
+    if enabled is not None:
+        enabled.text = "OBSERVED_SEPARATELY"
+    # The XML is Scheduler-normalized on first registration. All other fields
+    # (including restart/queue/logon/action/principal) remain identity-bound.
+    encoded = ET.canonicalize(ET.tostring(root, encoding="unicode"), strip_text=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+class Scheduler:
+    def __init__(self):
+        import win32com.client
+        self.service = win32com.client.Dispatch("Schedule.Service")
+        self.service.Connect()
+        self.folder = self.service.GetFolder("\\")
+
+    def task(self, name):
+        if not name or "\\" in name or "/" in name:
+            raise WindowsInstallationError("TASK_NAME_INVALID")
+        try:
+            return self.folder.GetTask(name)
+        except Exception as exc:
+            detail = getattr(exc, "excepinfo", None)
+            code = detail[5] if detail else getattr(exc, "hresult", 0)
+            if code == -2147024894:
+                return None
+            raise
+
+    def instances(self, name):
+        # Hidden tasks on supported Windows builds can report GetInstances(0)
+        # empty while State=Running. Enumerate with TASK_ENUM_HIDDEN and retain
+        # only the exact registered task path; never infer absence from count=0.
+        result = []
+        for item in self.service.GetRunningTasks(1):
+            try:
+                if item.Path.casefold() == ("\\" + name).casefold():
+                    result.append(item)
+            except Exception as exc:
+                if not self.instance_has_ended(exc):
+                    raise
+        return result
+
+    @staticmethod
+    def instance_has_ended(exc):
+        # SCHED_E_TASK_NOT_RUNNING: COM objects may expire after enumeration,
+        # including an unrelated task while collecting this exact task's rows.
+        # Access denied and all unknown errors are NOT evidence of absence.
+        detail = getattr(exc, 'excepinfo', None)
+        return (detail[5] if detail else getattr(exc, 'hresult', None)) == -2147216629
+
+    def observe(self, name):
+        task = self.task(name)
+        if task is None:
+            return None
+        observation = self.describe(task.Definition, task.GetSecurityDescriptor(5))
+        instances = []
+        for instance in self.instances(name):
+            try:
+                instances.append({"guid": instance.InstanceGuid,
+                    "engine_pid": int(instance.EnginePID), "state": int(instance.State)})
+            except Exception as exc:
+                if not self.instance_has_ended(exc):
+                    raise
+        observation.update({"enabled": bool(task.Enabled), "state": int(task.State),
+                            "instances": instances})
+        return observation
+
+    def plan(self, xml):
+        definition = self.service.NewTask(0)
+        definition.XmlText = xml
+        return self.describe(definition)
+
+    @staticmethod
+    def security_descriptor():
+        return "O:%sD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;%s)" % (current_sid(), current_sid())
+
+    @staticmethod
+    def describe(definition, security_descriptor=None):
+        import win32security as security
+        descriptor = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            security_descriptor or Scheduler.security_descriptor(), 1)
+        owner = security.ConvertSidToStringSid(descriptor.GetSecurityDescriptorOwner())
+        trusted = {current_sid(), "S-1-5-18", "S-1-5-32-544"}
+        if owner not in trusted:
+            raise WindowsInstallationError("UNTRUSTED_TASK_OWNER")
+        acl = descriptor.GetSecurityDescriptorDacl()
+        if acl is None:
+            raise WindowsInstallationError("NULL_TASK_DACL_REJECTED")
+        entries = []
+        for index in range(acl.GetAceCount()):
+            ace = acl.GetAce(index)
+            if len(ace) != 3 or ace[0][0] not in (0, 1):
+                raise WindowsInstallationError("UNSUPPORTED_TASK_ACE")
+            (kind, flags), mask, sid = ace
+            sid = security.ConvertSidToStringSid(sid)
+            if kind == 0 and not flags & 8 and mask & 0x500d0156 and sid not in trusted:
+                raise WindowsInstallationError("CROSS_USER_WRITABLE_TASK")
+            entries.append((kind, flags, mask, sid))
+        if all(entry[0] == 0 for entry in entries):
+            # Scheduler appends a redundant principal read ACE on registration.
+            # Union only allow-only DACLs with identical SID/flags. If denies
+            # exist, preserve ACE order instead of inventing effective access.
+            merged = {}
+            for kind, flags, mask, sid in entries:
+                key = (kind, flags, sid)
+                merged[key] = merged.get(key, 0) | mask
+            entries = sorted((kind, flags, mask, sid) for (kind, flags, sid), mask in merged.items())
+        actions = list(definition.Actions)
+        observation = {
+                "security_owner": owner,
+                "principal": account_sid(definition.Principal.UserId),
+                "logon_type": definition.Principal.LogonType,
+                "run_level": definition.Principal.RunLevel,
+                "actions": [{"type": action.Type, "path": path_key(action.Path),
+                             "arguments": split_command('"placeholder" ' + action.Arguments)[1:],
+                             "cwd": path_key(action.WorkingDirectory)} for action in actions]}
+        settings = definition.Settings
+        # Scheduler rewrites XML defaults, element order and account spelling on
+        # Enabled assignment. Compare normalized API semantics, not that XML.
+        semantics = {key: observation[key] for key in
+                     ("principal", "logon_type", "run_level", "actions")}
+        semantics["security"] = {"owner": owner, "aces": entries}
+        semantics["settings"] = {key: getattr(settings, key) for key in (
+            "AllowDemandStart", "AllowHardTerminate", "DisallowStartIfOnBatteries",
+            "StopIfGoingOnBatteries", "ExecutionTimeLimit", "Hidden",
+            "MultipleInstances", "RestartCount", "RestartInterval",
+            "RunOnlyIfIdle", "RunOnlyIfNetworkAvailable", "StartWhenAvailable",
+            "WakeToRun", "Priority", "DeleteExpiredTaskAfter")}
+        semantics["idle"] = {key: getattr(settings.IdleSettings, key) for key in
+                             ("IdleDuration", "WaitTimeout", "StopOnIdleEnd", "RestartOnIdle")}
+        semantics["network"] = {key: getattr(settings.NetworkSettings, key) for key in ("Id", "Name")}
+        observation["settings"] = semantics["settings"]
+        # Preserve all trigger semantics, normalizing only identity spellings.
+        tree = ET.fromstring(definition.XmlText)
+        namespace = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+        setting_nodes = tree.find(namespace + 'Settings')
+        supported = {'MultipleInstancesPolicy', 'DisallowStartIfOnBatteries', 'StopIfGoingOnBatteries',
+            'AllowHardTerminate', 'StartWhenAvailable', 'RunOnlyIfNetworkAvailable', 'IdleSettings',
+            'NetworkSettings', 'AllowStartOnDemand', 'Enabled', 'Hidden', 'RunOnlyIfIdle',
+            'WakeToRun', 'ExecutionTimeLimit', 'DeleteExpiredTaskAfter', 'Priority',
+            'RestartOnFailure', 'UseUnifiedSchedulingEngine', 'DisallowStartOnRemoteAppSession'}
+        if setting_nodes is not None:
+            if any(node.tag not in {namespace + name for name in supported} for node in setting_nodes):
+                raise WindowsInstallationError('TASK_SETTINGS_UNSUPPORTED')
+            for name, default in (('UseUnifiedSchedulingEngine', 'false'),
+                                  ('DisallowStartOnRemoteAppSession', 'false')):
+                node = setting_nodes.find(namespace + name)
+                text = default if node is None else node.text
+                if text not in ('true', 'false'):
+                    raise WindowsInstallationError('TASK_SETTINGS_UNSUPPORTED')
+                semantics['settings'][name] = text == 'true'
+        triggers = tree.find(namespace + "Triggers")
+        if triggers is not None:
+            for element in triggers.iter():
+                if element.tag == namespace + "UserId" and element.text:
+                    element.text = account_sid(element.text)
+            for trigger in triggers:
+                if trigger.find(namespace + "Enabled") is None:
+                    ET.SubElement(trigger, namespace + "Enabled").text = "true"
+                trigger[:] = sorted(trigger, key=lambda node: node.tag)
+        semantics["triggers"] = (ET.canonicalize(
+            ET.tostring(triggers, encoding="unicode"), strip_text=True) if triggers is not None else "")
+        observation["identity"] = hashlib.sha256(json.dumps(
+            semantics, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return observation
+
+    def register(self, name, xml, *, expected_identity=None):
+        before = self.observe(name)
+        if (before or {}).get("identity") != expected_identity:
+            raise WindowsInstallationError("TASK_OWNERSHIP_CONFLICT")
+        self.folder.RegisterTask(name, xml, 2 if before is None else 4,
+                                 current_sid(), None, 3, self.security_descriptor())
+        return self.observe(name)
+
+    def enable(self, name, identity, enabled):
+        if (self.observe(name) or {}).get("identity") != identity:
+            raise WindowsInstallationError("TASK_OWNERSHIP_CONFLICT")
+        self.task(name).Enabled = bool(enabled)
+        return self.observe(name)
+
+    def start(self, name, identity):
+        if (self.observe(name) or {}).get("identity") != identity:
+            raise WindowsInstallationError("TASK_OWNERSHIP_CONFLICT")
+        return self.task(name).Run(None).InstanceGuid
+
+    def stop_instance(self, name, identity, guid):
+        if (self.observe(name) or {}).get("identity") != identity:
+            raise WindowsInstallationError("TASK_OWNERSHIP_CONFLICT")
+        instances = [item for item in self.instances(name) if item.InstanceGuid == guid]
+        if len(instances) != 1:
+            raise WindowsInstallationError("TASK_INSTANCE_NOT_FOUND")
+        instances[0].Stop()
+
+    def delete(self, name, identity):
+        observed = self.observe(name)
+        if observed is None:
+            return
+        if (observed["identity"] != identity or observed["instances"] or observed["enabled"]
+                or observed["state"] in (2, 4)):
+            raise WindowsInstallationError("TASK_NOT_FENCED_AND_RETIRED")
+        self.folder.DeleteTask(name, 0)

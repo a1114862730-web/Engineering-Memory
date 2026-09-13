@@ -8,6 +8,7 @@
 - 读命令（status/projects/rooms/search/context/candidate show）零副作用。
 """
 import argparse
+import os
 import getpass
 import json
 import sys
@@ -56,26 +57,39 @@ from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
                                    classify_structured_source)
 
 
+_SELECTED_ROOT_ROUTES = None
+
+
 def _loop():
-    return WriteLoop()
+    return _gateway().write_loop
 
 
 def _store():
+    if _SELECTED_ROOT_ROUTES is not None:
+        return CandidateStore(_SELECTED_ROOT_ROUTES.candidate_store_path,
+                              lock_root=_SELECTED_ROOT_ROUTES.lock_path("candidates"))
     return CandidateStore(run_dir() / "candidates.jsonl")
 
 
 def _relations():
-    return RelationWork()
+    return _gateway().relations
 
 
 def _gateway(**kwargs):
     from console_runtime.orchestrator import OrchestratorGateway
+    if _SELECTED_ROOT_ROUTES is not None:
+        kwargs.setdefault("root_routes", _SELECTED_ROOT_ROUTES)
     return OrchestratorGateway(**kwargs)
 
 
 def _transport_bindings():
     from console_runtime.transport_principal_bindings import \
         TransportPrincipalBindings
+    if _SELECTED_ROOT_ROUTES is not None:
+        return TransportPrincipalBindings(
+            _SELECTED_ROOT_ROUTES.run_root, config_root=_SELECTED_ROOT_ROUTES.config_root,
+            actor_registry=_gateway().actors,
+            lock_root=_SELECTED_ROOT_ROUTES.lock_path("transport-principal-bindings"))
     return TransportPrincipalBindings()
 
 
@@ -181,7 +195,8 @@ def cmd_setup_run(args):
         result = orchestrate_setup_product(
             roots, project_id=args.project_id, working_dir=args.working_dir,
             actor_id=args.actor_id, actor_role=args.actor_role,
-            credential=credential)
+            credential=credential,
+            installation_control_root=args.installation_control_root)
         exit_code = 0
     except SetupProductError as exc:
         exit_code = exc.exit_code
@@ -357,7 +372,8 @@ def cmd_status(_args):
 
 def cmd_projects(_args):
     with CanonicalSession(canonical_root()) as canon:
-        for p in known_projects(canonical=canon):
+        for p in known_projects(canonical=canon, run_dir_path=(
+                None if _SELECTED_ROOT_ROUTES is None else _SELECTED_ROOT_ROUTES.config_root)):
             print("%-40s %s" % (p["project_id"], p.get("title", "")))
             for d in p.get("directories", []):
                 print("    dir: %s" % d)
@@ -571,7 +587,7 @@ def cmd_bootstrap(args):
 
 def cmd_produce_receipt(args):
     """Generate a schema-valid Receipt and optionally submit to the Gateway."""
-    producer = ReceiptProducer(args.repo_root)
+    producer = ReceiptProducer(args.repo_root, gateway=_gateway())
     try:
         raw_result = producer.load_task_result(args.task_result)
         receipt, digest = producer.generate_receipt_payload(raw_result)
@@ -915,6 +931,7 @@ def cmd_submit_receipt(args):
 def build_parser():
     parser = argparse.ArgumentParser(prog="emh", description="EMH CLI")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("installation", help="受信制品选择、恢复与当前用户安装控制（无需 resident）")
 
     sub.add_parser("status", help="系统健康").set_defaults(fn=cmd_status)
     p = sub.add_parser("setup", help="显式 Setup 状态分类与初始化")
@@ -946,6 +963,7 @@ def build_parser():
     setup_run = setup_sub.add_parser(
         "run", help="单一路径初始化/续跑并验证 EMH Ready")
     setup_run.add_argument("--state-root", required=True)
+    setup_run.add_argument("--installation-control-root", default=None)
     setup_run.add_argument("--install-root", default=None)
     setup_run.add_argument("--resource-root", default=None)
     setup_run.add_argument("--data-root", default=None)
@@ -1228,9 +1246,34 @@ def build_parser():
 
 
 def main(argv=None):
+    global _SELECTED_ROOT_ROUTES
+    values = list(sys.argv[1:] if argv is None else argv)
+    if values and values[0] == "installation":
+        from console_runtime.installation import main as installation_main
+        return installation_main(values[1:])
     parser = build_parser()
-    args = parser.parse_args(argv)
-    return args.fn(args)
+    args = parser.parse_args(values)
+    previous = _SELECTED_ROOT_ROUTES
+    route_environment = {key: os.environ.get(key) for key in (
+        "EMH_INSTALL_ROOT", "EMH_RESOURCE_ROOT", "EMH_DATA_ROOT", "EMH_RUNTIME_ROOT",
+        "EMH_CONFIG_ROOT", "EMH_CANONICAL_ROOT", "EMH_RUN_DIR", "EMH_READMODEL_DIR",
+        "EMH_DISCOVERY_LOCATOR")}
+    try:
+        if args.command not in ("setup", "preflight", "discover", "gateway-lifecycle"):
+            from console_runtime.installation import selected_cli_routes, InstallationError
+            try:
+                _SELECTED_ROOT_ROUTES = selected_cli_routes(Path(__file__).resolve().parents[1])
+            except InstallationError as exc:
+                print(json.dumps({"status": "BLOCKED", "reason_code": exc.code}))
+                return 2
+        return args.fn(args)
+    finally:
+        _SELECTED_ROOT_ROUTES = previous
+        for key, value in route_environment.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 if __name__ == "__main__":

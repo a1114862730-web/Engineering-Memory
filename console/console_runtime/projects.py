@@ -528,10 +528,10 @@ def detect_project_from_query(query):
     return hits[0] if hits else None
 
 
-def known_projects(canonical=None):
+def known_projects(canonical=None, *, run_dir_path=None):
     """全部已知 project（registry + canonical ACTIVE PROJECT Room 并集）。"""
     projects = {}
-    for pid, entry in load_registry().items():
+    for pid, entry in load_registry(run_dir_path).items():
         projects[pid] = {"project_id": pid, "title": entry.get("title", pid),
                          "directories": entry.get("directories", [])}
     if canonical is not None:

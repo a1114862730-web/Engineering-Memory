@@ -1956,7 +1956,7 @@ def build_mcp_application(**kwargs):
     return RequestSizeLimitMiddleware(app), gateway, mcp
 
 
-def _run_uvicorn(app, *, host, port, stop_file=None):
+def _run_uvicorn(app, *, host, port, stop_file=None, stop_identity=None):
     """Run Uvicorn, optionally honoring a same-runtime graceful-stop file."""
     import uvicorn
     if stop_file is None:
@@ -1972,6 +1972,10 @@ def _run_uvicorn(app, *, host, port, stop_file=None):
     def observe_stop_request():
         while not finished.wait(0.2):
             if stop_file.is_file():
+                if stop_identity is not None:
+                    from .installation import matching_stop_request
+                    if not matching_stop_request(stop_file, stop_identity):
+                        continue
                 server.should_exit = True
                 try:
                     stop_file.unlink()
@@ -1990,7 +1994,7 @@ def _run_uvicorn(app, *, host, port, stop_file=None):
         observer.join(timeout=1.0)
 
 
-def main(argv=None):
+def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None):
     parser = argparse.ArgumentParser(prog="emh-mcp-gateway")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_MCP_PORT)
@@ -2008,6 +2012,12 @@ def main(argv=None):
     parser.add_argument("--projection-restore", action="store_true",
                         help="enable request-local projection restore for this runtime generation")
     args = parser.parse_args(argv)
+    if root_routes is not None:
+        from .paths import ResolvedEmhRoots
+        if not isinstance(root_routes, ResolvedEmhRoots):
+            raise TypeError("root_routes must be ResolvedEmhRoots")
+        if any((args.canonical_root, args.run_dir, args.readmodel_dir)):
+            parser.error("explicit root routes cannot be combined with legacy roots")
     loopback_only(args.host)
     if not 1 <= args.port <= 65535:
         parser.error("port must be in [1, 65535]")
@@ -2017,7 +2027,8 @@ def main(argv=None):
         os.environ["EMH_CANONICAL_ROOT"] = args.canonical_root
     if args.readmodel_dir:
         os.environ["EMH_READMODEL_DIR"] = args.readmodel_dir
-    run_path = Path(args.run_dir or run_dir())
+    run_path = (root_routes.run_root if root_routes is not None
+                else Path(args.run_dir or run_dir()))
     run_path.mkdir(parents=True, exist_ok=True)
     stop_file = None
     if args.stop_file:
@@ -2040,8 +2051,12 @@ def main(argv=None):
         readmodel_dir_path=args.readmodel_dir,
         delegation_mode=args.delegation_mode, host=args.host, port=args.port,
         auth_mode=args.auth_mode,
-        projection_restore_enabled=args.projection_restore)
-    publish_discovery_locator(host=args.host, port=args.port)
+        projection_restore_enabled=args.projection_restore,
+        root_routes=root_routes)
+    if locator_path is None:
+        publish_discovery_locator(host=args.host, port=args.port)
+    else:
+        publish_discovery_locator(host=args.host, port=args.port, locator_path=locator_path)
     pid_file = run_path / "mcp-gateway.pid"
     pid_file.write_text(str(os.getpid()), encoding="ascii")
     logging.getLogger("emh.mcp").info(
@@ -2054,7 +2069,11 @@ def main(argv=None):
         # default logging config targets those handles and exits during
         # startup, so the resident process uses the file logger configured
         # above exclusively.
-        _run_uvicorn(app, host=args.host, port=args.port, stop_file=stop_file)
+        if stop_identity is None:
+            _run_uvicorn(app, host=args.host, port=args.port, stop_file=stop_file)
+        else:
+            _run_uvicorn(app, host=args.host, port=args.port, stop_file=stop_file,
+                         stop_identity=stop_identity)
     finally:
         try:
             if pid_file.read_text(encoding="ascii").strip() == str(os.getpid()):

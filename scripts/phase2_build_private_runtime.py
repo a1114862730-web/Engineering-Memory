@@ -753,6 +753,7 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
                 "the descriptor binds its exact SHA-256 and the verifier requires "
                 "the archive member set to equal files plus this manifest."),
             "capabilities": manifest["capabilities"],
+            "installation_contract": manifest.get("installation_contract"),
             "limitations": manifest["limitations"],
         }
         runtime_manifest_bytes = _json_bytes(runtime_manifest)
