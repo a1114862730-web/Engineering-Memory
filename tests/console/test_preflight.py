@@ -132,7 +132,7 @@ def test_candidate_relation_goal_and_lock_state_is_untouched(tmp_path):
     assert _snapshot(tmp_path) == before
 
 
-def test_gateway_only_coupling_blocks_only_gateway_profile(tmp_path):
+def test_gateway_only_is_not_blocked_by_tunnel_key_coupling(tmp_path):
     roots, interpreter = _roots(tmp_path, create_data=True, create_runtime=True)
     core = evaluate_preflight(
         roots=roots, mode="RELEASE", deployment_profile="CORE_ONLY",
@@ -140,13 +140,11 @@ def test_gateway_only_coupling_blocks_only_gateway_profile(tmp_path):
     gateway = evaluate_preflight(
         roots=roots, mode="RELEASE", deployment_profile="GATEWAY_ONLY",
         interpreter=interpreter)
-    coupling_core = core["preflight"]["requirements"][-1]
-    coupling_gateway = gateway["preflight"]["requirements"][-1]
-    assert coupling_core["blocking"] is False
+    identifiers = {item["id"] for item in gateway["preflight"]["requirements"]}
+    assert "LEGACY_GATEWAY_ONLY_TUNNEL_KEY_COUPLING" not in identifiers
     assert core["preflight"]["status"] == "DEGRADED"
-    assert coupling_gateway["blocking"] is True
-    assert gateway["preflight"]["status"] == "BLOCKED"
-    assert gateway["warnings"] == ["GATEWAY_ONLY_EXISTING_TUNNEL_KEY_COUPLING"]
+    assert gateway["preflight"]["status"] == "DEGRADED"
+    assert gateway["warnings"] == []
 
 
 def test_result_matches_preflight_json_schema(tmp_path):

@@ -555,6 +555,15 @@ def test_scheduled_tasks_are_direct_pythonw_hidden_and_loopback_only():
     assert "tunnel-client must be a file" in script
 
 
+def test_gateway_only_does_not_touch_tunnel_runtime_key():
+    script = INSTALL.read_text(encoding="utf-8")
+    gateway_only_branch = script.split("if ($RegisterTunnel) {", 1)[1]
+    before_branch = script.split("if ($RegisterTunnel) {", 1)[0]
+    assert "$RuntimeKeyItem = Get-Item" not in before_branch
+    assert "$RuntimeKeyItem = Get-Item" in gateway_only_branch
+    assert "RuntimeKeyFile must reuse the existing tunnel runtime key file" in gateway_only_branch
+
+
 def test_task_state_and_arguments_never_contain_runtime_key():
     script = INSTALL.read_text(encoding="utf-8")
     state_block = script.split("$State = [ordered]@{", 1)[1].split(

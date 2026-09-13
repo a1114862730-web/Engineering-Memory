@@ -87,12 +87,6 @@ def evaluate_preflight(*, roots, mode, deployment_profile,
         "SQLITE_PROJECTION_READ_ONLY", "EMH", sqlite_status, (),
         sqlite_verification, profile))
 
-    requirements.append(_requirement(
-        "LEGACY_GATEWAY_ONLY_TUNNEL_KEY_COUPLING", "EXTERNAL_PLATFORM",
-        "DEGRADED", ("GATEWAY_ONLY",),
-        "existing installer checks RuntimeKeyFile before GatewayOnly branch",
-        profile))
-
     if any(item["status"] == "ERROR" for item in requirements):
         status = "ERROR"
     elif any(item["status"] != "SATISFIED" and item["blocking"]
@@ -116,8 +110,7 @@ def evaluate_preflight(*, roots, mode, deployment_profile,
             "summary": "%d requirements evaluated without mutation" % len(requirements),
             "requirements": requirements,
         },
-        "warnings": (["GATEWAY_ONLY_EXISTING_TUNNEL_KEY_COUPLING"]
-                     if profile == "GATEWAY_ONLY" else []),
+        "warnings": [],
         "unavailable_fields": (["SQLITE_PROJECTION"]
                                if sqlite_status == "DEGRADED" else []),
     }

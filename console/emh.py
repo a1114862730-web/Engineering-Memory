@@ -420,6 +420,51 @@ def cmd_discover(_args):
     return 0 if result.get("installed") is True else 2
 
 
+def cmd_gateway_lifecycle(args):
+    """Operate the artifact-shipped current-user Gateway lifecycle."""
+    from console_runtime.gateway_lifecycle import (
+        GatewayLifecycleError, execute,
+    )
+    try:
+        carrier_root = Path(__file__).resolve().parents[1]
+        result = execute(
+            args.gateway_lifecycle_action,
+            state_root=args.state_root,
+            install_root=args.install_root or carrier_root,
+            resource_root=args.resource_root,
+            data_root=args.data_root,
+            config_root=args.config_root,
+            run_root=args.run_root,
+            interpreter=args.interpreter,
+            port=args.port,
+            delegation_mode=args.delegation_mode,
+            wait_seconds=args.wait_seconds,
+        )
+        exit_code = (0 if args.gateway_lifecycle_action == "uninstall"
+                     or result.get("status") in ("RUNNING", "INSTALLED_STOPPED")
+                     else 2)
+    except GatewayLifecycleError as exc:
+        result = {
+            "schema_version": "EMH_GATEWAY_LIFECYCLE_V1",
+            "status": "BLOCKED",
+            "reason_code": exc.code,
+            "message": str(exc),
+            "forced_termination_attempted": False,
+        }
+        exit_code = 2
+    except (OSError, TypeError, ValueError) as exc:
+        result = {
+            "schema_version": "EMH_GATEWAY_LIFECYCLE_V1",
+            "status": "BLOCKED",
+            "reason_code": "LIFECYCLE_INPUT_INVALID",
+            "error_type": type(exc).__name__,
+            "forced_termination_attempted": False,
+        }
+        exit_code = 2
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return exit_code
+
+
 def _connector_credential_stdin(args):
     if not args.credential_stdin:
         raise ValueError("CREDENTIAL_STDIN_REQUIRED")
@@ -936,6 +981,26 @@ def build_parser():
     p.add_argument("--json", action="store_true",
                    help="输出机器可读 discovery contract")
     p.set_defaults(fn=cmd_discover)
+    p = sub.add_parser(
+        "gateway-lifecycle", help="制品内当前用户 Gateway 生命周期")
+    lifecycle_sub = p.add_subparsers(
+        dest="gateway_lifecycle_action", required=True)
+    for lifecycle_action in ("install", "status", "start", "stop", "uninstall"):
+        lifecycle = lifecycle_sub.add_parser(lifecycle_action)
+        lifecycle.add_argument("--state-root", required=True)
+        lifecycle.add_argument("--install-root", default=None)
+        lifecycle.add_argument("--resource-root", default=None)
+        lifecycle.add_argument("--data-root", default=None)
+        lifecycle.add_argument("--config-root", default=None)
+        lifecycle.add_argument("--run-root", default=None)
+        lifecycle.add_argument("--interpreter", default=None)
+        lifecycle.add_argument("--port", type=int, default=8790)
+        lifecycle.add_argument(
+            "--delegation-mode",
+            choices=("MANUAL", "DELEGATED", "CONFIRM_ON_HIGH_IMPACT"),
+            default="CONFIRM_ON_HIGH_IMPACT")
+        lifecycle.add_argument("--wait-seconds", type=float, default=30)
+        lifecycle.set_defaults(fn=cmd_gateway_lifecycle)
     sub.add_parser("projects", help="已知项目").set_defaults(fn=cmd_projects)
     sub.add_parser("rooms", help="Room 列表").set_defaults(fn=cmd_rooms)
 

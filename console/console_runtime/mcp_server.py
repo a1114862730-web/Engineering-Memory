@@ -1956,6 +1956,40 @@ def build_mcp_application(**kwargs):
     return RequestSizeLimitMiddleware(app), gateway, mcp
 
 
+def _run_uvicorn(app, *, host, port, stop_file=None):
+    """Run Uvicorn, optionally honoring a same-runtime graceful-stop file."""
+    import uvicorn
+    if stop_file is None:
+        uvicorn.run(app, host=host, port=port, log_config=None,
+                    log_level="warning", access_log=False)
+        return
+
+    server = uvicorn.Server(uvicorn.Config(
+        app, host=host, port=port, log_config=None,
+        log_level="warning", access_log=False))
+    finished = threading.Event()
+
+    def observe_stop_request():
+        while not finished.wait(0.2):
+            if stop_file.is_file():
+                server.should_exit = True
+                try:
+                    stop_file.unlink()
+                except OSError:
+                    pass
+                return
+
+    observer = threading.Thread(
+        target=observe_stop_request, name="emh-gateway-graceful-stop",
+        daemon=True)
+    observer.start()
+    try:
+        server.run()
+    finally:
+        finished.set()
+        observer.join(timeout=1.0)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-mcp-gateway")
     parser.add_argument("--host", default="127.0.0.1")
@@ -1963,6 +1997,8 @@ def main(argv=None):
     parser.add_argument("--canonical-root", default=None)
     parser.add_argument("--run-dir", default=None)
     parser.add_argument("--readmodel-dir", default=None)
+    parser.add_argument("--stop-file", default=None,
+                        help=argparse.SUPPRESS)
     parser.add_argument(_RUNTIME_SITE_FLAG, default=None,
                         help=argparse.SUPPRESS)
     parser.add_argument("--delegation-mode", choices=DELEGATION_MODES,
@@ -1983,6 +2019,16 @@ def main(argv=None):
         os.environ["EMH_READMODEL_DIR"] = args.readmodel_dir
     run_path = Path(args.run_dir or run_dir())
     run_path.mkdir(parents=True, exist_ok=True)
+    stop_file = None
+    if args.stop_file:
+        candidate = Path(args.stop_file)
+        if not candidate.is_absolute():
+            parser.error("stop-file must be absolute")
+        stop_file = candidate.resolve(strict=False)
+        try:
+            stop_file.relative_to(run_path.resolve(strict=False))
+        except ValueError:
+            parser.error("stop-file must be inside run-dir")
     log_file = run_path / "mcp-gateway.log"
     logging.basicConfig(
         level=logging.INFO,
@@ -2003,14 +2049,12 @@ def main(argv=None):
         "projection_restore=%s",
         args.port, os.getpid(), args.delegation_mode,
         "ON" if args.projection_restore else "OFF")
-    import uvicorn
     try:
         # A genuine pythonw.exe has no stdout/stderr handles.  Uvicorn's
         # default logging config targets those handles and exits during
         # startup, so the resident process uses the file logger configured
         # above exclusively.
-        uvicorn.run(app, host=args.host, port=args.port, log_config=None,
-                    log_level="warning", access_log=False)
+        _run_uvicorn(app, host=args.host, port=args.port, stop_file=stop_file)
     finally:
         try:
             if pid_file.read_text(encoding="ascii").strip() == str(os.getpid()):

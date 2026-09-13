@@ -179,7 +179,7 @@ def test_manifest_is_exact_windows_cp311_binary_input_contract():
     assert manifest["python"]["version"] == "3.11.9"
     assert manifest["python"]["sha256"] == (
         "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b")
-    assert len(manifest["application_files"]) == 82
+    assert len(manifest["application_files"]) == 83
     assert len(manifest["dependencies"]) == 33
     assert all(item["artifact_filename"].endswith(".whl")
                for item in manifest["dependencies"])
@@ -201,6 +201,15 @@ def test_manifest_includes_generic_stdio_connector_closed_set():
     assert "console/console_runtime/tunnel_resident.py" not in required
     assert "docs/contracts/EMH_LOCAL_STDIO_CONNECTOR_CONTRACT_V1.md" not in (
         application_files)
+
+
+def test_manifest_ships_formal_gateway_lifecycle():
+    manifest = _manifest()
+    application_files = {
+        item["path"] for item in manifest["application_files"]}
+    assert "console/console_runtime/gateway_lifecycle.py" in application_files
+    assert "GATEWAY_LIFECYCLE" in manifest["capabilities"]
+    assert all("service autostart" not in item for item in manifest["limitations"])
 
 
 def test_generic_stdio_template_is_single_brand_neutral_secret_free_template():

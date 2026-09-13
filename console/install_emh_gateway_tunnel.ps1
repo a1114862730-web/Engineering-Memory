@@ -93,19 +93,6 @@ if ($RuntimeSitePackages) {
 if ($LASTEXITCODE -ne 0) { throw "Selected pythonw.exe cannot load MCP dependencies" }
 $GatewayModule = "console_runtime.mcp_server"
 $TunnelResident = (Get-Item -LiteralPath (Join-Path $ConsoleDir "console_runtime\tunnel_resident.py") -ErrorAction Stop).FullName
-$ExpectedRuntimeKeyFile = [IO.Path]::GetFullPath(
-    (Join-Path $env:APPDATA "tunnel-client\secrets\openai-tunnel-runtime.key"))
-$RuntimeKeyFileFull = [IO.Path]::GetFullPath($RuntimeKeyFile)
-if (-not [StringComparer]::OrdinalIgnoreCase.Equals(
-        $RuntimeKeyFileFull, $ExpectedRuntimeKeyFile)) {
-    throw "RuntimeKeyFile must reuse the existing tunnel runtime key file"
-}
-$RuntimeKeyItem = Get-Item -LiteralPath $RuntimeKeyFileFull -Force -ErrorAction Stop
-if ($RuntimeKeyItem.PSIsContainer -or
-    ($RuntimeKeyItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    throw "RuntimeKeyFile must be a regular file"
-}
-
 $GatewaySiteArgs = if ($RuntimeSitePackages) {
     ' --runtime-site-packages "{0}"' -f $RuntimeSitePackages
 } else { '' }
@@ -138,6 +125,18 @@ Set-Content -LiteralPath $GatewayXmlPath -Value $GatewayXml -Encoding Unicode
 
 $RegisterTunnel = -not $GatewayOnly
 if ($RegisterTunnel) {
+    $ExpectedRuntimeKeyFile = [IO.Path]::GetFullPath(
+        (Join-Path $env:APPDATA "tunnel-client\secrets\openai-tunnel-runtime.key"))
+    $RuntimeKeyFileFull = [IO.Path]::GetFullPath($RuntimeKeyFile)
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals(
+            $RuntimeKeyFileFull, $ExpectedRuntimeKeyFile)) {
+        throw "RuntimeKeyFile must reuse the existing tunnel runtime key file"
+    }
+    $RuntimeKeyItem = Get-Item -LiteralPath $RuntimeKeyFileFull -Force -ErrorAction Stop
+    if ($RuntimeKeyItem.PSIsContainer -or
+        ($RuntimeKeyItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "RuntimeKeyFile must be a regular file"
+    }
     if (-not $TunnelClientPath) { throw "TunnelClientPath is required unless -GatewayOnly is used" }
     if ($TunnelProfile -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
         throw "TunnelProfile is invalid"

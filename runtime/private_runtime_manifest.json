@@ -14,6 +14,7 @@
     {"path": "console/console_runtime/current_context_projection.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/distribution.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/gateway_contracts.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/gateway_lifecycle.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/goal_ledger.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/goal_projection.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/handoff_snapshot.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
@@ -165,12 +166,12 @@
   ],
   "capabilities": [
     "LOCAL_CONSOLE_CORE_WITHOUT_UI_ASSETS", "RECEIPT_PRODUCER", "RECEIPT_GATEWAY",
-    "CANONICAL_JOURNAL", "SQLITE_PROJECTION", "FTS5_RECALL", "MCP_GATEWAY",
+    "CANONICAL_JOURNAL", "SQLITE_PROJECTION", "FTS5_RECALL", "MCP_GATEWAY", "GATEWAY_LIFECYCLE",
     "STDIO_CONNECTOR"
   ],
   "limitations": [
     "Private Windows x64 reference-platform candidate only.",
-    "No end-user Setup, UI assets, service autostart, public release, or auto-update.",
+    "No UI assets, public release, or auto-update.",
     "Linux, macOS, clean-machine, and cross-platform product support are not established.",
     "User Engineering Memory and credentials are external persistent state and are never packaged."
   ]
