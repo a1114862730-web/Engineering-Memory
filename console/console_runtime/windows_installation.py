@@ -17,8 +17,9 @@ import xml.etree.ElementTree as ET
 
 
 class WindowsInstallationError(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, *, security_side_effect=None):
         self.code = code
+        self.security_side_effect = security_side_effect
         super().__init__(code)
 
 
@@ -343,7 +344,15 @@ class Scheduler:
         task = self.task(name)
         if task is None:
             return None
-        observation = self.describe(task.Definition, task.GetSecurityDescriptor(5))
+        try:
+            descriptor = task.GetSecurityDescriptor(5)
+            definition = task.Definition
+        except Exception as exc:
+            raise WindowsInstallationError("TASK_DESCRIPTOR_UNKNOWN") from exc
+        observation = self.describe(definition, descriptor)
+        # A projection for recognizing an interrupted registration, NEVER an
+        # accepted security identity. Activation still requires full identity.
+        observation["definition_identity"] = self.describe(definition)["identity"]
         instances = []
         for instance in self.instances(name):
             try:
@@ -455,15 +464,127 @@ class Scheduler:
             semantics, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return observation
 
+    def assert_folder_boundary(self):
+        """Allow child creation, not untrusted replacement/security control.
+
+        Scheduler root normally grants authenticated users file-write (create)
+        rights. That is not DELETE_CHILD, DELETE, WRITE_DAC or WRITE_OWNER.
+        Object-inheritable write grants are checked separately for Task children.
+        No permission is repaired here, including filesystem ancestry permissions.
+        """
+        import win32security as security
+        try:
+            descriptor = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+                self.folder.GetSecurityDescriptor(5), 1)
+        except Exception as exc:
+            raise WindowsInstallationError("TASK_FOLDER_DESCRIPTOR_UNKNOWN") from exc
+        trusted = {current_sid(), "S-1-5-18", "S-1-5-32-544"}
+        owner = security.ConvertSidToStringSid(descriptor.GetSecurityDescriptorOwner())
+        acl = descriptor.GetSecurityDescriptorDacl()
+        if owner not in trusted or acl is None:
+            raise WindowsInstallationError("TASK_FOLDER_SECURITY_BOUNDARY_CONFLICT")
+        for index in range(acl.GetAceCount()):
+            ace = acl.GetAce(index)
+            if len(ace) != 3 or ace[0][0] not in (0, 1):
+                raise WindowsInstallationError("TASK_FOLDER_SECURITY_BOUNDARY_CONFLICT")
+            (kind, flags), mask, sid = ace
+            sid = security.ConvertSidToStringSid(sid)
+            if kind != 0 or sid in trusted:
+                continue
+            parent_control = not flags & 8 and mask & 0x500d0040
+            # CREATOR OWNER inherit-only entries are substituted for the new
+            # object's owner, not a grant to an unrelated low-privilege writer.
+            child_write = flags & 1 and mask & 0x500d0156 and not (flags & 8 and sid == "S-1-3-0")
+            if parent_control or child_write:
+                raise WindowsInstallationError("TASK_FOLDER_SECURITY_BOUNDARY_CONFLICT")
+        task_directory = Path(os.environ["SYSTEMROOT"]) / "System32" / "Tasks"
+        try:
+            assert_regular(task_directory)
+            for path in path_chain(task_directory):
+                assert_acl(path, ancestor=True)
+        except WindowsInstallationError:
+            raise
+        except Exception as exc:
+            raise WindowsInstallationError("TASK_FOLDER_BOUNDARY_UNKNOWN") from exc
+
+    def reconcile_security(self, name, xml, identity, *, allow_inherited_registration=False):
+        """Internal installation-lock operation; no name-only ACL repair.
+
+        No atomic CAS against noncooperating authorized writers is promised.
+        Inspect again immediately before the write; reopen and verify after it.
+        A post-write conflict/unknown result may have security side effects and
+        must never enable/start or trigger automatic descriptor restoration.
+        """
+        if self.plan(xml)["identity"] != identity:
+            raise WindowsInstallationError("TASK_SECURITY_PLAN_CONFLICT")
+        self.assert_folder_boundary()
+        before = self.observe(name)
+        if not before or before["definition_identity"] != identity:
+            raise WindowsInstallationError("TASK_OWNERSHIP_CONFLICT")
+        if before["identity"] == identity:
+            return before  # A previous write completed; do not blindly repeat it.
+        if (not allow_inherited_registration or before["enabled"] or before["instances"]
+                or before["state"] in (2, 4)):
+            raise WindowsInstallationError("TASK_SECURITY_RECOVERY_NOT_AUTHORIZED")
+        task = self.task(name)
+        if task is None:
+            raise WindowsInstallationError("TASK_OWNERSHIP_CONFLICT")
+        try:
+            definition, descriptor = task.Definition, task.GetSecurityDescriptor(5)
+        except Exception as exc:
+            raise WindowsInstallationError("TASK_DESCRIPTOR_UNKNOWN") from exc
+        checked = self.describe(definition, descriptor)
+        if (checked["identity"] != before["identity"] or task.Enabled
+                or self.describe(definition)["identity"] != identity):
+            raise WindowsInstallationError("TASK_OWNERSHIP_CONFLICT")
+        # Recognize only the tested inherited-registration policies, not any
+        # weak ACL or any trusted-looking owner. Preserve the original target.
+        # The owner/creator can be the current user or its Administrators group.
+        sid = current_sid()
+        inherited = ["O:%sD:(A;ID;0x1f019f;;;BA)(A;ID;0x1f019f;;;SY)"
+                     "(A;ID;FA;;;%s)(A;;FR;;;%s)" % (owner, owner, sid)
+                     for owner in (sid, "S-1-5-32-544")]
+        if checked["identity"] not in {self.describe(definition, sd)["identity"] for sd in inherited}:
+            raise WindowsInstallationError("TASK_SECURITY_RECOVERY_PATTERN_UNKNOWN")
+        try:
+            task.SetSecurityDescriptor(self.security_descriptor(), 0x10)
+        except Exception as exc:
+            detail = getattr(exc, "excepinfo", None)
+            code = detail[5] if detail else getattr(exc, "hresult", getattr(exc, "winerror", None))
+            reason = ("TASK_SECURITY_PERMISSION_REQUIRED" if code in (
+                5, 1307, 1314, -2147024891, -2147023589, -2147023582)
+                      else "TASK_SECURITY_WRITE_OUTCOME_UNKNOWN")
+            raise WindowsInstallationError(reason, security_side_effect="POSSIBLE_OR_OBSERVED") from exc
+        try:
+            after = self.observe(name)  # A fresh Task object, not cached definition.
+            self.assert_folder_boundary()
+        except Exception as exc:
+            raise WindowsInstallationError("POST_WRITE_IDENTITY_UNKNOWN",
+                security_side_effect="POSSIBLE_OR_OBSERVED") from exc
+        if (not after or after["identity"] != identity or after["enabled"] != before["enabled"]
+                or after["instances"] or after["state"] in (2, 4)):
+            raise WindowsInstallationError("POST_WRITE_IDENTITY_CONFLICT",
+                security_side_effect="POSSIBLE_OR_OBSERVED")
+        return after
+
     def register(self, name, xml, *, expected_identity=None):
+        self.assert_folder_boundary()
         before = self.observe(name)
         if (before or {}).get("identity") != expected_identity:
             raise WindowsInstallationError("TASK_OWNERSHIP_CONFLICT")
-        self.folder.RegisterTask(name, xml, 2 if before is None else 4,
-                                 current_sid(), None, 3, self.security_descriptor())
+        try:
+            self.folder.RegisterTask(name, xml, 2 if before is None else 4,
+                                     current_sid(), None, 3, self.security_descriptor())
+        except Exception as exc:
+            detail = getattr(exc, "excepinfo", None)
+            code = detail[5] if detail else getattr(exc, "hresult", getattr(exc, "winerror", None))
+            if code in (5, 1307, 1314, -2147024891, -2147023589, -2147023582):
+                raise WindowsInstallationError("TASK_REGISTRATION_PERMISSION_REQUIRED") from exc
+            raise
         return self.observe(name)
 
     def enable(self, name, identity, enabled):
+        self.assert_folder_boundary()
         if (self.observe(name) or {}).get("identity") != identity:
             raise WindowsInstallationError("TASK_OWNERSHIP_CONFLICT")
         self.task(name).Enabled = bool(enabled)

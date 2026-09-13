@@ -85,6 +85,180 @@ def test_task_security_principal_action_and_settings_are_identity_bound(tmp_path
     assert scheduler.describe(definition)['identity'] != identity
 
 
+@pytest.fixture
+def security_backend(tmp_path, monkeypatch):
+    """Real Windows descriptor/definition semantics; no registered OS Task."""
+    from types import SimpleNamespace
+    scheduler = windows.Scheduler()
+    xml = _task_xml(user=windows.current_sid(),
+        pythonw=Path(sys._base_executable).resolve().with_name('pythonw.exe'),
+        arguments=['-I', '-B', '-c', 'pass'], working_directory=tmp_path).replace(
+            '<Enabled>true</Enabled>\n    <RestartOnFailure>',
+            '<Enabled>false</Enabled>\n    <RestartOnFailure>')
+    definition = scheduler.service.NewTask(0)
+    definition.XmlText = xml
+    sd = ('O:BAD:(A;ID;0x1f019f;;;BA)(A;ID;0x1f019f;;;SY)'
+          '(A;ID;FA;;;BA)(A;;FR;;;%s)' % windows.current_sid())
+    task = SimpleNamespace(Definition=definition, Enabled=False, State=1, sd=sd, writes=0)
+    task.GetSecurityDescriptor = lambda _: task.sd
+    def write(descriptor, flags):
+        assert flags == 0x10
+        task.writes += 1
+        task.sd = descriptor
+    task.SetSecurityDescriptor = write
+    monkeypatch.setattr(scheduler, 'task', lambda _: task)
+    monkeypatch.setattr(scheduler, 'instances', lambda _: [])
+    monkeypatch.setattr(scheduler, 'assert_folder_boundary', lambda: None)
+    return scheduler, task, xml, scheduler.plan(xml)['identity']
+
+
+def test_reconcile_recognized_inherited_security_and_idempotent_readback(security_backend):
+    scheduler, task, xml, identity = security_backend
+    before = scheduler.observe('fixture')
+    assert before['identity'] != identity and before['definition_identity'] == identity
+    after = scheduler.reconcile_security('fixture', xml, identity, allow_inherited_registration=True)
+    assert after['identity'] == identity and not after['enabled'] and task.writes == 1
+    scheduler.reconcile_security('fixture', xml, identity, allow_inherited_registration=True)
+    assert task.writes == 1
+
+
+@pytest.mark.parametrize('attack', ['wrong_owner', 'weak_dacl', 'untrusted_update',
+    'wrong_action', 'wrong_principal', 'wrong_working_directory', 'wrong_restart',
+    'wrong_trigger', 'unknown_task', 'unapproved_recovery', 'wrong_plan', 'enabled'])
+def test_security_reconcile_negative_has_zero_writes(security_backend, monkeypatch, attack):
+    scheduler, task, xml, identity = security_backend
+    if attack == 'wrong_owner': task.sd = task.sd.replace('O:BA', 'O:SY')
+    elif attack == 'weak_dacl': task.sd = task.sd.replace('(A;ID;0x1f019f;;;SY)', '')
+    elif attack == 'untrusted_update': task.sd += '(A;;FW;;;AU)'
+    elif attack == 'wrong_action': task.Definition.Actions.Item(1).Arguments = '-I -B -c foreign'
+    elif attack == 'wrong_principal': task.Definition.Principal.UserId = 'S-1-5-18'
+    elif attack == 'wrong_working_directory': task.Definition.Actions.Item(1).WorkingDirectory = 'C:\\'
+    elif attack == 'wrong_restart': task.Definition.Settings.RestartCount = 1
+    elif attack == 'wrong_trigger': task.Definition.Triggers.Item(1).Enabled = False
+    elif attack == 'unknown_task': monkeypatch.setattr(scheduler, 'task', lambda _: None)
+    elif attack == 'wrong_plan': identity = 'f' * 64
+    elif attack == 'enabled': task.Enabled = True
+    with pytest.raises(windows.WindowsInstallationError):
+        scheduler.reconcile_security('fixture', xml, identity,
+            allow_inherited_registration=attack != 'unapproved_recovery')
+    assert task.writes == 0
+
+
+def test_task_replaced_after_observation_before_write_is_rejected(security_backend, monkeypatch):
+    scheduler, task, xml, identity = security_backend
+    observe = scheduler.observe
+    def replaced(name):
+        row = observe(name)
+        task.Definition.Actions.Item(1).Arguments = '-I -B -c foreign'
+        return row
+    monkeypatch.setattr(scheduler, 'observe', replaced)
+    with pytest.raises(windows.WindowsInstallationError, match='OWNERSHIP_CONFLICT'):
+        scheduler.reconcile_security('fixture', xml, identity, allow_inherited_registration=True)
+    assert task.writes == 0
+
+
+@pytest.mark.parametrize('failure', ['replacement', 'readback', 'partial', 'access_denied', 'crash'])
+def test_security_write_interruption_never_claims_no_side_effect(security_backend, failure):
+    scheduler, task, xml, identity = security_backend
+    write = task.SetSecurityDescriptor
+    class Crash(BaseException): pass
+    class Denied(Exception): hresult = -2147024891
+    def failed_read(_): raise Denied()
+    def injected(sd, flags):
+        if failure == 'access_denied': raise Denied()
+        write(sd, flags)
+        if failure == 'crash': raise Crash()
+        if failure == 'replacement': task.Definition.Actions.Item(1).Arguments = '-c foreign'
+        if failure == 'partial': task.sd = task.sd.replace('(A;;FA;;;SY)', '')
+        if failure in ('readback', 'partial'): task.GetSecurityDescriptor = failed_read
+    task.SetSecurityDescriptor = injected
+    if failure == 'crash':
+        with pytest.raises(Crash):
+            scheduler.reconcile_security('fixture', xml, identity, allow_inherited_registration=True)
+        assert scheduler.reconcile_security('fixture', xml, identity,
+            allow_inherited_registration=True)['identity'] == identity
+        assert task.writes == 1
+        return
+    with pytest.raises(windows.WindowsInstallationError) as caught:
+        scheduler.reconcile_security('fixture', xml, identity, allow_inherited_registration=True)
+    assert caught.value.security_side_effect == 'POSSIBLE_OR_OBSERVED'
+    assert caught.value.code == {'replacement':'POST_WRITE_IDENTITY_CONFLICT',
+        'readback':'POST_WRITE_IDENTITY_UNKNOWN', 'partial':'POST_WRITE_IDENTITY_UNKNOWN',
+        'access_denied':'TASK_SECURITY_PERMISSION_REQUIRED'}[failure]
+    assert task.writes == (0 if failure == 'access_denied' else 1)
+    if failure == 'partial':
+        task.GetSecurityDescriptor = lambda _: task.sd
+        with pytest.raises(windows.WindowsInstallationError, match='PATTERN_UNKNOWN'):
+            scheduler.reconcile_security('fixture', xml, identity, allow_inherited_registration=True)
+        assert task.writes == 1
+
+
+def test_descriptor_read_denied_is_unknown_not_pass(security_backend):
+    scheduler, task, xml, identity = security_backend
+    def denied(_): raise PermissionError()
+    task.GetSecurityDescriptor = denied
+    with pytest.raises(windows.WindowsInstallationError, match='TASK_DESCRIPTOR_UNKNOWN'):
+        scheduler.reconcile_security('fixture', xml, identity, allow_inherited_registration=True)
+    assert task.writes == 0
+
+
+@pytest.mark.parametrize('code', [5, 1307, 1314, -2147024891, -2147023589, -2147023582])
+def test_insufficient_security_privilege_is_explicit_without_elevation(security_backend, code):
+    scheduler, task, xml, identity = security_backend
+    class Denied(Exception):
+        hresult = code
+    def denied(*_): raise Denied()
+    task.SetSecurityDescriptor = denied
+    with pytest.raises(windows.WindowsInstallationError, match='TASK_SECURITY_PERMISSION_REQUIRED'):
+        scheduler.reconcile_security('fixture', xml, identity, allow_inherited_registration=True)
+    assert task.writes == 0
+
+
+@pytest.mark.parametrize('grant,blocked', [
+    ('(A;CI;FW;;;AU)', False),  # Create own child is not replace existing child.
+    ('(A;;0x40;;;AU)', True), ('(A;;WD;;;AU)', True),
+    ('(A;;WO;;;AU)', True), ('(A;OIIO;FW;;;AU)', True),
+    ('(A;;SD;;;AU)', True), ('(A;OICIIO;FA;;;CO)', False)])
+def test_folder_boundary_distinguishes_create_from_untrusted_replacement(monkeypatch, grant, blocked):
+    from types import SimpleNamespace
+    scheduler = windows.Scheduler()
+    scheduler.folder = SimpleNamespace(GetSecurityDescriptor=lambda _: 'O:SYD:P(A;;FA;;;SY)' + grant)
+    monkeypatch.setattr(windows, 'assert_regular', lambda _: None)
+    monkeypatch.setattr(windows, 'assert_acl', lambda *_, **kw: None)
+    if blocked:
+        with pytest.raises(windows.WindowsInstallationError, match='BOUNDARY_CONFLICT'):
+            scheduler.assert_folder_boundary()
+    else:
+        scheduler.assert_folder_boundary()
+
+
+@pytest.mark.skipif(os.environ.get('EMH_WINDOWS_DISPOSABLE_TEST') != '1',
+                    reason='explicit disposable Scheduler gate required')
+def test_disposable_inherited_task_reconciliation_preserves_full_target(tmp_path):
+    scheduler = windows.Scheduler()
+    name = 'EMH-R6-Test-' + uuid.uuid4().hex
+    xml = _task_xml(user=windows.current_sid(),
+        pythonw=Path(sys._base_executable).resolve().with_name('pythonw.exe'),
+        arguments=['-I', '-B', '-c', 'pass'], working_directory=tmp_path).replace(
+            '<Enabled>true</Enabled>\n    <RestartOnFailure>',
+            '<Enabled>false</Enabled>\n    <RestartOnFailure>')
+    try:
+        scheduler.folder.RegisterTask(name, xml, 2, windows.current_sid(), None, 3, None)
+        before = scheduler.observe(name)
+        scheduler.register(name, xml, expected_identity=before['identity'])
+        identity = scheduler.plan(xml)['identity']
+        after = scheduler.reconcile_security(name, xml, identity, allow_inherited_registration=True)
+        assert after['identity'] == identity and not after['enabled']
+        assert before['definition_identity'] == after['definition_identity']
+        assert windows.Scheduler().observe(name)['identity'] == identity
+        print('DISPOSABLE_SECURITY_RECONCILED', json.dumps(after))
+    finally:
+        row = scheduler.observe(name)
+        if row:
+            assert not row['enabled'] and not row['instances']
+            scheduler.delete(name, row['identity'])
+
+
 @pytest.mark.skipif(os.environ.get('EMH_WINDOWS_DISPOSABLE_TEST') != '1',
                     reason='explicit disposable Scheduler gate required')
 def test_queued_task_is_not_equivalent_to_supported_ignore_new(tmp_path):

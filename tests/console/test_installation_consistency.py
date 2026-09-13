@@ -120,6 +120,7 @@ def coordinator(tmp_path, monkeypatch):
             self.row = None
             self.starts = 0
             self.registrations = 0
+            self.security_writes = 0
 
         def observe(self, _name):
             return copy.deepcopy(self.row)
@@ -136,6 +137,13 @@ def coordinator(tmp_path, monkeypatch):
         def enable(self, name, identity, enabled):
             assert self.row["identity"] == identity
             self.row["enabled"] = enabled
+
+        def reconcile_security(self, name, xml, identity, *, allow_inherited_registration=False):
+            assert allow_inherited_registration and not self.row['enabled']
+            assert self.row['definition_identity'] == identity == self.plan(xml)['identity']
+            self.security_writes += 1
+            self.row['identity'] = identity
+            return self.observe(name)
 
         def start(self, name, identity):
             assert self.row["identity"] == identity
@@ -162,6 +170,8 @@ def coordinator(tmp_path, monkeypatch):
     monkeypatch.setattr(install.windows, "path_guard", lambda *_: nullcontext())
     monkeypatch.setattr(install.windows, "protect_new_directory", lambda path: path.mkdir())
     monkeypatch.setattr(install.windows, "listener_pids", lambda _port: [])
+    def no_process(_pid): raise install.windows.ProcessNotRunning()
+    monkeypatch.setattr(install.windows, "ProcessHandle", no_process)
     monkeypatch.setattr(install.artifacts, "materialize", lambda _archive, **kw:
         Path(kw["destination_parent"]) / kw["archive_sha256"])
     monkeypatch.setattr(Manager, "_verify", lambda *a: None)
@@ -404,6 +414,120 @@ def test_concurrent_coordinator_cannot_replace_pending_intent(coordinator):
         with pytest.raises(install.WriterAlreadyActiveError): manager.resume()
     assert (manager.root / install.RECORD).read_bytes() == before
     assert backend.starts == backend.registrations == 0
+
+
+def old_selected_pending(coordinator):
+    """Old V1 record shape, original maintenance IDs, synthetic routes only."""
+    manager, backend, kwargs = coordinator
+    data = kwargs['data_root']
+    manager.select(**{**kwargs, 'layout':'legacy', 'run_root':data / 'console' / 'run',
+                      'config_root':data / 'console' / 'run'})
+    record = manager.read()
+    pending = record['pending']
+    pending.update(id='a60ffabbd9de451f9a3c33a0c18f5dfa', stage='selected')
+    target = pending['target']
+    target['selection_id'] = '6613d9554f0a44ccb56ff61d2f9e70e3'
+    target['task_identity'] = backend.plan(manager._xml(target))['identity']
+    pending['retirement'] = {'authorization_ref':'SYNTHETIC_CONTROLLER_ONLY', 'legacy': {
+        'task_name':target['task_name'], 'task_identity':'d' * 64,
+        'process':{'pid': 999999, 'creation_time':1, 'executable':str(data / 'pythonw.exe'),
+                   'owner_sid':'synthetic-sid'}, 'instance_guid':'synthetic-old-instance',
+        'port':target['port'], 'data_root':str(data), 'executable_sha256':'e' * 64}}
+    record['current'] = copy.deepcopy(target)
+    manager.save(record)
+    backend.row = {'identity':'c' * 64, 'definition_identity':target['task_identity'],
+                   'enabled':False, 'state':1, 'instances':[]}
+    return manager, backend, record
+
+
+@pytest.mark.parametrize('failure', ['none', 'crash_after_descriptor', 'enable', 'start', 'readiness'])
+@pytest.mark.parametrize('stage', ['selected', 'intent'])
+def test_old_v1_selected_pending_same_operation_resume(coordinator, monkeypatch, failure, stage):
+    manager, backend, record = old_selected_pending(coordinator)
+    if stage == 'intent':
+        record['pending']['stage'] = 'intent'
+        record['current'] = None
+        manager.save(record)
+    original_bytes = (manager.root / install.RECORD).read_bytes()
+    pending = record['pending']
+    repair, enable, start, observe = backend.reconcile_security, backend.enable, backend.start, manager.observe
+    class Crash(BaseException): pass
+    def interrupted(*args, **kwargs):
+        repair(*args, **kwargs)
+        raise Crash()
+    def failed(*args, **kwargs): raise OSError('synthetic platform failure')
+    if failure == 'crash_after_descriptor': monkeypatch.setattr(backend, 'reconcile_security', interrupted)
+    if failure == 'enable': monkeypatch.setattr(backend, 'enable', failed)
+    if failure == 'start': monkeypatch.setattr(backend, 'start', failed)
+    if failure == 'readiness': monkeypatch.setattr(manager, 'observe', lambda _: {'status':'OWNERSHIP_CONFLICT'})
+    if failure != 'none':
+        with pytest.raises((Crash, OSError, install.InstallationError)):
+            manager.resume(expected_operation_id=pending['id'])
+        if stage == 'selected' or failure == 'crash_after_descriptor':
+            assert (manager.root / install.RECORD).read_bytes() == original_bytes
+        else:
+            assert manager.read()['pending']['id'] == pending['id']
+            assert manager.read()['pending']['target'] == pending['target']
+        assert manager.read()['release_floor'] == 0
+        monkeypatch.setattr(backend, 'reconcile_security', repair)
+        monkeypatch.setattr(backend, 'enable', enable)
+        monkeypatch.setattr(backend, 'start', start)
+        monkeypatch.setattr(manager, 'observe', observe)
+    assert manager.resume(expected_operation_id=pending['id'])['status'] == 'RUNNING'
+    after = manager.read()
+    assert after['current'] == pending['target'] and after['pending'] is None
+    assert after['release_floor'] == 1
+    assert backend.registrations == 0 and backend.security_writes == 1 and backend.starts == 1
+
+
+@pytest.mark.parametrize('attack', ['operation', 'selection', 'target_hash', 'artifact', 'unknown_task', 'other_installation'])
+def test_old_pending_mismatch_never_repairs_security(coordinator, attack):
+    manager, backend, record = old_selected_pending(coordinator)
+    expected = record['pending']['id']
+    if attack == 'operation': expected = 'f' * 32
+    if attack == 'selection': record['pending']['target']['selection_id'] = 'f' * 32
+    if attack == 'target_hash':
+        record['pending']['target']['task_identity'] = 'f' * 64
+        record['current'] = copy.deepcopy(record['pending']['target'])
+    if attack == 'artifact': record['pending']['target']['artifact']['archive_sha256'] = 'f' * 64
+    if attack == 'unknown_task': backend.row = None
+    if attack == 'other_installation': backend.row['definition_identity'] = 'f' * 64
+    manager.save(record)
+    before = (manager.root / install.RECORD).read_bytes()
+    with pytest.raises(install.InstallationError): manager.resume(expected_operation_id=expected)
+    assert (manager.root / install.RECORD).read_bytes() == before
+    assert backend.security_writes == backend.registrations == backend.starts == 0
+
+
+def test_post_write_conflict_never_enables_or_restores(coordinator, monkeypatch, capsys):
+    manager, backend, record = old_selected_pending(coordinator)
+    def failed(*args, **kwargs):
+        backend.security_writes += 1
+        raise install.windows.WindowsInstallationError('POST_WRITE_IDENTITY_CONFLICT',
+            security_side_effect='POSSIBLE_OR_OBSERVED')
+    monkeypatch.setattr(backend, 'reconcile_security', failed)
+    monkeypatch.setattr(install, 'Installation', lambda *_: manager)
+    assert install.main(['resume', '--operation-id', record['pending']['id']]) == 2
+    body = json.loads(capsys.readouterr().out)
+    assert body['reason_code'] == 'POST_WRITE_IDENTITY_CONFLICT'
+    assert body['security_side_effect'] == 'POSSIBLE_OR_OBSERVED'
+    assert not body['activation_allowed'] and not body['automatic_restore_descriptor']
+    assert not backend.row['enabled'] and backend.starts == 0 and backend.security_writes == 1
+    assert manager.read() == record
+
+
+@pytest.mark.parametrize('operation', ['select', 'resume', 'abort', 'start', 'stop', 'uninstall'])
+def test_all_cooperating_product_mutators_share_installation_lock(coordinator, operation):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    before = (manager.root / install.RECORD).read_bytes()
+    with manager.locked():
+        with pytest.raises(install.WriterAlreadyActiveError):
+            if operation == 'select': manager.select(**kwargs)
+            elif operation in ('start', 'stop', 'uninstall'): manager.request(operation)
+            else: getattr(manager, operation)()
+    assert (manager.root / install.RECORD).read_bytes() == before
+    assert backend.security_writes == backend.registrations == backend.starts == 0
 
 
 def test_cli_read_only_bootstrap_and_write_helpers_keep_selected_routes(tmp_path, monkeypatch):

@@ -526,7 +526,7 @@ class Installation:
                 "before": record["current"], "target": record["current"], "stage": "intent",
                 "retirement": {key: observed[key] for key in ("process", "incarnation") if key in observed}}
             self.save(record)
-        return self.resume()
+        return self.resume(expected_operation_id=record["pending"]["id"])
 
     def abort(self):
         with self.locked():
@@ -589,9 +589,12 @@ class Installation:
         finally:
             lock.release()
 
-    def resume(self, *, timeout=30):
+    def resume(self, *, timeout=30, expected_operation_id=None):
         with self.locked():
             record = self.read()
+            if expected_operation_id is not None and (
+                    not record or not record["pending"] or record["pending"]["id"] != expected_operation_id):
+                raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
             if not record or not record["pending"]:
                 return self.status()
             pending = record["pending"]
@@ -604,7 +607,8 @@ class Installation:
                 # target identity, never by assuming the old task still exists.
                 actual = self.scheduler.observe(target["task_name"])
                 target_present = (pending["kind"] == "transfer" and actual
-                                  and actual["identity"] == target["task_identity"])
+                                  and (actual["identity"] == target["task_identity"]
+                                       or actual.get("definition_identity") == target["task_identity"]))
                 if target_present:
                     # A replacement task is not proof that the old process died.
                     # Persisted intent supplies the exact old birth to reobserve.
@@ -646,10 +650,13 @@ class Installation:
                     self.scheduler.register(target["task_name"], self._xml(target),
                         expected_identity=((pending["before"] or {}).get("task_identity")
                             or pending["retirement"].get("legacy", {}).get("task_identity")))
+                self._reconcile_pending_security(record)
                 pending["stage"] = "selected"
                 record["current"] = target
                 self.save(record)
             self._verify(target)
+            if pending["kind"] == "transfer":
+                self._reconcile_pending_security(record)
             actual = self.scheduler.observe(target["task_name"])
             if actual is None or actual["identity"] != target["task_identity"]:
                 raise InstallationError("OWNERSHIP_CONFLICT")
@@ -664,6 +671,40 @@ class Installation:
             record["pending"] = None
             self.save(record)
             return self.observe(target)
+
+    def _reconcile_pending_security(self, record):
+        """Caller holds the same installation lock as select/request/abort.
+
+        V1 stays byte/schema compatible: no new operation, target rewrite, or
+        inferred progress flag. Exact live security identifies a completed write
+        after a crash. Unknown outcomes retain pending and forbid activation.
+        """
+        pending = record["pending"]
+        target = pending["target"]
+        xml = self._xml(target)
+        if pending["kind"] != "transfer" or self.scheduler.plan(xml)["identity"] != target["task_identity"]:
+            raise InstallationError("TASK_SECURITY_PLAN_CONFLICT")
+        if self.read() != record:
+            raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
+        actual = self.scheduler.observe(target["task_name"])
+        if actual and actual["identity"] == target["task_identity"]:
+            return
+        if not actual or actual.get("definition_identity") != target["task_identity"]:
+            raise InstallationError("OWNERSHIP_CONFLICT")
+        old = pending["retirement"].get("process") or pending["retirement"].get("legacy", {}).get("process")
+        if old:
+            try:
+                with windows.ProcessHandle(old["pid"]) as handle:
+                    if handle.identity() == old and not handle.exited():
+                        raise InstallationError("UNREGISTERED_LIVE_PROCESS")
+            except windows.ProcessNotRunning:
+                pass
+        self._assert_no_runtime_owner()
+        if windows.listener_pids(target["port"]):
+            raise InstallationError("LISTENER_OWNERSHIP_CONFLICT")
+        self._verify(target)
+        self.scheduler.reconcile_security(target["task_name"], xml, target["task_identity"],
+            allow_inherited_registration=bool(pending["before"] or pending["retirement"].get("legacy")))
 
     def _cleanup_locator(self, selection):
         from .gateway_lifecycle import _remove_matching_locator
@@ -743,6 +784,7 @@ def main(argv=None):
     parser.add_argument("action", choices=("status", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
+    parser.add_argument("--operation-id", help="Expected existing pending operation for resume")
     parser.add_argument("--archive")
     parser.add_argument("--archive-sha256")
     parser.add_argument("--manifest-sha256")
@@ -775,13 +817,19 @@ def main(argv=None):
                     data_root=args.data_root, port=args.port)}
         elif args.action in ("start", "stop", "uninstall"):
             result = installation.request(args.action)
+        elif args.action == "resume":
+            result = installation.resume(expected_operation_id=args.operation_id)
         else:
             result = getattr(installation, args.action)()
         print(json.dumps(result, ensure_ascii=True))
         return 0 if result["status"] not in ("OWNERSHIP_CONFLICT",) else 2
     except (InstallationError, artifacts.ArtifactVerificationError,
             windows.WindowsInstallationError) as exc:
-        print(json.dumps({"status": "BLOCKED", "reason_code": exc.code}))
+        result = {"status": "BLOCKED", "reason_code": exc.code}
+        if getattr(exc, "security_side_effect", None):
+            result.update(activation_allowed=False, security_side_effect=exc.security_side_effect,
+                          automatic_restore_descriptor=False)
+        print(json.dumps(result))
         return 2
     except Exception as exc:
         print(json.dumps({"status": "BLOCKED", "reason_code": "PLATFORM_OR_IO_FAILURE",
