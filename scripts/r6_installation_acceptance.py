@@ -213,7 +213,7 @@ import asyncio, hashlib, json, os, secrets, subprocess, sys
 from datetime import timedelta
 from pathlib import Path
 from console_runtime import installation as product, windows_installation as windows
-root, source_zip, source_hash, source_manifest, target_zip, target_hash, target_manifest, name, port = sys.argv[1:]
+root, source_zip, source_hash, source_manifest, target_zip, target_hash, target_manifest, name, port, interruptions = sys.argv[1:]
 root, port = Path(root), int(port)
 assert name.startswith('EMH-R6-Test-') and port != 8790
 carrier = Path(sys.executable).resolve().parent
@@ -286,9 +286,18 @@ proposal=dict(archive=target_zip,archive_sha256=target_hash,manifest_sha256=targ
     release_order=2,replaces=source_hash,layout='split_setup',data_root=data,run_root=run,
     config_root=config,task_name=name,port=port,locator_path=root/'discovery'/'locator.json',projection_restore=True)
 def snapshot():
-    return {str(p.relative_to(root)):(hashlib.sha256(p.read_bytes()).hexdigest(),p.stat().st_mtime_ns)
-            for p in root.rglob('*') if p.is_file()}
+    result={}
+    for p in root.rglob('*'):
+        if not p.is_file(): continue
+        locked=p.name=='writer.lock' and windows.writer_lock_active(p)
+        if locked:
+            with p.open('rb',buffering=0) as handle:
+                handle.seek(1); raw=handle.read()
+        else: raw=p.read_bytes()
+        result[str(p.relative_to(root))]=(hashlib.sha256(raw).hexdigest(),p.stat().st_mtime_ns,p.stat().st_size,locked)
+    return result
 before=snapshot(); task_before=manager.scheduler.observe(name)
+assert not target_root.exists(), 'proposed target must not already be materialized in installation'
 plan=manager.plan_transfer(**proposal)
 assert plan['status']=='PROPOSED_TRANSFER_PLAN',plan
 assert plan['transfer_class']=='NORMAL_ARTIFACT_TO_ARTIFACT' and plan['operation_id'] is None
@@ -320,52 +329,65 @@ def after(label):
 def forbidden(*a,**kw): raise AssertionError('non-graceful operation in normal transfer')
 manager._retire_legacy=forbidden
 windows.ProcessHandle.retire_maintenance=forbidden
-inject(product.artifacts,'materialize',after('MATERIALIZATION_BEFORE_INTENT'),
-       lambda:manager.select(**proposal,expected_current=plan['expected_current']))
-assert manager.read()['pending'] is None and manager.status()['process']==source_process
-assert manager.plan()['status']=='NO_PENDING_OPERATION'
-plan=manager.plan_transfer(**proposal)
-inject(manager,'save',after('INTENT_PERSISTED'),lambda:manager.select(**proposal,expected_current=plan['expected_current']))
-pending=manager.read()['pending']; operation=pending['id']; target_selection=pending['target']
-assert pending['before']==source_selection and not pending['retirement'].get('legacy')
-assert target_selection['selection_id']!=source_selection['selection_id']
-assert {k:v for k,v in target_selection.items() if k not in ('selection_id','task_identity')}==plan['proposed_target']
-def recovery():
-    p=manager.plan(expected_operation_id=operation)
-    assert p['status']=='RECOVERY_PLAN',p
-    assert p['operation_id']==operation and p['expected_target']==target_selection
-    emit('NORMAL_RECOVERY_PLAN',boundary=boundaries[-1],steps=p['steps'])
-    return p
-recovery()
-with windows.ProcessHandle(source_process['pid']) as source_handle:
-    inject(manager,'_retire',after('SOURCE_GRACEFUL_EXIT'),lambda:manager.resume(timeout=60,expected_operation_id=operation))
-    assert source_handle.exited() and windows.listener_pids(port)==[]
-recovery()
-inject(manager.scheduler,'register',after('TARGET_TASK_REGISTERED'),lambda:manager.resume(timeout=60,expected_operation_id=operation))
-recovery()
-def selected_write(original):
-    def call(record):
-        original(record)
-        if record['pending'] and record['pending']['stage']=='selected': interrupt('SELECTED_PERSISTED')
-    return call
-inject(manager,'save',selected_write,lambda:manager.resume(timeout=60,expected_operation_id=operation))
-recovery()
-def ready_observation(original):
-    def call(selection):
-        result=original(selection)
-        if result['status']=='RUNNING' and selection['selection_id']==target_selection['selection_id']:
-            interrupt('TARGET_READINESS_BEFORE_COMMIT')
-        return result
-    return call
-inject(manager,'observe',ready_observation,lambda:manager.resume(timeout=60,expected_operation_id=operation))
-ready_plan=recovery()
-assert 'START_TARGET' not in ready_plan['steps']
-def final_write(original):
-    def call(record):
-        original(record)
-        if record['pending'] is None: interrupt('FINAL_COMMIT_PERSISTED')
-    return call
-inject(manager,'save',final_write,lambda:manager.resume(timeout=60,expected_operation_id=operation))
+def exercise_transfer(plan):
+    if interruptions == '0':
+        selected=manager.select(**proposal,expected_current=plan['expected_current'])
+        pending=manager.read()['pending']
+        assert selected['operation_id']==pending['id']
+        assert not pending['retirement'].get('legacy')
+        assert {k:v for k,v in pending['target'].items() if k not in ('selection_id','task_identity')}==plan['proposed_target']
+        with windows.ProcessHandle(source_process['pid']) as source_handle:
+            completed=manager.resume(timeout=60,expected_operation_id=pending['id'])
+            assert completed['status']=='RUNNING' and source_handle.exited()
+        return pending['id'],pending['target']
+    inject(product.artifacts,'materialize',after('MATERIALIZATION_BEFORE_INTENT'),
+           lambda:manager.select(**proposal,expected_current=plan['expected_current']))
+    assert manager.read()['pending'] is None and manager.status()['process']==source_process
+    assert manager.plan()['status']=='NO_PENDING_OPERATION'
+    plan=manager.plan_transfer(**proposal)
+    inject(manager,'save',after('INTENT_PERSISTED'),lambda:manager.select(**proposal,expected_current=plan['expected_current']))
+    pending=manager.read()['pending']; operation=pending['id']; target_selection=pending['target']
+    assert pending['before']==source_selection and not pending['retirement'].get('legacy')
+    assert target_selection['selection_id']!=source_selection['selection_id']
+    assert {k:v for k,v in target_selection.items() if k not in ('selection_id','task_identity')}==plan['proposed_target']
+    def recovery():
+        p=manager.plan(expected_operation_id=operation)
+        assert p['status']=='RECOVERY_PLAN',p
+        assert p['operation_id']==operation and p['expected_target']==target_selection
+        emit('NORMAL_RECOVERY_PLAN',boundary=boundaries[-1],steps=p['steps'])
+        return p
+    recovery()
+    with windows.ProcessHandle(source_process['pid']) as source_handle:
+        inject(manager,'_retire',after('SOURCE_GRACEFUL_EXIT'),lambda:manager.resume(timeout=60,expected_operation_id=operation))
+        assert source_handle.exited() and windows.listener_pids(port)==[]
+    recovery()
+    inject(manager.scheduler,'register',after('TARGET_TASK_REGISTERED'),lambda:manager.resume(timeout=60,expected_operation_id=operation))
+    recovery()
+    def selected_write(original):
+        def call(record):
+            original(record)
+            if record['pending'] and record['pending']['stage']=='selected': interrupt('SELECTED_PERSISTED')
+        return call
+    inject(manager,'save',selected_write,lambda:manager.resume(timeout=60,expected_operation_id=operation))
+    recovery()
+    def ready_observation(original):
+        def call(selection):
+            result=original(selection)
+            if result['status']=='RUNNING' and selection['selection_id']==target_selection['selection_id']:
+                interrupt('TARGET_READINESS_BEFORE_COMMIT')
+            return result
+        return call
+    inject(manager,'observe',ready_observation,lambda:manager.resume(timeout=60,expected_operation_id=operation))
+    ready_plan=recovery()
+    assert 'START_TARGET' not in ready_plan['steps']
+    def final_write(original):
+        def call(record):
+            original(record)
+            if record['pending'] is None: interrupt('FINAL_COMMIT_PERSISTED')
+        return call
+    inject(manager,'save',final_write,lambda:manager.resume(timeout=60,expected_operation_id=operation))
+    return operation,target_selection
+operation,target_selection=exercise_transfer(plan)
 # Ambiguous final write: inspect first. No blind replay of a committed operation.
 assert manager.plan()['status']=='NO_PENDING_OPERATION'
 final=manager.status(); record=manager.read()
@@ -405,10 +427,13 @@ def main():
     parser.add_argument("--old-target-sha256")
     parser.add_argument("--old-target-manifest-sha256")
     parser.add_argument('--normal-transfer', action='store_true', help='Old artifact source to target, no legacy fixture')
+    parser.add_argument('--interrupt-normal-transfer', action='store_true')
     args = parser.parse_args()
     old_inputs = (args.old_target_archive, args.old_target_sha256, args.old_target_manifest_sha256)
     if args.normal_transfer and (not all(old_inputs) or args.layout != 'split_setup'):
         parser.error('normal transfer requires all old artifact anchors and split_setup')
+    if args.interrupt_normal_transfer and not args.normal_transfer:
+        parser.error('normal fault injection requires --normal-transfer')
     if any(old_inputs) and (not all(old_inputs) or not args.normal_transfer and args.layout != 'legacy'):
         parser.error('old pending recovery requires all three old target anchors and legacy layout')
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "console"))
@@ -425,8 +450,12 @@ def main():
         port = probe.getsockname()[1]
     assert port != 8790
     try:
+        carrier_parent = parent
+        if args.normal_transfer:
+            carrier_parent = root / 'coordinator'
+            windows.protect_new_directory(carrier_parent)
         target = artifacts.materialize(args.archive, archive_sha256=args.archive_sha256,
-            manifest_sha256=args.manifest_sha256, destination_parent=parent)
+            manifest_sha256=args.manifest_sha256, destination_parent=carrier_parent)
         if all(old_inputs):
             artifacts.materialize(args.old_target_archive, archive_sha256=args.old_target_sha256,
                 manifest_sha256=args.old_target_manifest_sha256, destination_parent=parent)
@@ -440,7 +469,8 @@ def main():
             driver.write_text(NORMAL_CHILD, encoding='utf-8')
             command = [str(target/'python.exe'), '-I', '-B', str(driver), str(root),
                 args.old_target_archive,args.old_target_sha256,args.old_target_manifest_sha256,
-                args.archive,args.archive_sha256,args.manifest_sha256,name,str(port)]
+                args.archive,args.archive_sha256,args.manifest_sha256,name,str(port),
+                '1' if args.interrupt_normal_transfer else '0']
         else:
             command = [str(target / "python.exe"), "-I", "-B", "-c", CHILD,
             str(root), args.old_target_archive or args.archive,

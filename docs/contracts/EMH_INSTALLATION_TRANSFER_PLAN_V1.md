@@ -91,7 +91,10 @@ transfer to its own artifact. Source and target Gateways run in their own privat
 artifact Python. Authenticated synthetic Actor/project/health readback and authority
 file hashes prove unchanged business facts; no production credential is used.
 
-The normal acceptance driver injects interruptions at materialization, intent,
+The coordinator is materialized outside the installation's artifact directory;
+the proposed target directory must be absent before Plan. The default normal
+acceptance performs one uninterrupted Select/Resume. With
+`--interrupt-normal-transfer`, the driver injects interruptions at materialization, intent,
 graceful exit, Task registration, selected persistence, readiness and final commit.
 It uses real Task/process/port transitions, retains source artifact bytes and tests
 target graceful stop/start. Existing `--layout legacy --old-target-*` mode remains
