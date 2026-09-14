@@ -29,8 +29,45 @@ event loop 直接处理，主应用 event loop 不响应时探测必须失败。
 没有等待队列。单个 HTTP 等待预算为 120 秒，到时返回 `504 DEEP_HEALTH_STILL_RUNNING`；
 这不是业务健康结果，也不是后台工作终止证明。客户端取消、断连或等待超时都不释放
 运行中的名额。工作真正完成/异常后才能接收下一次检查；异常仍通过原错误路径返回。
-服务关闭后禁止新增工作，已运行检查不强杀；永久挂起时该名额持续占用并显式拒绝
-后续检查，不会累积线程/队列。此边界不承诺修复任意慢普通查询自身的 replay 成本。
+服务关闭后禁止新增工作；已运行检查仍按下述有界生命周期完成。此边界不承诺修复
+任意慢普通查询自身的 replay 成本。
+
+### B2 Correction #1：隔离 worker 生命周期
+
+时间预算在测试中冻结：从 spawn 前的 monotonic 时点开始，结果等待最多 110 秒，
+最终清理最多 5 秒，总内部 deadline 为 115 秒，保留 HTTP 120 秒上限及调度余量。
+提前收到 payload、EOF、异常退出或非法消息时立即进入清理，不等待完整结果预算。
+完整接收在专用 IPC reader 中进行；监督线程不调用可能无界的 `recv()`，因此仅
+pipe 可读但消息不完整也不能阻塞 deadline 检查。deadline 到达产生
+`504 DEEP_HEALTH_WORKER_DEADLINE`，不会伪造业务健康结果。
+
+清理只作用于本次创建的 deep-health Process 对象：最多自然等待 0.5 秒，仍未退出
+则 terminate 并有界 join，必要时一次 kill/join。所有等待共用剩余 cleanup budget，
+不逐步追加完整预算。确认 child 退出并 reap，等待 IPC reader 退出，关闭 IPC 和
+process handle 后 future 才能完成、名额才能复用。取消/断连/外层 HTTP timeout
+均不取消这个 supervisor，也不提前释放名额；没有隐藏队列或脱离监督的重试任务。
+worker 使用 spawn，daemon 标志只禁止其再创建 multiprocessing 子进程，不增加
+任何常驻服务；当前目标调用链不创建其他进程。
+
+清理异常但最终资源均已回收时记录脱敏 `DEEP_HEALTH_CLEANUP_RECOVERED` 诊断。
+若 OS 拒绝终止、join 或 handle close，使回收无法确认，则 supervisor 有界失败，
+保留资源所有权，后续请求明确返回 `503 DEEP_HEALTH_CLEANUP_UNCONFIRMED`。
+该状态是可诊断的 fail-closed quarantine，不能误报恢复或允许第二个 worker。
+预算依赖 OS 的进程创建/终止与 handle 操作正常返回；不声称能从任意 OS 故障恢复。
+
+受控终止权限仅限该只读 worker：`build_health` → read-only CanonicalSession /
+CandidateStore / Receipt 文件读取，无 writer lock、Pipeline commit、Canonical 写入、
+credential 或 Scheduler 身份。禁止终止 Console resident、Gateway、Tunnel、
+Scheduled Task resident 或其他服务。
+
+Windows 验收包含真实 spawn 的无 payload 且 pipe open、EOF、异常退出、非法消息、
+payload 后仍存活、spawn/cleanup 故障、取消、HTTP timeout 与下一次名额复用。
+process handle 证据记录该句柄实际成功的 CloseHandle 调用；不能事后查询可能被
+Windows 复用的整数句柄。旧进程退出与无后代独立检查。数据零副作用验收只使用
+测试副本，先封存其 WAL 再取基线，在真实 SQLite/FTS 只读会话打开后注入停滞；
+终止后比较 Canonical、SQLite、FTS、Journal、checkpoint、Candidate/Receipt 全文件
+哈希及 WAL/SHM 文件集合。仍有 live WAL 的副本，其既有 SHM 读锁元数据可因正常
+只读访问变化，不能把这种副本误称为静态字节基线；该现象不授权修改 Canonical 内核。
 
 预定隔离验收预算：轻量探测和小型真实 Canonical fixture 上 `/api/projects` 各 3 秒；
 完整 health 人为持续超过 3 秒和实际合法 FULL_REPLAY 时仍验证 ready 与普通 API。
