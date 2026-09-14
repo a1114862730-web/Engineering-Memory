@@ -1,19 +1,16 @@
-"""Resident Runtime watchdog targeted tests（GOAL-EMH-10 §16-§27 增补）。
+"""Console watchdog evidence contract and isolated Windows carrier regression.
 
-覆盖 §27 清单：
-- RW1 watchdog healthy -> no-op（不触发 restart、不写 state）
-- RW2 watchdog failure -> 单次 restart（bounded recovery 成功路径）
-- RW3 backoff：重启窗口内跳过（禁止快速重启循环）
-- RW4 restart 失败 -> restart_failed + failure_count 可见性
-- RW5 health contract 字段判定（缺 sequence / sqlite ERROR / fts ERROR / 网络异常）
-- RW6 静态契约：Task registration（LogonTrigger/PT5M/pythonw/Hidden/loopback）
-  + duplicate start protection（start 脚本端口占用检查）
-- RW7 静态契约：uninstall 可逆性（/Delete + 只移除 resident 机制文件）
-- RW8 canonical zero-side-effect：watchdog 只写 run_dir，data_dir 字节级零触碰
+Covers bounded request dispatch, same/new process recovery, fresh readiness
+binding, IgnoreNew outcomes, historical counter preservation, corrupt-state
+fail-closed behavior and disposable pythonw Task execution. Production tasks
+are never operated. Existing install/uninstall static guards remain covered.
 """
 import json
+import os
 import subprocess
 import sys
+import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -29,81 +26,93 @@ CONSOLE_DIR = Path(__file__).resolve().parents[2] / "console"
 # ---------------------------------------------------------------------------
 # 工具
 # ---------------------------------------------------------------------------
-def _fake_health(ok, report=None):
-    def _check(url, timeout=3):
-        return ok, report if report is not None else {}
-    return _check
+def _observation(pid=100, created=1000, **kw):
+    value = {"status": "MATCH", "identity": {"pid": pid,
+             "creation_time": int((created + 11644473600) * 10000000)},
+             "listener_owned": True, "console_root": str(CONSOLE_DIR),
+             "run_root": "C:/fixture/run", "canonical_root": "C:/fixture/data"}
+    value.update(kw)
+    return value
 
 
-# ---------------------------------------------------------------------------
-# RW1-RW4：watchdog 判定逻辑（monkeypatch health + restart，不触真实服务）
-# ---------------------------------------------------------------------------
-def test_RW1_healthy_noop(tmp_path, monkeypatch):
-    monkeypatch.setattr(resident, "check_health", _fake_health(True, {
-        "canonical": {"sequence": 49},
-        "sqlite": "CURRENT_AT_CHECKPOINT", "fts": "CURRENT_AT_PROJECTION"}))
+def _scenario(monkeypatch, before, after, ready=False, rc=0):
+    observations = iter([(False, before, {}), (ready, after, {})])
+    monkeypatch.setattr(resident, "_probe", lambda *a, **k:
+                        next(observations, (ready, after, {})))
     calls = []
-    monkeypatch.setattr(resident, "restart_runtime",
-                        lambda s, timeout=90: calls.append(str(s)) or 0)
-    start = tmp_path / "start_emh_console.ps1"
-    start.write_text("# stub", encoding="utf-8")
-    action = resident.watchdog_check_once(tmp_path, start)
-    assert action == "healthy"
-    assert calls == []
+    monkeypatch.setattr(resident, "restart_runtime", lambda *a, **k: calls.append(1) or rc)
+    return calls
+
+
+def test_healthy_does_not_start_or_write_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(resident, "_probe", lambda *a, **k: (True, _observation(), {}))
+    monkeypatch.setattr(resident, "restart_runtime", lambda *a: pytest.fail("unexpected start"))
+    assert resident.watchdog_check_once(tmp_path) == "healthy"
     assert not (tmp_path / resident.STATE_FILE).exists()
-    log = (tmp_path / resident.LOG_FILE).read_text(encoding="utf-8")
-    assert "HEALTHY sequence=49" in log
 
 
-def test_RW2_restart_on_failure(tmp_path, monkeypatch):
-    monkeypatch.setattr(resident, "check_health",
-                        _fake_health(False, {"error": "conn refused"}))
-    calls = []
-    monkeypatch.setattr(resident, "restart_runtime",
-                        lambda s, timeout=90: calls.append(str(s)) or 0)
-    start = tmp_path / "start_emh_console.ps1"
-    start.write_text("# stub", encoding="utf-8")
-    action = resident.watchdog_check_once(tmp_path, start, now=2000.0)
-    assert action == "restarted"
-    assert calls == [str(start)]
-    state = json.loads((tmp_path / resident.STATE_FILE)
-                       .read_text(encoding="utf-8"))
-    assert state["last_restart_at"] == 2000.0
-    assert state["restart_count"] == 1
+@pytest.mark.parametrize("before,after,ready,expected", [
+    (_observation(), _observation(), False, "existing_instance_unresponsive"),
+    (_observation(), _observation(), True, "original_instance_recovered"),
+    (_observation(), _observation(pid=101, created=2001), True, "restart_confirmed"),
+    (_observation(), _observation(created=2002), True, "restart_confirmed"),
+    ({"status": "ABSENT"}, _observation(created=2001), True, "new_instance_ready"),
+    ({"status": "ABSENT"}, _observation(), True, "existing_instance_discovered"),
+    (_observation(), _observation(pid=101), True, "existing_instance_discovered"),
+    ({"status": "ABSENT"}, {"status": "WRONG"}, False, "wrong_instance"),
+    ({"status": "ABSENT"}, {"status": "UNKNOWN"}, False, "result_unknown"),
+    (_observation(), _observation(scheduler_result=0x800710E0,
+                    scheduler_last_run=2000), False, "scheduler_ignored"),
+])
+def test_recovery_requires_instance_and_readiness(tmp_path, monkeypatch, before, after, ready, expected):
+    calls = _scenario(monkeypatch, before, after, ready)
+    assert resident.watchdog_check_once(tmp_path, now=2000, recovery_wait_seconds=.01) == expected
+    state = json.loads((tmp_path / resident.STATE_FILE).read_text())
+    assert calls == [1]
+    assert state["accepted_start_request_count"] == 1
+    assert state["confirmed_restart_count"] == int(expected == "restart_confirmed")
+    assert state["confirmed_start_count"] == int(expected == "new_instance_ready")
+    assert state["historical_actual_restart_count"] is None
 
 
-def test_RW3_backoff_skip(tmp_path, monkeypatch):
-    monkeypatch.setattr(resident, "check_health",
-                        _fake_health(False, {"error": "conn refused"}))
-    calls = []
-    monkeypatch.setattr(resident, "restart_runtime",
-                        lambda s, timeout=90: calls.append(1) or 0)
-    start = tmp_path / "start_emh_console.ps1"
-    start.write_text("# stub", encoding="utf-8")
-    (tmp_path / resident.STATE_FILE).write_text(
-        json.dumps({"last_restart_at": 1000.0}), encoding="utf-8")
-    # 距上次重启仅 60s（< 10min backoff）-> 跳过，不触发 restart
-    action = resident.watchdog_check_once(tmp_path, start, now=1060.0)
-    assert action == "skipped_backoff"
-    assert calls == []
-    log = (tmp_path / resident.LOG_FILE).read_text(encoding="utf-8")
-    assert "SKIPPED_BACKOFF" in log
+def test_history_preserved_and_late_original_recovery(tmp_path, monkeypatch):
+    old = {"restart_count": 1522, "last_restart_at": 1000,
+           "last_ok_restart_at": 1000, "failure_count": 7}
+    path = tmp_path / resident.STATE_FILE
+    path.write_text(json.dumps(old))
+    calls = _scenario(monkeypatch, _observation(), _observation())
+    assert resident.watchdog_check_once(tmp_path, now=2000, recovery_wait_seconds=.01) == "existing_instance_unresponsive"
+    state = json.loads(path.read_text())
+    assert all(state[k] == v for k, v in old.items())
+    assert resident.watchdog_check_once(tmp_path, now=2010) == "skipped_backoff"
+    assert calls == [1]
+    monkeypatch.setattr(resident, "_probe", lambda *a, **k: (True, _observation(), {}))
+    assert resident.watchdog_check_once(tmp_path, now=2020) == "original_instance_recovered"
+    state = json.loads(path.read_text())
+    assert "pending_request" not in state
+    assert state["confirmed_restart_count"] == 0
 
 
-def test_RW4_restart_failed_visibility(tmp_path, monkeypatch):
-    monkeypatch.setattr(resident, "check_health",
-                        _fake_health(False, {"error": "boom"}))
-    monkeypatch.setattr(resident, "restart_runtime",
-                        lambda s, timeout=90: 1)
-    start = tmp_path / "start_emh_console.ps1"
-    start.write_text("# stub", encoding="utf-8")
-    action = resident.watchdog_check_once(tmp_path, start, now=3000.0)
-    assert action == "restart_failed"
-    state = json.loads((tmp_path / resident.STATE_FILE)
-                       .read_text(encoding="utf-8"))
-    assert state["failure_count"] == 1
-    log = (tmp_path / resident.LOG_FILE).read_text(encoding="utf-8")
-    assert "RESTART_FAILED" in log
+def test_failed_request_not_restart(tmp_path, monkeypatch):
+    _scenario(monkeypatch, {"status": "ABSENT"}, {"status": "ABSENT"}, rc=1)
+    assert resident.watchdog_check_once(tmp_path, now=2000, recovery_wait_seconds=.01) == "start_request_failed"
+    state = json.loads((tmp_path / resident.STATE_FILE).read_text())
+    assert state["accepted_start_request_count"] == state["confirmed_restart_count"] == 0
+
+
+@pytest.mark.parametrize("status", ["UNKNOWN", "WRONG"])
+def test_unbound_target_never_started(tmp_path, monkeypatch, status):
+    calls = _scenario(monkeypatch, {"status": status}, {})
+    assert resident.watchdog_check_once(tmp_path, now=2000) == "target_unknown"
+    assert not calls
+
+
+def test_corrupt_state_never_reset(tmp_path, monkeypatch):
+    path = tmp_path / resident.STATE_FILE
+    path.write_text("{invalid")
+    monkeypatch.setattr(resident, "restart_runtime", lambda *a: pytest.fail("start"))
+    assert resident.watchdog_check_once(tmp_path) == "state_unknown"
+    assert path.read_text() == "{invalid"
 
 
 def test_RW9_restart_triggers_pythonw_task_without_console(monkeypatch):
@@ -136,45 +145,130 @@ def test_RW9_restart_triggers_pythonw_task_without_console(monkeypatch):
 # ---------------------------------------------------------------------------
 # RW5：Health Contract 字段判定（fail-closed）
 # ---------------------------------------------------------------------------
-def test_RW5_health_contract_fields(monkeypatch):
-    class _FakeResp:
+@pytest.mark.parametrize("change", [None, {"pid": 999}, {"service": "OTHER"},
+    {"run_root": "C:/wrong"}, {"canonical_root": "C:/wrong"}, {"console_root": "C:/wrong"},
+    {"nonce": "old"}, {"status": "OK"}, {"incarnation": ""}])
+def test_ready_contract_identity(monkeypatch, change):
+    from urllib.parse import parse_qs, urlsplit
+    expected = _observation()
+    class Response:
         status = 200
+        def __init__(self, url): self.url = url
+        def geturl(self): return self.url
+        def read(self, n):
+            body = {"service": "EMH_CONSOLE", "status": "RESPONSIVE", "pid": 100,
+                    "incarnation": "a" * 32, "nonce": parse_qs(urlsplit(self.url).query)["nonce"][0],
+                    **{k: expected[k] for k in ("run_root", "console_root", "canonical_root")}}
+            body.update(change or {})
+            return json.dumps(body).encode()[:n]
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+    class Opener:
+        def open(self, url, timeout): return Response(url)
+    monkeypatch.setattr(resident.urllib.request, "build_opener", lambda *a: Opener())
+    ok, _ = resident.check_health(resident.health_url(), expected=expected)
+    assert ok is (change is None)
 
-        def __init__(self, body):
-            self._body = body
 
-        def read(self):
-            return json.dumps(self._body).encode("utf-8")
+def test_unbound_probe_and_network_failure(monkeypatch):
+    assert not resident.check_health(resident.health_url())[0]
+    class Opener:
+        def open(self, *a, **k): raise TimeoutError()
+    monkeypatch.setattr(resident.urllib.request, "build_opener", lambda *a: Opener())
+    assert not resident.check_health(resident.health_url(), expected=_observation())[0]
 
-        def __enter__(self):
-            return self
 
-        def __exit__(self, *a):
-            return False
+def test_process_changes_during_probe(monkeypatch, tmp_path):
+    seq = iter([_observation(), _observation(created=2)])
+    monkeypatch.setattr(resident, "observe_console", lambda *a: next(seq))
+    monkeypatch.setattr(resident, "check_health", lambda *a, **k: (True, {}))
+    assert resident._probe(tmp_path, "fixture", 18787)[0] is False
 
-    def with_body(body):
-        monkeypatch.setattr(resident.urllib.request, "urlopen",
-                            lambda url, timeout=3: _FakeResp(body))
-        return resident.check_health("http://127.0.0.1:8787/api/health")
 
-    ok, report = with_body({"canonical": {"sequence": 49},
-                            "sqlite": "CURRENT_AT_CHECKPOINT",
-                            "fts": "CURRENT_AT_PROJECTION"})
-    assert ok is True
-    # 缺 sequence -> 不健康
-    assert with_body({"canonical": {}, "sqlite": "OK", "fts": "OK"})[0] is False
-    # sqlite ERROR -> 不健康
-    assert with_body({"canonical": {"sequence": 49},
-                      "sqlite": "ERROR: x", "fts": "OK"})[0] is False
-    # fts ERROR（dict 形态）-> 不健康
-    assert with_body({"canonical": {"sequence": 49}, "sqlite": "OK",
-                      "fts": {"health": "ERROR"}})[0] is False
-    # 网络异常 -> fail-closed
-    def boom(url, timeout=3):
-        raise ConnectionRefusedError("refused")
-
-    monkeypatch.setattr(resident.urllib.request, "urlopen", boom)
-    assert resident.check_health("http://127.0.0.1:1/api/health")[0] is False
+@pytest.mark.skipif(sys.platform != "win32" or os.environ.get("EMH_B2_DISPOSABLE_TASK_TEST") != "1",
+                    reason="Explicit isolated Windows Task validation only")
+def test_disposable_windows_task_actual_carrier(world, tmp_path, monkeypatch):
+    """Real pythonw Task, demand-start, PID/listener identity, IgnoreNew; no production names."""
+    import socket
+    from console_runtime.windows_installation import Scheduler, current_sid, listener_pids
+    name = "EMH-B2-DISPOSABLE-" + uuid.uuid4().hex
+    scheduler = Scheduler()
+    assert scheduler.task(name) is None
+    run = tmp_path / "run"
+    run.mkdir()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    assert port not in (8787, 8790)
+    executable = Path(sys.base_prefix) / "pythonw.exe"
+    assert executable.is_file()
+    definition = scheduler.service.NewTask(0)
+    sid = current_sid()
+    definition.Principal.UserId = sid
+    definition.Principal.LogonType = 3
+    definition.Settings.MultipleInstances = 2
+    definition.Settings.Hidden = True
+    definition.Settings.ExecutionTimeLimit = "PT0S"
+    action = definition.Actions.Create(0)
+    action.Path = str(executable)
+    action.WorkingDirectory = str(CONSOLE_DIR)
+    action.Arguments = subprocess.list2cmdline([
+        "-m", "console_runtime.server", "--runtime-site-packages",
+        str(Path(sys.prefix) / "Lib/site-packages"), "--host", "127.0.0.1",
+        "--port", str(port), "--canonical-root", str(world["data_dir"]),
+        "--run-dir", str(run), "--readmodel-dir", str(tmp_path / "readmodel"), "--no-static"])
+    task = scheduler.folder.RegisterTaskDefinition(name, definition, 2, sid, None, 3)
+    try:
+        assert resident.observe_console(run, name, port)["status"] == "ABSENT"
+        result = resident.watchdog_check_once(run, name, port=port)
+        assert result == "new_instance_ready", resident.observe_console(run, name, port)
+        observed = resident.observe_console(run, name, port)
+        assert observed["status"] == "MATCH" and observed["listener_owned"]
+        assert resident.check_health(resident.health_url(port), expected=observed)[0]
+        # The actual GUI-subsystem carrier must also start/finish the isolated
+        # deep-health child; source pytest alone cannot prove this entry path.
+        import httpx
+        with httpx.Client(timeout=8, trust_env=False) as client:
+            full = client.get("http://127.0.0.1:%d/api/health" % port)
+            assert full.status_code == 200 and full.json()["canonical"]["sequence"] > 0
+        assert resident.observe_console(run, name, port + 1)["status"] == "WRONG"
+        before = observed["identity"]
+        pid_path = run / "console.pid"
+        saved_pid = pid_path.read_bytes()
+        try:
+            pid_path.write_text(str(os.getpid()), encoding="ascii")
+            assert resident.observe_console(run, name, port)["status"] == "WRONG"
+            assert resident.watchdog_check_once(run, name, port=port) == "target_unknown"
+        finally:
+            pid_path.write_bytes(saved_pid)
+        original_probe = resident._probe
+        first = [True]
+        def transient(*args, **kwargs):
+            if first.pop() if first else False:
+                return False, observed, {"error": "injected transient timeout"}
+            return original_probe(*args, **kwargs)
+        monkeypatch.setattr(resident, "_probe", transient)
+        assert resident.watchdog_check_once(run, name, port=port, backoff_seconds=0) == "original_instance_recovered"
+        after = resident.observe_console(run, name, port)
+        assert after["identity"] == before
+        assert int(task.LastTaskResult) & 0xffffffff == 0x800710E0
+        state = json.loads((run / resident.STATE_FILE).read_text())
+        assert state["last_scheduler_result"] == 0x800710E0
+        assert state["confirmed_start_count"] == 1
+        assert state["confirmed_restart_count"] == 0
+        assert state["start_request_count"] == 2
+        print("DISPOSABLE_TASK_BOUND", name, "same_pid", before["pid"], "IgnoreNew", hex(after["scheduler_result"]))
+    finally:
+        assert name.startswith("EMH-B2-DISPOSABLE-")
+        task.Stop(0)
+        deadline = time.monotonic() + 5
+        # Scheduler's Ready transition can precede kernel listener teardown.
+        while (int(task.State) == 4 or listener_pids(port)) and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert int(task.State) != 4
+        assert not listener_pids(port)
+        scheduler.folder.DeleteTask(name, 0)
+        assert scheduler.task(name) is None
 
 
 # ---------------------------------------------------------------------------
@@ -232,7 +326,7 @@ def test_RW6_registration_and_loopback_contract_static():
     assert "http://127.0.0.1:$Port" in start
     assert "0.0.0.0" not in start
     assert "0.0.0.0" not in install
-    assert resident.health_url(8787) == "http://127.0.0.1:8787/api/health"
+    assert resident.health_url(8787) == "http://127.0.0.1:8787/api/ready"
     # duplicate start protection：start 脚本端口占用检查（复用现有实例）
     assert "Get-NetTCPConnection" in start
     assert "复用现有实例" in start
@@ -272,29 +366,10 @@ def test_RW7_uninstall_reversibility_static():
 # RW8：Canonical Zero-Side-Effect（watchdog 不触碰数据目录）
 # ---------------------------------------------------------------------------
 def test_RW8_canonical_zero_side_effect(tmp_path, monkeypatch):
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
-    (data_dir / "events.jsonl").write_text(
-        '{"sequence": 49}\n', encoding="utf-8")
-    (data_dir / "checkpoint_head.json").write_text(
-        '{"revision": "journal:x"}\n', encoding="utf-8")
-    before = {str(p.relative_to(data_dir)): p.read_bytes()
-              for p in data_dir.rglob("*") if p.is_file()}
-
-    monkeypatch.setattr(resident, "check_health",
-                        _fake_health(False, {"error": "boom"}))
-    monkeypatch.setattr(resident, "restart_runtime",
-                        lambda s, timeout=90: 1)
-    start = tmp_path / "start_emh_console.ps1"
-    start.write_text("# stub", encoding="utf-8")
-    run_dir = tmp_path / "run"
-    action = resident.watchdog_check_once(run_dir, start, now=4000.0)
-    assert action == "restart_failed"
-
-    after = {str(p.relative_to(data_dir)): p.read_bytes()
-             for p in data_dir.rglob("*") if p.is_file()}
-    assert before == after  # 数据目录字节级零触碰
-    # watchdog 只写 run 目录机械状态
-    assert (run_dir / resident.STATE_FILE).exists()
-    assert (run_dir / resident.LOG_FILE).exists()
-    assert (run_dir / resident.STATE_FILE).read_text(encoding="utf-8")  # 非空
+    data = tmp_path / "canonical"
+    data.mkdir()
+    (data / "events.jsonl").write_bytes(b"fixture")
+    before = {p.name: p.read_bytes() for p in data.iterdir()}
+    _scenario(monkeypatch, _observation(), _observation())
+    resident.watchdog_check_once(tmp_path / "run", now=2000, recovery_wait_seconds=.01)
+    assert before == {p.name: p.read_bytes() for p in data.iterdir()}

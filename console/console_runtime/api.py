@@ -6,9 +6,14 @@
 - 读端点全部 read-only（Recall 零副作用 §21）；
 - 静态前端由 FastAPI 单端口 serve（build 产物，缺省返回提示）。
 """
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 import json
+import multiprocessing
 import os
 from pathlib import Path
+import uuid
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -23,6 +28,70 @@ from .projects import ProjectResolutionError, known_projects, resolve_project
 from .recall import RecallEngine, RecallError
 from .security import SecurityError, TOKEN_HEADER, verify_origin, verify_token
 from .write_loop import ApprovalBindingError, WriteLoop, WriteLoopError
+
+
+def _health_child(sender, paths):
+    """Ephemeral read-only job: no listener, scheduler, credentials or writer."""
+    try:
+        sender.send((True, build_health(**paths)))
+    except Exception as exc:
+        sender.send((False, type(exc).__name__))
+    finally:
+        sender.close()
+
+
+def _isolated_health(paths):
+    # A CPU-heavy legal replay must not compete for the Console interpreter's
+    # GIL. Spawn creates its OWN existing read-only sessions; no live object is
+    # shared across threads/processes. One child exists only for this check.
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    child = context.Process(target=_health_child, args=(sender, paths))
+    started = False
+    try:
+        child.start()
+        started = True
+        sender.close()
+        ok, result = receiver.recv()
+        if not ok:
+            raise RuntimeError("DEEP_HEALTH_FAILED: " + result)
+        return result
+    finally:
+        sender.close()
+        receiver.close()
+        if started:
+            # The admission slot covers the child's actual lifetime, including
+            # after HTTP disconnect/timeout. There is no forced termination.
+            child.join()
+            child.close()
+
+
+class _HealthWork:
+    """One actual check, no queue; cancellation never releases running work."""
+
+    def __init__(self):
+        self.executor = ThreadPoolExecutor(max_workers=1,
+                                           thread_name_prefix="console-health")
+        self.future = None
+        self.closed = False
+
+    async def run(self, check, timeout=120):
+        # Admission happens on the application's event loop, before any await.
+        if self.closed or (self.future is not None and not self.future.done()):
+            raise HTTPException(503, "DEEP_HEALTH_BUSY", headers={"Retry-After": "3"})
+        self.future = self.executor.submit(check)
+        wrapped = asyncio.wrap_future(self.future)
+        # A disconnected caller must not leave an unobserved exception warning.
+        wrapped.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        try:
+            return await asyncio.wait_for(asyncio.shield(wrapped), timeout)
+        except asyncio.TimeoutError:
+            raise HTTPException(504, "DEEP_HEALTH_STILL_RUNNING",
+                                headers={"Retry-After": "3"})
+
+    def close(self):
+        self.closed = True
+        self.executor.shutdown(wait=False, cancel_futures=True)
 
 # ---------------------------------------------------------------------------
 # 请求体模型
@@ -90,8 +159,24 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     run_path = Path(run_dir_path or run_dir())
     rm_dir = Path(readmodel_dir_path or readmodel_dir())
 
-    app = FastAPI(title="EMH Console V1", version="0.1.0",
+    health_work = _HealthWork()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            health_work.close()
+
+    app = FastAPI(title="EMH Console V1", version="0.1.0", lifespan=lifespan,
                   docs_url="/api/docs", openapi_url="/api/openapi.json")
+    app.state.health_work = health_work
+    instance = {
+        "service": "EMH_CONSOLE", "pid": os.getpid(),
+        "incarnation": uuid.uuid4().hex,
+        "console_root": str(Path(__file__).resolve().parents[1]),
+        "run_root": str(run_path.resolve()), "canonical_root": data_dir,
+    }
 
     def get_loop():
         return WriteLoop(canonical_root_dir=data_dir, run_dir_path=str(run_path),
@@ -106,10 +191,20 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     # ------------------------------------------------------------------
     # 读端点
     # ------------------------------------------------------------------
+    @app.get("/api/ready")
+    async def api_ready(nonce: str):
+        # Executed by the SAME ASGI event loop as the Console, not a sidecar.
+        # This is response ability only; it makes no Canonical health assertion.
+        if len(nonce) != 32 or any(c not in "0123456789abcdef" for c in nonce):
+            raise HTTPException(400, "INVALID_PROBE_NONCE")
+        return JSONResponse({**instance, "status": "RESPONSIVE", "nonce": nonce},
+                            headers={"Cache-Control": "no-store"})
+
     @app.get("/api/health")
-    def api_health():
-        return build_health(canonical_root_dir=data_dir, run_dir_path=str(run_path),
-                            readmodel_dir_path=str(rm_dir))
+    async def api_health():
+        return await health_work.run(lambda: _isolated_health({
+            "canonical_root_dir": data_dir, "run_dir_path": str(run_path),
+            "readmodel_dir_path": str(rm_dir)}))
 
     @app.get("/api/projects")
     def api_projects():
