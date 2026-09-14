@@ -77,6 +77,32 @@ def build_health(canonical_root_dir=None, run_dir_path=None,
     rm_dir = Path(readmodel_dir_path or readmodel_dir())
     store = (store if store is not None
              else CandidateStore(run_path / "candidates.jsonl", read_only=True))
+    report = build_projection_health(data_dir, rm_dir)
+    candidates = store.all()
+    if project_id is not None:
+        candidates = [candidate for candidate in candidates
+                      if candidate.get("project_id") == project_id]
+    report["candidates"] = candidate_summary(candidates)
+    report["candidate_health"] = candidate_health(candidates, now=now)
+    report["candidate_queue"] = {
+        "needs_review": len([candidate for candidate in candidates
+                             if candidate.get("status") == "READY_FOR_REVIEW"]),
+        "latest": [{"candidate_id": c["candidate_id"],
+                    "status": c["status"], "candidate_type": c["candidate_type"],
+                    "claim": c["claim"][:120], "created_at": c["created_at"]}
+                   for c in candidates[-8:][::-1]],
+    }
+    rejected, latest_failure = ingestion_audit(
+        data_dir, allowed_room_ids=allowed_room_ids)
+    report["rejected_attempts"] = rejected
+    report["latest_failure"] = latest_failure
+    return report
+
+
+def build_projection_health(canonical_root_dir=None, readmodel_dir_path=None):
+    """The same Canonical/SQLite/FTS/readmodel checks used by public Health."""
+    data_dir = str(Path(canonical_root_dir or canonical_root()).resolve())
+    rm_dir = Path(readmodel_dir_path or readmodel_dir())
     report = {"canonical_root": data_dir}
     canonical_report = {}
     try:
@@ -106,24 +132,6 @@ def build_health(canonical_root_dir=None, run_dir_path=None,
     report["read_model"] = readmodel_health(
         rm_dir,
         expected_canonical_revision=report["canonical"]["revision"])
-    candidates = store.all()
-    if project_id is not None:
-        candidates = [candidate for candidate in candidates
-                      if candidate.get("project_id") == project_id]
-    report["candidates"] = candidate_summary(candidates)
-    report["candidate_health"] = candidate_health(candidates, now=now)
-    report["candidate_queue"] = {
-        "needs_review": len([candidate for candidate in candidates
-                             if candidate.get("status") == "READY_FOR_REVIEW"]),
-        "latest": [{"candidate_id": c["candidate_id"],
-                    "status": c["status"], "candidate_type": c["candidate_type"],
-                    "claim": c["claim"][:120], "created_at": c["created_at"]}
-                   for c in candidates[-8:][::-1]],
-    }
-    rejected, latest_failure = ingestion_audit(
-        data_dir, allowed_room_ids=allowed_room_ids)
-    report["rejected_attempts"] = rejected
-    report["latest_failure"] = latest_failure
     return report
 
 

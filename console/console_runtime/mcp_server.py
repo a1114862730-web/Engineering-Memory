@@ -13,6 +13,9 @@ import site
 import sys
 import threading
 import uuid
+from contextlib import nullcontext, contextmanager
+from contextvars import ContextVar
+from time import perf_counter_ns
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -57,6 +60,8 @@ from mcp.types import (CallToolRequest, CallToolResult, JSONRPCResponse,
                        ListToolsRequest, TextContent, ToolAnnotations)
 
 from .bootstrap import restore_engineering_context
+from .bootstrap import measure_request, stage, record_ms, timing_summary
+from .canonical import CanonicalReadConflict
 from .distribution import standard_discovery_locator_path
 from .gateway_contracts import (DELEGATION_MODES, GatewayError,
                                 MAX_TOOL_STRING_CHARS)
@@ -1307,21 +1312,28 @@ def _authenticated_call(tool_name, gateway, ctx, invoke, *, project_id=None,
                         transport_bindings=None):
     def call():
         actor_id = None
+        result = None
         try:
             if auth_mode == LEGACY_FIXED:
                 actor = gateway.authenticate_actor(_bearer_credential(ctx))
                 actor_id = actor["actor_id"]
             else:
                 actor_id = _sdk_actor(gateway, transport_bindings)
-            access = None
-            if require_membership:
-                access = gateway.require_project_access(
-                    actor_id, project_id,
-                    allow_sole_binding=allow_sole_binding)
-            resolved_project_id = (
-                access["project_id"] if access is not None else project_id)
-            result = (invoke(actor_id, resolved_project_id)
-                      if invoke_with_project else invoke(actor_id))
+            # Authentication has completed. Membership is still checked on every
+            # request, but Bootstrap may reuse its verified read for composition.
+            scope = (gateway.bootstrap_read_scope(project_id, actor_id=actor_id)
+                     if tool_name == "emh_bootstrap" else nullcontext())
+            with scope:
+                access = None
+                if require_membership:
+                    with stage("project_access_ms"):
+                        access = gateway.require_project_access(
+                            actor_id, project_id,
+                            allow_sole_binding=allow_sole_binding)
+                resolved_project_id = (
+                    access["project_id"] if access is not None else project_id)
+                result = (invoke(actor_id, resolved_project_id)
+                          if invoke_with_project else invoke(actor_id))
             result = _stamp_transport_actor(result, actor_id)
             if isinstance(result, dict) and access is not None:
                 result["project_resolution"] = {
@@ -1336,6 +1348,10 @@ def _authenticated_call(tool_name, gateway, ctx, invoke, *, project_id=None,
             return result
         except GatewayError as exc:
             return _access_failure(exc, actor_id)
+        except CanonicalReadConflict:
+            from .bootstrap import revision_conflict_result
+            return _stamp_transport_actor(
+                revision_conflict_result(project_id, result), actor_id)
 
     return _observe_tool_call(tool_name, call)
 
@@ -1368,9 +1384,22 @@ def _safe_log_token(value, pattern):
     return None
 
 
+_REQUEST_CORRELATION = ContextVar("mcp_request_correlation", default=None)
+
+
+@contextmanager
+def _request_correlation():
+    correlation = uuid.uuid4().hex
+    token = _REQUEST_CORRELATION.set(correlation)
+    try:
+        yield correlation
+    finally:
+        _REQUEST_CORRELATION.reset(token)
+
+
 def _observe_tool_call(tool_name, invoke):
     """Log only allowlisted server-side tool-call correlation metadata."""
-    correlation_id = uuid.uuid4().hex
+    correlation_id = _REQUEST_CORRELATION.get() or uuid.uuid4().hex
     _TOOL_CALL_LOGGER.info(
         "MCP_TOOL_CALL phase=START correlation_id=%s tool_name=%s",
         correlation_id, tool_name)
@@ -1427,6 +1456,10 @@ def _restore_request_summary(runtime_generation, configured_enabled, restores,
     timing = {"restore_ms": measured_total("restore_ms"),
               "chain_scan_ms": measured_total("chain_scan_ms"),
               "tail_ms": measured_total("tail_replay_ms")}
+    detailed_timing = {
+        field: measured_total(field)
+        for field in ("full_replay_ms", "tail_events_ms", "final_state_validation_ms", "total_ms")
+        if any(field in item for item in restores)}
     reasons = {}
     for item in restores:
         reason = item.get("fallback_reason")
@@ -1461,6 +1494,8 @@ def _restore_request_summary(runtime_generation, configured_enabled, restores,
         "fallback_reasons": sorted(reasons),
         "fallback_reason_counts": dict(sorted(reasons.items())),
         **timing,
+        "execution_timing": detailed_timing,
+        "timing_relationship": "total_ms includes scan/restore/replay; tail_ms includes tail_events and final_state_validation; null means NOT_MEASURED",
         "checkpoint_id": checkpoint_id,
         "canonical_revision": revision,
         "unavailable_fields": sorted(unavailable_fields),
@@ -1544,10 +1579,17 @@ class _GatewayExecution:
         def decorate(fn):
             @functools.wraps(fn)
             async def off_loop(*args, **kwargs):
+                queued = perf_counter_ns()
                 async with limiter:
+                    admitted = perf_counter_ns()
+                    record_ms("queue_wait_ms", (admitted - queued) / 1_000_000)
+                    def invoke():
+                        record_ms("worker_dispatch_ms", (perf_counter_ns() - admitted) / 1_000_000)
+                        with stage("service_ms"):
+                            return fn(*args, **kwargs)
                     with anyio.CancelScope(shield=True):
                         worker = asyncio.create_task(anyio.to_thread.run_sync(
-                            functools.partial(fn, *args, **kwargs),
+                            invoke,
                             abandon_on_cancel=False, limiter=self.workers))
                         cancelled = None
                         while True:
@@ -1923,7 +1965,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         runtime_diagnostics.observe_tool_call()
         request_status = "ERROR"
         with restore_mode(projection_restore_enabled), \
-                measure_restore() as restores:
+                measure_restore() as restores, measure_request() as timing, \
+                _request_correlation() as correlation:
+            started = perf_counter_ns()
             try:
                 result = await call_tool_handler(req)
                 root = getattr(result, "root", None)
@@ -1932,9 +1976,14 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                     else "COMPLETE")
                 return result
             finally:
+                record_ms("request_total_ms", (perf_counter_ns() - started) / 1_000_000)
                 summary = _restore_request_summary(
                     runtime_diagnostics.gateway_runtime_id,
                     projection_restore_enabled, restores, request_status)
+                summary["request_timing"] = timing_summary(timing)
+                summary["correlation_id"] = correlation
+                summary["tool_name"] = (req.params.name if req.params.name
+                                        in runtime_diagnostics._tool_names else None)
                 runtime_diagnostics.observe_restore_completion(req.params.name, summary)
                 _TOOL_CALL_LOGGER.info(
                     "RESTORE_REQUEST_SUMMARY %s", _json_text(summary))

@@ -1,7 +1,8 @@
-"""Opt-in, request-local architecture trial over the existing JournalEngine.
+"""Opt-in, request-local verified restore over the existing JournalEngine.
 
 No new writer, database or authority. The trial adds a versioned Journal proof;
-default callers retain full replay. Only the isolated harness activates restore.
+default callers retain full replay. CLI Bootstrap and configured MCP requests
+opt in through the existing restore_mode context.
 The original engine still owns append, checkpoint, writer lock and close.
 """
 from contextlib import contextmanager
@@ -12,7 +13,8 @@ import time
 
 from runtime.engine import CheckpointMismatchError, EngineError, StateMismatchError
 from runtime.jcs import canonical_json
-from runtime.sqlite_projection import SQLiteProjection, ProjectionError, DEFAULT_DB_FILENAME
+from runtime.sqlite_projection import (SQLiteProjection, ProjectionError,
+                                       DEFAULT_DB_FILENAME, _open_read_only_snapshot)
 from runtime.state import CanonicalState
 from runtime.state_commitment import COMMITMENT_EVENT, verify_prefix, verify_state
 
@@ -59,14 +61,13 @@ def _restore(engine, events):
     db = Path(engine.data_dir) / DEFAULT_DB_FILENAME
     if not db.is_file():
         raise RestoreRejected("PROJECTION_MISSING")
-    projection = SQLiteProjection(engine.data_dir)
+    projection = SQLiteProjection(engine.data_dir, read_only=True)
     try:
-        # One SQLite snapshot for metadata, rows and all checks. mode=ro avoids
-        # creating/repairing a corrupt/missing projection or changing PRAGMAs.
-        conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
+        # Reuse the existing generation-bound quiet/live snapshot guard. Plain
+        # mode=ro can create WAL sidecars even for a quiet read-only database.
+        # The helper pins one transaction for metadata, rows and all checks.
+        conn = _open_read_only_snapshot(db, ProjectionError, "projection restore")
         projection._conn = conn
-        conn.execute("BEGIN")
         meta = projection._load_metadata()
         sequence = meta["last_applied_sequence"]
         if sequence > len(events):
@@ -170,8 +171,12 @@ This adapter touches only the existing engine instance. It does not create a
 parallel Canonical state service. Full replay remains the fallback authority.
 """
     started = time.perf_counter()
-    metrics = {"path": "FULL_REPLAY", "restore_ms": 0.0, "tail_replay_ms": 0.0,
-               "chain_scan_ms": 0.0, "full_replay_fallbacks": 0,
+    metrics = {"path": "FULL_REPLAY", "restore_ms": None, "tail_replay_ms": None,
+               "chain_scan_ms": None, "full_replay_ms": None,
+               "tail_events_ms": None, "final_state_validation_ms": None,
+               "unmeasured_value": "null means NOT_MEASURED",
+               "timing_relationship": "inclusive total; tail_replay includes tail_events and final_state_validation",
+               "full_replay_fallbacks": 0,
                "tail_events": 0, "restored_entities": 0, "fallback_reason": None,
                "checkpoint_id": None, "canonical_revision": None,
                "read_only": read_only, "replay_counter_unit": "EVENTS"}
@@ -182,7 +187,15 @@ parallel Canonical state service. Full replay remains the fallback authority.
     engine._state_commitment_on_checkpoint = False
     try:
         if not active:
-            stats = engine.open(read_only=read_only)
+            replay_start = time.perf_counter()
+            try:
+                stats = engine.open(read_only=read_only)
+            finally:
+                metrics["full_replay_ms"] = (time.perf_counter() - replay_start) * 1000
+            latest = engine.checkpoints.latest
+            if latest is not None:
+                metrics["checkpoint_id"] = latest["checkpoint_id"]
+                metrics["canonical_revision"] = "journal:" + latest["checkpoint_digest"]
             metrics["replay_executed"] = stats["events"]
             return stats
         if not Path(engine.data_dir).is_dir():
@@ -232,13 +245,20 @@ parallel Canonical state service. Full replay remains the fallback authority.
                         "source_canonical_revision"]
                     tail_start = time.perf_counter()
                     try:
-                        for event in events[sequence:]:
-                            state.validate_payload(event["event_type"], event["payload"])
-                            state.apply_event(event["event_type"], event["payload"])
+                        try:
+                            for event in events[sequence:]:
+                                state.validate_payload(event["event_type"], event["payload"])
+                                state.apply_event(event["event_type"], event["payload"])
+                        finally:
+                            metrics["tail_events_ms"] = (time.perf_counter() - tail_start) * 1000
                         # Preserve original engine semantics for uncheckpointed
                         # changes: never label a different state with old revision.
-                        if latest is not None and state.aggregate_digest() != latest["state_digest"]:
-                            raise StateMismatchError("CHECKPOINT_FINAL_STATE_MISMATCH")
+                        validation_start = time.perf_counter()
+                        try:
+                            if latest is not None and state.aggregate_digest() != latest["state_digest"]:
+                                raise StateMismatchError("CHECKPOINT_FINAL_STATE_MISMATCH")
+                        finally:
+                            metrics["final_state_validation_ms"] = (time.perf_counter() - validation_start) * 1000
                         # Keep the restore source in identity; top-level diagnostics
                         # describe the state after verified tail replay.
                         if latest is not None:
@@ -263,7 +283,11 @@ parallel Canonical state service. Full replay remains the fallback authority.
                     engine._writer_lock.release()
                     engine._write_mode = False
         metrics["full_replay_fallbacks"] = 1
-        stats = engine.open(read_only=read_only)
+        replay_start = time.perf_counter()
+        try:
+            stats = engine.open(read_only=read_only)
+        finally:
+            metrics["full_replay_ms"] = (time.perf_counter() - replay_start) * 1000
         latest = engine.checkpoints.latest
         if latest is not None:
             metrics["checkpoint_id"] = latest["checkpoint_id"]

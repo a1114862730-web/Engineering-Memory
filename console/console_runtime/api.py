@@ -6,9 +6,17 @@
 - 读端点全部 read-only（Recall 零副作用 §21）；
 - 静态前端由 FastAPI 单端口 serve（build 产物，缺省返回提示）。
 """
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 import json
+import logging
+import multiprocessing
 import os
 from pathlib import Path
+import threading
+import time
+import uuid
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -23,6 +31,204 @@ from .projects import ProjectResolutionError, known_projects, resolve_project
 from .recall import RecallEngine, RecallError
 from .security import SecurityError, TOKEN_HEADER, verify_origin, verify_token
 from .write_loop import ApprovalBindingError, WriteLoop, WriteLoopError
+
+
+def _health_child(sender, paths):
+    """Ephemeral read-only job: no listener, scheduler, credentials or writer."""
+    try:
+        sender.send((True, build_health(**paths)))
+    except Exception as exc:
+        sender.send((False, type(exc).__name__))
+    finally:
+        sender.close()
+
+
+_HEALTH_RESULT_SECONDS = 110
+_HEALTH_CLEANUP_SECONDS = 5
+_HEALTH_EXIT_GRACE_SECONDS = .5
+
+
+class _HealthCleanupError(RuntimeError):
+    """Terminal, visible quarantine: never admit another unaccounted worker."""
+
+    def __init__(self, errors, resources, request_error=None, worker_pid=None):
+        super().__init__("DEEP_HEALTH_CLEANUP_UNCONFIRMED: " + ",".join(errors))
+        # Retain ownership if OS cleanup could not be confirmed. No PID lookup,
+        # resident restart, background retry, or premature admission is allowed.
+        self.resources = resources
+        self.request_error = request_error
+        self.quarantine = {
+            "reasons": tuple(errors), "resources": resources,
+            "worker_pid": worker_pid,
+        }
+
+
+def _isolated_health(paths):
+    # A CPU-heavy legal replay must not compete for the Console interpreter's
+    # GIL. Spawn creates its OWN existing read-only sessions; no live object is
+    # shared across threads/processes. One child exists only for this check.
+    result_deadline = time.monotonic() + _HEALTH_RESULT_SECONDS
+    final_deadline = result_deadline + _HEALTH_CLEANUP_SECONDS
+    receiver = sender = child = reader = None
+    received = threading.Event()
+    message = []
+    request_error = None
+
+    def receive():
+        # poll() only proves readable bytes, NOT a complete framed payload.
+        # Keep recv off the lifecycle supervisor so a partial frame is bounded
+        # too. Reaping the sole sender unblocks EOF before the reader is joined.
+        try:
+            message.append(receiver.recv())
+        except Exception as exc:
+            message.append(type(exc).__name__)
+        finally:
+            received.set()
+
+    try:
+        context = multiprocessing.get_context("spawn")
+        receiver, sender = context.Pipe(duplex=False)
+        child = context.Process(target=_health_child, args=(sender, paths),
+                                daemon=True)
+        child.start()
+        sender.close()
+        reader = threading.Thread(target=receive, name="console-health-ipc", daemon=True)
+        reader.start()
+        while not received.is_set():
+            remaining = result_deadline - time.monotonic()
+            if remaining <= 0:
+                raise HTTPException(504, "DEEP_HEALTH_WORKER_DEADLINE",
+                                    headers={"Retry-After": "3"})
+            received.wait(min(.05, remaining))
+            if not received.is_set() and child.exitcode is not None:
+                raise RuntimeError("DEEP_HEALTH_NO_PAYLOAD")
+        payload = message[0]
+        if (not isinstance(payload, tuple) or len(payload) != 2
+                or type(payload[0]) is not bool
+                or not isinstance(payload[1], dict if payload[0] else str)):
+            raise RuntimeError("DEEP_HEALTH_INVALID_PAYLOAD")
+        ok, result = payload
+        if not ok:
+            # Worker messages are diagnostics, never an arbitrary error body.
+            raise RuntimeError("DEEP_HEALTH_FAILED")
+        return result
+    except HTTPException as exc:
+        request_error = exc
+        raise
+    finally:
+        cleanup_deadline = min(final_deadline,
+                               time.monotonic() + _HEALTH_CLEANUP_SECONDS)
+        # Snapshot diagnostic metadata before successful Process.close() makes
+        # its properties inaccessible; it is never used as ownership authority.
+        worker_pid = child.pid if child is not None else None
+        errors = []
+
+        def attempt(label, operation):
+            try:
+                operation()
+                return True
+            except Exception as exc:
+                errors.append(label + ":" + type(exc).__name__)
+                return False
+
+        def remaining():
+            return max(0, cleanup_deadline - time.monotonic())
+
+        def join_for(seconds):
+            return attempt("join", lambda: child.join(min(seconds, remaining())))
+
+        # Closing the parent's sender also handles partial spawn failures.
+        sender_closed = sender is None or attempt("sender_close", sender.close)
+        reaped = child is None or child.pid is None
+        if child is not None and child.pid is not None:
+            joined = join_for(_HEALTH_EXIT_GRACE_SECONDS)
+            if child.exitcode is None:
+                attempt("terminate", child.terminate)
+                joined = join_for(min(2, remaining() / 2))
+            if child.exitcode is None:
+                attempt("kill", child.kill)
+                joined = join_for(remaining() / 2)
+            # Retry a failed join once even when termination already completed.
+            if not joined and child.exitcode is not None:
+                joined = join_for(0)
+            reaped = joined and child.exitcode is not None
+        reader_done = reader is None or reader.ident is None
+        if not reader_done:
+            attempt("reader_join", lambda: reader.join(remaining()))
+            reader_done = not reader.is_alive()
+        # Never close a Connection under a live reader. Such an OS failure is
+        # quarantined with retained ownership instead of accumulating threads.
+        receiver_closed = receiver is None
+        if receiver is not None and reader_done:
+            receiver_closed = attempt("receiver_close", receiver.close)
+        child_closed = child is None
+        if child is not None and reaped:
+            child_closed = attempt("process_close", child.close)
+        if not (reaped and reader_done and sender_closed and receiver_closed and child_closed):
+            raise _HealthCleanupError(errors or ["resources_still_active"],
+                                      (child, reader, receiver, sender), request_error,
+                                      worker_pid)
+        if errors:
+            logging.getLogger(__name__).warning("DEEP_HEALTH_CLEANUP_RECOVERED: %s",
+                                               ",".join(errors))
+
+
+class _HealthWork:
+    """One actual check, no queue; cancellation never releases running work."""
+
+    def __init__(self):
+        self.executor = ThreadPoolExecutor(max_workers=1,
+                                           thread_name_prefix="console-health")
+        self.future = None
+        self.quarantine = None
+        self.closed = False
+
+    def _execute(self, check):
+        # Commit retained lifecycle state in the same executor thread before
+        # its owner future completes, independently of the request exception.
+        try:
+            return check()
+        except _HealthCleanupError as exc:
+            self.quarantine = exc.quarantine
+            if exc.request_error is not None:
+                exc.request_error.headers = {
+                    key: value for key, value in (exc.request_error.headers or {}).items()
+                    if key.lower() != "retry-after"
+                }
+                raise exc.request_error from None
+            raise
+
+    async def run(self, check, timeout=120):
+        # Admission happens on the application's event loop, before any await.
+        # Observe completion once, BEFORE quarantine. If the executor completes
+        # between these reads, reject as busy or quarantined; never admit from a
+        # stale clear marker paired with a newer completed-future observation.
+        in_flight = self.future is not None and not self.future.done()
+        if self.quarantine is not None:
+            headers = {
+                "X-EMH-Health-State": "DEEP_HEALTH_CLEANUP_UNCONFIRMED",
+                "X-EMH-Health-Terminal": "true",
+                "X-EMH-Health-Cleanup-Reasons": ",".join(self.quarantine["reasons"]),
+            }
+            if self.quarantine["worker_pid"] is not None:
+                headers["X-EMH-Health-Worker-Pid"] = str(self.quarantine["worker_pid"])
+            raise HTTPException(503, "DEEP_HEALTH_CLEANUP_UNCONFIRMED",
+                                headers=headers)
+        if self.closed or in_flight:
+            raise HTTPException(503, "DEEP_HEALTH_BUSY", headers={"Retry-After": "3"})
+        self.future = self.executor.submit(self._execute, check)
+        wrapped = asyncio.wrap_future(self.future)
+        # A disconnected caller must not leave an unobserved exception warning.
+        wrapped.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        try:
+            return await asyncio.wait_for(asyncio.shield(wrapped), timeout)
+        except asyncio.TimeoutError:
+            raise HTTPException(504, "DEEP_HEALTH_STILL_RUNNING",
+                                headers={"Retry-After": "3"})
+
+    def close(self):
+        self.closed = True
+        self.executor.shutdown(wait=False, cancel_futures=True)
 
 # ---------------------------------------------------------------------------
 # 请求体模型
@@ -90,8 +296,24 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     run_path = Path(run_dir_path or run_dir())
     rm_dir = Path(readmodel_dir_path or readmodel_dir())
 
-    app = FastAPI(title="EMH Console V1", version="0.1.0",
+    health_work = _HealthWork()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            health_work.close()
+
+    app = FastAPI(title="EMH Console V1", version="0.1.0", lifespan=lifespan,
                   docs_url="/api/docs", openapi_url="/api/openapi.json")
+    app.state.health_work = health_work
+    instance = {
+        "service": "EMH_CONSOLE", "pid": os.getpid(),
+        "incarnation": uuid.uuid4().hex,
+        "console_root": str(Path(__file__).resolve().parents[1]),
+        "run_root": str(run_path.resolve()), "canonical_root": data_dir,
+    }
 
     def get_loop():
         return WriteLoop(canonical_root_dir=data_dir, run_dir_path=str(run_path),
@@ -106,10 +328,20 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     # ------------------------------------------------------------------
     # 读端点
     # ------------------------------------------------------------------
+    @app.get("/api/ready")
+    async def api_ready(nonce: str):
+        # Executed by the SAME ASGI event loop as the Console, not a sidecar.
+        # This is response ability only; it makes no Canonical health assertion.
+        if len(nonce) != 32 or any(c not in "0123456789abcdef" for c in nonce):
+            raise HTTPException(400, "INVALID_PROBE_NONCE")
+        return JSONResponse({**instance, "status": "RESPONSIVE", "nonce": nonce},
+                            headers={"Cache-Control": "no-store"})
+
     @app.get("/api/health")
-    def api_health():
-        return build_health(canonical_root_dir=data_dir, run_dir_path=str(run_path),
-                            readmodel_dir_path=str(rm_dir))
+    async def api_health():
+        return await health_work.run(lambda: _isolated_health({
+            "canonical_root_dir": data_dir, "run_dir_path": str(run_path),
+            "readmodel_dir_path": str(rm_dir)}))
 
     @app.get("/api/projects")
     def api_projects():

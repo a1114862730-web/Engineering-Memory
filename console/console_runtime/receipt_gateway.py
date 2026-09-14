@@ -245,8 +245,10 @@ class ReceiptGateway:
                 "sessions_restored": len(restored),
                 "full_replays_executed": sum(item["path"] == "FULL_REPLAY" for item in canonical_opens),
                 "events_replayed": sum(item.get("replay_executed", 0) for item in canonical_opens),
-                "restore_ms": sum(item["restore_ms"] for item in canonical_opens),
-                "tail_replay_ms": sum(item["tail_replay_ms"] for item in canonical_opens),
+                "restore_ms": (None if any(item["restore_ms"] is None for item in canonical_opens)
+                               else sum(item["restore_ms"] for item in canonical_opens)),
+                "tail_replay_ms": (None if any(item["tail_replay_ms"] is None for item in canonical_opens)
+                                   else sum(item["tail_replay_ms"] for item in canonical_opens)),
                 "full_replay_fallbacks": sum(item["full_replay_fallbacks"] for item in canonical_opens),
             }
         return result
