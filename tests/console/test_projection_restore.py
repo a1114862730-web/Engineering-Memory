@@ -134,7 +134,10 @@ def test_attempted_phase_timing_survives_rejection_or_failure(
     finally:
         engine.close()
     assert len(observations) == 1
-    assert observations[0][field] == 1000
+    assert observations[0][field] == (2000 if phase == "tail_failure" else 1000)
+    if phase == "tail_failure":
+        assert observations[0]["tail_events_ms"] == 1000
+        assert observations[0]["final_state_validation_ms"] is None
     assert observations[0]["path"] == (
         "FULL_REPLAY" if phase == "fallback" else "FAIL_CLOSED")
     after = manifest(root)

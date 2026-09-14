@@ -579,9 +579,20 @@ def cmd_local_connector(args):
 
 def cmd_bootstrap(args):
     """Shared operational Bootstrap entry; always read-only."""
-    result = restore_engineering_context(
-        _gateway(read_only=True), args.project)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    from ingestion.projection_restore import restore_mode, measure_restore
+    from console_runtime.bootstrap import measure_request, stage, timing_summary
+    # Only this entry opts in; other CLI/Canonical consumers retain their policy.
+    with measure_request() as timing, measure_restore() as restores:
+        with stage("request_total_ms"):
+            with restore_mode(True), stage("service_ms"):
+                result = restore_engineering_context(
+                    _gateway(read_only=True), args.project)
+            with stage("serialization_ms"):
+                output = json.dumps(result, ensure_ascii=False, indent=2)
+            print(output)
+    if getattr(args, "diagnostics", False):
+        print(json.dumps({"bootstrap_timing": timing_summary(timing),
+                          "canonical_opens": restores}), file=sys.stderr)
     return 0 if result.get("status") == ENGINEERING_CONTEXT_READY else 2
 
 
@@ -1084,6 +1095,8 @@ def build_parser():
 
     p = sub.add_parser(
         "bootstrap", help="只读恢复工程上下文（CLI/MCP 共用合同）")
+    p.add_argument("--diagnostics", action="store_true",
+                   help="将有界阶段计时写入 stderr；stdout 保持 Bootstrap JSON")
     p.add_argument("--project", required=True,
                    help="显式 project:<name>；禁止猜测或自动注册")
     p.set_defaults(fn=cmd_bootstrap)

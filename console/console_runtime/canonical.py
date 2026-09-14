@@ -9,11 +9,145 @@
 Read-only 会话退出自动 close（with 语句），保证 Windows 下 SQLite 句柄释放。
 """
 import json
+import hashlib
+import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
 
-from runtime.engine import JournalEngine
+from runtime.engine import JournalEngine, EngineError
 from runtime.fts5_discovery import Fts5DiscoveryIndex
 from runtime.sqlite_projection import SQLiteProjection
 from ingestion.projection_restore import open_canonical
+
+
+_REQUEST_READ = ContextVar("bootstrap_verified_read", default=None)
+
+
+def _task_identity():
+    import asyncio
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+class CanonicalReadConflict(EngineError):
+    """The sources changed while a verified Bootstrap view was in use."""
+
+
+class _RequestRead:
+    def __init__(self, data_dir, project_id, actor_id, extra_paths, metadata_paths):
+        self.data_dir = Path(data_dir).resolve()
+        self.project_id = project_id
+        self.actor_id = actor_id
+        self.extra_paths = tuple(Path(p) for p in extra_paths)
+        self.metadata_paths = tuple(Path(p) for p in metadata_paths)
+        self.thread = threading.get_ident()
+        self.task = _task_identity()
+        self.active = True
+        self.session = None
+        self.generation = None
+        self.state_digest = None
+
+    def _generation(self):
+        # These are invalidation witnesses, NEVER proof of authority. The first
+        # open still performs all existing Journal/checkpoint/restore checks.
+        paths = [self.data_dir / name for name in (
+            "events.jsonl", "journal_head.json", "checkpoint_head.json")]
+        paths.extend(self.extra_paths)
+        content = []
+        for path in paths:
+            try:
+                content.append((str(path), hashlib.sha256(path.read_bytes()).digest()))
+            except FileNotFoundError:
+                content.append((str(path), None))
+        checkpoints = []
+        for path in sorted((self.data_dir / "checkpoints").glob("*.json")):
+            stat = path.stat()
+            checkpoints.append((path.name, stat.st_size, stat.st_mtime_ns,
+                                stat.st_ctime_ns))
+        databases = []
+        for path in sorted(self.data_dir.glob("*.sqlite3*")):
+            # SQLite readers may update the shared-memory reader table. WAL
+            # and main DB generation changes invalidate the read; SHM does not.
+            if path.name.endswith("-shm"):
+                continue
+            stat = path.stat()
+            if path.name.endswith("-wal") and stat.st_size == 0:
+                # A read-only SQLite open may allocate an empty WAL companion.
+                # Empty and absent both contain no new committed frames.
+                continue
+            databases.append((path.name, stat.st_size, stat.st_mtime_ns,
+                              stat.st_ctime_ns))
+        metadata = []
+        for path in self.metadata_paths:
+            try:
+                stat = path.stat()
+                metadata.append((str(path), stat.st_ino, stat.st_size,
+                                 stat.st_mtime_ns, stat.st_ctime_ns))
+            except FileNotFoundError:
+                metadata.append((str(path), None))
+        return content, checkpoints, databases, metadata
+
+    def matches(self, data_dir):
+        return (self.active and self.thread == threading.get_ident()
+                and self.task is _task_identity()
+                and self.data_dir == Path(data_dir).resolve())
+
+    def check_current(self):
+        if self.generation is not None and self._generation() != self.generation:
+            raise CanonicalReadConflict("CANONICAL_REVISION_MISMATCH")
+
+    def borrow(self, tokenizer):
+        if self.session is None:
+            self.generation = self._generation()
+            self.session = CanonicalSession(self.data_dir, tokenizer, _owned=True)
+            self.session.open()
+        elif self.session._tokenizer != tokenizer:
+            raise CanonicalReadConflict("READ_VIEW_TOKENIZER_MISMATCH")
+        return self.session
+
+    def close(self):
+        self.active = False
+        try:
+            if self.session is not None:
+                self.session.close()
+        finally:
+            self.session = None
+            self.generation = None
+            self.state_digest = None
+            self.task = None
+            self.actor_id = None
+            self.project_id = None
+            self.extra_paths = ()
+            self.metadata_paths = ()
+
+
+@contextmanager
+def bootstrap_read_scope(data_dir, project_id, *, actor_id=None, extra_paths=(),
+                         metadata_paths=()):
+    """One synchronous request owns handles; nested composition may borrow.
+
+    An authenticated entry always creates a new view, even for the same Actor.
+    Context copies on other threads and copies retained after exit cannot borrow.
+    No Candidate or returned JSON objects are cached here.
+    """
+    parent = _REQUEST_READ.get()
+    if (actor_id is None and parent is not None and parent.matches(data_dir)
+            and parent.project_id == project_id):
+        yield parent
+        return
+    view = _RequestRead(data_dir, project_id, actor_id, extra_paths, metadata_paths)
+    token = _REQUEST_READ.set(view)
+    try:
+        yield view
+        view.check_current()
+    finally:
+        try:
+            view.close()
+        finally:
+            _REQUEST_READ.reset(token)
 
 
 class ProjectRoomBindingError(ValueError):
@@ -23,7 +157,7 @@ class ProjectRoomBindingError(ValueError):
 class CanonicalSession:
     """一个 read-only canonical 快照会话（engine + projection + fts）。"""
 
-    def __init__(self, data_dir, tokenizer="trigram", *, read_only=True):
+    def __init__(self, data_dir, tokenizer="trigram", *, read_only=True, _owned=False):
         if read_only is not True:
             raise ValueError("CanonicalSession is a read-only authority surface")
         self.data_dir = data_dir
@@ -31,6 +165,8 @@ class CanonicalSession:
         self._projection = None
         self._fts = None
         self._tokenizer = tokenizer
+        self._owned = _owned
+        self._borrowed = False
 
     def __enter__(self):
         self.open()
@@ -40,6 +176,13 @@ class CanonicalSession:
         self.close()
 
     def open(self):
+        view = _REQUEST_READ.get()
+        if not self._owned and view is not None and view.matches(self.data_dir):
+            owner = view.borrow(self._tokenizer)
+            self._engine, self._projection, self._fts = (
+                owner._engine, owner._projection, owner._fts)
+            self._borrowed = True
+            return self
         self._engine = JournalEngine(self.data_dir)
         open_canonical(self._engine, read_only=True)
         self._projection = SQLiteProjection(self.data_dir, read_only=True)
@@ -49,21 +192,23 @@ class CanonicalSession:
         return self
 
     def close(self):
-        if self._fts is not None:
+        if self._borrowed:
+            self._engine = self._projection = self._fts = None
+            self._borrowed = False
+            return
+        error = None
+        for attribute in ("_fts", "_projection", "_engine"):
+            resource = getattr(self, attribute)
             try:
-                self._fts.close()
+                if resource is not None:
+                    resource.close()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
             finally:
-                self._fts = None
-        if self._projection is not None:
-            try:
-                self._projection.close()
-            finally:
-                self._projection = None
-        if self._engine is not None:
-            try:
-                self._engine.close()
-            finally:
-                self._engine = None
+                setattr(self, attribute, None)
+        if error is not None:
+            raise error
 
     # ---- 只读事实 ----
     @property
@@ -82,6 +227,14 @@ class CanonicalSession:
         return self._engine.canonical_revision()
 
     def state_digest(self):
+        view = _REQUEST_READ.get()
+        if (self._borrowed and view is not None and view.matches(self.data_dir)
+                and view.session is not None and view.session.engine is self._engine):
+            # Only a derived scalar from this request's already validated state.
+            # Existing restore/FTS/projection integrity checks still run unchanged.
+            if view.state_digest is None:
+                view.state_digest = self._engine.state.aggregate_digest()
+            return view.state_digest
         return self._engine.state.aggregate_digest()
 
     def sequence(self):

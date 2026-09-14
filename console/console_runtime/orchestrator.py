@@ -19,7 +19,8 @@ from .gateway_contracts import (
     public_error_message, public_evidence, response, sanitize_remote,
     validate_payload_shape,
 )
-from .health import build_health
+from .health import build_health, build_projection_health
+from .canonical import bootstrap_read_scope
 from .paths import ResolvedEmhRoots, canonical_root, readmodel_dir, run_dir
 from .policy import PolicyEngine
 from .projects import (
@@ -110,6 +111,16 @@ def _validate_closed_request(action, request, catalog):
 
 
 class OrchestratorGateway:
+    def bootstrap_read_scope(self, project_id, *, actor_id=None):
+        return bootstrap_read_scope(
+            self.data_dir, project_id, actor_id=actor_id, extra_paths=(
+                self.config_root / "project-registry.json",
+                Path(self.readmodel_dir) / "manifest.json",
+                Path(self.readmodel_dir) / "catalog" / "catalog.json"),
+            # CandidateStore atomically publishes a detached snapshot. Observe
+            # its file identity without adding two full 36 MB reads to Bootstrap.
+            metadata_paths=(self.candidate_store_path,))
+
     def __init__(self, canonical_root_dir=None, run_dir_path=None,
                  readmodel_dir_path=None, delegation_mode=None, *,
                  read_only=False, root_routes=None):
@@ -604,19 +615,19 @@ class OrchestratorGateway:
                         "goal_evidence requires an exact goal_id")
                 result = self.goal_projection.goal_evidence(
                     project["project_id"], identifier)
-            elif kind in ("failures", "projection"):
+            elif kind == "projection":
+                report = build_projection_health(self.data_dir, self.readmodel_dir)
+                result = {key: report.get(key) for key in
+                          ("canonical", "sqlite", "fts", "read_model")}
+            elif kind == "failures":
                 report = build_health(
                     canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
                     readmodel_dir_path=self.readmodel_dir,
                     store=self.read_candidate_store(),
                     project_id=project["project_id"],
                     allowed_room_ids=scope["room_ids"])
-                if kind == "failures":
-                    result = {"rejected_attempts": report.get("rejected_attempts"),
-                              "latest_failure": report.get("latest_failure")}
-                else:
-                    result = {key: report.get(key) for key in
-                              ("canonical", "sqlite", "fts", "read_model")}
+                result = {"rejected_attempts": report.get("rejected_attempts"),
+                          "latest_failure": report.get("latest_failure")}
             elif kind == "policy":
                 result = {"delegation_mode": self.policy.delegation_mode,
                           "actor": (self._transport_audit_actor(transport_actor)

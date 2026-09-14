@@ -1,8 +1,52 @@
 """Shared read-only operational Bootstrap for MCP and CLI entries."""
 
 from types import SimpleNamespace
+from contextlib import nullcontext, contextmanager
+from contextvars import ContextVar
+from time import perf_counter_ns
 
 from .current_context_projection import empty_projection, project_from_gateway
+from .canonical import CanonicalReadConflict
+
+
+_TIMINGS = ContextVar("bootstrap_request_timings", default=None)
+
+
+@contextmanager
+def measure_request():
+    """Bounded request-local timings; no payloads, global cache or stdout."""
+    values = {}
+    token = _TIMINGS.set(values)
+    try:
+        yield values
+    finally:
+        _TIMINGS.reset(token)
+
+
+def record_ms(name, value):
+    values = _TIMINGS.get()
+    if values is not None:
+        values[name] = value
+
+
+@contextmanager
+def stage(name):
+    start = perf_counter_ns()
+    try:
+        yield
+    finally:
+        record_ms(name, (perf_counter_ns() - start) / 1_000_000)
+
+
+def timing_summary(values):
+    fields = ("queue_wait_ms", "worker_dispatch_ms", "service_ms",
+              "project_access_ms", "project_context_ms", "recall_ms",
+              "projection_inspection_ms", "context_composition_ms",
+              "bootstrap_ms", "serialization_ms", "request_total_ms")
+    return {"clock": "perf_counter_ns", "timing_relationship":
+            "inclusive parents: request_total > service > bootstrap > stages; do not add parents to children",
+            **{name: round(values[name], 3) if name in values else "NOT_MEASURED"
+               for name in fields}}
 
 
 ENGINEERING_CONTEXT_READY = "ENGINEERING_CONTEXT_READY"
@@ -233,13 +277,39 @@ def _ready_response(gateway, project_context, recall, projection):
 
 
 def restore_engineering_context(gateway, project_id):
+    """Keep the verified view inside this Bootstrap (or its authenticated entry)."""
+    scope = getattr(gateway, "bootstrap_read_scope", None)
+    result = None
+    try:
+        with stage("bootstrap_ms"), (scope(project_id) if callable(scope) else nullcontext()):
+            # The owning scope checks currentness before this return completes.
+            # For MCP that owner also contains authenticated project admission.
+            result = _restore_engineering_context(gateway, project_id)
+        return result
+    except CanonicalReadConflict:
+        return revision_conflict_result(project_id, result)
+
+
+def revision_conflict_result(project_id, result=None):
+    """Keep an earlier admission failure while explicitly reporting drift."""
+    if isinstance(result, dict) and result.get("status") == ENGINEERING_CONTEXT_NOT_READY:
+        result = dict(result)
+        result["warnings"] = list(dict.fromkeys([
+            *(result.get("warnings") or []), "CANONICAL_REVISION_MISMATCH"]))
+        return result
+    return _not_ready(project_id=project_id, failed_step="revision_consistency",
+                      reason="CANONICAL_REVISION_MISMATCH")
+
+
+def _restore_engineering_context(gateway, project_id):
     """Run the fixed read chain; the caller chooses when Bootstrap is preferred."""
     if not isinstance(project_id, str) or not project_id.strip():
         return _not_ready(
             failed_step="emh_project_context", reason="PROJECT_ID_REQUIRED")
     project_id = project_id.strip()
     try:
-        project_context = gateway.project_context(project_id)
+        with stage("project_context_ms"):
+            project_context = gateway.project_context(project_id)
     except Exception:
         return _not_ready(
             project_id=project_id, failed_step="emh_project_context",
@@ -252,10 +322,11 @@ def restore_engineering_context(gateway, project_id):
             error=_response_error(project_context), responses=(project_context,))
 
     try:
-        recall = gateway.recall(
-            query="恢复当前工程状态", project_id=project_id,
-            intent="CURRENT_CONTEXT", include_history=False,
-            include_provenance=True)
+        with stage("recall_ms"):
+            recall = gateway.recall(
+                query="恢复当前工程状态", project_id=project_id,
+                intent="CURRENT_CONTEXT", include_history=False,
+                include_provenance=True)
     except Exception:
         return _not_ready(
             project_id=project_id, failed_step="emh_recall",
@@ -267,7 +338,8 @@ def restore_engineering_context(gateway, project_id):
             responses=(project_context, recall))
 
     try:
-        projection = gateway.inspect(kind="projection", project_id=project_id)
+        with stage("projection_inspection_ms"):
+            projection = gateway.inspect(kind="projection", project_id=project_id)
     except Exception:
         return _not_ready(
             project_id=project_id, failed_step="emh_inspect",
@@ -334,4 +406,5 @@ def restore_engineering_context(gateway, project_id):
             project_id=project_id, failed_step="emh_recall",
             reason="RECALL_RESULT_UNUSABLE", responses=responses)
 
-    return _ready_response(gateway, project_context, recall, projection)
+    with stage("context_composition_ms"):
+        return _ready_response(gateway, project_context, recall, projection)
