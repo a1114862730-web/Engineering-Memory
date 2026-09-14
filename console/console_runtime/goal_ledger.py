@@ -249,6 +249,24 @@ class GoalLedgerStore:
             })
         return detach_json_snapshot(records)
 
+    def receipt_inputs(self, project_id=None):
+        """Read verified Receipt/Candidate bindings without Goal membership.
+
+        Exact identity lookup uses persisted envelopes, not Goal events. Keep
+        the Goal-only filter on the existing projection and ledger paths.
+        """
+        records = []
+        candidates = self._load_candidates(self.candidates_path)
+        for candidate_id in sorted(candidates):
+            candidate = candidates[candidate_id]
+            if (project_id is not None
+                    and candidate.get("project_id") != project_id):
+                continue
+            receipt = self._resolve_receipt(candidate, require_goal=False)
+            if receipt is not None:
+                records.append({"receipt": receipt, "candidate": candidate})
+        return detach_json_snapshot(records)
+
     def rebuild(self, *, candidates_path=None, canonical_root_dir=None):
         """Rebuild from candidates + receipt envelopes + canonical readonly input."""
         source_path = Path(candidates_path or self.candidates_path)
@@ -321,7 +339,7 @@ class GoalLedgerStore:
         return candidates
 
     def _resolve_receipt(self, candidate, *, receipt=None,
-                         canonical_root_dir=None):
+                         canonical_root_dir=None, require_goal=True):
         if not isinstance(candidate, dict):
             raise GoalLedgerValidationError("candidate must be an object")
         fetch = (candidate.get("intake_source") or {}).get("fetch") or {}
@@ -352,7 +370,7 @@ class GoalLedgerStore:
         if receipt.get("project_id") != candidate.get("project_id"):
             return None
         goal_id = receipt.get("goal_id")
-        if not isinstance(goal_id, str) or not goal_id.strip():
+        if require_goal and (not isinstance(goal_id, str) or not goal_id.strip()):
             return None
         return receipt
 

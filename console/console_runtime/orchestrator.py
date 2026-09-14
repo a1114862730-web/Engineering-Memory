@@ -651,14 +651,15 @@ class OrchestratorGateway:
             raise GatewayError(
                 "EXACT_IDENTIFIER_REQUIRED",
                 "exact_lookup requires one bounded stable identifier")
-        records = self.goal_ledger.projection_inputs(project_id)
         if identifier.startswith("GOAL-"):
+            records = self.goal_ledger.projection_inputs(project_id)
             evidence = GoalTreeProjection(
                 _ProjectionInputSnapshot(records)).goal_evidence(
                     project_id, identifier)
             return self._exact_goal_lookup_result(
                 identifier, evidence, limit=limit)
 
+        records = self.goal_ledger.receipt_inputs(project_id)
         receipts = {}
         candidates = {}
         for record in records:
