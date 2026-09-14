@@ -403,14 +403,18 @@ class Installation:
         with windows.path_guard(roots.install_root):
             manifest = artifacts.verify_directory(roots.install_root,
                 manifest_sha256=selection["artifact"]["manifest_sha256"])
-            files = {item["path"] for item in manifest["files"]}
-            if ("console/console_runtime/installation.py" not in files or
-                    manifest.get("installation_contract") != {
-                        "protocol": VERSION, "storage_layouts": ["legacy", "split_setup"],
-                        "locator": "EMH_DISCOVERY_LOCATOR_V1"}):
-                raise InstallationError("ARTIFACT_INSTALLATION_PROTOCOL_UNSUPPORTED")
+            self._verify_protocol(manifest)
         if roots.resource_root != roots.install_root:
             raise InstallationError("UNVERIFIED_RESOURCE_ROOT")
+
+    @staticmethod
+    def _verify_protocol(manifest):
+        files = {item["path"] for item in manifest["files"]}
+        if ("console/console_runtime/installation.py" not in files or
+                manifest.get("installation_contract") != {
+                    "protocol": VERSION, "storage_layouts": ["legacy", "split_setup"],
+                    "locator": "EMH_DISCOVERY_LOCATOR_V1"}):
+            raise InstallationError("ARTIFACT_INSTALLATION_PROTOCOL_UNSUPPORTED")
 
     def _verify_stores(self, selection):
         roots = _roots(selection)
@@ -498,64 +502,155 @@ class Installation:
             result["pending"] = copy.deepcopy(record["pending"])
             return result
 
-    def select(self, *, archive, archive_sha256, manifest_sha256, layout,
+    def _transfer_eligibility(self, *, archive, archive_sha256, manifest_sha256, layout,
                data_root, run_root, config_root, release_order, replaces=None,
                port=8790, task_name=TASK, projection_restore=False,
-               legacy_maintenance=None, locator_path=None):
-        with self.locked(create=True):
-            record = self.read() or {"version": VERSION, "owner_sid": windows.current_sid(),
+               legacy_maintenance=None, locator_path=None, expected_current=None):
+        """Shared observational qualification, never a stored operation or capability.
+
+        Select calls this inside its operation lock, before materialization. The
+        optional source fingerprint is only a compare-and-reject condition.
+        """
+        original = self.read()
+        record = original or {"version": VERSION, "owner_sid": windows.current_sid(),
                                      "current": None, "pending": None, "release_floor": 0}
-            if record["pending"] is not None:
-                raise InstallationError("PENDING_OPERATION_REQUIRES_RESUME")
-            current = record["current"]
-            if (type(release_order) is not int or release_order <= record["release_floor"]
-                    or (current and replaces != current["artifact"]["archive_sha256"])):
-                raise InstallationError("DOWNGRADE_OR_UNAPPROVED_TRANSITION")
-            # External approval binds release order AND predecessor to exact
-            # artifact bytes. Neither order nor approval is inferred from Git dates.
-            if current and any(str(value) != current["roots"][key] for key, value in (
+        if record["pending"] is not None:
+            raise InstallationError("PENDING_OPERATION_REQUIRES_RESUME")
+        current = record["current"]
+        same = bool(current and archive_sha256 == current["artifact"]["archive_sha256"])
+        if (type(release_order) is not int or release_order < 1
+                or not same and release_order <= record["release_floor"]
+                or current and replaces != current["artifact"]["archive_sha256"]):
+            raise InstallationError("DOWNGRADE_OR_UNAPPROVED_TRANSITION")
+        # External approval binds release order AND predecessor to exact
+        # artifact bytes. Neither order nor approval is inferred from Git dates.
+        if current and any(str(value) != current["roots"][key] for key, value in (
                     ("data_root", data_root), ("runtime_root", run_root), ("config_root", config_root))):
-                raise InstallationError("BUSINESS_DATA_MOVE_FORBIDDEN")
-            if current and (layout != current["layout"] or task_name != current["task_name"]):
-                raise InstallationError("INSTALLATION_IDENTITY_CHANGE_FORBIDDEN")
-            locator_path = str(locator_path or standard_discovery_locator_path())
-            if current and locator_path != current["locator_path"]:
-                raise InstallationError("LOCATOR_LOCATION_CHANGE_FORBIDDEN")
-            legacy = None
-            if not current and self.scheduler.observe(task_name) is not None:
-                if layout != "legacy" or not legacy_maintenance:
-                    raise InstallationError("LEGACY_MAINTENANCE_AUTHORIZATION_REQUIRED")
-                legacy = self.recognize_legacy(task_name=task_name, data_root=data_root, port=port)
-                if legacy_maintenance.get("observed_owner") != legacy or not legacy_maintenance.get("authorization_ref"):
-                    raise InstallationError("LEGACY_MAINTENANCE_AUTHORIZATION_MISMATCH")
+            raise InstallationError("BUSINESS_DATA_MOVE_FORBIDDEN")
+        if current and (layout != current["layout"] or task_name != current["task_name"]):
+            raise InstallationError("INSTALLATION_IDENTITY_CHANGE_FORBIDDEN")
+        locator_path = str(locator_path or standard_discovery_locator_path())
+        if current and locator_path != current["locator_path"]:
+            raise InstallationError("LOCATOR_LOCATION_CHANGE_FORBIDDEN")
+        if current and (port != current['port'] or projection_restore != current['projection_restore']
+                        or current['delegation_mode'] != 'CONFIRM_ON_HIGH_IMPACT'):
+            raise InstallationError('RUNTIME_CONTRACT_CHANGE_FORBIDDEN')
+        if current and legacy_maintenance is not None:
+            raise InstallationError('LEGACY_RETIREMENT_FOR_NORMAL_TRANSFER_FORBIDDEN')
+        manifest = artifacts.verify_archive(archive, archive_sha256=archive_sha256,
+                                            manifest_sha256=manifest_sha256)
+        self._verify_protocol(manifest)
+        target_root = self.root / 'artifacts' / archive_sha256
+        # Placeholder validates the existing shape in memory only. It is neither
+        # an allocated selection identity nor a recoverable pending operation.
+        target = {"selection_id": '0' * 32,
+            "artifact": {"archive_sha256": archive_sha256, "manifest_sha256": manifest_sha256},
+            "layout": layout, "roots": {"install_root": str(target_root),
+                "resource_root": str(target_root), "data_root": str(data_root),
+                "runtime_root": str(run_root), "config_root": str(config_root)},
+            "task_name": task_name, "task_identity": "0" * 64, "port": port,
+            "delegation_mode": "CONFIRM_ON_HIGH_IMPACT", "locator_path": locator_path,
+            "projection_restore": projection_restore, "release_order": release_order}
+        validate_selection(target)
+        self.scheduler.assert_folder_boundary()
+        if current:
+            self._verify(current)
+            self._verify_stores(current)
+        legacy = None
+        if not current and self.scheduler.observe(task_name) is not None:
+            if layout != "legacy" or not legacy_maintenance:
+                raise InstallationError("LEGACY_MAINTENANCE_AUTHORIZATION_REQUIRED")
+            legacy = self.recognize_legacy(task_name=task_name, data_root=data_root, port=port)
+            if legacy_maintenance.get("observed_owner") != legacy or not legacy_maintenance.get("authorization_ref"):
+                raise InstallationError("LEGACY_MAINTENANCE_AUTHORIZATION_MISMATCH")
+        before_observed = self.observe(current)
+        if before_observed['status'] not in ('NOT_INSTALLED', 'RUNNING', 'INSTALLED_STOPPED'):
+            raise InstallationError('OWNERSHIP_CONFLICT')
+        if not current and not legacy and windows.listener_pids(port):
+            raise InstallationError('LISTENER_OWNERSHIP_CONFLICT')
+        binding = artifacts.digest_bytes(json.dumps(
+            {'record': record, 'observation': before_observed}, sort_keys=True,
+            separators=(',', ':')).encode())
+        if expected_current is not None and expected_current != binding:
+            raise InstallationError('PROPOSED_SOURCE_CHANGED')
+        if self.read() != original or self.observe(current) != before_observed:
+            raise InstallationError('TRANSFER_OBSERVATION_CHANGED')
+        if same and (manifest_sha256 != current['artifact']['manifest_sha256']):
+            raise InstallationError('CURRENT_ARTIFACT_ANCHOR_CONFLICT')
+        return record, target, before_observed, legacy, manifest, binding, same
+
+    def plan_transfer(self, **proposal):
+        """Explicit proposed-target read path; recovery plan remains separate."""
+        try:
+            guard_root = self.root
+            while not guard_root.exists():
+                guard_root = guard_root.parent
+            with windows.path_guard(guard_root):
+                if windows.writer_lock_active(self.root / 'writer.lock'):
+                    raise InstallationError('INSTALLATION_OPERATION_ACTIVE')
+                if proposal.get('legacy_maintenance') is not None:
+                    raise InstallationError('LEGACY_RETIREMENT_NOT_A_PROPOSED_TRANSFER')
+                record, target, observed, _legacy, manifest, binding, same = self._transfer_eligibility(**proposal)
+                return {'status': 'NO_CHANGE' if same else 'PROPOSED_TRANSFER_PLAN',
+                    'transfer_class': 'NORMAL_ARTIFACT_TO_ARTIFACT' if record['current'] else 'INITIAL_INSTALLATION',
+                    'source': copy.deepcopy(record['current']),
+                    'proposed_target': {key: value for key, value in target.items()
+                                        if key not in ('selection_id', 'task_identity')},
+                    'target_source': manifest.get('source'), 'expected_current': binding,
+                    'operation_id': None, 'target_selection_id': None,
+                    'checked_now': ['SOURCE_IDENTITY_AND_PERSISTENT_ROUTES', 'EXTERNAL_ARCHIVE_AND_MANIFEST_DIGESTS',
+                        'ARCHIVE_MEMBER_CLOSURE', 'INSTALLATION_PROTOCOL_COMPATIBLE', 'RELEASE_AND_PREDECESSOR',
+                        'SCHEDULER_FOLDER_BOUNDARY'],
+                    'source_state': observed['status'],
+                    'execution_preconditions': ['OWNER_AUTHORIZATION', 'CLIENT_QUIESCENCE_AND_ENTRY_PAUSE',
+                        'DRAIN_IN_FLIGHT_REQUESTS', 'OPERATION_LOCK_AND_FRESH_ELIGIBILITY'],
+                    'planned_changes': [] if same else ['MATERIALIZE_PROTECTED_TARGET', 'PERSIST_NEW_TRANSFER_INTENT',
+                        *(['GRACEFUL_STOP_SOURCE'] if record['current'] else []),
+                        'REGISTER_TARGET_TASK', 'RECONCILE_SECURITY_IF_EXISTING_PROTOCOL_PERMITS',
+                        'PERSIST_SELECTED', 'ENABLE_AND_START_TARGET', 'COMMIT_AFTER_READINESS'],
+                    'later_verification_gates': [] if same else ['MATERIALIZED_CLOSURE_AND_ACL',
+                        'SOURCE_EXIT_AND_RUNTIME_OWNER_RELEASE', 'EXACT_TARGET_TASK_SECURITY',
+                        'TARGET_INCARNATION_PROCESS_LISTENER_LOCATOR', 'GATEWAY_READINESS',
+                        'BUSINESS_FACT_READBACK'],
+                    'prohibited_changes': ['MOVE_PERSISTENT_ROOTS', 'CHANGE_CREDENTIAL', 'CHANGE_BUSINESS_AUTHORITY',
+                        'LEGACY_MAINTENANCE_RETIREMENT', 'FORCE_TERMINATE_SOURCE'],
+                    'plan_is_authorization': False, 'installation_mutation': False}
+        except (InstallationError, windows.WindowsInstallationError, artifacts.ArtifactVerificationError) as exc:
+            return {'status': 'BLOCKED', 'reason_code': exc.code, 'plan_is_authorization': False,
+                    'planned_changes': [], 'installation_mutation': False}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {'status': 'BLOCKED', 'reason_code': 'PROPOSED_TARGET_OR_OBSERVATION_UNKNOWN',
+                    'planned_changes': [], 'plan_is_authorization': False, 'installation_mutation': False}
+
+    def select(self, **proposal):
+        with self.locked(create=True):
+            record, target, before_observed, legacy, _manifest, _binding, same = self._transfer_eligibility(**proposal)
+            if same:
+                return {'status': 'NO_CHANGE', 'operation_id': None}
+            current = record['current']
+            before_record = self.read()
             parent = self.root / "artifacts"
             if not parent.exists():
                 windows.protect_new_directory(parent)
-            target_root = artifacts.materialize(archive,
-                archive_sha256=archive_sha256, manifest_sha256=manifest_sha256,
+            target_root = artifacts.materialize(proposal['archive'],
+                archive_sha256=target['artifact']['archive_sha256'], manifest_sha256=target['artifact']['manifest_sha256'],
                 destination_parent=parent)
-            target = {"selection_id": uuid.uuid4().hex,
-                "artifact": {"archive_sha256": archive_sha256, "manifest_sha256": manifest_sha256},
-                "layout": layout, "roots": {"install_root": str(target_root),
-                    "resource_root": str(target_root), "data_root": str(data_root),
-                    "runtime_root": str(run_root), "config_root": str(config_root)},
-                "task_name": task_name, "task_identity": "0" * 64, "port": port,
-                "delegation_mode": "CONFIRM_ON_HIGH_IMPACT",
-                "projection_restore": projection_restore, "release_order": release_order}
-            target["locator_path"] = locator_path
+            if str(target_root) != target['roots']['install_root']:
+                raise InstallationError('MATERIALIZATION_TARGET_CHANGED')
+            target['selection_id'] = uuid.uuid4().hex
             validate_selection(target)
             target["task_identity"] = self.scheduler.plan(self._xml(target))["identity"]
             self._verify(target)
-            before_observed = self.observe(current)
-            if before_observed["status"] not in ("NOT_INSTALLED", "RUNNING", "INSTALLED_STOPPED"):
-                raise InstallationError("OWNERSHIP_CONFLICT")
+            if (self.read() != before_record
+                    or self.observe(current) != before_observed):
+                raise InstallationError('TRANSFER_OBSERVATION_CHANGED_AFTER_MATERIALIZATION')
             record["pending"] = {"id": uuid.uuid4().hex, "kind": "transfer",
                 "before": current, "target": target, "stage": "intent",
                 "retirement": {key: before_observed[key] for key in ("process", "incarnation")
                                if key in before_observed}}
             if legacy:
                 record["pending"]["retirement"] = {"legacy": legacy,
-                    "authorization_ref": legacy_maintenance["authorization_ref"]}
+                    "authorization_ref": proposal['legacy_maintenance']["authorization_ref"]}
             self.save(record)
             return {"status": "PENDING_TRANSFER", "operation_id": record["pending"]["id"]}
 
@@ -932,10 +1027,11 @@ def run_selected(control_root, selection_id):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-installation")
-    parser.add_argument("action", choices=("status", "plan", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy"))
+    parser.add_argument("action", choices=("status", "plan", "plan-transfer", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
     parser.add_argument("--operation-id", help="Expected existing pending operation for resume")
+    parser.add_argument("--expected-current", help="Optional proposed source fingerprint; compare only, never authorization")
     parser.add_argument("--archive")
     parser.add_argument("--archive-sha256")
     parser.add_argument("--manifest-sha256")
@@ -954,12 +1050,16 @@ def main(argv=None):
             run_selected(args.control_root, args.selection_id)
             return 0
         installation = Installation(args.control_root)
-        if args.action == "select":
-            result = installation.select(archive=args.archive, archive_sha256=args.archive_sha256,
+        if args.action in ("select", "plan-transfer"):
+            if args.operation_id or args.selection_id:
+                raise InstallationError('PROPOSED_AND_EXISTING_OPERATION_INPUT_CONFLICT')
+            entry = installation.select if args.action == 'select' else installation.plan_transfer
+            result = entry(archive=args.archive, archive_sha256=args.archive_sha256,
                 manifest_sha256=args.manifest_sha256, replaces=args.replaces,
                 release_order=args.release_order, layout=args.layout, data_root=args.data_root,
                 run_root=args.run_root, config_root=args.config_root, port=args.port,
                 projection_restore=args.projection_restore,
+                expected_current=args.expected_current,
                 legacy_maintenance=(read_record(args.legacy_maintenance_approval)
                     if args.legacy_maintenance_approval else None))
         elif args.action == "recognize-legacy":
@@ -971,6 +1071,9 @@ def main(argv=None):
         elif args.action == "resume":
             result = installation.resume(expected_operation_id=args.operation_id)
         elif args.action == 'plan':
+            if any(value is not None for value in (args.archive, args.archive_sha256,
+                    args.manifest_sha256, args.replaces, args.release_order, args.expected_current)):
+                raise InstallationError('USE_PLAN_TRANSFER_FOR_PROPOSED_TARGET')
             result = installation.plan(expected_operation_id=args.operation_id)
         else:
             result = getattr(installation, args.action)()

@@ -208,6 +208,193 @@ print(json.dumps({'phase':'PASS','artifact_only':True,'fresh_incarnation':True,
 '''
 
 
+NORMAL_CHILD = r'''
+import asyncio, hashlib, json, os, secrets, subprocess, sys
+from datetime import timedelta
+from pathlib import Path
+from console_runtime import installation as product, windows_installation as windows
+root, source_zip, source_hash, source_manifest, target_zip, target_hash, target_manifest, name, port = sys.argv[1:]
+root, port = Path(root), int(port)
+assert name.startswith('EMH-R6-Test-') and port != 8790
+carrier = Path(sys.executable).resolve().parent
+source_root = root / 'artifacts' / source_hash
+target_root = root / 'artifacts' / target_hash
+assert all(Path(p).resolve().is_relative_to(carrier) for p in sys.path if p)
+assert Path(product.__file__).resolve().is_relative_to(carrier)
+def emit(phase, **facts): print(json.dumps({'phase':phase, **facts}), flush=True)
+manager = product.Installation(root)
+data, run, config = (root / 'state' / p for p in ('data', 'run', 'config'))
+credential = secrets.token_urlsafe(32)  # synthetic fixture only; never emitted
+source_driver = root / 'source-bootstrap.py'
+source_driver.write_text("""
+import json,sys
+from pathlib import Path
+from console_runtime import installation,setup
+from console_runtime.paths import ResolvedEmhRoots
+root,archive,ah,mh,name,port=sys.argv[1:]
+root=Path(root); artifact=root/'artifacts'/ah
+assert Path(installation.__file__).resolve().is_relative_to(Path(sys.executable).parent)
+m=installation.Installation(root)
+r=m.select(archive=archive,archive_sha256=ah,manifest_sha256=mh,release_order=1,
+    layout='split_setup',data_root=root/'state'/'data',run_root=root/'state'/'run',
+    config_root=root/'state'/'config',task_name=name,port=int(port),
+    locator_path=root/'discovery'/'locator.json',projection_restore=True)
+routes=ResolvedEmhRoots.resolve(state_root=root/'state',install_root=artifact,resource_root=artifact)
+setup.orchestrate_setup_product(routes,project_id='project:r6-installation-synthetic',
+    actor_id='R6_INSTALLATION_SYNTHETIC',actor_role='OWNER',credential=sys.stdin.read(),
+    installation_control_root=root)
+print(json.dumps({'phase':'OLD_COORDINATOR_SOURCE_INTENT','origin':installation.__file__,
+    'private_python':sys.executable,'operation':r}))
+""")
+subprocess.run([str(source_root/'python.exe'),'-I','-B',str(source_driver),str(root),
+    source_zip,source_hash,source_manifest,name,str(port)], input=credential, text=True,
+    cwd=root,check=True,timeout=90)
+source_started=manager.resume(timeout=60)
+assert source_started['status']=='RUNNING' and manager.read()['pending'] is None
+source_selection=manager.read()['current']
+source_process=source_started['process']
+assert windows.path_key(source_process['executable'])==windows.path_key(source_root/'pythonw.exe')
+
+async def smoke():
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    async with streamablehttp_client('http://127.0.0.1:%d/mcp'%port,
+            headers={'Authorization':'Bearer '+credential},timeout=timedelta(seconds=60)) as (reader,writer,_):
+        async with ClientSession(reader,writer) as session:
+            await session.initialize()
+            tools=await session.list_tools()
+            assert len(tools.tools)==12
+            answers={}
+            for tool,args in [('emh_actor_context',{}),('emh_project_context',{'project_id':'project:r6-installation-synthetic'}),
+                              ('emh_health',{'project_id':'project:r6-installation-synthetic'})]:
+                response=await session.call_tool(tool,args)
+                body=response.structuredContent
+                if body is None: body=json.loads(response.content[0].text)
+                assert body['status']=='OK', (tool,body.get('status'))
+                answers[tool]=body
+            assert answers['emh_actor_context']['result']['actor']['actor_id']=='R6_INSTALLATION_SYNTHETIC'
+            return {'canonical_revision':answers['emh_project_context']['canonical_revision'],
+                    'project':answers['emh_project_context']['project']['project_id'],
+                    'scope':answers['emh_project_context']['scope']}
+business_before=asyncio.run(smoke())
+authority_files=[data/'canonical-main'/'events.jsonl',config/'actor-registry.json',
+                 config/'project-registry.json',config/'actor-project-bindings.json']
+authority_before={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in authority_files}
+emit('NORMAL_SOURCE_RUNNING',process=source_process,selection_id=source_selection['selection_id'],
+     pending=None,source_runtime=str(source_root),candidate_coordinator=product.__file__)
+proposal=dict(archive=target_zip,archive_sha256=target_hash,manifest_sha256=target_manifest,
+    release_order=2,replaces=source_hash,layout='split_setup',data_root=data,run_root=run,
+    config_root=config,task_name=name,port=port,locator_path=root/'discovery'/'locator.json',projection_restore=True)
+def snapshot():
+    return {str(p.relative_to(root)):(hashlib.sha256(p.read_bytes()).hexdigest(),p.stat().st_mtime_ns)
+            for p in root.rglob('*') if p.is_file()}
+before=snapshot(); task_before=manager.scheduler.observe(name)
+plan=manager.plan_transfer(**proposal)
+assert plan['status']=='PROPOSED_TRANSFER_PLAN',plan
+assert plan['transfer_class']=='NORMAL_ARTIFACT_TO_ARTIFACT' and plan['operation_id'] is None
+assert snapshot()==before and manager.scheduler.observe(name)==task_before
+assert manager.read()['pending'] is None and not plan['plan_is_authorization']
+assert plan['source']['artifact']['archive_sha256']==source_hash
+assert plan['proposed_target']['artifact']['archive_sha256']==target_hash
+emit('NORMAL_PLAN_ZERO_MUTATION',plan=plan)
+
+class Interrupted(BaseException): pass
+boundaries=[]
+def interrupt(label):
+    boundaries.append(label); emit('BOUNDARY_INTERRUPTED',boundary=label); raise Interrupted()
+def inject(obj,method,wrapper,action):
+    original=getattr(obj,method)
+    setattr(obj,method,wrapper(original))
+    try:
+        action(); raise AssertionError('injection did not fire: '+method)
+    except Interrupted: pass
+    finally: setattr(obj,method,original)
+
+def after(label):
+    def wrap(original):
+        def call(*a,**kw): original(*a,**kw); interrupt(label)
+        return call
+    return wrap
+
+# No hard termination or legacy retirement is admissible in this normal chain.
+def forbidden(*a,**kw): raise AssertionError('non-graceful operation in normal transfer')
+manager._retire_legacy=forbidden
+windows.ProcessHandle.retire_maintenance=forbidden
+inject(product.artifacts,'materialize',after('MATERIALIZATION_BEFORE_INTENT'),
+       lambda:manager.select(**proposal,expected_current=plan['expected_current']))
+assert manager.read()['pending'] is None and manager.status()['process']==source_process
+assert manager.plan()['status']=='NO_PENDING_OPERATION'
+plan=manager.plan_transfer(**proposal)
+inject(manager,'save',after('INTENT_PERSISTED'),lambda:manager.select(**proposal,expected_current=plan['expected_current']))
+pending=manager.read()['pending']; operation=pending['id']; target_selection=pending['target']
+assert pending['before']==source_selection and not pending['retirement'].get('legacy')
+assert target_selection['selection_id']!=source_selection['selection_id']
+assert {k:v for k,v in target_selection.items() if k not in ('selection_id','task_identity')}==plan['proposed_target']
+def recovery():
+    p=manager.plan(expected_operation_id=operation)
+    assert p['status']=='RECOVERY_PLAN',p
+    assert p['operation_id']==operation and p['expected_target']==target_selection
+    emit('NORMAL_RECOVERY_PLAN',boundary=boundaries[-1],steps=p['steps'])
+    return p
+recovery()
+with windows.ProcessHandle(source_process['pid']) as source_handle:
+    inject(manager,'_retire',after('SOURCE_GRACEFUL_EXIT'),lambda:manager.resume(timeout=60,expected_operation_id=operation))
+    assert source_handle.exited() and windows.listener_pids(port)==[]
+recovery()
+inject(manager.scheduler,'register',after('TARGET_TASK_REGISTERED'),lambda:manager.resume(timeout=60,expected_operation_id=operation))
+recovery()
+def selected_write(original):
+    def call(record):
+        original(record)
+        if record['pending'] and record['pending']['stage']=='selected': interrupt('SELECTED_PERSISTED')
+    return call
+inject(manager,'save',selected_write,lambda:manager.resume(timeout=60,expected_operation_id=operation))
+recovery()
+def ready_observation(original):
+    def call(selection):
+        result=original(selection)
+        if result['status']=='RUNNING' and selection['selection_id']==target_selection['selection_id']:
+            interrupt('TARGET_READINESS_BEFORE_COMMIT')
+        return result
+    return call
+inject(manager,'observe',ready_observation,lambda:manager.resume(timeout=60,expected_operation_id=operation))
+ready_plan=recovery()
+assert 'START_TARGET' not in ready_plan['steps']
+def final_write(original):
+    def call(record):
+        original(record)
+        if record['pending'] is None: interrupt('FINAL_COMMIT_PERSISTED')
+    return call
+inject(manager,'save',final_write,lambda:manager.resume(timeout=60,expected_operation_id=operation))
+# Ambiguous final write: inspect first. No blind replay of a committed operation.
+assert manager.plan()['status']=='NO_PENDING_OPERATION'
+final=manager.status(); record=manager.read()
+assert record['pending'] is None and record['current']==target_selection
+assert final['status']=='RUNNING' and final['process']!=source_process
+assert windows.path_key(final['process']['executable'])==windows.path_key(target_root/'pythonw.exe')
+assert windows.listener_pids(port)==[final['process']['pid']]
+assert source_root.is_dir()
+assert business_before==asyncio.run(smoke())
+assert authority_before=={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in authority_files}
+target_process=final['process']
+with windows.ProcessHandle(target_process['pid']) as handle:
+    stopped=manager.request('stop')
+    assert stopped['status']=='INSTALLED_STOPPED' and handle.exited()
+    assert windows.listener_pids(port)==[]
+restarted=manager.request('start')
+assert restarted['status']=='RUNNING' and restarted['process']!=target_process
+assert restarted['process']['executable']==target_process['executable']
+assert business_before==asyncio.run(smoke())
+emit('NORMAL_ARTIFACT_TRANSFER_PASS',source_artifact=source_hash,target_artifact=target_hash,
+    coordinator=product.__file__,target_runtime=restarted['process'],operation_id=operation,
+    boundaries=boundaries,source_graceful_stop=True,target_graceful_restart=True,
+    business_facts_readback=True,authority_bytes_preserved=True,legacy_retirement=False,
+    source_artifact_preserved=True,non_elevated='NOT_PROVEN')
+assert manager.request('uninstall')['status']=='UNINSTALLED'
+emit('PASS',artifact_only=True,normal_transfer=True)
+'''
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--archive", required=True)
@@ -217,9 +404,12 @@ def main():
     parser.add_argument("--old-target-archive")
     parser.add_argument("--old-target-sha256")
     parser.add_argument("--old-target-manifest-sha256")
+    parser.add_argument('--normal-transfer', action='store_true', help='Old artifact source to target, no legacy fixture')
     args = parser.parse_args()
     old_inputs = (args.old_target_archive, args.old_target_sha256, args.old_target_manifest_sha256)
-    if any(old_inputs) and (not all(old_inputs) or args.layout != 'legacy'):
+    if args.normal_transfer and (not all(old_inputs) or args.layout != 'split_setup'):
+        parser.error('normal transfer requires all old artifact anchors and split_setup')
+    if any(old_inputs) and (not all(old_inputs) or not args.normal_transfer and args.layout != 'legacy'):
         parser.error('old pending recovery requires all three old target anchors and legacy layout')
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "console"))
     from console_runtime import windows_installation as windows
@@ -245,13 +435,21 @@ def main():
         environment.update(PYTHONHOME=str(root / "hostile"), PYTHONPATH=str(root / "hostile"),
                            EMH_DATA_ROOT=str(root / "hostile-data"),
                            EMH_RUN_DIR=str(root / "hostile-run"))
-        completed = subprocess.run([str(target / "python.exe"), "-I", "-B", "-c", CHILD,
+        if args.normal_transfer:
+            driver = root / 'normal-transfer-driver.py'
+            driver.write_text(NORMAL_CHILD, encoding='utf-8')
+            command = [str(target/'python.exe'), '-I', '-B', str(driver), str(root),
+                args.old_target_archive,args.old_target_sha256,args.old_target_manifest_sha256,
+                args.archive,args.archive_sha256,args.manifest_sha256,name,str(port)]
+        else:
+            command = [str(target / "python.exe"), "-I", "-B", "-c", CHILD,
             str(root), args.old_target_archive or args.archive,
             args.old_target_sha256 or args.archive_sha256,
             args.old_target_manifest_sha256 or args.manifest_sha256, name, str(port),
             args.layout, str(Path(sys._base_executable).resolve().with_name('pythonw.exe')),
-            '1' if all(old_inputs) else '0'],
-            env=environment, cwd=root, stdin=subprocess.DEVNULL, timeout=240, check=False)
+            '1' if all(old_inputs) else '0']
+        completed = subprocess.run(command,
+            env=environment, cwd=root, stdin=subprocess.DEVNULL, timeout=600 if args.normal_transfer else 240, check=False)
         print(json.dumps({"child_exit": completed.returncode, "test_root": str(root),
                           "test_task": name}), flush=True)
         return completed.returncode

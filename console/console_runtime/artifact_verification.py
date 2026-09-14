@@ -98,6 +98,52 @@ def verify_directory(root, *, manifest_sha256):
     return manifest
 
 
+def _member_bytes(archive, info, files, manifest_sha256):
+    raw = archive.read(info)
+    if info.filename == "runtime-manifest.json":
+        parse_manifest(raw, manifest_sha256)
+    else:
+        item = files[info.filename]
+        if len(raw) != item["size"] or digest_bytes(raw) != item["sha256"]:
+            raise ArtifactVerificationError("ARTIFACT_MEMBER_CHANGED")
+    return raw
+
+
+@contextmanager
+def verified_archive(archive_path, *, archive_sha256, manifest_sha256):
+    """Read-only trust/closure verification; keep the verified input handle open.
+
+    No target code, extraction, directory, lock, cache or descriptor write.
+    Materialization rechecks member bytes on this same handle before writing.
+    """
+    if not valid_digest(archive_sha256) or not valid_digest(manifest_sha256):
+        raise ArtifactVerificationError("EXTERNAL_DIGEST_ANCHOR_REQUIRED")
+    with open(archive_path, "rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != archive_sha256:
+            raise ArtifactVerificationError("EXTERNAL_ARCHIVE_DIGEST_MISMATCH")
+        source.seek(0)
+        with zipfile.ZipFile(source) as archive:
+            entries = archive.infolist()
+            names = [member_name(info.filename) for info in entries]
+            if (len(names) != len({name.casefold() for name in names})
+                    or sum(info.file_size for info in entries) > 2 * 1024**3
+                    or any(info.is_dir() or stat.S_ISLNK(info.external_attr >> 16)
+                           or info.flag_bits & 1 for info in entries)):
+                raise ArtifactVerificationError("UNSAFE_ARTIFACT_ARCHIVE")
+            manifest, files = parse_manifest(archive.read("runtime-manifest.json"), manifest_sha256)
+            if set(names) != set(files) | {"runtime-manifest.json"}:
+                raise ArtifactVerificationError("ARTIFACT_CLOSURE_MISMATCH")
+            for info in entries:
+                _member_bytes(archive, info, files, manifest_sha256)
+            yield archive, manifest, files
+
+
+def verify_archive(archive_path, *, archive_sha256, manifest_sha256):
+    with verified_archive(archive_path, archive_sha256=archive_sha256,
+                          manifest_sha256=manifest_sha256) as (_, manifest, _files):
+        return manifest
+
+
 def materialize(archive_path, *, archive_sha256, manifest_sha256, destination_parent):
     """A fresh protected directory is the only write target; never repair/overwrite.
 
@@ -108,7 +154,8 @@ def materialize(archive_path, *, archive_sha256, manifest_sha256, destination_pa
     if not valid_digest(archive_sha256) or not valid_digest(manifest_sha256):
         raise ArtifactVerificationError("EXTERNAL_DIGEST_ANCHOR_REQUIRED")
     parent = Path(destination_parent)
-    with windows.path_guard(parent):
+    with verified_archive(archive_path, archive_sha256=archive_sha256,
+                          manifest_sha256=manifest_sha256) as (archive, _manifest, files), windows.path_guard(parent):
         target = parent / archive_sha256
         if target.exists():
             with windows.path_guard(target):
@@ -116,36 +163,14 @@ def materialize(archive_path, *, archive_sha256, manifest_sha256, destination_pa
             return target
         stage = parent / ("staging-" + uuid.uuid4().hex)
         windows.protect_new_directory(stage)
-        # Read the archive through one open handle. A pathname swap after hashing
-        # cannot redirect extraction; member digests catch in-place alterations.
-        with open(archive_path, "rb") as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != archive_sha256:
-                raise ArtifactVerificationError("EXTERNAL_ARCHIVE_DIGEST_MISMATCH")
-            source.seek(0)
-            with zipfile.ZipFile(source) as archive:
-                entries = archive.infolist()
-                names = [member_name(info.filename) for info in entries]
-                if (len(names) != len({name.casefold() for name in names})
-                        or sum(info.file_size for info in entries) > 2 * 1024**3
-                        or any(info.is_dir() or stat.S_ISLNK(info.external_attr >> 16)
-                               or info.flag_bits & 1 for info in entries)):
-                    raise ArtifactVerificationError("UNSAFE_ARTIFACT_ARCHIVE")
-                manifest_raw = archive.read("runtime-manifest.json")
-                _manifest, files = parse_manifest(manifest_raw, manifest_sha256)
-                if set(names) != set(files) | {"runtime-manifest.json"}:
-                    raise ArtifactVerificationError("ARTIFACT_CLOSURE_MISMATCH")
-                for info in entries:
-                    raw = archive.read(info)
-                    if info.filename in files:
-                        item = files[info.filename]
-                        if len(raw) != item["size"] or digest_bytes(raw) != item["sha256"]:
-                            raise ArtifactVerificationError("ARTIFACT_MEMBER_CHANGED")
-                    output = stage / info.filename
-                    output.parent.mkdir(parents=True, exist_ok=True)
-                    with output.open("xb") as handle:
-                        handle.write(raw)
-                        handle.flush()
-                        os.fsync(handle.fileno())
+        for info in archive.infolist():
+            raw = _member_bytes(archive, info, files, manifest_sha256)
+            output = stage / info.filename
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with output.open("xb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
         with windows.path_guard(stage):
             verify_directory(stage, manifest_sha256=manifest_sha256)
         os.rename(stage, target)

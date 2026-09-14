@@ -188,6 +188,10 @@ def coordinator(tmp_path, monkeypatch):
         Path(kw["destination_parent"]) / kw["archive_sha256"])
     monkeypatch.setattr(Manager, "_verify", lambda *a: None)
     monkeypatch.setattr(Manager, "_verify_stores", lambda *a: None)
+    monkeypatch.setattr(install.artifacts, 'verify_archive', lambda *a, **kw: {
+        'files': [{'path': 'console/console_runtime/installation.py'}],
+        'installation_contract': {'protocol': install.VERSION,
+            'storage_layouts': ['legacy', 'split_setup'], 'locator': 'EMH_DISCOVERY_LOCATOR_V1'}})
     monkeypatch.setattr(install, "_wait", lambda predicate, timeout: predicate())
     backend = Scheduler()
     manager = Manager(tmp_path / "control", scheduler=backend)
@@ -350,7 +354,7 @@ def test_task_replaced_but_old_incarnation_alive_is_not_recovery_permission(coor
     manager.resume()
     record = manager.read()
     process = {'pid': 42, 'creation_time': 12345, 'executable': str(manager.root / 'old.exe'), 'owner_sid': 'synthetic-sid'}
-    manager.select(**{**kwargs, 'release_order': 2, 'replaces': 'a' * 64})
+    manager.select(**{**kwargs, 'archive_sha256': 'd' * 64, 'release_order': 2, 'replaces': 'a' * 64})
     record = manager.read()
     record['pending']['retirement'] = {'process': process, 'incarnation': 'a' * 32}
     manager.save(record)
@@ -392,7 +396,7 @@ def test_logon_entry_cannot_resurrect_fenced_selection(coordinator, monkeypatch,
     manager.select(**kwargs)
     manager.resume()
     if kind == 'transfer':
-        manager.select(**{**kwargs, 'release_order':2, 'replaces':'a' * 64})
+        manager.select(**{**kwargs, 'archive_sha256': 'd' * 64, 'release_order':2, 'replaces':'a' * 64})
     else:
         record = manager.read()
         record['pending'] = {'id':'a'*32, 'kind':kind, 'stage':stage,
@@ -680,3 +684,152 @@ def test_cli_selection_environment_does_not_leak_into_next_invocation(tmp_path, 
     monkeypatch.setattr(emh, 'cmd_projects', lambda _: 0)
     assert emh.main(['projects']) == 0
     assert os.environ.get('EMH_RUN_DIR') == before
+
+
+def _fixture_upgrade(coordinator):
+    manager, backend, kwargs = coordinator
+    manager.select(**kwargs)
+    manager.resume()
+    return manager, backend, {**kwargs, 'archive_sha256': 'd' * 64,
+                             'release_order': 2, 'replaces': 'a' * 64}
+
+
+def test_proposed_plan_zero_mutation_and_select_share_qualification(coordinator, monkeypatch):
+    manager, backend, proposal = _fixture_upgrade(coordinator)
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in manager.root.rglob('*') if p.is_file()}
+    row = copy.deepcopy(backend.row)
+    original = manager._transfer_eligibility
+    calls = []
+    def qualify(**kw):
+        calls.append(kw)
+        return original(**kw)
+    monkeypatch.setattr(manager, '_transfer_eligibility', qualify)
+    def forbidden(*a, **kw): raise AssertionError('planner attempted mutation')
+    with monkeypatch.context() as guard:
+        for obj, names in ((manager, ['save', 'locked', 'select']),
+                           (backend, ['register', 'enable', 'start', 'delete', 'reconcile_security']),
+                           (install.artifacts, ['materialize']), (install, ['atomic_record', 'WriterLock']),
+                           (install.windows, ['protect_new_directory']), (install.uuid, ['uuid4'])):
+            for name in names: guard.setattr(obj, name, forbidden)
+        plan = manager.plan_transfer(**proposal)
+    assert plan['status'] == 'PROPOSED_TRANSFER_PLAN'
+    assert plan['transfer_class'] == 'NORMAL_ARTIFACT_TO_ARTIFACT'
+    assert plan['operation_id'] is None and plan['target_selection_id'] is None
+    assert not plan['plan_is_authorization'] and not plan['installation_mutation']
+    assert plan['source']['artifact']['archive_sha256'] == 'a' * 64
+    assert plan['proposed_target']['artifact']['archive_sha256'] == 'd' * 64
+    assert 'MATERIALIZED_CLOSURE_AND_ACL' in plan['later_verification_gates']
+    assert backend.row == row
+    assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in manager.root.rglob('*') if p.is_file()}
+    result = manager.select(**proposal, expected_current=plan['expected_current'])
+    assert result['status'] == 'PENDING_TRANSFER' and len(calls) == 2
+    pending = manager.read()['pending']
+    assert pending['target']['selection_id'] != pending['before']['selection_id']
+    assert {k: v for k, v in pending['target'].items() if k not in ('selection_id', 'task_identity')} == plan['proposed_target']
+
+
+@pytest.mark.parametrize('change,reason', [
+    ('pending', 'PENDING_OPERATION'), ('source', 'PROPOSED_SOURCE_CHANGED'),
+    ('task', 'OWNERSHIP_CONFLICT'), ('descriptor', 'OWNERSHIP_CONFLICT'),
+    ('incarnation', 'PROPOSED_SOURCE_CHANGED'), ('archive', 'EXTERNAL_ARCHIVE_DIGEST_MISMATCH')])
+def test_select_reobserves_stale_proposal_before_materialization(coordinator, monkeypatch, change, reason):
+    manager, backend, proposal = _fixture_upgrade(coordinator)
+    plan = manager.plan_transfer(**proposal)
+    if change == 'pending':
+        manager.select(**proposal)
+    elif change == 'source':
+        record = manager.read()
+        record['current']['selection_id'] = 'f' * 32
+        manager.save(record)
+    elif change in ('task', 'descriptor'):
+        backend.row['identity'] = 'f' * 64
+    elif change == 'incarnation':
+        original = manager.observe
+        monkeypatch.setattr(manager, 'observe', lambda s: {**original(s), 'incarnation': 'new'})
+    else:
+        def changed(*a, **kw): raise install.artifacts.ArtifactVerificationError(reason)
+        monkeypatch.setattr(install.artifacts, 'verify_archive', changed)
+    before = (manager.root / install.RECORD).read_bytes()
+    def forbidden(*a, **kw): raise AssertionError('stale proposal materialized')
+    monkeypatch.setattr(install.artifacts, 'materialize', forbidden)
+    with pytest.raises((install.InstallationError, install.artifacts.ArtifactVerificationError), match=reason):
+        manager.select(**proposal, expected_current=plan['expected_current'])
+    assert (manager.root / install.RECORD).read_bytes() == before
+
+
+@pytest.mark.parametrize('field,value,reason', [
+    ('replaces', 'f'*64, 'DOWNGRADE'), ('release_order', 1, 'DOWNGRADE'),
+    ('data_root', Path('C:/elsewhere'), 'BUSINESS_DATA_MOVE'),
+    ('port', 18001, 'RUNTIME_CONTRACT'), ('layout', 'legacy', 'IDENTITY_CHANGE'),
+    ('locator_path', 'C:/other/locator.json', 'LOCATOR_LOCATION'),
+    ('legacy_maintenance', {'authorization_ref': 'not-normal'}, 'LEGACY')])
+def test_shared_proposed_and_select_rejections(coordinator, field, value, reason):
+    manager, _, proposal = _fixture_upgrade(coordinator)
+    proposal[field] = value
+    assert manager.plan_transfer(**proposal)['status'] == 'BLOCKED'
+    with pytest.raises(install.InstallationError, match=reason):
+        manager.select(**proposal)
+
+
+def test_same_artifact_is_no_change_and_recovery_without_target_unchanged(coordinator):
+    manager, _, proposal = _fixture_upgrade(coordinator)
+    proposal.update(archive_sha256='a'*64, release_order=1)
+    before = manager.read()
+    assert manager.plan_transfer(**proposal)['status'] == 'NO_CHANGE'
+    assert manager.select(**proposal)['status'] == 'NO_CHANGE'
+    assert manager.read() == before and manager.plan()['status'] == 'NO_PENDING_OPERATION'
+
+
+def test_select_checks_under_lock_and_rejects_change_during_materialization(coordinator, monkeypatch):
+    manager, _, proposal = _fixture_upgrade(coordinator)
+    from runtime.writer_lock import WriterLock
+    original = install.artifacts.materialize
+    def changed(*args, **kwargs):
+        assert install.windows.writer_lock_active(manager.root / 'writer.lock')
+        record = manager.read()
+        record['current']['selection_id'] = 'e'*32
+        manager.save(record)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(install.artifacts, 'materialize', changed)
+    with pytest.raises(install.InstallationError, match='CHANGED_AFTER_MATERIALIZATION'):
+        manager.select(**proposal)
+    assert manager.read()['pending'] is None
+
+
+def test_cli_does_not_silently_ignore_proposed_target_on_recovery_plan(monkeypatch, capsys):
+    monkeypatch.setattr(install, 'Installation', lambda _: object())
+    assert install.main(['plan', '--archive', 'target.zip']) == 2
+    assert 'USE_PLAN_TRANSFER' in capsys.readouterr().out
+
+
+def _small_archive(tmp_path, *, extra=False):
+    import zipfile
+    from console_runtime import artifact_verification as a
+    members = {name: b'not executable test bytes' for name in (
+        'python.exe', 'pythonw.exe', 'console/emh.py',
+        'console/console_runtime/gateway_lifecycle.py', 'console/console_runtime/installation.py')}
+    manifest = {'runtime_manifest_version': 'EMH_PRIVATE_RUNTIME_MATERIALIZED_V1',
+        'files': [{'path': k, 'size': len(v), 'sha256': a.digest_bytes(v)} for k,v in members.items()]}
+    raw = json.dumps(manifest).encode()
+    path = tmp_path / 'target.zip'
+    with zipfile.ZipFile(path, 'w') as z:
+        for name, value in members.items(): z.writestr(name, value)
+        z.writestr('runtime-manifest.json', raw)
+        if extra: z.writestr('unexpected.py', b'x')
+    return path, a.digest_file(path), a.digest_bytes(raw)
+
+
+def test_archive_preflight_no_extraction_or_code_and_member_closure(tmp_path, monkeypatch):
+    from console_runtime import artifact_verification as a
+    path, digest, manifest = _small_archive(tmp_path)
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+    def forbidden(*args, **kw): raise AssertionError('archive validation attempted write')
+    monkeypatch.setattr(Path, 'mkdir', forbidden)
+    monkeypatch.setattr(install.windows, 'protect_new_directory', forbidden)
+    assert len(a.verify_archive(path, archive_sha256=digest, manifest_sha256=manifest)['files']) == 5
+    assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+    with pytest.raises(a.ArtifactVerificationError, match='ARCHIVE_DIGEST'):
+        a.verify_archive(path, archive_sha256='0'*64, manifest_sha256=manifest)
+    path, digest, manifest = _small_archive(tmp_path, extra=True)
+    with pytest.raises(a.ArtifactVerificationError, match='CLOSURE_MISMATCH'):
+        a.verify_archive(path, archive_sha256=digest, manifest_sha256=manifest)

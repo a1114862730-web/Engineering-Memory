@@ -53,6 +53,10 @@ def test_disposable_planner_and_resume_reobserve_same_security_gate(monkeypatch,
     # by artifact-only acceptance. No executable is launched in this crash probe.
     monkeypatch.setattr(manager, '_verify', lambda _: None)
     monkeypatch.setattr(manager, '_verify_stores', lambda _: None)
+    monkeypatch.setattr(install.artifacts, 'verify_archive', lambda *a, **kw: {
+        'files': [{'path': 'console/console_runtime/installation.py'}],
+        'installation_contract': {'protocol': install.VERSION,
+            'storage_layouts': ['legacy', 'split_setup'], 'locator': 'EMH_DISCOVERY_LOCATOR_V1'}})
     monkeypatch.setattr(install.artifacts, 'materialize', lambda _, **kw:
         Path(kw['destination_parent']) / kw['archive_sha256'])
     competitor = socket.socket()
