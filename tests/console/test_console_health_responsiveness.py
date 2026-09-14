@@ -1,7 +1,7 @@
 """Real ASGI/socket composition and actual-work accounting, isolated fixtures only."""
 import asyncio
 from contextlib import contextmanager
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import hashlib
 import os
@@ -26,6 +26,37 @@ def test_worker_deadline_contract():
     assert api._HEALTH_CLEANUP_SECONDS == 5
     assert api._HEALTH_EXIT_GRACE_SECONDS == .5
     assert api._HEALTH_RESULT_SECONDS + api._HEALTH_CLEANUP_SECONDS < 120
+
+
+def test_quarantine_published_at_completion_observation_blocks_admission():
+    work = api._HealthWork()
+    calls = []
+
+    class CompletionBoundary(Future):
+        def done(self):
+            # Deterministic executor completion at the admission read boundary.
+            # The record exists before done() can report a completed owner.
+            work.quarantine = {
+                "reasons": ("terminate:OSError", "kill:OSError"),
+                "resources": (None,) * 4, "worker_pid": None,
+            }
+            return super().done()
+
+    owner = CompletionBoundary()
+    owner.set_exception(api.HTTPException(504, "DEEP_HEALTH_WORKER_DEADLINE"))
+    work.future = owner
+
+    async def scenario():
+        with pytest.raises(api.HTTPException) as exc:
+            await work.run(lambda: calls.append("unexpected second check"))
+        assert exc.value.status_code == 503
+        assert exc.value.detail == "DEEP_HEALTH_CLEANUP_UNCONFIRMED"
+        assert work.future is owner and calls == []
+        assert owner.exception().status_code == 504
+    try:
+        asyncio.run(scenario())
+    finally:
+        work.close()
 
 
 def _delayed_child(sender, paths):
@@ -334,6 +365,11 @@ def _record_spawn(monkeypatch, fail=None):
         def Pipe(self, **kwargs):
             ends = context.Pipe(**kwargs)
             records["pipes"].extend(ends)
+            if fail == "receiver_close":
+                records["restore_receiver_close"] = ends[0].close
+                def fail_close():
+                    raise OSError("injected receiver close failure")
+                monkeypatch.setattr(ends[0], "close", fail_close)
             return ends
 
         def Process(self, **kwargs):
@@ -356,9 +392,14 @@ def _record_spawn(monkeypatch, fail=None):
                         raise OSError("injected post-start failure")
 
                 def terminate(self):
-                    if fail == "terminate":
+                    if fail in ("terminate", "kill"):
                         raise OSError("injected terminate failure")
                     child.terminate()
+
+                def kill(self):
+                    if fail == "kill":
+                        raise OSError("injected kill failure: private fixture detail")
+                    child.kill()
 
                 def join(self, timeout=None):
                     if fail == "join_once" and not getattr(self, "join_failed", False):
@@ -419,8 +460,13 @@ def test_real_spawn_terminal_states_and_reuse(mode, tmp_path, monkeypatch):
         if mode in ("normal", "payload_live"):
             assert await work.run(lambda: api._isolated_health(paths)) == {"fixture": "ok"}
         else:
-            with pytest.raises((RuntimeError, api.HTTPException)):
+            with pytest.raises((RuntimeError, api.HTTPException)) as exc:
                 await work.run(lambda: api._isolated_health(paths))
+            if mode == "stuck":
+                assert isinstance(exc.value, api.HTTPException)
+                assert exc.value.status_code == 504
+                assert exc.value.detail == "DEEP_HEALTH_WORKER_DEADLINE"
+        assert work.quarantine is None
         assert time.monotonic() - started < 4
         assert Path(paths["marker"]).exists(), "fault must actually run in spawned child"
         _assert_reaped(records)
@@ -476,25 +522,54 @@ def test_real_stuck_worker_cancel_or_http_timeout_then_reuse(cancel, tmp_path, m
 
 
 @pytest.mark.parametrize("failure", ["construct", "spawn", "spawn_started",
-                                     "join_once", "terminate", "close"])
+                                     "join_once", "terminate", "kill", "close",
+                                     "receiver_close"])
 def test_cleanup_faults_are_bounded_and_diagnostic(failure, tmp_path, monkeypatch):
     monkeypatch.setattr(api, "_HEALTH_RESULT_SECONDS", 1.5)
     monkeypatch.setattr(api, "_HEALTH_CLEANUP_SECONDS", 2)
     monkeypatch.setattr(api, "_health_child", _fault_child)
     records = _record_spawn(monkeypatch, failure)
-    paths = {"fault": "payload_live" if failure == "terminate" else "normal",
+    paths = {"fault": ("stuck" if failure == "kill" else
+                       "payload_live" if failure == "terminate" else "normal"),
              "marker": str(tmp_path / "entered")}
     work = api._HealthWork()
     async def scenario():
-        if failure == "close":
-            with pytest.raises(api._HealthCleanupError, match="process_close:OSError"):
+        if failure == "kill":
+            with pytest.raises(api.HTTPException) as exc:
                 await work.run(lambda: api._isolated_health(paths))
-            assert records["processes"][0].exitcode is not None
+            assert exc.value.status_code == 504
+            assert exc.value.detail == "DEEP_HEALTH_WORKER_DEADLINE"
+            assert work.future.exception() is exc.value
+            assert work.quarantine["reasons"] == ("terminate:OSError", "kill:OSError")
+            assert work.quarantine["resources"][0].is_alive()
+            assert not records["processes"][0]._closed
+            assert not records["pipes"][0].closed
+            assert work.quarantine["resources"][1].is_alive()
+            owner = work.future
+            for _ in range(3):
+                with pytest.raises(api.HTTPException) as later:
+                    await work.run(lambda: pytest.fail("terminal check must not execute"))
+                assert later.value.status_code == 503
+                assert later.value.detail == "DEEP_HEALTH_CLEANUP_UNCONFIRMED"
+                assert "Retry-After" not in later.value.headers
+                assert work.future is owner
+            assert len(records["processes"]) == 1
+            _release_injected_quarantine(work, records)
+        elif failure in ("close", "receiver_close"):
+            reason = "process_close:OSError" if failure == "close" else "receiver_close:OSError"
+            with pytest.raises(api._HealthCleanupError, match=reason):
+                await work.run(lambda: api._isolated_health(paths))
+            if failure == "close":
+                assert records["processes"][0].exitcode is not None
+            else:
+                assert records["processes"][0]._closed
             with pytest.raises(api.HTTPException) as exc:
                 await work.run(lambda: "must not run")
             assert exc.value.detail == "DEEP_HEALTH_CLEANUP_UNCONFIRMED"
+            assert exc.value.headers["X-EMH-Health-Cleanup-Reasons"] == reason
+            assert exc.value.headers["X-EMH-Health-Worker-Pid"] == str(records["pids"][0])
             # Test owns the injected failure and restores only its own handle.
-            records["restore_close"]()
+            records["restore_close" if failure == "close" else "restore_receiver_close"]()
         elif failure in ("construct", "spawn", "spawn_started"):
             with pytest.raises(OSError):
                 await work.run(lambda: api._isolated_health(paths))
@@ -505,6 +580,93 @@ def test_cleanup_faults_are_bounded_and_diagnostic(failure, tmp_path, monkeypatc
     try:
         asyncio.run(scenario())
     finally:
+        if failure == "kill" and work.quarantine is not None:
+            _release_injected_quarantine(work, records)
+        work.close()
+
+
+def _release_injected_quarantine(work, records):
+    # Test teardown alone restores its injected OS failure. The product retains
+    # its record and never retries cleanup or clears admission automatically.
+    child = records["processes"][0]
+    if child._closed:
+        return
+    child.terminate()
+    child.join(3)
+    assert child.exitcode is not None
+    reader = work.quarantine["resources"][1]
+    reader.join(3)
+    assert not reader.is_alive()
+    for endpoint in records["pipes"]:
+        endpoint.close()
+    child.close()
+
+
+def test_real_http_terminal_quarantine_preserves_deadline_and_diagnostics(world, tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "_HEALTH_RESULT_SECONDS", 1.5)
+    monkeypatch.setattr(api, "_HEALTH_CLEANUP_SECONDS", 2)
+    monkeypatch.setattr(api, "_health_child", _fault_child)
+    records = _record_spawn(monkeypatch, "kill")
+    original = api._isolated_health
+    marker = tmp_path / "terminal-child"
+    monkeypatch.setattr(api, "_isolated_health", lambda paths: original({
+        **paths, "fault": "stuck", "marker": str(marker)}))
+    app = application(world, tmp_path)
+    work = app.state.health_work
+    try:
+        with serve(app) as url, httpx.Client(timeout=5, trust_env=False) as client:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(client.get, url + "/api/health")
+                deadline = time.monotonic() + 1.5
+                while not marker.exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
+                owner = work.future
+                for _ in range(3):
+                    busy = client.get(url + "/api/health")
+                    assert busy.status_code == 503
+                    assert busy.json()["detail"] == "DEEP_HEALTH_BUSY"
+                current = pending.result(timeout=5)
+            assert current.status_code == 504
+            assert current.json()["detail"] == "DEEP_HEALTH_WORKER_DEADLINE"
+            assert "retry-after" not in current.headers
+            assert work.future is owner and owner.done()
+            assert isinstance(owner.exception(), api.HTTPException)
+            assert owner.exception().status_code == 504
+            assert owner.exception().detail == "DEEP_HEALTH_WORKER_DEADLINE"
+            quarantine = work.quarantine
+            assert quarantine["resources"][0].is_alive()
+            assert quarantine["resources"][1].is_alive()
+            assert not records["processes"][0]._closed
+            assert not records["pipes"][0].closed
+            for delay in (0, 3.1):
+                time.sleep(delay)
+                for _ in range(5):
+                    later = client.get(url + "/api/health")
+                    assert later.status_code == 503
+                    assert later.json() == {"detail": "DEEP_HEALTH_CLEANUP_UNCONFIRMED"}
+                    assert later.headers["x-emh-health-state"] == "DEEP_HEALTH_CLEANUP_UNCONFIRMED"
+                    assert later.headers["x-emh-health-terminal"] == "true"
+                    assert later.headers["x-emh-health-cleanup-reasons"] == "terminate:OSError,kill:OSError"
+                    assert later.headers["x-emh-health-worker-pid"] == str(records["pids"][0])
+                    assert "retry-after" not in later.headers
+                    assert "private fixture detail" not in str(later.headers)
+                    assert work.future is owner and work.quarantine is quarantine
+                    assert len(records["processes"]) == 1
+            _release_injected_quarantine(work, records)
+            assert client.get(url + "/api/health").status_code == 503
+            assert work.quarantine is quarantine and work.future is owner
+            assert len(records["processes"]) == 1
+            _assert_reaped(records)
+            print("TERMINAL_QUARANTINE_PROBE", json.dumps({
+                "current": "504 DEEP_HEALTH_WORKER_DEADLINE",
+                "later": "503 DEEP_HEALTH_CLEANUP_UNCONFIRMED",
+                "actual_spawns": 1, "delayed_retry_seconds": 3.1,
+                "retained_live_resources": True, "automatic_decay": False,
+                "diagnostic_headers": True, "retry_after": "OMITTED"}))
+    finally:
+        if work.quarantine is not None:
+            _release_injected_quarantine(work, records)
         work.close()
 
 

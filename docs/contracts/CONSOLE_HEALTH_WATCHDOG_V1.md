@@ -55,6 +55,39 @@ worker 使用 spawn，daemon 标志只禁止其再创建 multiprocessing 子进�
 该状态是可诊断的 fail-closed quarantine，不能误报恢复或允许第二个 worker。
 预算依赖 OS 的进程创建/终止与 handle 操作正常返回；不声称能从任意 OS 故障恢复。
 
+### B2 Review Follow-up #1：请求结果与后续准入
+
+request outcome 与 subsequent admission state 是两个正交维度：当前请求为什么失败，
+不决定下一次 worker 是否可以启动。独立的 retained quarantine record 在原 executor
+线程内、owner future 完成前发布；future 的 exception type 不再是隔离状态的唯一来源。
+`HealthWork.future` 仍是当前 slot 的 owner reference，准入检查、submit 和 future 发布
+之间没有 await；cleanup 不清空 owner，不写回 READY，不引入新的生命周期管理器。
+准入先读取一次 owner completion，再读取 quarantine；若工作在读取间完成，最多
+保守拒绝一次 BUSY，不能把旧的无隔离观察与更新的 completed 状态组合成错误放行。
+
+| 场景 | 当前响应 | 后续准入 |
+| --- | --- | --- |
+| 健康成功且清理确认 | 200 原 health 结果 | 允许 |
+| worker 仍在执行 | 原请求继续 | 503 DEEP_HEALTH_BUSY |
+| worker deadline + cleanup confirmed | 504 DEEP_HEALTH_WORKER_DEADLINE | 完成后可复用 |
+| worker deadline + cleanup unconfirmed | 504 DEEP_HEALTH_WORKER_DEADLINE | 503 DEEP_HEALTH_CLEANUP_UNCONFIRMED，不创建新 worker |
+| 已处于 terminal quarantine | 503 DEEP_HEALTH_CLEANUP_UNCONFIRMED | 不创建新 worker |
+
+deadline 与 cleanup-unconfirmed 同时发生时必须保存两项事实：当前 future 保留
+HTTPException 504，内部隔离记录保留清理原因和未确认释放的资源；不能用清理异常
+将该响应覆盖成 generic 500。对于没有 deadline 的其他错误路径，原异常行为保留。
+terminate 与 kill 均失败且 child/reader 仍存活时，禁止强行 close receiver/process、
+丢弃 owner 或假装资源已释放。终态不自动衰减，也不因稍后资源状态改变而自动恢复。
+
+后续 503 保持 JSON `detail: DEEP_HEALTH_CLEANUP_UNCONFIRMED`，通过现有 HTTP
+响应头提供无需日志的诊断：`X-EMH-Health-State` 为上述状态，
+`X-EMH-Health-Terminal: true`，`X-EMH-Health-Cleanup-Reasons` 为清理操作标签与
+异常类型（或 `resources_still_active`），不包含异常原文、路径或业务 payload。
+已持有 Process 对象可提供 PID 时附带 `X-EMH-Health-Worker-Pid`；该数字仅作诊断，
+不是不可变 worker identity，不用于 OS 重新查找、终止或准入判断。
+终态 503 及其关联的 deadline 504 均省略 `Retry-After`：没有“三秒后自动恢复”承诺。
+BUSY、外层等待超时和清理已确认的 deadline 路径保留既有 Retry-After 行为。
+
 受控终止权限仅限该只读 worker：`build_health` → read-only CanonicalSession /
 CandidateStore / Receipt 文件读取，无 writer lock、Pipeline commit、Canonical 写入、
 credential 或 Scheduler 身份。禁止终止 Console resident、Gateway、Tunnel、

@@ -51,11 +51,16 @@ _HEALTH_EXIT_GRACE_SECONDS = .5
 class _HealthCleanupError(RuntimeError):
     """Terminal, visible quarantine: never admit another unaccounted worker."""
 
-    def __init__(self, errors, resources):
+    def __init__(self, errors, resources, request_error=None, worker_pid=None):
         super().__init__("DEEP_HEALTH_CLEANUP_UNCONFIRMED: " + ",".join(errors))
         # Retain ownership if OS cleanup could not be confirmed. No PID lookup,
         # resident restart, background retry, or premature admission is allowed.
         self.resources = resources
+        self.request_error = request_error
+        self.quarantine = {
+            "reasons": tuple(errors), "resources": resources,
+            "worker_pid": worker_pid,
+        }
 
 
 def _isolated_health(paths):
@@ -67,6 +72,7 @@ def _isolated_health(paths):
     receiver = sender = child = reader = None
     received = threading.Event()
     message = []
+    request_error = None
 
     def receive():
         # poll() only proves readable bytes, NOT a complete framed payload.
@@ -106,9 +112,15 @@ def _isolated_health(paths):
             # Worker messages are diagnostics, never an arbitrary error body.
             raise RuntimeError("DEEP_HEALTH_FAILED")
         return result
+    except HTTPException as exc:
+        request_error = exc
+        raise
     finally:
         cleanup_deadline = min(final_deadline,
                                time.monotonic() + _HEALTH_CLEANUP_SECONDS)
+        # Snapshot diagnostic metadata before successful Process.close() makes
+        # its properties inaccessible; it is never used as ownership authority.
+        worker_pid = child.pid if child is not None else None
         errors = []
 
         def attempt(label, operation):
@@ -154,7 +166,8 @@ def _isolated_health(paths):
             child_closed = attempt("process_close", child.close)
         if not (reaped and reader_done and sender_closed and receiver_closed and child_closed):
             raise _HealthCleanupError(errors or ["resources_still_active"],
-                                      (child, reader, receiver, sender))
+                                      (child, reader, receiver, sender), request_error,
+                                      worker_pid)
         if errors:
             logging.getLogger(__name__).warning("DEEP_HEALTH_CLEANUP_RECOVERED: %s",
                                                ",".join(errors))
@@ -167,18 +180,43 @@ class _HealthWork:
         self.executor = ThreadPoolExecutor(max_workers=1,
                                            thread_name_prefix="console-health")
         self.future = None
+        self.quarantine = None
         self.closed = False
+
+    def _execute(self, check):
+        # Commit retained lifecycle state in the same executor thread before
+        # its owner future completes, independently of the request exception.
+        try:
+            return check()
+        except _HealthCleanupError as exc:
+            self.quarantine = exc.quarantine
+            if exc.request_error is not None:
+                exc.request_error.headers = {
+                    key: value for key, value in (exc.request_error.headers or {}).items()
+                    if key.lower() != "retry-after"
+                }
+                raise exc.request_error from None
+            raise
 
     async def run(self, check, timeout=120):
         # Admission happens on the application's event loop, before any await.
-        if (self.future is not None and self.future.done()
-                and not self.future.cancelled()
-                and isinstance(self.future.exception(), _HealthCleanupError)):
+        # Observe completion once, BEFORE quarantine. If the executor completes
+        # between these reads, reject as busy or quarantined; never admit from a
+        # stale clear marker paired with a newer completed-future observation.
+        in_flight = self.future is not None and not self.future.done()
+        if self.quarantine is not None:
+            headers = {
+                "X-EMH-Health-State": "DEEP_HEALTH_CLEANUP_UNCONFIRMED",
+                "X-EMH-Health-Terminal": "true",
+                "X-EMH-Health-Cleanup-Reasons": ",".join(self.quarantine["reasons"]),
+            }
+            if self.quarantine["worker_pid"] is not None:
+                headers["X-EMH-Health-Worker-Pid"] = str(self.quarantine["worker_pid"])
             raise HTTPException(503, "DEEP_HEALTH_CLEANUP_UNCONFIRMED",
-                                headers={"Retry-After": "3"})
-        if self.closed or (self.future is not None and not self.future.done()):
+                                headers=headers)
+        if self.closed or in_flight:
             raise HTTPException(503, "DEEP_HEALTH_BUSY", headers={"Retry-After": "3"})
-        self.future = self.executor.submit(check)
+        self.future = self.executor.submit(self._execute, check)
         wrapped = asyncio.wrap_future(self.future)
         # A disconnected caller must not leave an unobserved exception warning.
         wrapped.add_done_callback(lambda f: None if f.cancelled() else f.exception())
