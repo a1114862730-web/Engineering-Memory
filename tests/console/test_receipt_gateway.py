@@ -171,11 +171,14 @@ def test_receipt_stage_telemetry_is_bounded_and_opt_in(
     assert candidate_io["load_operations"] >= 1
     assert candidate_io["records_loaded"] >= 0
     assert candidate_io["bytes_read"] >= 0
-    assert candidate_io["rewrite_operations"] >= 1
+    assert candidate_io["rewrite_operations"] == 0
+    assert candidate_io["append_operations"] == 4
+    assert candidate_io["durable_append_operations"] == 4
     assert candidate_io["records_written"] >= 1
     assert candidate_io["bytes_written"] > 0
-    assert candidate_io["atomic_replace_operations"] == \
-        candidate_io["rewrite_operations"]
+    assert candidate_io["records_written"] == \
+        candidate_io["append_operations"]
+    assert candidate_io["atomic_replace_operations"] == 0
     assert candidate_io["get_operations"] >= 1
     assert candidate_io["all_operations"] >= 1
     assert candidate_io["mutation_operations"] >= 1
@@ -365,9 +368,10 @@ def test_candidate_store_duration_measures_durability_operations(receipt_world, 
     assert result["ingestion_status"] == "ACCEPTED"
     durations = result["telemetry"]["data_amplification"]["candidate_store_io"]
     assert durations["load_ms"] > 0
-    assert durations["fsync_ms"] >= durations["rewrite_operations"]
-    assert durations["replace_ms"] > 0
-    assert durations["rewrite_ms"] >= durations["fsync_ms"] + durations["replace_ms"]
+    assert durations["fsync_ms"] >= durations["append_operations"]
+    assert durations["append_ms"] >= durations["fsync_ms"]
+    assert durations["rewrite_ms"] == 0
+    assert durations["replace_ms"] == 0
 
 
 def observation(observed_at, target_revision, *, target="runtime:emh-mcp-gateway"):

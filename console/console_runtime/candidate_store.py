@@ -5,7 +5,7 @@ OPERATIONAL_STORE:
   authority: none
   rebuildable_where_possible: true
 
-- 持久化：console/run/candidates.jsonl（JSONL，逐行一个 candidate 记录）；
+- 持久化：console/run/candidates.jsonl（JSONL；旧 snapshot 行 + 链式状态记录）；
 - 只存操作层状态：Candidate Queue / Review Status / 审计信息；
 - 禁止复制 current_truth / canonical_memory / canonical_decision 作为第二事实源
   （canonical 事实一律经 CanonicalSession 实时读取）；
@@ -56,6 +56,16 @@ _PREPARED_FIELDS = frozenset({
     "reject_reason", "stale_report", "canonical_refs",
 })
 _IO_METRICS = ContextVar("candidate_store_io_metrics", default=None)
+_STORE_RECORD_KEY = "_candidate_store_record"
+_STORE_RECORD_VERSION = "EMH_CANDIDATE_STORE_RECORD_V2"
+_STORE_RECORD_FIELDS = frozenset({
+    "version", "sequence", "previous_record_digest", "record_digest",
+})
+_EMPTY_RECORD_DIGEST = "0" * 64
+_RECORD_DIGEST_PREFIX = b'"record_digest":"'
+_CHAINED_RECORD_PREFIX = ('{"%s"' % _STORE_RECORD_KEY).encode("ascii")
+_COMPACTION_DELTA_RECORDS = 1024
+_COMPACTION_DELTA_BYTES = 64 * 1024 * 1024
 
 
 def _new_io_metrics():
@@ -64,6 +74,10 @@ def _new_io_metrics():
         "records_loaded": 0,
         "bytes_read": 0,
         "rewrite_operations": 0,
+        "append_operations": 0,
+        "durable_append_operations": 0,
+        "compaction_operations": 0,
+        "partial_tail_recoveries": 0,
         "records_written": 0,
         "bytes_written": 0,
         "atomic_replace_operations": 0,
@@ -72,6 +86,7 @@ def _new_io_metrics():
         "mutation_operations": 0,
         "load_ms": 0.0,
         "rewrite_ms": 0.0,
+        "append_ms": 0.0,
         "fsync_ms": 0.0,
         "replace_ms": 0.0,
     }
@@ -167,13 +182,53 @@ def _assert_metadata_only(value, path="evidence"):
         raise ValueError("%s 不允许包含 source bytes" % path)
 
 
+def _store_record_digest(candidate, sequence, previous_record_digest,
+                         version=_STORE_RECORD_VERSION):
+    stored = _copy(candidate)
+    stored[_STORE_RECORD_KEY] = {
+        "version": version,
+        "sequence": sequence,
+        "previous_record_digest": previous_record_digest,
+        "record_digest": _EMPTY_RECORD_DIGEST,
+    }
+    return hashlib.sha256(canonical_json(stored).encode("utf-8")).hexdigest()
+
+
+def _persisted_record_digest(raw_line, claimed_digest):
+    if (not isinstance(claimed_digest, str)
+            or len(claimed_digest) != 64
+            or any(char not in "0123456789abcdef" for char in claimed_digest)):
+        return None
+    line = raw_line.strip()
+    marker = _RECORD_DIGEST_PREFIX + claimed_digest.encode("ascii") + b'"'
+    position = line.find(marker)
+    if position < 0:
+        return None
+    value_start = position + len(_RECORD_DIGEST_PREFIX)
+    zeroed = (line[:value_start] + _EMPTY_RECORD_DIGEST.encode("ascii")
+              + line[value_start + 64:])
+    return hashlib.sha256(zeroed).hexdigest()
+
+
+def _legacy_record_digest(raw_line, sequence, previous_record_digest):
+    prefix = ("EMH_CANDIDATE_STORE_LEGACY_RECORD_V1\n%d\n%s\n"
+              % (sequence, previous_record_digest or "")).encode("ascii")
+    return hashlib.sha256(prefix + raw_line.strip()).hexdigest()
+
+
 class CandidateStore:
-    """进程安全 JSONL candidate 队列（排他锁 + 原子全量替换）。"""
+    """进程安全 JSONL candidate 队列（排他锁 + durable chained append）。"""
 
     def __init__(self, path=None, *, read_only=False, lock_root=None):
         self._path = os.fspath(path if path is not None else candidates_path())
         self._read_only = bool(read_only)
         self._candidates = {}
+        self._record_sequence = 0
+        self._record_digest = None
+        self._last_good_offset = 0
+        self._partial_tail = False
+        self._delta_records = 0
+        self._delta_bytes = 0
         self._thread_lock = threading.RLock()
         parent = os.path.dirname(os.path.abspath(self._path))
         self._lock_dir = os.fspath(lock_root) if lock_root is not None else \
@@ -193,45 +248,103 @@ class CandidateStore:
             _IO_METRICS.reset(token)
 
     def _load(self):
-        self._candidates = self._read_snapshot(retry_sharing=False)
+        (self._candidates, self._record_sequence, self._record_digest,
+         self._last_good_offset, self._partial_tail, self._delta_records,
+         self._delta_bytes) = self._read_state(retry_sharing=False)
 
     @staticmethod
     def _decode_snapshot(lines):
         records = {}
+        record_sequence = 0
+        record_digest = None
+        last_good_offset = 0
+        partial_tail = False
+        saw_chained_record = False
+        delta_records = 0
+        delta_bytes = 0
         for index, raw_line in enumerate(lines, 1):
             _record_io("bytes_read", len(raw_line))
             line = raw_line.strip()
             if not line:
+                last_good_offset += len(raw_line)
                 continue
             try:
                 rec = json.loads(line.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if (not raw_line.endswith(b"\n")
+                        and (_CHAINED_RECORD_PREFIX.startswith(line)
+                             or line.startswith(_CHAINED_RECORD_PREFIX))):
+                    partial_tail = True
+                    break
                 raise CandidateStoreCorruptError(
                     "CANDIDATE_STORE_CORRUPT: invalid JSONL record at line %d"
                     % index) from exc
             if not isinstance(rec, dict):
                 raise CandidateStoreCorruptError(
                     "CANDIDATE_STORE_CORRUPT: record %d is not an object" % index)
+            metadata = rec.pop(_STORE_RECORD_KEY, None)
+            if metadata is not None and not raw_line.endswith(b"\n"):
+                # A chained record is published only as a newline-terminated
+                # JSONL entry.  A valid-looking but unterminated final record
+                # is therefore still an unpublished crash tail.
+                partial_tail = True
+                break
             cid = rec.get("candidate_id")
             if not isinstance(cid, str) or not cid:
                 raise CandidateStoreCorruptError(
                     "CANDIDATE_STORE_CORRUPT: record %d has no candidate_id"
                     % index)
-            if cid in records:
-                raise CandidateStoreCorruptError(
-                    "CANDIDATE_STORE_CORRUPT: duplicate candidate_id %s" % cid)
+            next_sequence = record_sequence + 1
+            if metadata is None:
+                if saw_chained_record:
+                    raise CandidateStoreCorruptError(
+                        "CANDIDATE_STORE_CORRUPT: legacy record after chained "
+                        "record at line %d" % index)
+                if cid in records:
+                    raise CandidateStoreCorruptError(
+                        "CANDIDATE_STORE_CORRUPT: duplicate legacy "
+                        "candidate_id %s" % cid)
+                next_digest = _legacy_record_digest(
+                    raw_line, next_sequence, record_digest)
+            else:
+                saw_chained_record = True
+                if (not isinstance(metadata, dict)
+                        or set(metadata) != _STORE_RECORD_FIELDS
+                        or metadata.get("version") != _STORE_RECORD_VERSION
+                        or not isinstance(metadata.get("sequence"), int)
+                        or isinstance(metadata.get("sequence"), bool)
+                        or metadata.get("sequence") != next_sequence
+                        or metadata.get("previous_record_digest")
+                        != record_digest):
+                    raise CandidateStoreCorruptError(
+                        "CANDIDATE_STORE_CORRUPT: invalid chained record "
+                        "metadata at line %d" % index)
+                next_digest = _persisted_record_digest(
+                    raw_line, metadata.get("record_digest"))
+                if metadata.get("record_digest") != next_digest:
+                    raise CandidateStoreCorruptError(
+                        "CANDIDATE_STORE_CORRUPT: record digest mismatch at "
+                        "line %d" % index)
+                if cid in records:
+                    delta_records += 1
+                    delta_bytes += len(raw_line)
             records[cid] = rec
+            record_sequence = next_sequence
+            record_digest = next_digest
+            last_good_offset += len(raw_line)
             _record_io("records_loaded")
-        return records
+        return (records, record_sequence, record_digest, last_good_offset,
+                partial_tail, delta_records, delta_bytes)
 
     @_timed_io("load_ms")
-    def _read_snapshot(self, *, retry_sharing=True):
-        """Read one complete atomic-replace generation without writer metadata.
+    def _read_state(self, *, retry_sharing=True):
+        """Read the last complete chained generation without writer metadata.
 
-        Writers serialize read-modify-replace under WriterLock and publish with
-        os.replace.  A reader therefore accepts only a complete old or new
-        generation.  Windows sharing races are retried without creating a lock;
-        malformed or partial JSONL always fails closed.
+        Writers serialize reload-and-append under WriterLock.  Complete records
+        are digest chained; a final incomplete JSONL record is an unpublished
+        crash tail and is ignored by readers.  A later writer truncates only
+        that tail while holding WriterLock.  Complete malformed records, chain
+        gaps, stale generations and digest mismatches always fail closed.
         """
         _record_io("load_operations")
         deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
@@ -241,7 +354,7 @@ class CandidateStore:
                     return self._decode_snapshot(handle)
             except FileNotFoundError:
                 if not os.path.exists(self._path):
-                    return {}
+                    return {}, 0, None, 0, False, 0, 0
             except CandidateStoreCorruptError:
                 raise
             except OSError:
@@ -252,27 +365,60 @@ class CandidateStore:
                     "CANDIDATE_STORE_SNAPSHOT_UNAVAILABLE")
             time.sleep(0.01)
 
+    def _read_snapshot(self, *, retry_sharing=True):
+        return self._read_state(retry_sharing=retry_sharing)[0]
+
+    def _truncate_partial_tail(self):
+        if not self._partial_tail:
+            return
+        with open(self._path, "r+b") as handle:
+            handle.truncate(self._last_good_offset)
+            with _io_duration("fsync_ms"):
+                handle.flush()
+                os.fsync(handle.fileno())
+        self._partial_tail = False
+        _record_io("partial_tail_recoveries")
+
+    def _write_append(self, payload_bytes):
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(self._path, flags, 0o644)
+        try:
+            view = memoryview(payload_bytes)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("candidate append made no progress")
+                view = view[written:]
+            with _io_duration("fsync_ms"):
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+
     @_timed_io("rewrite_ms")
-    def _save(self):
+    def _compact(self):
+        """Atomically bound accumulated delta history; never a per-update path."""
         parent = os.path.dirname(os.path.abspath(self._path))
         os.makedirs(parent, exist_ok=True)
-        lines = []
-        for cid in sorted(self._candidates):
-            lines.append(canonical_json(self._candidates[cid]))
-        payload = "\n".join(lines) + ("\n" if lines else "")
-        payload_bytes = payload.encode("utf-8")
+        encoded_lines = [
+            (canonical_json(self._candidates[cid]) + "\n").encode("utf-8")
+            for cid in sorted(self._candidates)
+        ]
+        payload_bytes = b"".join(encoded_lines)
+        _record_io("compaction_operations")
         _record_io("rewrite_operations")
-        _record_io("records_written", len(lines))
+        _record_io("records_written", len(encoded_lines))
         _record_io("bytes_written", len(payload_bytes))
         fd, tmp_path = tempfile.mkstemp(
             dir=parent, prefix=".%s." % os.path.basename(self._path),
             suffix=".tmp")
         try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(payload_bytes)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload_bytes)
                 with _io_duration("fsync_ms"):
-                    f.flush()
-                    os.fsync(f.fileno())
+                    handle.flush()
+                    os.fsync(handle.fileno())
             with _io_duration("replace_ms"):
                 deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
                 while True:
@@ -280,9 +426,6 @@ class CandidateStore:
                         os.replace(tmp_path, self._path)
                         break
                     except PermissionError:
-                        # A lock-free Windows reader may briefly hold the old
-                        # generation open.  Keep the writer lock and retry the
-                        # same atomic publish; never expose the temp generation.
                         if time.monotonic() >= deadline:
                             raise
                         time.sleep(0.01)
@@ -295,6 +438,50 @@ class CandidateStore:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
             raise
+
+        self._record_sequence = 0
+        self._record_digest = None
+        for encoded in encoded_lines:
+            self._record_sequence += 1
+            self._record_digest = _legacy_record_digest(
+                encoded, self._record_sequence, self._record_digest)
+        self._last_good_offset = len(payload_bytes)
+        self._partial_tail = False
+        self._delta_records = 0
+        self._delta_bytes = 0
+
+    def _compact_if_needed(self):
+        if (self._delta_records >= _COMPACTION_DELTA_RECORDS
+                or self._delta_bytes >= _COMPACTION_DELTA_BYTES):
+            self._compact()
+
+    @_timed_io("append_ms")
+    def _append(self, candidate_id, *, replaces_existing=True):
+        parent = os.path.dirname(os.path.abspath(self._path))
+        os.makedirs(parent, exist_ok=True)
+        candidate = self._candidates[candidate_id]
+        sequence = self._record_sequence + 1
+        digest = _store_record_digest(
+            candidate, sequence, self._record_digest)
+        stored = _copy(candidate)
+        stored[_STORE_RECORD_KEY] = {
+            "version": _STORE_RECORD_VERSION,
+            "sequence": sequence,
+            "previous_record_digest": self._record_digest,
+            "record_digest": digest,
+        }
+        payload_bytes = (canonical_json(stored) + "\n").encode("utf-8")
+        _record_io("append_operations")
+        _record_io("records_written")
+        _record_io("bytes_written", len(payload_bytes))
+        self._write_append(payload_bytes)
+        self._record_sequence = sequence
+        self._record_digest = digest
+        self._last_good_offset += len(payload_bytes)
+        if replaces_existing:
+            self._delta_records += 1
+            self._delta_bytes += len(payload_bytes)
+        _record_io("durable_append_operations")
 
     def _acquire_process_lock(self):
         lock = WriterLock(self._lock_dir)
@@ -310,7 +497,7 @@ class CandidateStore:
 
     @contextmanager
     def _mutation(self):
-        """串行化 snapshot/read-modify-replace；reload 防止 lost update。"""
+        """串行化 reload/append；reload 防止 lost update。"""
         if self._read_only:
             raise CandidateStoreReadOnlyError(
                 "CANDIDATE_STORE_READ_ONLY: mutation is forbidden")
@@ -318,6 +505,8 @@ class CandidateStore:
             lock = self._acquire_process_lock()
             try:
                 self._load()
+                self._truncate_partial_tail()
+                self._compact_if_needed()
                 yield
             finally:
                 lock.release()
@@ -427,7 +616,7 @@ class CandidateStore:
                     raise ValueError("candidate 缺字段: %s" % k)
             candidate["candidate_digest"] = candidate_digest(candidate)
             self._candidates[candidate["candidate_id"]] = candidate
-            self._save()
+            self._append(candidate["candidate_id"], replaces_existing=False)
             return _copy(candidate)
 
     def update(self, candidate_id, expected_candidate_digest=None, **fields):
@@ -453,7 +642,7 @@ class CandidateStore:
                 raise ValueError("未知 candidate status: %r" % (fields["status"],))
             rec.update(fields)
             rec["updated_at"] = now_iso()
-            self._save()
+            self._append(candidate_id)
             return _copy(rec)
 
     @staticmethod
@@ -531,7 +720,7 @@ class CandidateStore:
                 params["claim_domain"] = supplied["claim_domain"]
                 rec["normalize_params"] = params
             rec["candidate_digest"] = candidate_digest(rec)
-            self._save()
+            self._append(candidate_id)
             return _copy(rec)
 
     def attach_evidence(self, candidate_id, *, evidence, intake_source,
@@ -571,7 +760,7 @@ class CandidateStore:
             attachments.append(attachment)
             rec["evidence_attachments"] = attachments
             rec["candidate_digest"] = candidate_digest(rec)
-            self._save()
+            self._append(candidate_id)
             return _copy(rec)
 
 
