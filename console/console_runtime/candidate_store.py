@@ -325,9 +325,8 @@ class CandidateStore:
                     raise CandidateStoreCorruptError(
                         "CANDIDATE_STORE_CORRUPT: record digest mismatch at "
                         "line %d" % index)
-                if cid in records:
-                    delta_records += 1
-                    delta_bytes += len(raw_line)
+                delta_records += 1
+                delta_bytes += len(raw_line)
             records[cid] = rec
             record_sequence = next_sequence
             record_digest = next_digest
@@ -456,7 +455,7 @@ class CandidateStore:
             self._compact()
 
     @_timed_io("append_ms")
-    def _append(self, candidate_id, *, replaces_existing=True):
+    def _append(self, candidate_id):
         parent = os.path.dirname(os.path.abspath(self._path))
         os.makedirs(parent, exist_ok=True)
         candidate = self._candidates[candidate_id]
@@ -478,9 +477,8 @@ class CandidateStore:
         self._record_sequence = sequence
         self._record_digest = digest
         self._last_good_offset += len(payload_bytes)
-        if replaces_existing:
-            self._delta_records += 1
-            self._delta_bytes += len(payload_bytes)
+        self._delta_records += 1
+        self._delta_bytes += len(payload_bytes)
         _record_io("durable_append_operations")
 
     def _acquire_process_lock(self):
@@ -616,7 +614,7 @@ class CandidateStore:
                     raise ValueError("candidate 缺字段: %s" % k)
             candidate["candidate_digest"] = candidate_digest(candidate)
             self._candidates[candidate["candidate_id"]] = candidate
-            self._append(candidate["candidate_id"], replaces_existing=False)
+            self._append(candidate["candidate_id"])
             return _copy(candidate)
 
     def update(self, candidate_id, expected_candidate_digest=None, **fields):

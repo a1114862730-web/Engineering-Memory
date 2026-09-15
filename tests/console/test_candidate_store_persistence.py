@@ -18,12 +18,12 @@ from runtime.jcs import canonical_json  # noqa: E402
 import console_runtime.candidate_store as candidate_store_module  # noqa: E402
 
 
-def _create(store, label, *, report_id=None):
+def _create(store, label, *, report_id=None, claim_padding=0):
     return store.create(
         candidate_type="RUNTIME_OBSERVATION",
         project_id="project:sandbox-alpha",
         room_id="room:sandbox-alpha",
-        claim="candidate %s" % label,
+        claim="candidate %s %s" % (label, "x" * claim_padding),
         claim_domain="INTERPRETATION",
         evidence={"source": "synthetic", "label": label},
         intake_source={
@@ -39,6 +39,13 @@ def _create(store, label, *, report_id=None):
 def _rows(path):
     return [json.loads(line) for line in path.read_text(
         encoding="utf-8").splitlines() if line.strip()]
+
+
+def _v2_record_bytes(path):
+    lines = path.read_bytes().splitlines(keepends=True)
+    return sum(len(line) for line in lines
+               if line.endswith(b"\n")
+               and _STORE_RECORD_KEY in json.loads(line))
 
 
 def test_create_update_queries_reopen_without_full_rewrite(tmp_path):
@@ -300,7 +307,7 @@ def test_bounded_delta_compaction_is_atomic_and_preserves_latest_state(
         tmp_path, monkeypatch):
     path = tmp_path / "candidates.jsonl"
     monkeypatch.setattr(
-        candidate_store_module, "_COMPACTION_DELTA_RECORDS", 2)
+        candidate_store_module, "_COMPACTION_DELTA_RECORDS", 3)
     store = CandidateStore(path)
     created = _create(store, "COMPACT")
     store.update(created["candidate_id"], errors=["one"])
@@ -316,6 +323,125 @@ def test_bounded_delta_compaction_is_atomic_and_preserves_latest_state(
     assert len(_rows(path)) == 2
     assert CandidateStore(path).get(created["candidate_id"])["errors"] == [
         "three"]
+
+
+def test_create_only_record_threshold_compacts_resets_and_preserves_all(
+        tmp_path, monkeypatch):
+    path = tmp_path / "candidates.jsonl"
+    monkeypatch.setattr(
+        candidate_store_module, "_COMPACTION_DELTA_RECORDS", 3)
+    monkeypatch.setattr(
+        candidate_store_module, "_COMPACTION_DELTA_BYTES", 1024 * 1024)
+    store = CandidateStore(path)
+    created = [_create(store, "CREATE-%d" % index) for index in range(3)]
+    assert store._delta_records == 3
+    assert store._delta_bytes == _v2_record_bytes(path)
+
+    reset_budgets = []
+    original_compact = store._compact
+
+    def observe_compaction_reset():
+        original_compact()
+        reset_budgets.append((store._delta_records, store._delta_bytes))
+
+    monkeypatch.setattr(store, "_compact", observe_compaction_reset)
+    with store.measure_io() as metrics:
+        created.append(_create(store, "CREATE-3"))
+
+    assert metrics["compaction_operations"] == 1
+    assert reset_budgets == [(0, 0)]
+    assert store._delta_records == 1
+    assert store._delta_bytes == _v2_record_bytes(path)
+    rows = _rows(path)
+    assert all(_STORE_RECORD_KEY not in row for row in rows[:-1])
+    assert _STORE_RECORD_KEY in rows[-1]
+    assert {item["candidate_id"] for item in store.all()} == {
+        item["candidate_id"] for item in created}
+
+
+def test_create_only_byte_threshold_compacts_without_update(
+        tmp_path, monkeypatch):
+    path = tmp_path / "candidates.jsonl"
+    monkeypatch.setattr(
+        candidate_store_module, "_COMPACTION_DELTA_RECORDS", 10_000)
+    monkeypatch.setattr(
+        candidate_store_module, "_COMPACTION_DELTA_BYTES", 64 * 1024)
+    store = CandidateStore(path)
+    first = _create(store, "LARGE-0", claim_padding=64 * 1024)
+    assert store._delta_records == 1
+    assert store._delta_bytes == _v2_record_bytes(path)
+    assert store._delta_bytes >= 64 * 1024
+
+    with store.measure_io() as metrics:
+        second = _create(store, "LARGE-1", claim_padding=64 * 1024)
+
+    assert metrics["compaction_operations"] == 1
+    assert store._delta_records == 1
+    assert store._delta_bytes == _v2_record_bytes(path)
+    assert {item["candidate_id"] for item in store.all()} == {
+        first["candidate_id"], second["candidate_id"]}
+
+
+def test_create_only_budget_reopens_exactly_and_triggers_at_same_boundary(
+        tmp_path, monkeypatch):
+    path = tmp_path / "candidates.jsonl"
+    monkeypatch.setattr(
+        candidate_store_module, "_COMPACTION_DELTA_RECORDS", 4)
+    monkeypatch.setattr(
+        candidate_store_module, "_COMPACTION_DELTA_BYTES", 1024 * 1024)
+    writer = CandidateStore(path)
+    for index in range(4):
+        _create(writer, "REOPEN-%d" % index)
+    writer_budget = (writer._delta_records, writer._delta_bytes)
+    assert writer_budget == (4, _v2_record_bytes(path))
+
+    reopened = CandidateStore(path)
+    reopened._load()
+    assert (reopened._delta_records, reopened._delta_bytes) == writer_budget
+    with reopened.measure_io() as metrics:
+        _create(reopened, "REOPEN-4")
+
+    assert metrics["compaction_operations"] == 1
+    assert reopened._delta_records == 1
+    assert reopened._delta_bytes == _v2_record_bytes(path)
+    assert len(reopened.all()) == 5
+
+
+def test_partial_tail_is_not_credited_and_next_create_stays_exact(tmp_path):
+    path = tmp_path / "candidates.jsonl"
+    writer = CandidateStore(path)
+    _create(writer, "TAIL-0")
+    _create(writer, "TAIL-1")
+    valid_budget = (writer._delta_records, writer._delta_bytes)
+    partial_tail = b'{"_candidate_store_record":{"version":"incomplete"}'
+    with path.open("ab") as handle:
+        handle.write(partial_tail)
+
+    reopened = CandidateStore(path)
+    reopened._load()
+    assert reopened._partial_tail is True
+    assert (reopened._delta_records, reopened._delta_bytes) == valid_budget
+    assert reopened._delta_bytes == _v2_record_bytes(path)
+
+    _create(reopened, "TAIL-2")
+    assert reopened._partial_tail is False
+    assert reopened._delta_records == 3
+    assert reopened._delta_bytes == _v2_record_bytes(path)
+    assert partial_tail not in path.read_bytes()
+
+
+def test_legacy_rows_have_zero_delta_credit_until_first_v2_create(tmp_path):
+    seed_path = tmp_path / "seed.jsonl"
+    legacy = _create(CandidateStore(seed_path), "LEGACY-BUDGET")
+    path = tmp_path / "candidates.jsonl"
+    path.write_text(canonical_json(legacy) + "\n", encoding="utf-8")
+
+    store = CandidateStore(path)
+    store._load()
+    assert (store._delta_records, store._delta_bytes) == (0, 0)
+    _create(store, "FIRST-V2")
+    assert store._delta_records == 1
+    assert store._delta_bytes == _v2_record_bytes(path)
 
 
 def test_compaction_publish_failure_keeps_previous_complete_generation(
