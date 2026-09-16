@@ -1,0 +1,171 @@
+"""Strict physical oracle, replacement effects, and real pre-V2 public writes."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
+from console_runtime import candidate_store_maintenance as maintenance
+from console_runtime import candidate_store as store_module
+from runtime.writer_lock import WriterLock
+
+ROOT = Path(__file__).resolve().parents[2]
+LEGACY = "b9c7e7af4f897c4753c4594625639e8a400c33a7"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (b'', maintenance.PURE_LEGACY),
+    (b'{"candidate_id":"A"}\n', maintenance.PURE_LEGACY),
+    (b'{"candidate_id":"A"}', maintenance.NONCANONICAL_LEGACY),
+    (b'{"candidate_id":"A', maintenance.CORRUPT),
+    (b'{"candidate_id":"A","x":{"z":1,"z":2}}\n', maintenance.CORRUPT),
+    (b'{"candidate_id":"A","candidate_id":"B"}\n', maintenance.CORRUPT),
+    (b'{"candidate_id":"A","x":{"_candidate_store_record":42}}\n', maintenance.PURE_LEGACY),
+    (b'{"candidate_id":"A","_candidate_store_record":null}\n', maintenance.CORRUPT),
+    (b'{"candidate_id":"A"}\n{"candidate_id":"A"}\n', maintenance.CORRUPT),
+    (b'[]\n', maintenance.CORRUPT), (b'\xff', maintenance.CORRUPT),
+    (store_module._CHAINED_RECORD_PREFIX, maintenance.PARTIAL_TAIL),
+    (store_module._CHAINED_RECORD_PREFIX[:5], maintenance.PARTIAL_TAIL),
+    (b' ' + store_module._CHAINED_RECORD_PREFIX, maintenance.CORRUPT),
+    (store_module._CHAINED_RECORD_PREFIX + b'\n', maintenance.CORRUPT),
+])
+def test_physical_closed_classes(raw, expected):
+    result = maintenance.scan_bytes(raw)
+    assert result["physical_class"] == expected
+    assert result["legacy_safe"] == (expected == maintenance.PURE_LEGACY)
+
+
+def test_flatten_deterministic_and_replacement_binding(tmp_path):
+    raw = b'{"candidate_id":"B","x":2}\n{"candidate_id":"A","x":1}\n'
+    payload = maintenance.flatten_bytes(raw)
+    assert payload == b'{"candidate_id":"A","x":1}\n{"candidate_id":"B","x":2}\n'
+    assert maintenance.flatten_bytes(payload) == payload
+    path = tmp_path / "candidates.jsonl"
+    path.write_bytes(raw)
+    before = maintenance.observe_store(path)
+    lock = WriterLock(str(tmp_path / ".candidates.jsonl.lock"))
+    lock.acquire()
+    operation = {"id": "a" * 32, "before": before,
+        "expected_after_sha256": hashlib.sha256(payload).hexdigest(),
+        "expected_physical_class": maintenance.PURE_LEGACY}
+    try:
+        with pytest.raises(ValueError, match="DURABLE_OPERATION"):
+            maintenance.replace_flattened(path, before=before, payload=payload,
+                operation={**operation, "expected_after_sha256": "0" * 64}, retained_lock=lock)
+        assert path.read_bytes() == raw
+        result = maintenance.replace_flattened(path, before=before, payload=payload,
+                                               operation=operation, retained_lock=lock)
+    finally:
+        lock.release()
+    assert maintenance.replacement_effect(before, operation["expected_after_sha256"], result) == "EXPECTED_AFTER"
+    assert maintenance.replacement_effect(before, operation["expected_after_sha256"], before) == "UNCHANGED_BEFORE"
+    assert maintenance.replacement_effect(before, "0" * 64, result) == "UNKNOWN_EFFECT"
+    assert path.read_bytes() == payload
+
+
+def test_real_old_public_mutation_full_save_round_trip(tmp_path):
+    archive = subprocess.run(["git", "archive", LEGACY, "console/console_runtime", "runtime"],
+        cwd=ROOT, capture_output=True, check=True).stdout
+    old = tmp_path / "legacy"
+    old.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
+        stream.extractall(old, filter="data")
+    expected = subprocess.run(["git", "show", LEGACY + ":console/console_runtime/candidate_store.py"],
+        cwd=ROOT, capture_output=True, check=True).stdout
+    assert (old / "console/console_runtime/candidate_store.py").read_bytes() == expected
+    path = tmp_path / "copy.jsonl"
+    path.write_bytes(maintenance.flatten_bytes(b'{"candidate_id":"seed","claim":"preserve"}\n'))
+    program = '''
+import json, sys
+from pathlib import Path
+root, path = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path[:0] = [str(root / "console"), str(root)]
+from console_runtime import candidate_store as m
+import runtime.jcs as j
+assert Path(m.__file__).resolve().is_relative_to(root)
+assert Path(j.__file__).resolve().is_relative_to(root)
+s = m.CandidateStore(path)
+before = s.all()
+assert len(before) == 1
+c = s.create(candidate_type="RUNTIME_OBSERVATION", project_id="project:fixture",
+    room_id="room:fixture", claim="old public write", claim_domain="INTERPRETATION",
+    evidence={"source":"synthetic"}, intake_source={"source_store":"fixture"})
+assert len(s.all()) == 2
+print(json.dumps({"created":c["candidate_id"],"origin":str(m.__file__)}))
+'''
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(old), str(path)],
+        cwd=tmp_path, capture_output=True, text=True, check=True)
+    report = json.loads(result.stdout)
+    assert Path(report["origin"]).is_relative_to(old)
+    assert maintenance.observe_store(path)["legacy_safe"]
+    records = store_module.CandidateStore(path, read_only=True).all()
+    assert {row["candidate_id"] for row in records} == {"seed", report["created"]}
+    assert all(store_module._STORE_RECORD_KEY not in row for row in records)
+    from console_runtime.goal_ledger import GoalLedgerStore
+    assert GoalLedgerStore._load_candidates(path) == {row["candidate_id"]: row for row in records}
+    before_attack = path.read_bytes()
+    leaked = program.replace('sys.path[:0] = [str(root / "console"), str(root)]',
+        'sys.path[:0] = ' + repr([str(ROOT / "console"), str(ROOT)]))
+    rejected = subprocess.run([sys.executable, "-I", "-B", "-c", leaked, str(old), str(path)],
+        cwd=tmp_path, capture_output=True, text=True)
+    assert rejected.returncode != 0 and "AssertionError" in rejected.stderr
+    assert path.read_bytes() == before_attack
+
+
+@pytest.mark.parametrize("stage,expected", [
+    ("before_replace", "UNCHANGED_BEFORE"), ("after_replace", "EXPECTED_AFTER"),
+    ("unknown", "UNKNOWN_EFFECT"), ("equal_digest", "EFFECT_ALREADY_SATISFIED")])
+def test_durable_flatten_crash_recovery(tmp_path, monkeypatch, stage, expected):
+    from types import SimpleNamespace
+    from console_runtime import installation as install
+    from test_candidate_store_write_fence import make_control
+    manager, path, _ = make_control(tmp_path, monkeypatch)
+    record = manager.establish_guard()
+    record["pending"] = {"id": "f" * 32, "kind": "stop", "before": record["current"],
+        "target": record["current"], "stage": "intent", "retirement": {}}
+    manager.save(record)
+    raw = b'{"candidate_id":"B"}\n{"candidate_id":"A"}\n'
+    if stage == "equal_digest":
+        raw = maintenance.flatten_bytes(raw)
+    path.write_bytes(raw)
+    monkeypatch.setattr(manager, "_retained_owner", lambda *args: None)
+    monkeypatch.setattr(manager, "observe_v2", lambda _: {"status": "INSTALLED_STOPPED"})
+    class Crash(BaseException):
+        pass
+    original = maintenance.replace_flattened
+    def interrupted(path, **kwargs):
+        # Actual persisted and reread operation, before any replacement syscall.
+        operation = manager.read()["guard"]["operation"]
+        assert operation == kwargs["operation"]
+        if stage in ("after_replace", "unknown"):
+            original(path, **kwargs)
+        if stage == "unknown":
+            path.write_bytes(b'unexpected bytes')
+        raise Crash(stage)
+    monkeypatch.setattr(maintenance, "replace_flattened", interrupted)
+    with pytest.raises(Crash):
+        manager.flatten_selected(runtime_owner=object(), controller_identity={})
+    recovered = install.Installation(manager.root, scheduler=SimpleNamespace(observe=lambda _: {
+        "identity": record["current"]["task_identity"], "enabled": False, "instances": [], "state": 3}))
+    monkeypatch.setattr(install.windows, "listener_pids", lambda _: [])
+    operation = recovered.read()["guard"]["operation"]
+    actual = maintenance.observe_store(path)
+    assert maintenance.replacement_effect(operation["before"], operation["expected_after_sha256"], actual) == expected
+    if stage == "unknown":
+        with pytest.raises(install.InstallationError, match="REPLACE_EFFECT_UNKNOWN"):
+            recovered.recover_control(expected_operation_id="f" * 32)
+        assert recovered.read()["guard"]["mode"] == "RECOVERY_REQUIRED"
+        assert recovered.read()["guard"]["operation"] == operation
+    else:
+        result = recovered.recover_control(expected_operation_id="f" * 32)
+        assert result["activation_authorized"] is False
+        assert recovered.read()["guard"]["mode"] == "WRITE_BLOCKED"
+        assert recovered.read()["guard"]["operation"] is None
+    if stage in ("before_replace", "equal_digest"):
+        assert path.read_bytes() == raw

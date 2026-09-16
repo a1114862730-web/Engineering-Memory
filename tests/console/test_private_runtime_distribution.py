@@ -179,14 +179,50 @@ def test_manifest_is_exact_windows_cp311_binary_input_contract():
     assert manifest["python"]["version"] == "3.11.9"
     assert manifest["python"]["sha256"] == (
         "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b")
-    assert len(manifest["application_files"]) == 86
+    assert len(manifest["application_files"]) == 87
     assert {"console/console_runtime/installation.py",
+            "console/console_runtime/candidate_store_maintenance.py",
             "console/console_runtime/windows_installation.py",
             "console/console_runtime/artifact_verification.py"}.issubset(
                 {item["path"] for item in manifest["application_files"]})
     assert len(manifest["dependencies"]) == 33
     assert all(item["artifact_filename"].endswith(".whl")
                for item in manifest["dependencies"])
+
+
+def test_private_materialized_application_imports_maintenance_without_checkout(tmp_path, monkeypatch):
+    import sys
+    manifest = _manifest()
+    staging = tmp_path / "private-artifact"
+    staging.mkdir()
+    # Exercise the existing materializer on the exact current construction bytes.
+    # Git-bound release packaging remains a post-commit gate.
+    monkeypatch.setattr(builder, "_git_file", lambda root, commit, path: (REPOSITORY / path).read_bytes())
+    builder._materialize_source(REPOSITORY, COMMIT, manifest, staging)
+    (staging / "python311._pth").write_text("fixture")
+    (staging / "python311.zip").write_bytes(b"fixture")
+    (staging / "python.exe").write_bytes(b"fixture")
+    builder._configure_embedded_python(staging)
+    assert "console" in (staging / "python311._pth").read_text().splitlines()
+    program = '''
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root / "console"), str(root)]
+from console_runtime import candidate_store_maintenance, installation, mcp_server
+for module in (candidate_store_maintenance, installation, mcp_server):
+    assert Path(module.__file__).resolve().is_relative_to(root)
+assert candidate_store_maintenance.scan_bytes(b"")["legacy_safe"]
+print("PRIVATE_APPLICATION_IMPORTS_PASS")
+'''
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(staging)],
+        cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "PRIVATE_APPLICATION_IMPORTS_PASS"
+    missing = staging / "console/console_runtime/candidate_store_maintenance.py"
+    missing.unlink()
+    rejected = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(staging)],
+        cwd=tmp_path, capture_output=True, text=True)
+    assert rejected.returncode != 0
 
 
 def test_manifest_includes_generic_stdio_connector_closed_set():

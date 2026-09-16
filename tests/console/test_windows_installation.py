@@ -17,6 +17,57 @@ from console_runtime.gateway_lifecycle import _task_xml
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows platform backend")
 
 
+@pytest.mark.parametrize("failure", ["create", "set", "assign", "none"])
+def test_single_child_job_failure_is_diagnostic_only(monkeypatch, failure):
+    calls = []
+    class Function:
+        def __init__(self, name, result): self.name, self.result = name, result
+        def __call__(self, *args):
+            calls.append(self.name)
+            return self.result
+    class Kernel:
+        CreateJobObjectW = Function("create", 0 if failure == "create" else 77)
+        SetInformationJobObject = Function("set", 0 if failure == "set" else 1)
+        AssignProcessToJobObject = Function("assign", 0 if failure == "assign" else 1)
+        CloseHandle = Function("close", 1)
+    monkeypatch.setattr(windows.ctypes, "WinDLL", lambda *a, **kw: Kernel())
+    job = windows.ChildJob()
+    assert job.assign(99) == (failure == "none")
+    assert bool(job.diagnostic) == (failure != "none")
+    if failure == "none":
+        with pytest.raises(windows.WindowsInstallationError, match="SINGLE_CHILD"):
+            job.assign(100)
+    job.close()
+    assert "close" in calls if failure != "create" else "close" not in calls
+
+
+def test_suspended_child_denies_null_or_mismatched_stop_identity():
+    from types import SimpleNamespace
+    child = windows.SuspendedApplicationChild.__new__(windows.SuspendedApplicationChild)
+    identity = {"pid": 22, "creation_time": 100, "executable": "C:/fixture/pythonw.exe", "owner_sid": "fixture"}
+    child.observer = SimpleNamespace(identity=lambda: identity, exited=lambda: False)
+    child.resumed = False
+    for value in (None, {"process": {**identity, "creation_time": 101}}):
+        with pytest.raises(windows.WindowsInstallationError, match="STOP_IDENTITY_UNAVAILABLE"):
+            child.resume(value)
+    assert not child.resumed
+
+
+def test_token_profile_locator_closes_handle_and_ignores_home(tmp_path, monkeypatch):
+    import win32profile
+    import win32security
+    events = []
+    class Token:
+        def Close(self): events.append("closed")
+    token = Token()
+    monkeypatch.setattr(win32security, "OpenProcessToken", lambda *args: token)
+    monkeypatch.setattr(win32profile, "GetUserProfileDirectory", lambda actual: str(tmp_path) if actual is token else "wrong")
+    monkeypatch.setenv("USERPROFILE", "untrusted-relative")
+    monkeypatch.delenv("HOME", raising=False)
+    assert windows.current_profile_directory() == tmp_path
+    assert events == ["closed"]
+
+
 def test_owner_lock_probe_is_read_only_and_observes_real_os_lock(tmp_path):
     from runtime.writer_lock import WriterLock
     path = tmp_path / 'missing' / 'writer.lock'

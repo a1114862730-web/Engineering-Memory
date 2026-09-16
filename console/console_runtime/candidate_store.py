@@ -500,14 +500,24 @@ class CandidateStore:
             raise CandidateStoreReadOnlyError(
                 "CANDIDATE_STORE_READ_ONLY: mutation is forbidden")
         with self._thread_lock:
-            lock = self._acquire_process_lock()
+            from .installation import candidate_mutation_context
+            context = candidate_mutation_context(self._path)
+            caller_lock_dir = self._lock_dir
+            if context is not None:
+                self._lock_dir = context["lock_root"]
+            lock = None
             try:
+                lock = self._acquire_process_lock()
                 self._load()
+                if candidate_mutation_context(self._path) != context:
+                    raise CandidateStoreReadOnlyError("PRODUCTION_CONTROL_CHANGED")
                 self._truncate_partial_tail()
                 self._compact_if_needed()
                 yield
             finally:
-                lock.release()
+                if lock is not None:
+                    lock.release()
+                self._lock_dir = caller_lock_dir
 
     # ---- 查询 ----
     def get(self, candidate_id):

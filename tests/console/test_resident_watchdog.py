@@ -23,6 +23,46 @@ from console_runtime import resident  # noqa: E402
 CONSOLE_DIR = Path(__file__).resolve().parents[2] / "console"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell installer logic")
+@pytest.mark.parametrize("explicit", [False, True])
+def test_active_installation_refuses_installer_before_all_side_effects(tmp_path, explicit):
+    home = tmp_path / "home"
+    home.mkdir()
+    control = tmp_path / "explicit-control" if explicit else home / ".emh-installation"
+    control.mkdir()
+    (control / "selection.json").write_text('{"synthetic":true}')
+    script = r'''
+$ErrorActionPreference = 'Stop'
+$script:effects = 0
+function New-Item { $script:effects++; throw 'SIDE_EFFECT_DIRECTORY' }
+function Set-Content { $script:effects++; throw 'SIDE_EFFECT_CONTENT' }
+function Start-Process { $script:effects++; throw 'SIDE_EFFECT_PROCESS' }
+function schtasks.exe { $script:effects++; throw 'SIDE_EFFECT_TASK' }
+try { & $env:EMH_TEST_INSTALLER; throw 'INSTALLER_DID_NOT_REFUSE' }
+catch {
+    if ($_.Exception.Message -ne 'EMH_PROTECTED_INSTALLATION_ACTIVE_LEGACY_INSTALLER_REFUSED') { throw }
+}
+if ($script:effects -ne 0) { throw 'SIDE_EFFECT_OBSERVED' }
+'ZERO_SIDE_EFFECTS'
+'''
+    environment = dict(os.environ, USERPROFILE=str(home), EMH_TEST_INSTALLER=str(CONSOLE_DIR / "install_emh_autostart.ps1"))
+    environment.pop("EMH_CONTROL_ROOT", None)
+    if explicit:
+        environment["EMH_CONTROL_ROOT"] = str(control)
+    # Establish the host's own per-profile folders before measuring the installer.
+    carrier = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "'CARRIER_READY'"],
+        env=environment, capture_output=True, text=True, timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    assert carrier.returncode == 0 and carrier.stdout.strip() == "CARRIER_READY"
+    before = sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*"))
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        env=environment, capture_output=True, text=True, timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ZERO_SIDE_EFFECTS"
+    assert before == sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*"))
+
+
 # ---------------------------------------------------------------------------
 # 工具
 # ---------------------------------------------------------------------------

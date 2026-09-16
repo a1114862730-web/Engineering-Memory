@@ -1,0 +1,273 @@
+"""Deterministic production fence attacks against isolated, synthetic stores."""
+import copy
+from contextlib import nullcontext
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
+from console_runtime import installation as install
+from console_runtime import candidate_store as module
+from runtime.writer_lock import WriterLock
+
+
+def make_control(tmp_path, monkeypatch):
+    root = tmp_path / "control"
+    root.mkdir()
+    data = tmp_path / "product"
+    run = data / "console" / "run"
+    run.mkdir(parents=True)
+    artifact = root / "artifacts" / ("a" * 64)
+    artifact.mkdir(parents=True)
+    selected = {"selection_id": "b" * 32, "artifact": {"archive_sha256": "a" * 64,
+        "manifest_sha256": "c" * 64}, "layout": "legacy",
+        "roots": {"install_root": str(artifact), "resource_root": str(artifact),
+            "data_root": str(data), "runtime_root": str(run), "config_root": str(run)},
+        "task_name": "ISOLATED-TASK", "task_identity": "d" * 64, "port": 19191,
+        "delegation_mode": "MANUAL", "projection_restore": False,
+        "release_order": 1, "locator_path": str(tmp_path / "locator.json")}
+    record = {"version": install.VERSION, "owner_sid": "synthetic-owner", "current": selected,
+              "pending": None, "release_floor": 1}
+    monkeypatch.setattr(install.windows, "current_sid", lambda: "synthetic-owner")
+    monkeypatch.setattr(install.windows, "path_guard", lambda path: nullcontext())
+    monkeypatch.setenv("EMH_CONTROL_ROOT", str(root))
+    install.atomic_record(root / install.RECORD, record)
+    manager = install.Installation(root, scheduler=object())
+    return manager, run / "candidates.jsonl", record
+
+
+@pytest.fixture
+def control(tmp_path, monkeypatch):
+    return make_control(tmp_path, monkeypatch)
+
+
+def writable(manager):
+    record = manager.establish_guard()
+    record["guard"]["mode"] = "V2_WRITABLE"
+    manager.save(record)
+    return record
+
+
+def create(store):
+    return store.create(candidate_type="RUNTIME_OBSERVATION", project_id="project:fixture",
+        room_id="room:fixture", claim="synthetic", claim_domain="INTERPRETATION",
+        evidence={"source": "synthetic"}, intake_source={"source_store": "fixture"})
+
+
+def test_stage_a_guard_absent_and_alternate_path(control):
+    manager, path, _ = control
+    with pytest.raises(install.InstallationError, match="PRODUCTION_GUARD_NOT_ESTABLISHED"):
+        create(module.CandidateStore(path))
+    assert not path.exists()
+    alternate = path.parents[2] / "candidates" / "candidates.jsonl"
+    with pytest.raises(install.InstallationError, match="ALTERNATE_PRODUCTION"):
+        create(module.CandidateStore(alternate))
+
+
+def test_minimal_environment_explicit_scratch_routes(tmp_path, monkeypatch):
+    for key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "EMH_CONTROL_ROOT",
+                "EMH_INSTALL_ROOT", "EMH_DATA_ROOT", "EMH_RUNTIME_ROOT", "EMH_CONFIG_ROOT"):
+        monkeypatch.delenv(key, raising=False)
+    for variable, leaf in (("EMH_CANONICAL_ROOT", "canonical"), ("EMH_RUN_DIR", "run"),
+                           ("EMH_READMODEL_DIR", "readmodel")):
+        route = tmp_path / "scratch" / leaf
+        route.mkdir(parents=True)
+        monkeypatch.setenv(variable, str(route))
+    profile = tmp_path / "synthetic-profile"
+    profile.mkdir()
+    monkeypatch.setattr(install.windows, "current_profile_directory", lambda: profile)
+    path = tmp_path / "scratch" / "run" / "candidates.jsonl"
+    assert create(module.CandidateStore(path))["candidate_id"]
+    alias = tmp_path / "linked-copy.jsonl"
+    os.link(path, alias)
+    before = path.read_bytes()
+    with pytest.raises(install.InstallationError, match="STORE_PATH_ALIAS_REJECTED"):
+        create(module.CandidateStore(path))
+    assert path.read_bytes() == alias.read_bytes() == before
+
+
+@pytest.mark.parametrize("relative", ["product/console/run/candidates.jsonl", "state/data/candidates/candidates.jsonl", "unknown.jsonl"])
+def test_minimal_environment_unresolved_role_denies(tmp_path, monkeypatch, relative):
+    for key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "EMH_CONTROL_ROOT",
+                "EMH_CANONICAL_ROOT", "EMH_RUN_DIR", "EMH_READMODEL_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    def unavailable():
+        raise RuntimeError("Could not determine home directory.")
+    monkeypatch.setattr(install.windows, "current_profile_directory", unavailable)
+    path = tmp_path / relative
+    with pytest.raises(install.InstallationError, match="PRODUCTION_CONTROL_UNAVAILABLE"):
+        create(module.CandidateStore(path))
+    assert not path.exists()
+
+
+def test_minimal_environment_explicit_control_consumed_exactly(control, monkeypatch):
+    manager, path, _ = control
+    for key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(install, "default_control_root", lambda: pytest.fail("explicit root takes priority"))
+    writable(manager)
+    assert install.candidate_mutation_context(path)["control_root"] == str(manager.root)
+    assert create(module.CandidateStore(path))["candidate_id"]
+
+
+@pytest.mark.parametrize("guard", ["absent", "blocked"])
+def test_minimal_environment_known_production_stays_fenced(control, monkeypatch, guard):
+    manager, path, _ = control
+    for key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+        monkeypatch.delenv(key, raising=False)
+    if guard == "blocked":
+        manager.establish_guard()
+    expected = "PRODUCTION_GUARD_NOT_ESTABLISHED" if guard == "absent" else "PRODUCTION_WRITE_BLOCKED"
+    with pytest.raises(install.InstallationError, match=expected):
+        create(module.CandidateStore(path))
+    assert not path.exists()
+
+
+def test_explicit_scratch_routes_do_not_bypass_known_installation(control, monkeypatch):
+    manager, path, _ = control
+    monkeypatch.delenv("EMH_CONTROL_ROOT")
+    monkeypatch.setattr(install, "default_control_root", lambda: manager.root)
+    data = path.parents[2]
+    for variable, leaf in (("EMH_CANONICAL_ROOT", "canonical"), ("EMH_RUN_DIR", "run"),
+                           ("EMH_READMODEL_DIR", "readmodel")):
+        (data / leaf).mkdir(exist_ok=True)
+        monkeypatch.setenv(variable, str(data / leaf))
+    with pytest.raises(install.InstallationError, match="ALTERNATE_PRODUCTION_STORE_DENIED"):
+        create(module.CandidateStore(data / "run" / "candidates.jsonl"))
+
+
+@pytest.mark.parametrize("root", ["", "relative", "missing", "corrupt"])
+def test_explicit_invalid_control_denies_scratch(tmp_path, monkeypatch, root):
+    value = str(tmp_path / root) if root in ("missing", "corrupt") else root
+    if root == "corrupt":
+        Path(value).mkdir()
+        (Path(value) / install.RECORD).write_bytes(b"{")
+        monkeypatch.setattr(install.windows, "path_guard", lambda path: nullcontext())
+    monkeypatch.setenv("EMH_CONTROL_ROOT", value)
+    with pytest.raises(install.InstallationError):
+        create(module.CandidateStore(tmp_path / "scratch.jsonl"))
+    assert not (tmp_path / "scratch.jsonl").exists()
+
+
+def test_production_ignores_caller_lock_and_compaction_file_id(control, tmp_path, monkeypatch):
+    manager, path, _ = control
+    writable(manager)
+    other = tmp_path / "wrong-lock"
+    store = module.CandidateStore(path, lock_root=other)
+    first = create(store)
+    assert not other.exists()
+    assert (path.parent / (".%s.lock" % path.name) / "writer.lock").exists()
+    before = path.stat().st_ino
+    monkeypatch.setattr(store, "_compact_if_needed", store._compact)
+    store.update(first["candidate_id"], status="FAILED")
+    assert path.stat().st_ino != before
+    assert install.candidate_mutation_context(path)["lock_root"] == str(path.parent / ".candidates.jsonl.lock")
+
+
+@pytest.mark.parametrize("mode", ["WRITE_BLOCKED", "LEGACY_ACTIVE", "RECOVERY_REQUIRED"])
+def test_blocked_modes_deny_before_data_io(control, monkeypatch, mode):
+    manager, path, _ = control
+    record = writable(manager)
+    create(module.CandidateStore(path))
+    before = path.read_bytes()
+    record["guard"]["mode"] = mode
+    manager.save(record)
+    store = module.CandidateStore(path)
+    monkeypatch.setattr(store, "_load", lambda: pytest.fail("load before precheck"))
+    with pytest.raises(install.InstallationError, match="PRODUCTION_WRITE_BLOCKED"):
+        create(store)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("tail", [False, True])
+def test_block_after_precheck_prevents_recovery_compaction_and_business(control, monkeypatch, tail):
+    manager, path, _ = control
+    writable(manager)
+    store = module.CandidateStore(path)
+    create(store)
+    if tail:
+        with path.open("ab") as handle:
+            handle.write(module._CHAINED_RECORD_PREFIX)
+    else:
+        monkeypatch.setattr(module, "_COMPACTION_DELTA_RECORDS", 1)
+    store._load()
+    assert store._partial_tail if tail else store._delta_records >= module._COMPACTION_DELTA_RECORDS
+    before = path.read_bytes()
+    entered, proceed = threading.Event(), threading.Event()
+    original = store._acquire_process_lock
+    def delayed():
+        entered.set()
+        assert proceed.wait(5)
+        return original()
+    monkeypatch.setattr(store, "_acquire_process_lock", delayed)
+    calls = {"truncate": 0, "compact": 0, "business": 0}
+    monkeypatch.setattr(store, "_truncate_partial_tail", lambda: calls.__setitem__("truncate", calls["truncate"] + 1))
+    monkeypatch.setattr(store, "_compact_if_needed", lambda: calls.__setitem__("compact", calls["compact"] + 1))
+    errors = []
+    def writer():
+        try:
+            with store._mutation():
+                calls["business"] += 1
+        except Exception as exc:
+            errors.append(exc)
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert entered.wait(5)
+    record = manager.read()
+    record["guard"]["mode"] = "WRITE_BLOCKED"
+    record["guard"]["revision"] += 1
+    manager.save(record)
+    proceed.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], install.InstallationError)
+    assert calls == {"truncate": 0, "compact": 0, "business": 0}
+    assert path.read_bytes() == before
+
+
+def test_admitted_writer_drains_only_after_same_lock_released(control, monkeypatch):
+    manager, path, _ = control
+    writable(manager)
+    store = module.CandidateStore(path)
+    admitted, finish, published, drained = (threading.Event() for _ in range(4))
+    errors = []
+    old_truncate = store._truncate_partial_tail
+    def pause_after_admission():
+        admitted.set()
+        assert finish.wait(5)
+        old_truncate()
+    monkeypatch.setattr(store, "_truncate_partial_tail", pause_after_admission)
+    save = manager.save
+    def publish(record):
+        save(record)
+        published.set()
+    monkeypatch.setattr(manager, "save", publish)
+    def writer():
+        try:
+            create(store)
+        except Exception as exc:
+            errors.append(exc)
+    def block():
+        try:
+            manager.block_writes()
+            drained.set()
+        except Exception as exc:
+            errors.append(exc)
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert admitted.wait(5)
+    blocker = threading.Thread(target=block)
+    blocker.start()
+    assert published.wait(5)
+    assert not drained.is_set()
+    finish.set()
+    thread.join(5)
+    blocker.join(5)
+    assert not errors and drained.is_set()
+    assert len(module.CandidateStore(path, read_only=True).all()) == 1
+    with pytest.raises(install.InstallationError, match="PRODUCTION_WRITE_BLOCKED"):
+        create(store)

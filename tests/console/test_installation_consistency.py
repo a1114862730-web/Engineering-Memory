@@ -18,6 +18,303 @@ from console_runtime.distribution import DistributionRoots
 from console_runtime.paths import ResolvedEmhRoots
 
 
+@pytest.fixture
+def guard_control(tmp_path, monkeypatch):
+    from test_candidate_store_write_fence import make_control
+    manager, path, original = make_control(tmp_path, monkeypatch)
+    record = manager.establish_guard()
+    return manager, path, original, record
+
+
+def test_guard_migration_closed_schema_and_no_v1_downgrade(guard_control):
+    manager, path, original, record = guard_control
+    assert record["version"] == install.VERSION_V2
+    assert record["guard"]["mode"] == "WRITE_BLOCKED"
+    assert record["guard"]["controller"] == original["current"]
+    assert manager.establish_guard() == record
+    assert not path.exists()
+    for mode in ("QUIESCENT", "ROLLBACK_EXCLUSIVE", "FLATTENED", "ACTIVATING_LEGACY"):
+        invalid = copy.deepcopy(record)
+        invalid["guard"]["mode"] = mode
+        with pytest.raises(install.InstallationError, match="CONTROL_GUARD_INVALID"):
+            install.validate_guard(invalid)
+    invalid = copy.deepcopy(record)
+    invalid["guard"]["extra"] = True
+    with pytest.raises(install.InstallationError):
+        install.validate_guard(invalid)
+    # The frozen V1 reader's exact version gate cannot accept V2.
+    import subprocess
+    source = subprocess.run(["git", "show", "b9c7e7af4f897c4753c4594625639e8a400c33a7:console/console_runtime/installation.py"],
+        cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    namespace = {"__name__": "console_runtime._legacy_guard_test", "__package__": "console_runtime"}
+    exec(compile(source, "exact-legacy-installation.py", "exec"), namespace)
+    with pytest.raises(namespace["InstallationError"], match="UNSUPPORTED_CONTROL_RECORD_VERSION"):
+        namespace["Installation"](manager.root, scheduler=object()).read()
+
+
+def test_child_environment_final_override_and_separate_argv(guard_control):
+    manager, _, _, record = guard_control
+    selection = record["current"]
+    environment = install.child_environment(selection, manager.root, {"EMH_CONTROL_ROOT": "WRONG", "KEEP": "yes"})
+    assert environment["EMH_CONTROL_ROOT"] == str(manager.root)
+    assert environment["KEEP"] == "yes"
+    controller = install.controller_launch_spec(record["guard"]["controller"], manager.root)
+    child = install.child_launch_spec(selection, manager.root, "e" * 32)
+    assert controller != child
+    assert controller[1:4] == ["-I", "-B", "-m"]
+    assert child[1:4] == ["-I", "-B", "-c"]
+    with pytest.raises(install.InstallationError, match="STOP_IDENTITY_UNAVAILABLE"):
+        install.child_launch_spec(selection, manager.root, None)
+
+
+def test_v1_mutation_entrypoints_cannot_rewrite_v2_controller(guard_control, monkeypatch):
+    manager, _, _, record = guard_control
+    monkeypatch.setattr(manager, "_transfer_eligibility", lambda **kw: pytest.fail("V1 transfer entered"))
+    with pytest.raises(install.InstallationError, match="V2_APPLICATION_SELECTION_REQUIRED"):
+        manager.select()
+    with pytest.raises(install.InstallationError, match="V2_CONTROL_RECOVERY_REQUIRED"):
+        manager.abort()
+    assert manager.read() == record
+
+
+def test_runtime_owner_requires_retained_object_and_full_identity(guard_control, monkeypatch):
+    manager, _, _, record = guard_control
+    identity = {"pid": os.getpid(), "creation_time": 17, "executable": str(ROOT / "pythonw.exe"), "owner_sid": "synthetic-owner"}
+    lock = install.WriterLock(str(manager.root / "runtime-owner"))
+    lock.acquire()
+    manager._runtime_owner = lock
+    manager._controller_identity = identity
+    class Handle:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def identity(self): return identity
+        def exited(self): return False
+    monkeypatch.setattr(install.windows, "ProcessHandle", lambda _pid: Handle())
+    try:
+        manager._retained_owner(lock, identity)
+        with pytest.raises(install.InstallationError, match="EXACT_RETAINED"):
+            manager._retained_owner(install.WriterLock(lock.data_dir), identity)
+        with pytest.raises(install.InstallationError, match="RUNTIME_OWNER_STILL_ACTIVE"):
+            manager._assert_no_runtime_owner()
+        assert record["guard"]["production"]["lock_root"] != lock.data_dir
+    finally:
+        lock.release()
+    with pytest.raises(install.InstallationError):
+        manager._retained_owner(lock, identity)
+
+
+@pytest.mark.parametrize("attack", ["none", "wrong-parent", "controller-dead", "pid-reuse", "argv", "listener", "artifact"])
+def test_controller_child_ownership_predicate(guard_control, monkeypatch, attack):
+    manager, _, _, record = guard_control
+    controller = record["guard"]["controller"]
+    application = record["current"]
+    owner = {"pid": 101, "creation_time": 1001, "executable": str(install._roots(controller).install_root / "pythonw.exe"), "owner_sid": "synthetic-owner"}
+    child = {**owner, "pid": 102, "creation_time": 1002}
+    incarnation = "e" * 32
+    runtime = {"version": install.VERSION_V2, "controller": owner, "application": child,
+        "incarnation": incarnation, "control_root": str(manager.root), "selection_id": application["selection_id"],
+        "launch_control_revision": 1, "controller_artifact": controller["artifact"], "application_artifact": application["artifact"]}
+    if attack == "artifact":
+        runtime["application_artifact"] = {"archive_sha256": "0" * 64, "manifest_sha256": "0" * 64}
+    install.atomic_record(manager.root / install.RUNTIME_RECORD_V2, runtime)
+    install.atomic_record(manager.root / install.LAUNCH_INTENT, {
+        "operation_id": "f" * 32, "selection_id": application["selection_id"],
+        "application_artifact": application["artifact"], "launch_incarnation": incarnation,
+        "expected_child_spec": install.child_launch_spec(application, manager.root, incarnation),
+        "controller_identity": owner, "control_revision": 1, "status": "LAUNCH_COMPLETE"})
+    install.atomic_record(manager.root / install.RUNTIME_RECORD, {"version": install.VERSION,
+        "selection_id": application["selection_id"], "incarnation": incarnation, "process": child})
+    spec = install.controller_launch_spec(controller, manager.root)
+    task = {"identity": controller["task_identity"], "instances": [{"engine_pid": 101}], "state": 4,
+        "actions": [{"path": spec[0], "arguments": spec[1:]}]}
+    manager.scheduler = SimpleNamespace(observe=lambda _: task)
+    monkeypatch.setattr(install.windows, "listener_pids", lambda _: [999] if attack == "listener" else [102])
+    class Handle:
+        def __init__(self, pid):
+            if pid == 101 and attack == "controller-dead": raise install.windows.ProcessNotRunning()
+            self.pid, self.sid = pid, "synthetic-owner"
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def exited(self): return False
+        def identity(self):
+            result = copy.deepcopy(owner if self.pid == 101 else child)
+            if attack == "pid-reuse" and self.pid == 102: result["creation_time"] += 1
+            return result
+    monkeypatch.setattr(install.windows, "ProcessHandle", Handle)
+    monkeypatch.setattr(install.windows, "process_details", lambda pid: {"parent_pid": 999 if attack == "wrong-parent" else 101,
+        "argv": spec if pid == 101 else [] if attack == "argv" else install.child_launch_spec(application, manager.root, incarnation)})
+    observed = manager.observe_v2(record)
+    assert observed["status"] == ("RUNNING" if attack == "none" else "OWNERSHIP_CONFLICT")
+    # Revision is correlation, not an identity/stop predicate.
+    record["guard"]["revision"] += 1
+    assert manager.observe_v2(record)["status"] == observed["status"]
+
+
+def test_scheduler_suppression_identity_change_is_not_adopted(guard_control):
+    manager, _, _, _ = guard_control
+    calls = []
+    state = {"identity": "a" * 64, "enabled": True}
+    def enable(name, identity, value):
+        calls.append((name, identity, value))
+        state.update(identity="b" * 64, enabled=False)
+    manager.scheduler = SimpleNamespace(observe=lambda name: dict(state), enable=enable)
+    with pytest.raises(install.InstallationError, match="TASK_OWNERSHIP_CONFLICT"):
+        manager.suppress_task("ISOLATED")
+    assert calls == [("ISOLATED", "a" * 64, False)]
+
+
+@pytest.mark.parametrize("attack", ["none", "stop-consumed-still-alive", "job-failure", "spawn-before-assignment",
+    "CRASH_BEFORE_SPAWN", "CRASH_AFTER_SPAWN_BEFORE_RUNTIME_RECORD",
+    "CRASH_AFTER_RUNTIME_RECORD_BEFORE_RESUME", "CRASH_AFTER_RESUME_BEFORE_READY"])
+def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkeypatch, attack):
+    manager, path, _, record = guard_control
+    record["guard"]["mode"] = "V2_WRITABLE"
+    record["pending"] = {"id": "a" * 32, "kind": "start", "before": record["current"],
+        "target": record["current"], "stage": "intent", "retirement": {}}
+    manager.save(record)
+    selected = record["current"]
+    owner = {"pid": os.getpid(), "creation_time": 1001,
+        "executable": str(install._roots(selected).install_root / "pythonw.exe"), "owner_sid": "synthetic-owner"}
+    child_identity = {**owner, "pid": os.getpid() + 100000, "creation_time": 1002}
+    monkeypatch.setattr(install.sys, "executable", owner["executable"])
+    monkeypatch.setattr(manager, "_verify", lambda selection: None)
+    monkeypatch.setattr(manager, "_verify_stores", lambda selection: None)
+    monkeypatch.setattr(install, "application_write_mode", lambda selection: "V2_WRITABLE")
+    monkeypatch.setattr(install.windows, "listener_pids", lambda port: [])
+    spec = install.controller_launch_spec(selected, manager.root)
+    task = {"identity": selected["task_identity"], "state": 4, "enabled": True, "instances": [{"engine_pid": os.getpid()}],
+        "actions": [{"path": spec[0], "arguments": spec[1:]}]}
+    manager.scheduler = SimpleNamespace(observe=lambda _: task)
+    owner_handle = SimpleNamespace(identity=lambda: owner, exited=lambda: False)
+    monkeypatch.setattr(install.windows, "ProcessHandle", lambda pid: nullcontext(owner_handle))
+    manager._controller_identity = owner
+    manager._runtime_owner = install.WriterLock(str(manager.root / "runtime-owner"))
+    manager._runtime_owner.acquire()
+    events = []
+    child_exited = False
+    request_path = path.parent / "gateway-stop.request"
+    class Observer:
+        def identity(self): return child_identity
+        def exited(self, timeout=0):
+            nonlocal child_exited
+            if timeout == 100:
+                pending = manager.read()
+                pending["pending"] = {"id": "f" * 32, "kind": "stop", "before": selected,
+                    "target": selected, "stage": "intent", "retirement": {}}
+                manager.save(pending)
+                return False
+            if timeout == 30000:
+                request = install.read_record(request_path)
+                assert request["process"] == child_identity
+                assert set(request) == {"version", "selection_id", "incarnation", "process", "operation_id", "request"}
+                runtime = {**install.read_record(manager.root / install.RUNTIME_RECORD), "control_root": str(manager.root)}
+                assert install.matching_stop_request(request_path, runtime)
+                request_path.unlink()  # Consumption is not an exit oracle.
+                child_exited = attack != "stop-consumed-still-alive"
+                return child_exited
+            return child_exited
+    class Child:
+        def __init__(self, argv, env, cwd):
+            events.append("spawn")
+            intent = install.read_record(manager.root / install.LAUNCH_INTENT)
+            assert intent["status"] == "LAUNCH_PENDING"
+            assert intent["expected_child_spec"] == argv
+            assert intent["operation_id"] == record["pending"]["id"]
+            assert env["EMH_CONTROL_ROOT"] == str(manager.root)
+            self.observer, self.process = Observer(), 77
+        def resume(self, identity):
+            assert identity and identity["process"] == child_identity
+            events.append("resume")
+        def close(self): events.append("close-child")
+    class Job:
+        diagnostic = "ASSIGN_JOB_FAILED"
+        def assign(self, process):
+            if attack == "spawn-before-assignment":
+                raise OSError("synthetic assignment crash")
+            return attack != "job-failure"
+        def close(self): events.append("close-job")
+    monkeypatch.setattr(install.windows, "SuspendedApplicationChild", Child)
+    monkeypatch.setattr(install.windows, "ChildJob", Job)
+    monkeypatch.setattr(manager, "observe_v2", lambda record, **kw: {"status": "INSTALLED_STOPPED" if child_exited else "RUNNING"})
+    class Crash(BaseException):
+        pass
+    def checkpoint(stage):
+        if stage == attack:
+            raise Crash(stage)
+    monkeypatch.setattr(install, "launch_checkpoint", checkpoint)
+    monkeypatch.setattr(install, "_wait", lambda predicate, timeout: predicate())
+    def remove(path, predicate):
+        if not predicate(install.read_record(path)): return False
+        path.unlink()
+        return True
+    monkeypatch.setattr(install.windows, "remove_matching_json", remove)
+    try:
+        if attack.startswith("CRASH_"):
+            with pytest.raises(Crash, match=attack):
+                install.run_controller(manager, record)
+            intent = install.read_record(manager.root / install.LAUNCH_INTENT)
+            assert intent["status"] == "LAUNCH_PENDING"
+            assert events.count("spawn") == (0 if attack == "CRASH_BEFORE_SPAWN" else 1)
+            assert ("resume" in events) == (attack == "CRASH_AFTER_RESUME_BEFORE_READY")
+            published = attack in ("CRASH_AFTER_RUNTIME_RECORD_BEFORE_RESUME", "CRASH_AFTER_RESUME_BEFORE_READY")
+            assert (manager.root / install.RUNTIME_RECORD_V2).exists() == published
+            # Public observation never mistakes incomplete launch for stopped/ready,
+            # even after Scheduler and listener observations have gone quiet.
+            task.update(state=3, instances=[], enabled=False)
+            assert install.observe_controller_child(manager, manager.read())["reason"] == "UNKNOWN_RESIDUE"
+            monkeypatch.setattr(manager, "_assert_no_runtime_owner", lambda: None)
+            with pytest.raises(install.InstallationError, match="UNKNOWN_RESIDUE"):
+                manager._resume_v2(timeout=0, expected_operation_id="a" * 32)
+            task.update(state=4, instances=[{"engine_pid": os.getpid()}], enabled=True)
+            with pytest.raises(install.InstallationError, match="UNKNOWN_RESIDUE"):
+                install.run_controller(manager, manager.read())
+            assert events.count("spawn") == (0 if attack == "CRASH_BEFORE_SPAWN" else 1)
+            return
+        if attack == "none":
+            assert install.run_controller(manager, record) == 0
+            assert not (manager.root / install.RUNTIME_RECORD_V2).exists()
+            assert not (manager.root / install.LAUNCH_INTENT).exists()
+        else:
+            with pytest.raises((install.InstallationError, OSError)):
+                install.run_controller(manager, record)
+            assert manager.read()["guard"]["mode"] == "RECOVERY_REQUIRED"
+            assert (manager.root / install.RUNTIME_RECORD_V2).exists()
+        assert events.count("spawn") == 1
+        assert ("resume" in events) == (attack in ("none", "stop-consumed-still-alive"))
+    finally:
+        manager._runtime_owner.release()
+
+
+def test_control_only_recovery_denies_live_runtime_owner(guard_control):
+    manager, _, _, record = guard_control
+    record["pending"] = {"id": "f" * 32, "kind": "stop", "before": record["current"],
+        "target": record["current"], "stage": "intent", "retirement": {}}
+    manager.save(record)
+    lock = install.WriterLock(str(manager.root / "runtime-owner"))
+    lock.acquire()
+    try:
+        with pytest.raises(install.InstallationError, match="RUNTIME_OWNER_STILL_ACTIVE"):
+            manager.recover_control(expected_operation_id="f" * 32)
+    finally:
+        lock.release()
+
+
+def test_legacy_active_rejects_v2_row_under_store_lock(guard_control, monkeypatch):
+    from test_candidate_store_write_fence import create, writable
+    from console_runtime.candidate_store import CandidateStore
+    manager, path, _, record = guard_control
+    writable(manager)
+    create(CandidateStore(path))
+    manager.block_writes()
+    monkeypatch.setattr(manager, "_retained_owner", lambda *args: None)
+    monkeypatch.setattr(manager, "observe_v2", lambda _: {"status": "INSTALLED_STOPPED"})
+    before = path.read_bytes()
+    with pytest.raises(install.InstallationError, match="LEGACY_ACTIVE_REQUIRES_PURE_LEGACY"):
+        manager.publish_write_mode("LEGACY_ACTIVE", runtime_owner=object(), controller_identity={})
+    assert path.read_bytes() == before
+    assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
+
+
 @pytest.mark.parametrize("layout", ["legacy", "split_setup"])
 def test_selected_layout_reaches_actual_mcp_application_and_same_stores(tmp_path, monkeypatch, layout):
     state = tmp_path / "state"

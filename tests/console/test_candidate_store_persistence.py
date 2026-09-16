@@ -48,6 +48,17 @@ def _v2_record_bytes(path):
                and _STORE_RECORD_KEY in json.loads(line))
 
 
+def test_release_scanner_is_stricter_than_frozen_unterminated_v2_reader(tmp_path):
+    from console_runtime.candidate_store_maintenance import scan_bytes, CORRUPT, VALID_CHAIN
+    path = tmp_path / "candidates.jsonl"
+    _create(CandidateStore(path), "SCANNER")
+    raw = path.read_bytes()
+    assert scan_bytes(raw)["physical_class"] == VALID_CHAIN
+    path.write_bytes(raw[:-1])
+    assert CandidateStore(path, read_only=True).all() == []
+    assert scan_bytes(raw[:-1])["physical_class"] == CORRUPT
+
+
 def test_create_update_queries_reopen_without_full_rewrite(tmp_path):
     path = tmp_path / "candidates.jsonl"
     store = CandidateStore(path)

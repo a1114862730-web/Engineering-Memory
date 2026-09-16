@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import uuid
 
@@ -21,9 +22,13 @@ from .distribution import DistributionRoots, standard_discovery_locator_path
 
 
 VERSION = "EMH_INSTALLATION_SELECTION_V1"
+VERSION_V2 = "EMH_INSTALLATION_SELECTION_V2"
+WRITE_MODES = frozenset(("V2_WRITABLE", "WRITE_BLOCKED", "LEGACY_ACTIVE", "RECOVERY_REQUIRED"))
 RECORD = "selection.json"
 RUNTIME_RECORD = "incarnation.json"
 TASK = "EMH-MCP-Gateway"
+RUNTIME_RECORD_V2 = "controller-child.json"
+LAUNCH_INTENT = "launch-intent.json"
 
 
 class InstallationError(RuntimeError):
@@ -79,7 +84,110 @@ def read_record(path):
 
 def default_control_root():
     # Not AppData: its ancestry may grant application capabilities write access.
-    return Path.home() / ".emh-installation"
+    try:
+        home = Path.home()
+    except RuntimeError:
+        # Minimal supported Windows CLI environments need not carry HOME or
+        # USERPROFILE. The current logon token supplies the existing OS locator.
+        # Failure to obtain it is not permission to classify a store as scratch.
+        if os.name != "nt":
+            raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE")
+        try:
+            home = windows.current_profile_directory()
+        except Exception as exc:
+            raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE") from exc
+    return home / ".emh-installation"
+
+
+def production_binding(selection):
+    roots = _roots(selection)
+    path = (roots.runtime_root / "candidates.jsonl" if selection["layout"] == "legacy"
+            else roots.data_root / "candidates" / "candidates.jsonl")
+    return {"path": str(path), "lock_root": str(path.parent / (".%s.lock" % path.name))}
+
+
+def _plain_path(path):
+    """Reject unresolved aliases before assigning a storage role."""
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise InstallationError("STORE_PATH_UNRESOLVED")
+    for part in (path, *path.parents):
+        if part.exists():
+            info = part.lstat()
+            if part.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise InstallationError("STORE_PATH_ALIAS_REJECTED")
+    if path.is_file() and path.stat().st_nlink != 1:
+        raise InstallationError("STORE_PATH_ALIAS_REJECTED")
+    return windows.path_key(path)
+
+
+def candidate_mutation_context(path):
+    """Fresh production admission. An explicit invalid root never falls back."""
+    target = Path(os.path.abspath(path))
+    target_key = _plain_path(target)
+    explicit = os.environ.get("EMH_CONTROL_ROOT")
+    try:
+        root = Path(explicit) if explicit is not None else default_control_root()
+    except RuntimeError as exc:
+        raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE") from exc
+    if explicit is not None and (not explicit or not root.is_absolute() or not root.is_dir()):
+        raise InstallationError("CONTROL_ROOT_INVALID")
+    if not root.exists():
+        # Only a provably isolated temp path can operate without an Installation.
+        # This is a path role, never an opt-out flag on production callers.
+        scratch = Path(tempfile.gettempdir()).resolve()
+        if target.is_relative_to(scratch) and explicit is None:
+            return None
+        raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE")
+    with windows.path_guard(root):
+        record = Installation(root, scheduler=object()).read()
+        if not record or not record["current"]:
+            raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE")
+        selected = record["current"]
+        binding = production_binding(selected)
+        production_key = _plain_path(binding["path"])
+        if target_key != production_key:
+            roots = _roots(selected)
+            if any(target.is_relative_to(value) for value in (roots.data_root, roots.runtime_root,
+                                                              roots.install_root, roots.config_root)):
+                raise InstallationError("ALTERNATE_PRODUCTION_STORE_DENIED")
+            if target.exists() and Path(binding["path"]).exists() and os.path.samefile(target, binding["path"]):
+                raise InstallationError("STORE_PATH_ALIAS_REJECTED")
+            if target.is_relative_to(Path(tempfile.gettempdir()).resolve()):
+                return None
+            raise InstallationError("STORE_ROLE_UNRESOLVED")
+        if record["version"] != VERSION_V2:
+            raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
+        guard = record["guard"]
+        if guard["mode"] != "V2_WRITABLE" or record["pending"] is not None:
+            raise InstallationError("PRODUCTION_WRITE_BLOCKED")
+        return {**binding, "control_root": str(root), "revision": guard["revision"],
+                "selection_id": selected["selection_id"], "mode": guard["mode"]}
+
+
+def validate_guard(record):
+    guard = record["guard"]
+    if (not isinstance(guard, dict) or set(guard) != {
+            "controller", "production", "mode", "revision", "operation"}
+            or guard["mode"] not in WRITE_MODES or type(guard["revision"]) is not int
+            or guard["revision"] < 1 or record["current"] is None):
+        raise InstallationError("CONTROL_GUARD_INVALID")
+    validate_selection(guard["controller"])
+    if guard["production"] != production_binding(record["current"]):
+        raise InstallationError("PRODUCTION_BINDING_CONFLICT")
+    controller, application = guard["controller"], record["current"]
+    if (controller["task_name"] != application["task_name"]
+            or controller["task_identity"] != application["task_identity"]):
+        raise InstallationError("CONTROLLER_TASK_CONFLICT")
+    operation = guard["operation"]
+    if operation is not None:
+        if (not isinstance(operation, dict) or set(operation) != {
+                "id", "before", "expected_after_sha256", "expected_physical_class"}
+                or not _identifier(operation["id"])
+                or not artifacts.valid_digest(operation["expected_after_sha256"])
+                or operation["expected_physical_class"] != "PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT"
+                or not isinstance(operation["before"], dict)):
+            raise InstallationError("CONTROL_GUARD_OPERATION_INVALID")
 
 
 def recovery_decision(record, facts):
@@ -299,9 +407,12 @@ class Installation:
         record = read_record(self.root / RECORD)
         if record is None:
             return None
-        if record.get("version") != VERSION:
+        if record.get("version") not in (VERSION, VERSION_V2):
             raise InstallationError("UNSUPPORTED_CONTROL_RECORD_VERSION")
-        if (set(record) != {"version", "owner_sid", "current", "pending", "release_floor"}
+        required = {"version", "owner_sid", "current", "pending", "release_floor"}
+        if record["version"] == VERSION_V2:
+            required.add("guard")
+        if (set(record) != required
                 or record["owner_sid"] != windows.current_sid()
                 or type(record["release_floor"]) is not int or record["release_floor"] < 0):
             raise InstallationError("CONTROL_RECORD_INVALID")
@@ -329,7 +440,7 @@ class Installation:
                     or pending["stage"] != "intent"):
                 raise InstallationError("CONTROL_PENDING_INVALID")
             if pending["kind"] == "transfer":
-                if pending["target"]["release_order"] <= record["release_floor"]:
+                if record["version"] == VERSION and pending["target"]["release_order"] <= record["release_floor"]:
                     raise InstallationError("CONTROL_DOWNGRADE_REJECTED")
                 before = pending["before"]
                 if before and (before["selection_id"] == pending["target"]["selection_id"]
@@ -363,11 +474,18 @@ class Installation:
                     validate_process(legacy["process"])
                 else:
                     raise InstallationError("CONTROL_RETIREMENT_INVALID")
-        if record["current"] is not None and pending is None and record["release_floor"] != record["current"]["release_order"]:
+        if (record["version"] == VERSION and record["current"] is not None and pending is None
+                and record["release_floor"] != record["current"]["release_order"]):
             raise InstallationError("CONTROL_RELEASE_FLOOR_CONFLICT")
         for selection in (record["current"], pending and pending["target"], pending and pending["before"]):
             if selection is not None and windows.path_key(selection["roots"]["install_root"]) != windows.path_key(
                     self.root / "artifacts" / selection["artifact"]["archive_sha256"]):
+                raise InstallationError("ARTIFACT_OUTSIDE_PROTECTED_INSTALLATION")
+        if record["version"] == VERSION_V2:
+            validate_guard(record)
+            controller = record["guard"]["controller"]
+            if windows.path_key(controller["roots"]["install_root"]) != windows.path_key(
+                    self.root / "artifacts" / controller["artifact"]["archive_sha256"]):
                 raise InstallationError("ARTIFACT_OUTSIDE_PROTECTED_INSTALLATION")
         return record
 
@@ -385,6 +503,232 @@ class Installation:
 
     def save(self, value):
         atomic_record(self.root / RECORD, value)
+
+    def establish_guard(self):
+        """V1 migration publishes a blocked V2 record under the operation lock."""
+        with self.locked():
+            record = self.read()
+            if not record or not record["current"] or record["pending"]:
+                raise InstallationError("GUARD_REQUIRES_COMMITTED_SELECTION")
+            if record["version"] == VERSION_V2:
+                return record
+            record["version"] = VERSION_V2
+            record["guard"] = {"controller": copy.deepcopy(record["current"]),
+                "production": production_binding(record["current"]), "mode": "WRITE_BLOCKED",
+                "revision": 1, "operation": None}
+            validate_guard(record)
+            self.save(record)
+            return self.read()
+
+    def _retained_owner(self, lock, acquired_identity):
+        if (lock is not getattr(self, "_runtime_owner", None) or not lock.held
+                or windows.path_key(lock.data_dir) != windows.path_key(self.root / "runtime-owner")
+                or acquired_identity != getattr(self, "_controller_identity", None)):
+            raise InstallationError("EXACT_RETAINED_RUNTIME_OWNER_REQUIRED")
+        with windows.ProcessHandle(os.getpid()) as process:
+            if process.exited() or process.identity() != acquired_identity:
+                raise InstallationError("CONTROLLER_IDENTITY_CHANGED")
+
+    @contextmanager
+    def store_exclusive(self, record):
+        """Short-lived data lock, distinct from controller lifetime ownership."""
+        validate_guard(record)
+        lock = WriterLock(record["guard"]["production"]["lock_root"])
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                lock.acquire()
+                break
+            except WriterAlreadyActiveError:
+                if time.monotonic() >= deadline:
+                    raise InstallationError("ADMITTED_WRITER_DRAIN_TIMEOUT")
+                time.sleep(.01)
+        try:
+            fresh = self.read()
+            if (fresh["guard"]["production"] != record["guard"]["production"]
+                    or fresh["guard"]["mode"] not in ("WRITE_BLOCKED", "RECOVERY_REQUIRED")):
+                raise InstallationError("MAINTENANCE_CONTROL_CHANGED")
+            yield lock
+        finally:
+            lock.release()
+
+    def block_writes(self):
+        with self.locked():
+            record = self.read()
+            if not record or record["version"] != VERSION_V2:
+                raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
+            record["guard"]["mode"] = "WRITE_BLOCKED"
+            record["guard"]["revision"] += 1
+            self.save(record)
+        # Publication alone does not prove drain; admission owns this same lock.
+        with self.store_exclusive(record):
+            return {"mode": "WRITE_BLOCKED", "admitted_writers_drained": True}
+
+    def suppress_task(self, name):
+        observed = self.scheduler.observe(name)
+        if observed is None:
+            return {"task": name, "absent": True}
+        captured = observed["identity"]
+        self.scheduler.enable(name, captured, False)
+        after = self.scheduler.observe(name)
+        if not after or after["identity"] != captured or after["enabled"]:
+            raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+        return after
+
+    def flatten_selected(self, *, runtime_owner, controller_identity):
+        self._retained_owner(runtime_owner, controller_identity)
+        self.block_writes()
+        with self.locked():
+            record = self.read()
+            if self.observe_v2(record)["status"] != "INSTALLED_STOPPED":
+                raise InstallationError("CHILD_RETIREMENT_REQUIRED")
+            from . import candidate_store_maintenance as maintenance
+            path = Path(record["guard"]["production"]["path"])
+            with self.store_exclusive(record) as lock:
+                before = maintenance.observe_store(path)
+                payload = maintenance.flatten_bytes(path.read_bytes())
+                operation = {"id": uuid.uuid4().hex, "before": before,
+                    "expected_after_sha256": artifacts.digest_bytes(payload),
+                    "expected_physical_class": maintenance.PURE_LEGACY}
+                record["guard"]["operation"] = operation
+                record["guard"]["revision"] += 1
+                self.save(record)
+                # Reread durable intent before replace; never trust a caller token.
+                if self.read()["guard"]["operation"] != operation:
+                    raise InstallationError("DURABLE_OPERATION_BINDING_REQUIRED")
+                try:
+                    result = maintenance.replace_flattened(path, before=before,
+                        payload=payload, operation=operation, retained_lock=lock)
+                except Exception:
+                    record["guard"]["mode"] = "RECOVERY_REQUIRED"
+                    record["guard"]["revision"] += 1
+                    self.save(record)
+                    raise
+                record["guard"]["operation"] = None
+                record["guard"]["revision"] += 1
+                self.save(record)
+                return result
+
+    def publish_write_mode(self, mode, *, runtime_owner, controller_identity):
+        if mode not in ("V2_WRITABLE", "LEGACY_ACTIVE"):
+            raise InstallationError("WRITE_MODE_INVALID")
+        self._retained_owner(runtime_owner, controller_identity)
+        with self.locked():
+            record = self.read()
+            if record["pending"] or record["guard"]["operation"]:
+                raise InstallationError("PENDING_OPERATION_REQUIRES_RESUME")
+            with self.store_exclusive(record):
+                if self.observe_v2(record)["status"] != "INSTALLED_STOPPED":
+                    raise InstallationError("CHILD_RETIREMENT_REQUIRED")
+                if mode == "LEGACY_ACTIVE":
+                    from .candidate_store_maintenance import observe_store
+                    if not observe_store(record["guard"]["production"]["path"])["legacy_safe"]:
+                        raise InstallationError("LEGACY_ACTIVE_REQUIRES_PURE_LEGACY")
+                record["guard"]["mode"] = mode
+                record["guard"]["revision"] += 1
+                self.save(record)
+                return self.read()
+
+    def select_application(self, target):
+        """Queue one verified child switch; the retained controller executes it."""
+        with self.locked():
+            record = self.read()
+            if not record or record["version"] != VERSION_V2 or record["pending"]:
+                raise InstallationError("COMMITTED_V2_SELECTION_REQUIRED")
+            validate_selection(target)
+            if (target["selection_id"] == record["current"]["selection_id"]
+                    or production_binding(target) != record["guard"]["production"]
+                    or target["task_identity"] != record["guard"]["controller"]["task_identity"]
+                    or target["task_name"] != record["current"]["task_name"]
+                    or target["locator_path"] != record["current"]["locator_path"]
+                    or any(target["roots"][key] != record["current"]["roots"][key]
+                           for key in ("data_root", "runtime_root", "config_root"))):
+                raise InstallationError("APPLICATION_SELECTION_CONFLICT")
+            self._verify(target)
+            application_write_mode(target)
+            if windows.path_key(target["roots"]["install_root"]) != windows.path_key(
+                    self.root / "artifacts" / target["artifact"]["archive_sha256"]):
+                raise InstallationError("ARTIFACT_OUTSIDE_PROTECTED_INSTALLATION")
+            observed = self.observe_v2(record)
+            if observed["status"] != "RUNNING":
+                raise InstallationError("EXACT_LIVE_CONTROLLER_REQUIRED")
+            record["guard"]["mode"] = "WRITE_BLOCKED"
+            record["guard"]["revision"] += 1
+            record["pending"] = {"id": uuid.uuid4().hex, "kind": "transfer",
+                "before": copy.deepcopy(record["current"]), "target": copy.deepcopy(target),
+                "retirement": {"process": observed["process"], "incarnation": observed["incarnation"]},
+                "stage": "intent"}
+            self.save(record)
+            return {"status": "PENDING_TRANSFER", "operation_id": record["pending"]["id"]}
+
+    def observe_v2(self, record, *, launch_readiness=False):
+        if launch_readiness:
+            self._retained_owner(self._runtime_owner, self._controller_identity)
+        return observe_controller_child(self, record, launch_readiness=launch_readiness)
+
+    def recover_control(self, *, expected_operation_id):
+        """Control-only recovery cannot borrow another controller's ownership."""
+        with self.locked():
+            record = self.read()
+            pending = record and record["pending"]
+            if (not record or record["version"] != VERSION_V2 or not pending
+                    or pending["id"] != expected_operation_id):
+                raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
+            owner = WriterLock(str(self.root / "runtime-owner"))
+            try:
+                owner.acquire()
+            except WriterAlreadyActiveError as exc:
+                raise InstallationError("RUNTIME_OWNER_STILL_ACTIVE") from exc
+            try:
+                controller = record["guard"]["controller"]
+                task = self.scheduler.observe(controller["task_name"])
+                if (not task or task["identity"] != controller["task_identity"] or task["enabled"]
+                        or task["instances"] or task["state"] in (2, 4)
+                        or windows.listener_pids(record["current"]["port"])):
+                    raise InstallationError("UNKNOWN_RESIDUE")
+                runtime = read_record(self.root / RUNTIME_RECORD_V2)
+                legacy = read_record(self.root / RUNTIME_RECORD)
+                intent = read_record(self.root / LAUNCH_INTENT)
+                if intent is not None and (runtime is None or not launch_matches(intent, runtime, record, self.root)):
+                    raise InstallationError("UNKNOWN_RESIDUE")
+                if runtime:
+                    if (runtime.get("selection_id") != record["current"]["selection_id"]
+                            or runtime.get("controller_artifact") != controller["artifact"]
+                            or runtime.get("application_artifact") != record["current"]["artifact"]):
+                        raise InstallationError("RUNTIME_RECORD_INVALID")
+                    for identity in (runtime["controller"], runtime["application"]):
+                        validate_process(identity)
+                        try:
+                            with windows.ProcessHandle(identity["pid"]) as process:
+                                if process.identity() != identity or not process.exited():
+                                    raise InstallationError("UNKNOWN_RESIDUE")
+                        except windows.ProcessNotRunning:
+                            pass
+                    if legacy and legacy != {"version": VERSION, "selection_id": runtime["selection_id"],
+                            "incarnation": runtime["incarnation"], "process": runtime["application"]}:
+                        raise InstallationError("RUNTIME_RECORD_INVALID")
+                elif legacy:
+                    raise InstallationError("LEGACY_RUNTIME_RETIREMENT_REQUIRED")
+                if record["guard"]["operation"] is not None:
+                    from .candidate_store_maintenance import observe_store, replacement_effect
+                    with self.store_exclusive(record):
+                        operation = record["guard"]["operation"]
+                        actual = observe_store(record["guard"]["production"]["path"])
+                        if replacement_effect(operation["before"], operation["expected_after_sha256"], actual) == "UNKNOWN_EFFECT":
+                            record["guard"]["mode"] = "RECOVERY_REQUIRED"
+                            record["guard"]["revision"] += 1
+                            self.save(record)
+                            raise InstallationError("REPLACE_EFFECT_UNKNOWN")
+                        record["guard"]["operation"] = None
+                for name, value in ((RUNTIME_RECORD, legacy), (RUNTIME_RECORD_V2, runtime), (LAUNCH_INTENT, intent)):
+                    if value is not None and not windows.remove_matching_json(self.root / name, lambda actual: actual == value):
+                        raise InstallationError("RUNTIME_RECORD_CHANGED")
+                record["guard"]["mode"] = "WRITE_BLOCKED"
+                record["guard"]["revision"] += 1
+                self.save(record)
+                return {"status": "WRITE_BLOCKED", "operation_id": pending["id"], "activation_authorized": False}
+            finally:
+                owner.release()
 
     def _xml(self, selection):
         from .gateway_lifecycle import _task_xml
@@ -443,6 +787,9 @@ class Installation:
             self._verify(selection)
 
     def observe(self, selection):
+        record = self.read()
+        if record and record["version"] == VERSION_V2:
+            return self.observe_v2(record)
         if selection is None:
             return {"status": "NOT_INSTALLED"}
         validate_selection(selection)
@@ -624,6 +971,9 @@ class Installation:
 
     def select(self, **proposal):
         with self.locked(create=True):
+            existing = self.read()
+            if existing and existing["version"] == VERSION_V2:
+                raise InstallationError("V2_APPLICATION_SELECTION_REQUIRED")
             record, target, before_observed, legacy, _manifest, _binding, same = self._transfer_eligibility(**proposal)
             if same:
                 return {'status': 'NO_CHANGE', 'operation_id': None}
@@ -727,12 +1077,17 @@ class Installation:
             record["pending"] = {"id": uuid.uuid4().hex, "kind": kind,
                 "before": record["current"], "target": record["current"], "stage": "intent",
                 "retirement": {key: observed[key] for key in ("process", "incarnation") if key in observed}}
+            if record["version"] == VERSION_V2:
+                record["guard"]["mode"] = "WRITE_BLOCKED"
+                record["guard"]["revision"] += 1
             self.save(record)
         return self.resume(expected_operation_id=record["pending"]["id"])
 
     def abort(self):
         with self.locked():
             record = self.read()
+            if record and record["version"] == VERSION_V2:
+                raise InstallationError("V2_CONTROL_RECOVERY_REQUIRED")
             pending = record and record["pending"]
             if not pending:
                 return {"status": "NO_PENDING_OPERATION"}
@@ -868,6 +1223,9 @@ class Installation:
             return recovery_decision(record, {'error': 'RECOVERY_OBSERVATION_UNKNOWN'})
 
     def resume(self, *, timeout=30, expected_operation_id=None):
+        initial = self.read()
+        if initial and initial["version"] == VERSION_V2:
+            return self._resume_v2(timeout=timeout, expected_operation_id=expected_operation_id)
         with self.locked():
             record = self.read()
             if expected_operation_id is not None and (
@@ -934,6 +1292,61 @@ class Installation:
             self.save(record)
             return self.observe(target)
 
+    def _resume_v2(self, *, timeout, expected_operation_id):
+        with self.locked():
+            record = self.read()
+            pending = record["pending"]
+            if expected_operation_id is not None and (not pending or pending["id"] != expected_operation_id):
+                raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
+            if not pending:
+                return self.observe_v2(record)
+            controller = record["guard"]["controller"]
+            task = self.scheduler.observe(controller["task_name"])
+            if not task or task["identity"] != controller["task_identity"]:
+                raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+            active = bool(task["instances"] or task["state"] in (2, 4))
+            if not active:
+                self._assert_no_runtime_owner()
+                if (read_record(self.root / LAUNCH_INTENT) is not None
+                        or read_record(self.root / RUNTIME_RECORD_V2) is not None
+                        or read_record(self.root / RUNTIME_RECORD) is not None
+                        or windows.listener_pids(record["current"]["port"])):
+                    raise InstallationError("UNKNOWN_RESIDUE")
+                if pending["kind"] == "start":
+                    self.scheduler.enable(controller["task_name"], task["identity"], True)
+                    self.scheduler.start(controller["task_name"], task["identity"])
+                elif pending["kind"] == "transfer":
+                    raise InstallationError("EXACT_LIVE_CONTROLLER_REQUIRED")
+            if pending["kind"] in ("stop", "uninstall"):
+                self.suppress_task(controller["task_name"])
+        # Never hold the operation lock while the retained controller needs it.
+        if pending["kind"] in ("start", "transfer"):
+            if not _wait(lambda: self.read()["pending"] is None
+                         and self.observe_v2(self.read())["status"] == "RUNNING", timeout):
+                raise InstallationError("CHILD_READINESS_NOT_PROVEN")
+            return self.status()
+        def stopped():
+            current_task = self.scheduler.observe(controller["task_name"])
+            return bool(current_task and current_task["identity"] == controller["task_identity"]
+                and not current_task["instances"] and current_task["state"] not in (2, 4)
+                and not windows.listener_pids(record["current"]["port"])
+                and read_record(self.root / LAUNCH_INTENT) is None
+                and read_record(self.root / RUNTIME_RECORD_V2) is None
+                and read_record(self.root / RUNTIME_RECORD) is None)
+        if not _wait(stopped, timeout):
+            raise InstallationError("GRACEFUL_STOP_TIMEOUT_NO_FORCE_FALLBACK")
+        with self.locked():
+            fresh = self.read()
+            if fresh["pending"] != pending or not stopped():
+                raise InstallationError("RETIREMENT_NOT_CONFIRMED")
+            self._assert_no_runtime_owner()
+            if pending["kind"] == "uninstall":
+                # V2 control/guard must survive; removing its authority is a separate operation.
+                raise InstallationError("V2_CONTROL_UNINSTALL_NOT_AUTHORIZED")
+            fresh["pending"] = None
+            self.save(fresh)
+            return {"status": "INSTALLED_STOPPED"}
+
     def _reconcile_pending_security(self, record):
         """Caller holds the same installation lock as select/request/abort.
 
@@ -982,6 +1395,344 @@ def matching_stop_request(path, runtime):
         return False
 
 
+def child_environment(selection, control_root, base=None):
+    environment = dict(os.environ if base is None else base)
+    environment.update(_roots(selection).release_environment())
+    environment["EMH_CONTROL_ROOT"] = str(control_root)
+    return environment
+
+
+# A fixed application adapter. No module/function/expression is selected by input.
+# It is executed by the selected private interpreter and imports only its artifact.
+CHILD_ENTRY = r'''
+import json, os, sys
+from pathlib import Path
+from console_runtime import mcp_server, installation, candidate_store
+from console_runtime.paths import ResolvedEmhRoots
+p = json.loads(sys.argv[1])
+root = Path(p["roots"]["install_root"])
+for module in (mcp_server, installation, candidate_store):
+    if not Path(module.__file__).resolve().is_relative_to(root.resolve()):
+        raise RuntimeError("APPLICATION_MODULE_ORIGIN_MISMATCH")
+runtime = installation.read_record(Path(p["control_root"]) / "incarnation.json")
+if not runtime or runtime["selection_id"] != p["selection_id"] or runtime["incarnation"] != p["incarnation"]:
+    raise RuntimeError("STOP_IDENTITY_UNAVAILABLE")
+with installation.windows.ProcessHandle(os.getpid()) as handle:
+    if runtime["process"] != handle.identity():
+        raise RuntimeError("STOP_IDENTITY_UNAVAILABLE")
+identity = dict(runtime, control_root=p["control_root"])
+routes = None
+if p["layout"] == "split_setup":
+    r = p["roots"]
+    routes = ResolvedEmhRoots.resolve(state_root=Path(r["runtime_root"]).parent,
+        install_root=r["install_root"], resource_root=r["resource_root"],
+        data_root=r["data_root"], config_root=r["config_root"], run_root=r["runtime_root"])
+mcp_server.main(p["arguments"], root_routes=routes, stop_identity=identity,
+                locator_path=Path(p["locator_path"]))
+'''
+
+
+def child_launch_spec(selection, control_root, incarnation):
+    validate_selection(selection)
+    if not _identifier(incarnation):
+        raise InstallationError("STOP_IDENTITY_UNAVAILABLE")
+    roots = _roots(selection)
+    arguments = ["--host", "127.0.0.1", "--port", str(selection["port"]),
+                 "--stop-file", str(roots.runtime_root / "gateway-stop.request"),
+                 "--delegation-mode", selection["delegation_mode"]]
+    if selection["projection_restore"]:
+        arguments.append("--projection-restore")
+    if selection["layout"] == "legacy":
+        arguments += ["--canonical-root", str(roots.data_root / "canonical-main"),
+                      "--run-dir", str(roots.runtime_root),
+                      "--readmodel-dir", str(roots.data_root / "readmodel" / "generated-v0.1")]
+    payload = {"selection_id": selection["selection_id"], "incarnation": incarnation,
+        "control_root": str(control_root), "roots": selection["roots"],
+        "layout": selection["layout"], "arguments": arguments, "locator_path": selection["locator_path"]}
+    return [str(roots.install_root / "pythonw.exe"), "-I", "-B", "-c", CHILD_ENTRY,
+            json.dumps(payload, sort_keys=True, separators=(",", ":"))]
+
+
+def controller_launch_spec(selection, control_root):
+    return [str(_roots(selection).install_root / "pythonw.exe"), "-I", "-B", "-m",
+            "console_runtime.installation", "run", "--control-root", str(control_root),
+            "--selection-id", selection["selection_id"]]
+
+
+def _argv_matches(actual, expected):
+    return bool(actual and expected and windows.path_key(actual[0]) == windows.path_key(expected[0])
+                and actual[1:] == expected[1:])
+
+
+def launch_matches(intent, runtime, record, root):
+    required = {"operation_id", "selection_id", "application_artifact", "launch_incarnation",
+                "expected_child_spec", "controller_identity", "control_revision", "status"}
+    return bool(isinstance(intent, dict) and set(intent) == required
+        and _identifier(intent["operation_id"])
+        and intent["status"] in ("LAUNCH_PENDING", "LAUNCH_COMPLETE")
+        and intent["selection_id"] == runtime.get("selection_id") == record["current"]["selection_id"]
+        and intent["application_artifact"] == runtime.get("application_artifact") == record["current"]["artifact"]
+        and intent["launch_incarnation"] == runtime.get("incarnation")
+        and intent["controller_identity"] == runtime.get("controller")
+        and intent["control_revision"] == runtime.get("launch_control_revision")
+        and (intent["status"] == "LAUNCH_COMPLETE" or
+             record["pending"] is not None and record["pending"]["id"] == intent["operation_id"])
+        and intent["expected_child_spec"] == child_launch_spec(record["current"], root, runtime["incarnation"]))
+
+
+def launch_checkpoint(stage):
+    """Deterministic crash boundary; production execution has no callback."""
+
+
+def observe_controller_child(manager, record, *, launch_readiness=False):
+    validate_guard(record)
+    controller = record["guard"]["controller"]
+    application = record["current"]
+    task = manager.scheduler.observe(controller["task_name"])
+    blocked = {"status": "OWNERSHIP_CONFLICT", "reason": "UNKNOWN_RESIDUE"}
+    if not task or task["identity"] != controller["task_identity"]:
+        return {"status": "OWNERSHIP_CONFLICT", "reason": "TASK_IDENTITY"}
+    listeners = windows.listener_pids(application["port"])
+    runtime = read_record(manager.root / RUNTIME_RECORD_V2)
+    intent = read_record(manager.root / LAUNCH_INTENT)
+    if intent is not None:
+        if runtime is None or not launch_matches(intent, runtime, record, manager.root):
+            return blocked
+        if intent["status"] != "LAUNCH_COMPLETE" and not launch_readiness:
+            return blocked
+    elif runtime is not None:
+        return blocked
+    if runtime is None:
+        if task["instances"] or task["state"] in (2, 4) or listeners:
+            return blocked
+        return {"status": "INSTALLED_STOPPED", "task": task}
+    required = {"version", "controller", "application", "incarnation", "control_root",
+                "selection_id", "launch_control_revision", "controller_artifact", "application_artifact"}
+    if (set(runtime) != required or runtime["version"] != VERSION_V2
+            or runtime["selection_id"] != application["selection_id"]
+            or runtime["control_root"] != str(manager.root)
+            or runtime["controller_artifact"] != controller["artifact"]
+            or runtime["application_artifact"] != application["artifact"]
+            or not _identifier(runtime["incarnation"])):
+        return blocked
+    validate_process(runtime["controller"])
+    validate_process(runtime["application"])
+    try:
+        with windows.ProcessHandle(runtime["controller"]["pid"]) as owner:
+            if owner.exited() or owner.identity() != runtime["controller"]:
+                return blocked
+            controller_spec = controller_launch_spec(controller, manager.root)
+            actions = task["actions"]
+            if (len(task["instances"]) != 1
+                    or task["instances"][0]["engine_pid"] != owner.pid
+                    or len(actions) != 1 or windows.path_key(actions[0]["path"]) != windows.path_key(controller_spec[0])
+                    or actions[0]["arguments"] != controller_spec[1:]
+                    or windows.path_key(owner.identity()["executable"]) != windows.path_key(controller_spec[0])
+                    or owner.identity()["owner_sid"] != windows.current_sid()
+                    or not _argv_matches(windows.process_details(owner.pid)["argv"], controller_spec)):
+                return blocked
+            try:
+                with windows.ProcessHandle(runtime["application"]["pid"]) as child:
+                    if child.exited():
+                        return blocked if listeners else {"status": "INSTALLED_STOPPED", "task": task}
+                    details = windows.process_details(child.pid)
+                    child_spec = child_launch_spec(application, manager.root, runtime["incarnation"])
+                    if (child.identity() != runtime["application"] or child.sid != owner.sid
+                            or windows.path_key(child.identity()["executable"]) != windows.path_key(child_spec[0])
+                            or details["parent_pid"] != owner.pid
+                            or not _argv_matches(details["argv"], child_spec)
+                            or listeners != [child.pid]):
+                        return blocked
+                    legacy = read_record(manager.root / RUNTIME_RECORD)
+                    expected = {"version": VERSION, "selection_id": runtime["selection_id"],
+                                "incarnation": runtime["incarnation"], "process": child.identity()}
+                    if legacy != expected:
+                        return blocked
+                    return {"status": "RUNNING", "controller": owner.identity(),
+                            "process": child.identity(), "incarnation": runtime["incarnation"], "task": task}
+            except windows.ProcessNotRunning:
+                return blocked if listeners else {"status": "INSTALLED_STOPPED", "task": task}
+    except windows.ProcessNotRunning:
+        # Parent PID after controller death never establishes a new owner.
+        return blocked
+
+
+def application_write_mode(selection):
+    manifest = artifacts.verify_directory(_roots(selection).install_root,
+        manifest_sha256=selection["artifact"]["manifest_sha256"])
+    paths = {row["path"] for row in manifest["files"]}
+    if "console/console_runtime/candidate_store_maintenance.py" in paths:
+        return "V2_WRITABLE"
+    if selection["layout"] != "legacy":
+        raise InstallationError("LEGACY_SPLIT_LOCK_NOT_COMPATIBLE")
+    return "LEGACY_ACTIVE"
+
+
+def run_controller(manager, record):
+    """Retain one controller and at most one child; switches require exact intent."""
+    controller = record["guard"]["controller"]
+    manager._retained_owner(manager._runtime_owner, manager._controller_identity)
+    if windows.path_key(sys.executable) != windows.path_key(_roots(controller).install_root / "pythonw.exe"):
+        raise InstallationError("PRIVATE_RUNTIME_EXECUTABLE_MISMATCH")
+    manager._verify(controller)
+    task = manager.scheduler.observe(controller["task_name"])
+    spec = controller_launch_spec(controller, manager.root)
+    if (not task or task["identity"] != controller["task_identity"]
+            or len(task["instances"]) != 1 or task["instances"][0]["engine_pid"] != os.getpid()
+            or len(task["actions"]) != 1 or windows.path_key(task["actions"][0]["path"]) != windows.path_key(spec[0])
+            or task["actions"][0]["arguments"] != spec[1:]):
+        raise InstallationError("RUNTIME_NOT_OWNED_BY_SELECTED_TASK")
+    if (read_record(manager.root / LAUNCH_INTENT) is not None
+            or read_record(manager.root / RUNTIME_RECORD_V2) is not None):
+        raise InstallationError("UNKNOWN_RESIDUE")
+    if read_record(manager.root / RUNTIME_RECORD) is not None:
+        raise InstallationError("LEGACY_RUNTIME_RETIREMENT_REQUIRED")
+    child, job = None, None
+    try:
+        while True:
+            record = manager.read()
+            application = record["current"]
+            manager._verify(application)
+            manager._verify_stores(application)
+            if windows.listener_pids(application["port"]):
+                raise InstallationError("UNKNOWN_RESIDUE")
+            mode = application_write_mode(application)
+            pending = record["pending"]
+            if (record["guard"]["mode"] == "RECOVERY_REQUIRED"
+                    or pending and pending["kind"] not in ("start", "transfer")):
+                raise InstallationError("RUNTIME_NOT_SELECTED_OR_FENCED")
+            if record["guard"]["mode"] == "WRITE_BLOCKED":
+                if not pending:
+                    raise InstallationError("EXPLICIT_START_OPERATION_REQUIRED")
+                # Suppress the fixed legacy restart surfaces, capture identities once.
+                for name in ("EMH-Console-Autostart", "EMH-Console-Watchdog"):
+                    observation = manager.suppress_task(name)
+                    if observation.get("instances") or observation.get("state") in (2, 4):
+                        raise InstallationError("LEGACY_WRITER_RETIREMENT_REQUIRED")
+                with manager.locked():
+                    fresh = manager.read()
+                    if fresh != record:
+                        raise InstallationError("CONTROL_CHANGED_BEFORE_CHILD_LAUNCH")
+                    with manager.store_exclusive(record) as store_lock:
+                        if mode == "LEGACY_ACTIVE":
+                            from . import candidate_store_maintenance as maintenance
+                            path = Path(record["guard"]["production"]["path"])
+                            before = maintenance.observe_store(path)
+                            payload = maintenance.flatten_bytes(path.read_bytes())
+                            operation = {"id": pending["id"], "before": before,
+                                "expected_after_sha256": artifacts.digest_bytes(payload),
+                                "expected_physical_class": maintenance.PURE_LEGACY}
+                            record["guard"]["operation"] = operation
+                            manager.save(record)
+                            if manager.read()["guard"]["operation"] != operation:
+                                raise InstallationError("DURABLE_OPERATION_BINDING_REQUIRED")
+                            maintenance.replace_flattened(path, before=before, payload=payload,
+                                operation=operation, retained_lock=store_lock)
+                            record["guard"]["operation"] = None
+                        record["guard"]["mode"] = mode
+                        record["guard"]["revision"] += 1
+                        manager.save(record)
+            if record["guard"]["mode"] != mode:
+                raise InstallationError("APPLICATION_WRITE_MODE_CONFLICT")
+            incarnation = uuid.uuid4().hex
+            argv = child_launch_spec(application, manager.root, incarnation)
+            with manager.locked():
+                if (manager.read() != record or not pending
+                        or pending["kind"] not in ("start", "transfer")
+                        or pending["target"] != application
+                        or read_record(manager.root / LAUNCH_INTENT) is not None):
+                    raise InstallationError("EXACT_LAUNCH_OPERATION_REQUIRED")
+                intent = {"operation_id": pending["id"], "selection_id": application["selection_id"],
+                    "application_artifact": application["artifact"], "launch_incarnation": incarnation,
+                    "expected_child_spec": argv, "controller_identity": manager._controller_identity,
+                    "control_revision": record["guard"]["revision"], "status": "LAUNCH_PENDING"}
+                atomic_record(manager.root / LAUNCH_INTENT, intent)
+                if read_record(manager.root / LAUNCH_INTENT) != intent:
+                    raise InstallationError("DURABLE_LAUNCH_INTENT_REQUIRED")
+            launch_checkpoint("CRASH_BEFORE_SPAWN")
+            job = windows.ChildJob()
+            child = windows.SuspendedApplicationChild(argv, child_environment(application, manager.root),
+                                                       _roots(application).install_root)
+            launch_checkpoint("CRASH_AFTER_SPAWN_BEFORE_RUNTIME_RECORD")
+            identity = {"version": VERSION, "selection_id": application["selection_id"],
+                        "incarnation": incarnation, "process": child.observer.identity()}
+            validate_runtime(identity)
+            runtime = {"version": VERSION_V2, "controller": manager._controller_identity,
+                "application": identity["process"], "incarnation": incarnation,
+                "selection_id": application["selection_id"], "control_root": str(manager.root),
+                "launch_control_revision": record["guard"]["revision"],
+                "controller_artifact": controller["artifact"], "application_artifact": application["artifact"]}
+            atomic_record(manager.root / RUNTIME_RECORD, identity)
+            atomic_record(manager.root / RUNTIME_RECORD_V2, runtime)
+            if not job.assign(child.process):
+                raise InstallationError(job.diagnostic or "JOB_ASSIGNMENT_UNKNOWN")
+            launch_checkpoint("CRASH_AFTER_RUNTIME_RECORD_BEFORE_RESUME")
+            if manager.read() != record:
+                raise InstallationError("CONTROL_CHANGED_BEFORE_CHILD_LAUNCH")
+            child.resume(identity)
+            launch_checkpoint("CRASH_AFTER_RESUME_BEFORE_READY")
+            if not _wait(lambda: manager.observe_v2(manager.read(), launch_readiness=True)["status"] == "RUNNING", 30):
+                raise InstallationError("CHILD_READINESS_NOT_PROVEN")
+            with manager.locked():
+                if manager.read() != record:
+                    raise InstallationError("CONTROL_CHANGED_AT_READINESS")
+                record["pending"] = None
+                intent["status"] = "LAUNCH_COMPLETE"
+                atomic_record(manager.root / LAUNCH_INTENT, intent)
+                manager.save(record)
+            while not child.observer.exited(100):
+                fresh = manager.read()
+                pending = fresh["pending"]
+                if pending:
+                    break
+            else:
+                raise InstallationError("UNEXPECTED_CHILD_EXIT_NO_RESTART")
+            if pending["kind"] not in ("stop", "uninstall", "transfer"):
+                raise InstallationError("CONTROLLER_OPERATION_CONFLICT")
+            manager._retained_owner(manager._runtime_owner, manager._controller_identity)
+            if manager.observe_v2(fresh)["status"] != "RUNNING":
+                raise InstallationError("CHILD_OWNERSHIP_NOT_PROVEN")
+            manager.block_writes()
+            request = {**identity, "operation_id": pending["id"], "request": "GRACEFUL_STOP"}
+            validate_stop_request(request)
+            atomic_record(_roots(application).runtime_root / "gateway-stop.request", request)
+            if not child.observer.exited(30000):
+                raise InstallationError("GRACEFUL_STOP_TIMEOUT_NO_FORCE_FALLBACK")
+            if manager.observe_v2(manager.read())["status"] != "INSTALLED_STOPPED":
+                raise InstallationError("CHILD_EXIT_NOT_CONFIRMED")
+            child.close()
+            child = None
+            job.close()
+            job = None
+            windows.remove_matching_json(manager.root / RUNTIME_RECORD, lambda value: value == identity)
+            windows.remove_matching_json(manager.root / RUNTIME_RECORD_V2, lambda value: value == runtime)
+            if not windows.remove_matching_json(manager.root / LAUNCH_INTENT, lambda value: value == intent):
+                raise InstallationError("LAUNCH_INTENT_CHANGED")
+            if pending["kind"] != "transfer":
+                return 0
+            with manager.locked():
+                fresh = manager.read()
+                if fresh["pending"] != pending:
+                    raise InstallationError("CONTROL_CHANGED_DURING_RETIREMENT")
+                fresh["current"] = copy.deepcopy(pending["target"])
+                fresh["pending"]["stage"] = "selected"
+                fresh["guard"]["revision"] += 1
+                manager.save(fresh)
+            # Exactly one next child for this explicit operation, never failure restart.
+    except Exception:
+        with manager.locked():
+            failed = manager.read()
+            failed["guard"]["mode"] = "RECOVERY_REQUIRED"
+            failed["guard"]["revision"] += 1
+            manager.save(failed)
+        raise
+    finally:
+        if child is not None:
+            child.close()
+        if job is not None:
+            job.close()
+
+
 def run_selected(control_root, selection_id):
     installation = Installation(control_root)
     with windows.path_guard(installation.root):
@@ -991,6 +1742,14 @@ def run_selected(control_root, selection_id):
             record = installation.read()
             selection = record and record["current"]
             pending = record and record["pending"]
+            if record and record["version"] == VERSION_V2:
+                controller = record["guard"]["controller"]
+                if controller["selection_id"] != selection_id:
+                    raise InstallationError("RUNTIME_NOT_SELECTED_OR_FENCED")
+                installation._runtime_owner = lock
+                with windows.ProcessHandle(os.getpid()) as process:
+                    installation._controller_identity = process.identity()
+                return run_controller(installation, record)
             if (not selection or selection["selection_id"] != selection_id
                     or pending and (pending["kind"] in ("stop", "uninstall")
                                     or pending["kind"] == "transfer" and pending["stage"] != "selected")):

@@ -28,6 +28,85 @@ class ProcessNotRunning(WindowsInstallationError):
         super().__init__("PROCESS_NOT_RUNNING")
 
 
+class ChildJob:
+    """One-child best-effort containment. Never an ownership/exit oracle."""
+    def __init__(self):
+        self.handle = None
+        self.diagnostic = None
+        self.assigned = False
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel = kernel
+        kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel.SetInformationJobObject.restype = wintypes.BOOL
+        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        self.handle = kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            self.diagnostic = "CREATE_JOB_FAILED"
+            return
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("ProcessTime", ctypes.c_int64), ("JobTime", ctypes.c_int64),
+                ("Flags", wintypes.DWORD), ("MinWorking", ctypes.c_size_t),
+                ("MaxWorking", ctypes.c_size_t), ("ActiveLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t), ("Priority", wintypes.DWORD),
+                ("Scheduling", wintypes.DWORD)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("Basic", Basic), ("IO", ctypes.c_uint64 * 6),
+                ("ProcessMemory", ctypes.c_size_t), ("JobMemory", ctypes.c_size_t),
+                ("PeakProcess", ctypes.c_size_t), ("PeakJob", ctypes.c_size_t)]
+
+        limits = Extended()
+        limits.Basic.Flags = 0x2000  # KILL_ON_JOB_CLOSE: containment, not graceful retirement.
+        if not kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            self.diagnostic = "SET_JOB_INFORMATION_FAILED"
+
+    def assign(self, process_handle):
+        if self.assigned:
+            raise WindowsInstallationError("SINGLE_CHILD_JOB_ONLY")
+        if self.diagnostic or not self.handle:
+            return False
+        if not self.kernel.AssignProcessToJobObject(self.handle, int(process_handle)):
+            self.diagnostic = "ASSIGN_JOB_FAILED"
+            return False
+        self.assigned = True
+        return True
+
+    def close(self):
+        if self.handle:
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
+class SuspendedApplicationChild:
+    """Create one child suspended so exact stop identity precedes application entry."""
+    def __init__(self, argv, environment, cwd):
+        import win32process
+        self.process, self.thread, self.pid, _thread_id = win32process.CreateProcess(
+            argv[0], subprocess.list2cmdline(argv), None, None, False,
+            0x4 | 0x08000000, environment, str(cwd), win32process.STARTUPINFO())
+        self.observer = ProcessHandle(self.pid)
+        self.resumed = False
+
+    def resume(self, stop_identity):
+        if (not stop_identity or stop_identity.get("process") != self.observer.identity()
+                or self.observer.exited() or self.resumed):
+            raise WindowsInstallationError("STOP_IDENTITY_UNAVAILABLE")
+        import win32process
+        win32process.ResumeThread(self.thread)
+        self.resumed = True
+
+    def close(self):
+        self.observer.close()
+        self.thread.Close()
+        self.process.Close()
+
+
 def current_sid():
     import win32api
     import win32security
@@ -35,6 +114,21 @@ def current_sid():
     try:
         return win32security.ConvertSidToStringSid(
             win32security.GetTokenInformation(token, win32security.TokenUser)[0])
+    finally:
+        token.Close()
+
+
+def current_profile_directory():
+    """Read the current logon token's profile locator without environment defaults."""
+    import win32api
+    import win32profile
+    import win32security
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), 8)
+    try:
+        profile = Path(win32profile.GetUserProfileDirectory(token))
+        if not profile.is_absolute() or not profile.is_dir():
+            raise WindowsInstallationError("USER_PROFILE_UNRESOLVED")
+        return profile
     finally:
         token.Close()
 

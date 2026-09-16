@@ -14,6 +14,20 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# This legacy installer must refuse before creating even its resident directory.
+$InstallationControlRoots = @((Join-Path $env:USERPROFILE ".emh-installation"))
+if (Test-Path Env:EMH_CONTROL_ROOT) {
+    if ([string]::IsNullOrWhiteSpace($env:EMH_CONTROL_ROOT) -or
+        -not [System.IO.Path]::IsPathRooted($env:EMH_CONTROL_ROOT)) {
+        throw "EMH_INSTALLATION_CONTROL_ROOT_INVALID"
+    }
+    $InstallationControlRoots += $env:EMH_CONTROL_ROOT
+}
+foreach ($InstallationControlRoot in $InstallationControlRoots) {
+    if (Test-Path -LiteralPath $InstallationControlRoot) {
+        throw "EMH_PROTECTED_INSTALLATION_ACTIVE_LEGACY_INSTALLER_REFUSED"
+    }
+}
 $ConsoleDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RunDir = Join-Path $ConsoleDir "run"
 $ResidentDir = Join-Path $RunDir "resident"
