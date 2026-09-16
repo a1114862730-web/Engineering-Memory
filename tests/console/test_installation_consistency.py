@@ -19,6 +19,362 @@ from console_runtime.paths import ResolvedEmhRoots
 
 
 @pytest.fixture
+def m7_control(tmp_path, monkeypatch):
+    from test_candidate_store_write_fence import make_control
+    manager, path, original = make_control(tmp_path, monkeypatch)
+    path.write_bytes(b"")
+    calls = []
+    tasks = {name: {"identity": original["current"]["task_identity"], "enabled": True,
+        "instances": [], "state": 3} for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart", "ISOLATED-TASK")}
+    def observe(name): return copy.deepcopy(tasks.get(name))
+    def enable(name, identity, value):
+        assert tasks[name]["identity"] == identity
+        calls.append(("enable", name, value))
+        tasks[name]["enabled"] = value
+    def register(name, xml, expected_identity=None):
+        import xml.etree.ElementTree as ET
+        assert tasks[name]["identity"] == expected_identity
+        assert ET.fromstring(xml).find("{*}Settings/{*}Enabled").text == "false"
+        calls.append(("register", name, False))
+        tasks[name].update(identity="9" * 64, enabled=False)
+    manager.scheduler = SimpleNamespace(observe=observe, enable=enable, register=register,
+        plan=lambda xml: {"identity": "9" * 64}, start=lambda *args: calls.append(("start", *args)))
+    monkeypatch.setattr(manager, "_verify", lambda selection: None)
+    monkeypatch.setattr(manager, "_verify_stores", lambda selection: None)
+    monkeypatch.setattr(manager, "_carrier", lambda selection: None)
+    monkeypatch.setattr(manager, "_rollout_health", lambda record: {"status": "OK"})
+    monkeypatch.setattr(install, "application_write_mode", lambda selection: "V2_WRITABLE")
+    monkeypatch.setattr(install.windows, "boot_identity", lambda: "boot-before")
+    monkeypatch.setattr(install.windows, "listener_pids", lambda port: [])
+    monkeypatch.setattr(install.windows, "cold_listener_pids", lambda port: install.windows.listener_pids(port))
+    monkeypatch.setattr(install.windows, "source_writer_processes", lambda roots: [])
+    proposal = dict(operation_id="e" * 32, expected_v1_sha256=install.artifacts.digest_file(manager.root / install.RECORD),
+        expected_selection_id=original["current"]["selection_id"], old_artifact=original["current"]["artifact"],
+        controller_artifact={"archive_sha256": "f" * 64, "manifest_sha256": "0" * 64},
+        application_artifact={"archive_sha256": "f" * 64, "manifest_sha256": "0" * 64},
+        production={"role": "production", **install.production_binding(original["current"])},
+        source_root=str(tmp_path / "source"), execution_card="external:M7-isolated-card")
+    return manager, path, original, proposal, tasks, calls
+
+
+def m7_phase(manager, phase, **kwargs):
+    record = manager.read()
+    return manager.continue_v2_rollout(operation_id=record["pending"]["id"], phase=phase,
+        expected_revision=record["guard"]["revision"],
+        expected_control_sha256=install.artifacts.digest_file(manager.root / install.RECORD), **kwargs)
+
+
+@pytest.mark.parametrize("attack", [None, "digest", "selection", "old", "production", "operation"])
+def test_m7_guard_binding_and_busy_old_owner(m7_control, attack):
+    manager, path, original, proposal, tasks, calls = m7_control
+    if attack == "digest": proposal["expected_v1_sha256"] = "0" * 64
+    if attack == "selection": proposal["expected_selection_id"] = "0" * 32
+    if attack == "old": proposal["old_artifact"] = {}
+    if attack == "production": proposal["production"] = {}
+    if attack == "operation": proposal["operation_id"] = "not-an-operation"
+    lock = install.WriterLock(str(manager.root / "runtime-owner"))
+    lock.acquire()
+    try:
+        if attack:
+            with pytest.raises(install.InstallationError): manager.prepare_v2_rollout(**proposal)
+            assert manager.read() == original
+        else:
+            manager.prepare_v2_rollout(**proposal)
+            record = manager.read()
+            assert record["version"] == install.VERSION_V2
+            assert record["guard"]["controller"]["artifact"] == proposal["controller_artifact"]
+            assert record["guard"]["mode"] == "WRITE_BLOCKED"
+            assert record["pending"]["stage"] == "guard_prepared"
+    finally:
+        lock.release()
+    assert calls == [] and path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_m7_guard_atomic_crash(m7_control, monkeypatch, when):
+    manager, _, original, proposal, _, _ = m7_control
+    save = manager.save
+    def crash(record):
+        if when == "after": save(record)
+        raise OSError("atomic publication crash")
+    monkeypatch.setattr(manager, "save", crash)
+    with pytest.raises(OSError): manager.prepare_v2_rollout(**proposal)
+    actual = manager.read()
+    if when == "before": assert actual == original
+    else:
+        assert actual["version"] == install.VERSION_V2
+        assert actual["guard"]["mode"] == "WRITE_BLOCKED"
+        assert actual["pending"]["id"] == proposal["operation_id"]
+
+
+def test_m7_suppression_cold_migration_and_phase_skips(m7_control, monkeypatch):
+    manager, _, _, proposal, tasks, calls = m7_control
+    manager.prepare_v2_rollout(**proposal)
+    for phase in ("recover-cold", "migrate-controller-task", "activate", "admit-first-write"):
+        with pytest.raises(install.InstallationError, match="TRANSITION"):
+            m7_phase(manager, phase)
+    result = m7_phase(manager, "suppress-writers")
+    assert [call[1] for call in calls] == ["EMH-Console-Watchdog", "EMH-Console-Autostart", "ISOLATED-TASK"]
+    assert not result["old_writer_gone"] and not result["reboot_executed"]
+    with pytest.raises(install.InstallationError, match="NEW_BOOT"):
+        m7_phase(manager, "recover-cold")
+    monkeypatch.setattr(install.windows, "boot_identity", lambda: "boot-after")
+    assert m7_phase(manager, "recover-cold")["application_start"] is False
+    assert manager.plan()["effect_classification"] == "BEFORE_MATCH"
+    assert m7_phase(manager, "migrate-controller-task")["enabled"] is False
+    assert calls[-1] == ("register", "ISOLATED-TASK", False)
+    assert manager.read()["pending"]["id"] == proposal["operation_id"]
+    assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
+
+
+def test_m7_control_recovery_preserves_root_operation_and_does_not_start(m7_control, monkeypatch):
+    manager, _, _, proposal, _, calls = m7_control
+    manager.prepare_v2_rollout(**proposal)
+    m7_phase(manager, "suppress-writers")
+    record = manager.read()
+    record["pending"]["stage"] = "containment"
+    manager.save(record)
+    before_calls = list(calls)
+    result = m7_phase(manager, "recover-control")
+    assert result["activation_authorized"] is False
+    assert calls == before_calls
+    assert manager.read()["pending"]["id"] == proposal["operation_id"]
+    assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
+
+
+@pytest.mark.parametrize("attack", ["absent", "source", "8790", "8787", "owner", "task", "legacy-live"])
+def test_m7_cold_residue_blocks(m7_control, monkeypatch, attack):
+    manager, _, original, proposal, tasks, _ = m7_control
+    legacy = {"version": install.VERSION, "selection_id": original["current"]["selection_id"],
+        "incarnation": "1" * 32, "process": {"pid": 888, "creation_time": 11,
+            "executable": str(manager.root / "old.exe"), "owner_sid": "synthetic-owner"}}
+    install.atomic_record(manager.root / install.RUNTIME_RECORD, legacy)
+    manager.prepare_v2_rollout(**{**proposal, "expected_v1_sha256": install.artifacts.digest_file(manager.root / install.RECORD)})
+    m7_phase(manager, "suppress-writers")
+    monkeypatch.setattr(install.windows, "boot_identity", lambda: "boot-after")
+    def absent(pid): raise install.windows.ProcessNotRunning()
+    monkeypatch.setattr(install.windows, "ProcessHandle", absent)
+    if attack == "source": monkeypatch.setattr(install.windows, "source_writer_processes", lambda roots: [6004])
+    if attack in ("8790", "8787"): monkeypatch.setattr(install.windows, "listener_pids", lambda port: [44] if port == int(attack) else [])
+    if attack == "task": tasks["EMH-Console-Watchdog"]["enabled"] = True
+    if attack == "legacy-live":
+        class Live:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def exited(self): return False
+        monkeypatch.setattr(install.windows, "ProcessHandle", lambda pid: Live())
+    owner = install.WriterLock(str(manager.root / "runtime-owner"))
+    if attack == "owner": owner.acquire()
+    try:
+        if attack == "absent":
+            assert m7_phase(manager, "recover-cold")["application_start"] is False
+        else:
+            with pytest.raises(install.InstallationError): m7_phase(manager, "recover-cold")
+    finally:
+        if attack == "owner": owner.release()
+    assert install.read_record(manager.root / install.RUNTIME_RECORD) == (None if attack == "absent" else legacy)
+
+
+def test_m7_suppression_identity_race_does_not_recapture(m7_control):
+    manager, _, _, proposal, tasks, calls = m7_control
+    manager.prepare_v2_rollout(**proposal)
+    def race(name, identity, enabled):
+        calls.append(name)
+        tasks[name].update(identity="8" * 64, enabled=False)
+    manager.scheduler.enable = race
+    with pytest.raises(install.InstallationError, match="OWNERSHIP"):
+        m7_phase(manager, "suppress-writers")
+    with pytest.raises(install.InstallationError, match="OWNERSHIP"):
+        m7_phase(manager, "suppress-writers")
+    assert calls == ["EMH-Console-Watchdog"]
+
+
+@pytest.mark.parametrize("attack", ["stage", "kind", "operation", "revision"])
+def test_m7_rollout_closed_state_and_operation(m7_control, attack):
+    manager, _, _, proposal, _, _ = m7_control
+    manager.prepare_v2_rollout(**proposal)
+    record = manager.read()
+    if attack in ("stage", "kind"):
+        record["pending"][attack] = "invented"
+        manager.save(record)
+        with pytest.raises(install.InstallationError): manager.read()
+    else:
+        with pytest.raises(install.InstallationError):
+            manager.continue_v2_rollout(operation_id="0" * 32 if attack == "operation" else proposal["operation_id"],
+                phase="suppress-writers", expected_revision=0 if attack == "revision" else 1,
+                expected_control_sha256=install.artifacts.digest_file(manager.root / install.RECORD))
+
+
+def test_m7_g3_admission_is_not_submission(m7_control, monkeypatch):
+    from console_runtime.candidate_store import CandidateStore
+    manager, path, _, proposal, _, _ = m7_control
+    manager.prepare_v2_rollout(**proposal)
+    record = manager.read()
+    record["current"] = copy.deepcopy(record["pending"]["target"])
+    record["pending"]["stage"] = "waiting_g3"
+    record["guard"]["mode"] = "V2_WRITABLE"
+    manager.save(record)
+    monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "RUNNING"})
+    assert manager.status()["status"] == "READY_WAITING_G3"
+    assert manager.plan()["effect_classification"] == "WAITING_HUMAN_GATE"
+    with pytest.raises(install.InstallationError, match="WRITE_BLOCKED"):
+        CandidateStore(path).update("absent", status="READY_FOR_REVIEW")
+    result = m7_phase(manager, "admit-first-write", request_fingerprint="a" * 64)
+    assert result["receipt_submitted"] is False
+    assert path.read_bytes() == b"" and manager.read()["pending"] is not None
+
+
+@pytest.mark.parametrize("failure", ["runtime", "health"])
+def test_m7_g3_report_reobserves_runtime_and_health(m7_control, monkeypatch, failure):
+    manager, _, _, proposal, _, _ = m7_control
+    manager.prepare_v2_rollout(**proposal)
+    record = manager.read()
+    record["current"] = copy.deepcopy(record["pending"]["target"])
+    record["pending"]["stage"] = "waiting_g3"
+    record["guard"]["mode"] = "V2_WRITABLE"
+    manager.save(record)
+    monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "RUNNING"})
+    ready = manager.status()
+    assert ready["runtime"]["status"] == "RUNNING" and ready["health"]["status"] == "OK"
+    assert ready["candidate_writes"] == "DENIED"
+    if failure == "runtime":
+        monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "OWNERSHIP_CONFLICT"})
+    else:
+        def failed_health(record): raise install.InstallationError("ROLLOUT_HEALTH_NOT_PROVEN")
+        monkeypatch.setattr(manager, "_rollout_health", failed_health)
+    for result in (manager.status(), manager.plan()):
+        assert result["status"] != "READY_WAITING_G3"
+        assert result["allowed_next_action"] == "contain" and result["human_gate"] is None
+    assert manager.read() == record
+
+
+def test_m7_status_never_offers_unknown_task_or_corrupt_store_forward_action(m7_control):
+    manager, path, _, proposal, tasks, _ = m7_control
+    manager.prepare_v2_rollout(**proposal)
+    record = manager.read()
+    record["pending"]["stage"] = "cold_recovered"
+    manager.save(record)
+    tasks["ISOLATED-TASK"].update(identity="6" * 64, enabled=False)
+    assert manager.plan()["effect_classification"] == "BLOCKED_BY_IDENTITY"
+    assert manager.plan()["allowed_next_action"] is None
+    record["pending"]["stage"] = "controller_task_migrated"
+    manager.save(record)
+    path.write_bytes(b"corrupt\n")
+    assert manager.plan()["effect_classification"] == "BLOCKED_BY_PHYSICAL_STORE"
+    assert manager.plan()["allowed_next_action"] is None
+
+
+def test_m7_cli_has_no_arbitrary_method_dispatch():
+    import inspect
+    source = inspect.getsource(install.main)
+    assert "getattr(installation" not in source
+    with pytest.raises(SystemExit): install.main(["establish_guard"])
+
+
+@pytest.mark.parametrize("attack", [None, "archive", "manifest", "existing", "partial", "dirty", "head", "reparse"])
+def test_m7_materialize_only_carrier(tmp_path, monkeypatch, attack):
+    import subprocess
+    source = tmp_path / "reviewed-source"
+    monkeypatch.setattr(install, "__file__", str(source / "console" / "console_runtime" / "installation.py"))
+    monkeypatch.setattr(install.sys, "executable", str(source / ".venv" / "Scripts" / "python.exe"))
+    root = tmp_path / "control"
+    root.mkdir()
+    parent = root / "artifacts"
+    parent.mkdir()
+    archive, digest, manifest = _small_archive(tmp_path)
+    card = {"operation_id": "e" * 32, "action": "materialize-reviewed-artifact", "source_root": str(source),
+        "commit": "1" * 40, "tree": "2" * 40}
+    def run(argv, **kwargs):
+        assert argv[:3] == ["git", "-C", str(source)]  # No child/controller process action.
+        args = argv[3:]
+        result = "master" if args[0] == "branch" else (
+            ("wrong" if attack == "head" else card["commit"]) if args[-1] == "HEAD" and args[0] == "rev-parse"
+            else card["tree"] if args[-1] == "HEAD^{tree}" else "dirty.py" if attack == "dirty" else "")
+        return SimpleNamespace(stdout=result)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(install.windows, "path_guard", lambda path: nullcontext())
+    monkeypatch.setattr(install.windows, "assert_acl", lambda *a, **kw: None)
+    monkeypatch.setattr(install.windows, "protect_new_directory", lambda path: Path(path).mkdir())
+    manager = install.Installation(root, scheduler=object())
+    selection_bytes = b'{"sentinel":"unchanged"}'
+    (root / install.RECORD).write_bytes(selection_bytes)
+    if attack in ("existing", "partial"):
+        (parent / digest).mkdir()
+        (parent / digest / "runtime-manifest.json").write_bytes(b"{}")
+    if attack == "reparse":
+        def refuse(path): raise install.windows.WindowsInstallationError("REPARSE_POINT_REJECTED")
+        monkeypatch.setattr(install.windows, "assert_regular", refuse)
+    kwargs = dict(archive=str(archive), archive_sha256="0" * 64 if attack == "archive" else digest,
+        manifest_sha256="0" * 64 if attack == "manifest" else manifest,
+        operation_id="e" * 32, execution_card=card)
+    if attack:
+        with pytest.raises((install.InstallationError, install.artifacts.ArtifactVerificationError,
+                            install.windows.WindowsInstallationError)):
+            manager.materialize_reviewed_artifact(**kwargs)
+    else:
+        assert manager.materialize_reviewed_artifact(**kwargs)["closure"] == "PASS"
+        assert manager.materialize_reviewed_artifact(**kwargs)["closure"] == "PASS"
+        assert (parent / digest / "python.exe").is_file()
+    assert (root / install.RECORD).read_bytes() == selection_bytes
+
+
+@pytest.mark.parametrize("physical", ["legacy", "v2", "partial", "corrupt", "old-gate-fail", "probe-mutation"])
+def test_m7_rollback_surface_gates(m7_control, monkeypatch, physical):
+    from console_runtime import candidate_store_maintenance as maintenance, candidate_store as stores
+    from test_candidate_store_write_fence import create, writable
+    manager, path, original, proposal, _, calls = m7_control
+    writable(manager)
+    create(stores.CandidateStore(path))
+    raw = path.read_bytes()
+    manager.save(original)
+    proposal["expected_v1_sha256"] = install.artifacts.digest_file(manager.root / install.RECORD)
+    manager.prepare_v2_rollout(**proposal)
+    record = manager.read()
+    record["pending"]["stage"] = "containment"
+    manager.save(record)
+    monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "INSTALLED_STOPPED"})
+    monkeypatch.setattr(install.artifacts, "verify_directory", lambda *a, **kw: {"source": {"commit": "b9c7e7af4f897c4753c4594625639e8a400c33a7"}})
+    if physical == "legacy": path.write_bytes(maintenance.flatten_bytes(raw))
+    if physical == "partial": path.write_bytes(raw + b'{"_candidate_store_record":')
+    if physical == "corrupt": path.write_bytes(b"corrupt\n")
+    before = path.read_bytes()
+    actions = []
+    flatten, replace = maintenance.flatten_bytes, maintenance.replace_flattened
+    def counted_flatten(raw):
+        actions.append("flatten")
+        return flatten(raw)
+    def counted_replace(*args, **kwargs):
+        actions.append("replace")
+        return replace(*args, **kwargs)
+    def gate(selection, payload):
+        actions.append("real-old-gate")
+        assert path.read_bytes() == payload
+        assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
+        assert install.windows.writer_lock_active(Path(record["guard"]["production"]["lock_root"]) / "writer.lock")
+        if physical == "old-gate-fail": raise install.InstallationError("REAL_OLD_GATE_FAILED")
+        if physical == "probe-mutation": path.write_bytes(payload + b"\n")
+    monkeypatch.setattr(maintenance, "flatten_bytes", counted_flatten)
+    monkeypatch.setattr(maintenance, "replace_flattened", counted_replace)
+    monkeypatch.setattr(manager, "_real_old_gate", gate)
+    if physical in ("partial", "corrupt", "old-gate-fail", "probe-mutation"):
+        with pytest.raises(install.InstallationError): m7_phase(manager, "rollback")
+        assert manager.read()["guard"]["mode"] == "RECOVERY_REQUIRED"
+        assert not any(call[0] == "start" for call in calls)
+    else:
+        assert m7_phase(manager, "rollback")["status"] == "LEGACY_START_PENDING"
+        assert manager.read()["guard"]["mode"] == "LEGACY_ACTIVE"
+    if physical == "legacy": assert actions == [] and path.read_bytes() == before
+    elif physical in ("partial", "corrupt"): assert actions == [] and path.read_bytes() == before
+    else: assert actions == ["flatten", "replace", "real-old-gate"]
+    if physical == "old-gate-fail":
+        assert manager.plan()["effect_classification"] == "TARGET_MATCH"
+        monkeypatch.setattr(manager, "_real_old_gate", lambda selection, payload: actions.append("old-gate-recovery"))
+        assert m7_phase(manager, "rollback")["status"] == "LEGACY_START_PENDING"
+        assert actions == ["flatten", "replace", "real-old-gate", "old-gate-recovery"]
+        assert manager.read()["guard"]["operation"] is None
+
+
+@pytest.fixture
 def guard_control(tmp_path, monkeypatch):
     from test_candidate_store_write_fence import make_control
     manager, path, original = make_control(tmp_path, monkeypatch)
@@ -163,7 +519,7 @@ def test_scheduler_suppression_identity_change_is_not_adopted(guard_control):
     assert calls == [("ISOLATED", "a" * 64, False)]
 
 
-@pytest.mark.parametrize("attack", ["none", "stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout", "job-failure",
+@pytest.mark.parametrize("attack", ["none", "rollout", "stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout", "job-failure",
     "CRASH_BEFORE_SPAWN", "CRASH_AFTER_SPAWN_BEFORE_RUNTIME_RECORD",
     "CRASH_AFTER_RUNTIME_RECORD_BEFORE_RESUME", "CRASH_AFTER_RESUME_BEFORE_READY"])
 def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkeypatch, attack):
@@ -180,6 +536,11 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
         "target": record["current"], "stage": "intent", "retirement": {}}
     manager.save(record)
     selected = record["current"]
+    if attack == "rollout":
+        record["pending"]["kind"] = "rollout"
+        record["pending"]["stage"] = "activation_pending"
+        manager.save(record)
+        monkeypatch.setattr(manager, "_rollout_health", lambda record: {"status": "OK"})
     owner = {"pid": os.getpid(), "creation_time": 1001,
         "executable": str(install._roots(selected).install_root / "pythonw.exe"), "owner_sid": "synthetic-owner"}
     child_identity = {**owner, "pid": os.getpid() + 100000, "creation_time": 1002}
@@ -206,6 +567,14 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
             nonlocal child_exited
             if timeout == 100:
                 pending = manager.read()
+                if attack == "rollout":
+                    assert pending["pending"]["stage"] == "waiting_g3"
+                    assert pending["guard"]["mode"] == "V2_WRITABLE"
+                    with pytest.raises(install.InstallationError, match="WRITE_BLOCKED"):
+                        install.candidate_mutation_context(path)
+                    pending["pending"]["stage"] = "containment"
+                    manager.save(pending)
+                    return False
                 pending["pending"] = {"id": "f" * 32, "kind": "transfer" if attack == "real-timeout" else "stop", "before": selected,
                     "target": {**selected, "selection_id": "e" * 32} if attack == "real-timeout" else selected,
                     "stage": "intent", "retirement": {}}
@@ -307,7 +676,7 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
                 install.run_controller(manager, manager.read())
             assert events.count("spawn") == (0 if attack == "CRASH_BEFORE_SPAWN" else 1)
             return
-        if attack == "none":
+        if attack in ("none", "rollout"):
             assert install.run_controller(manager, record) == 0
             assert not (manager.root / install.RUNTIME_RECORD_V2).exists()
             assert not (manager.root / install.LAUNCH_INTENT).exists()
@@ -324,7 +693,7 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
                     assert child_exited
                     assert manager.read()["current"] == selected
         assert events.count("spawn") == (0 if attack == "job-failure" else 1)
-        assert ("resume" in events) == (attack in ("none", "stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout"))
+        assert ("resume" in events) == (attack in ("none", "rollout", "stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout"))
     finally:
         manager._runtime_owner.release()
 
@@ -1150,6 +1519,7 @@ def _small_archive(tmp_path, *, extra=False):
         'python.exe', 'pythonw.exe', 'console/emh.py',
         'console/console_runtime/gateway_lifecycle.py', 'console/console_runtime/installation.py')}
     manifest = {'runtime_manifest_version': 'EMH_PRIVATE_RUNTIME_MATERIALIZED_V1',
+        'source': {'commit': '1' * 40, 'tree': '2' * 40},
         'files': [{'path': k, 'size': len(v), 'sha256': a.digest_bytes(v)} for k,v in members.items()]}
     raw = json.dumps(manifest).encode()
     path = tmp_path / 'target.zip'

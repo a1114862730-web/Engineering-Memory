@@ -231,11 +231,14 @@ def _current_user():
     return "%s\\%s" % (domain, username) if domain else username
 
 
-def _task_xml(*, user, pythonw, arguments, working_directory):
+def _task_xml(*, user, pythonw, arguments, working_directory, enabled=True):
+    if type(enabled) is not bool:
+        raise ValueError("TASK_ENABLED_MUST_BE_BOOLEAN")
     values = {
         "user": escape(user), "pythonw": escape(str(pythonw)),
         "arguments": escape(subprocess.list2cmdline(arguments)),
         "working_directory": escape(str(working_directory)),
+        "enabled": "true" if enabled else "false",
     }
     return """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -249,7 +252,7 @@ def _task_xml(*, user, pythonw, arguments, working_directory):
     <AllowHardTerminate>false</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable>
     <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><Hidden>true</Hidden>
     <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>{enabled}</Enabled>
     <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
   </Settings>
   <Actions Context="Author"><Exec><Command>{pythonw}</Command><Arguments>{arguments}</Arguments><WorkingDirectory>{working_directory}</WorkingDirectory></Exec></Actions>

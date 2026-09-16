@@ -58,6 +58,179 @@ def create(store):
         evidence={"source": "synthetic"}, intake_source={"source_store": "fixture"})
 
 
+def open_first_write(manager, path, fingerprint="f" * 64):
+    record = writable(manager)
+    if not path.exists():
+        path.write_bytes(b"")
+    record["pending"] = {"id": "e" * 32, "kind": "rollout", "stage": "first_write_admission_open",
+        "before": copy.deepcopy(record["current"]), "target": copy.deepcopy(record["current"]),
+        "retirement": {"first_write": {"rollout_operation_id": "e" * 32,
+            "expected_request_fingerprint": fingerprint, "bound_attempt_id": None,
+            "receipt_id": None, "before_store_token": install.first_write_token(path)}}}
+    manager.save(record)
+    return record
+
+
+def test_m7_previous_collision_and_bound_attempt_difference(control, monkeypatch):
+    from runtime.jcs import canonical_json
+    manager, path, _ = control
+    writable(manager)
+    monkeypatch.setattr(module, "now_iso", lambda: "2026-09-16T00:00:00.000Z")
+    seed = create(module.CandidateStore(path))
+    baseline = (canonical_json(seed) + "\n").encode()
+    outcomes = []
+    for _ in range(2):
+        path.write_bytes(baseline)
+        module.CandidateStore(path).update(seed["candidate_id"], status="READY_FOR_REVIEW")
+        outcomes.append((path.read_bytes(), module.CandidateStore(path).get(seed["candidate_id"])))
+    assert outcomes[0] == outcomes[1]  # Frozen pre-repair observation collision.
+    path.write_bytes(baseline)
+    open_first_write(manager, path)
+    with install.gateway_attempt_scope(path, {"audit_id": "AUDIT-A"}, "f" * 64, "EFR-A"):
+        module.CandidateStore(path).update(seed["candidate_id"], status="READY_FOR_REVIEW")
+        admitted = path.read_bytes()
+        context = install._ATTEMPT.get()
+        for key, wrong in (("audit_attempt_id", "AUDIT-B"), ("rollout_operation_id", "0" * 32),
+                           ("request_fingerprint", "0" * 64)):
+            token = install._ATTEMPT.set({**context, key: wrong})
+            try:
+                with pytest.raises(install.InstallationError, match="PRODUCTION_WRITE_BLOCKED"):
+                    module.CandidateStore(path).update(seed["candidate_id"], status="READY_FOR_REVIEW")
+            finally:
+                install._ATTEMPT.reset(token)
+            assert path.read_bytes() == admitted
+        errors = []
+        def direct():
+            try:
+                create(module.CandidateStore(path))
+            except install.InstallationError as exc:
+                errors.append(exc.code)
+        thread = threading.Thread(target=direct)
+        thread.start(); thread.join(5)
+        assert errors == ["PRODUCTION_WRITE_BLOCKED"]
+        assert path.read_bytes() == admitted
+    assert install._ATTEMPT.get() is None
+    assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
+    with pytest.raises(install.InstallationError, match="ALREADY_BOUND"):
+        with install.gateway_attempt_scope(path, {"audit_id": "AUDIT-B"}, "f" * 64, "EFR-A"):
+            pytest.fail("second attempt admitted")
+
+
+def test_m7_unresolved_partial_tail_preserves_bytes(control):
+    manager, path, _ = control
+    open_first_write(manager, path)
+    with install.gateway_attempt_scope(path, {"audit_id": "AUDIT-A"}, "f" * 64, "EFR-A"):
+        create(module.CandidateStore(path))
+        with path.open("ab") as handle:
+            handle.write(b'{"_candidate_store_record":')
+        forensic = path.read_bytes()
+        with pytest.raises(module.CandidateStoreReadOnlyError, match="EXPLICIT_RECOVERY"):
+            create(module.CandidateStore(path))
+        assert path.read_bytes() == forensic
+
+
+def test_m7_identical_attempts_have_single_durable_winner(control):
+    from concurrent.futures import ThreadPoolExecutor
+    manager, path, _ = control
+    open_first_write(manager, path)
+    barrier = threading.Barrier(2)
+    def submit(identity):
+        barrier.wait()
+        try:
+            with install.gateway_attempt_scope(path, {"audit_id": identity}, "f" * 64, "EFR-A"):
+                create(module.CandidateStore(path))
+            return "ADMITTED"
+        except (install.InstallationError, install.WriterAlreadyActiveError) as exc:
+            return getattr(exc, "code", "OPERATION_LOCK_BUSY")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(submit, ["AUDIT-A", "AUDIT-B"]))
+    assert outcomes.count("ADMITTED") == 1
+    assert len(path.read_bytes().splitlines()) == 1
+
+
+@pytest.mark.parametrize("effect", ["not-bound", "bound", "physical", "unexpected", "partial"])
+def test_m7_crash_effect_classification(control, effect):
+    from console_runtime.audit import GatewayAudit
+    manager, path, _ = control
+    open_first_write(manager, path)
+    if effect == "not-bound":
+        assert manager.first_write_effect(manager.read()) == "ATTEMPT_NOT_BOUND"
+        return
+    audit = GatewayAudit(run_dir=path.parent)
+    intent = audit.begin(action="receipt.submit", project={}, scope={}, input_reference="receipt:EFR-A",
+        policy={}, canonical_before={})
+    with install.gateway_attempt_scope(path, intent, "f" * 64, "EFR-A"):
+        if effect != "bound":
+            module.CandidateStore(path).create(candidate_type="RUNTIME_OBSERVATION",
+                project_id="project:fixture", room_id="room:fixture", claim="physical",
+                claim_domain="INTERPRETATION", evidence={"content_hash": "f" * 64},
+                intake_source={"fetch": {"report_id": "EFR-A" if effect != "unexpected" else "EFR-B"}})
+        if effect == "partial":
+            with path.open("ab") as handle: handle.write(b'{"_candidate_store_record":')
+        # The request may die before its response/outcome audit is published.
+    assert manager.first_write_effect(manager.read()) == {
+        "bound": "ATTEMPT_BOUND_NO_PHYSICAL_EFFECT", "physical": "ATTEMPT_BOUND_PHYSICAL_EFFECT",
+        "unexpected": "UNEXPECTED_COMPETING_EFFECT", "partial": "UNKNOWN_EFFECT"}[effect]
+
+
+def test_m7_copied_context_cannot_authorize_different_thread_or_task(control):
+    import asyncio
+    import contextvars
+    manager, path, _ = control
+    open_first_write(manager, path)
+    with install.gateway_attempt_scope(path, {"audit_id": "AUD-A"}, "f" * 64, "EFR-A"):
+        errors = []
+        def attack():
+            try: create(module.CandidateStore(path))
+            except install.InstallationError as exc: errors.append(exc.code)
+        inherited = contextvars.copy_context()
+        thread = threading.Thread(target=lambda: inherited.run(attack))
+        thread.start(); thread.join(5)
+        async def async_attack(): attack()
+        asyncio.run(async_attack())
+        assert errors == ["PRODUCTION_WRITE_BLOCKED", "PRODUCTION_WRITE_BLOCKED"]
+        assert path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("write", [False, True])
+def test_m7_bound_attempt_survives_real_process_exit(control, write):
+    import subprocess
+    from console_runtime.audit import GatewayAudit
+    manager, path, _ = control
+    open_first_write(manager, path)
+    intent = GatewayAudit(run_dir=path.parent).begin(action="receipt.submit", project={}, scope={},
+        input_reference="receipt:EFR-A", policy={}, canonical_before={})
+    script = '''import os,sys
+from contextlib import nullcontext
+sys.path.insert(0, sys.argv[1])
+from console_runtime import installation as install
+from console_runtime.candidate_store import CandidateStore
+install.windows.current_sid = lambda: "synthetic-owner"
+install.windows.path_guard = lambda path: nullcontext()
+path, attempt, write = sys.argv[2:]
+with install.gateway_attempt_scope(path, {"audit_id":attempt}, "f"*64, "EFR-A"):
+    if write == "yes":
+        CandidateStore(path).create(candidate_type="RUNTIME_OBSERVATION", project_id="project:fixture", room_id="room:fixture", claim="isolated crash", claim_domain="INTERPRETATION", evidence={"content_hash":"f"*64}, intake_source={"fetch":{"report_id":"EFR-A"}})
+    os._exit(73)
+'''
+    result = subprocess.run([sys.executable, "-B", "-c", script,
+        str(Path(__file__).resolve().parents[2] / "console"), str(path), intent["audit_id"], "yes" if write else "no"],
+        timeout=15, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    assert result.returncode == 73, result.stderr.decode(errors="replace")
+    # Process exit bypassed context cleanup; the binding itself prevents reuse.
+    record = manager.read()
+    assert record["guard"]["mode"] == "V2_WRITABLE"
+    assert record["pending"]["stage"] == "first_write_attempt_bound"
+    assert manager.first_write_effect(record) == (
+        "ATTEMPT_BOUND_PHYSICAL_EFFECT" if write else "ATTEMPT_BOUND_NO_PHYSICAL_EFFECT")
+    with pytest.raises(install.InstallationError, match="WRITE_BLOCKED"):
+        create(module.CandidateStore(path))
+    with pytest.raises(install.InstallationError, match="ALREADY_BOUND"):
+        with install.gateway_attempt_scope(path, {"audit_id": "AUD-SECOND"}, "f" * 64, "EFR-A"):
+            pytest.fail("crashed attempt was reused")
+    manager.block_writes()
+
+
 def test_stage_a_guard_absent_and_alternate_path(control):
     manager, path, _ = control
     with pytest.raises(install.InstallationError, match="PRODUCTION_GUARD_NOT_ESTABLISHED"):

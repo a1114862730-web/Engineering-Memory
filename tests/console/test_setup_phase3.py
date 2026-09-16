@@ -521,6 +521,45 @@ def test_projection_read_only_unsafe_wal_without_shm_fails_closed(
         writer.close()
 
 
+def test_projection_read_only_zero_frame_wal_without_shm_reads_committed(
+        tmp_path: Path) -> None:
+    """A companion set mid-release is read, not rejected as ambiguous.
+
+    SQLite adds and removes the -wal/-shm pair one file at a time, so a release
+    can be observed as a -wal whose companion is already gone.  When that -wal
+    carries no frame it holds no committed state that a read could silently
+    drop, and the committed sequence lives in the main file, so the read must
+    succeed rather than report READ_SNAPSHOT_UNAVAILABLE.  Only a -wal that
+    carries frames without its SHM index stays a hard failure (previous test).
+    """
+    root = tmp_path / "projection-zero-frame-wal"
+    writer = SQLiteProjection(str(root))
+    writer.create()
+    try:
+        writer._conn.execute("PRAGMA wal_autocheckpoint=0")
+        writer._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        writer._conn.execute(
+            "UPDATE projection_metadata SET last_applied_sequence=17 WHERE id=1")
+        database = Path(writer.db_path)
+        wal = Path(str(database) + "-wal")
+    finally:
+        writer.close()
+
+    # The release intermediate: a zero-length -wal whose -shm is already gone.
+    wal.write_bytes(b"")
+    Path(str(database) + "-shm").unlink(missing_ok=True)
+    assert wal.stat().st_size == 0
+    assert not Path(str(database) + "-shm").exists()
+
+    reader = SQLiteProjection(str(root), read_only=True)
+    try:
+        assert reader.metadata()["last_applied_sequence"] == 17
+    finally:
+        reader.close()
+        wal.unlink(missing_ok=True)
+        Path(str(database) + "-shm").unlink(missing_ok=True)
+
+
 def test_projection_quiet_to_live_commit_before_snapshot_never_stale(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "projection-quiet-to-live"

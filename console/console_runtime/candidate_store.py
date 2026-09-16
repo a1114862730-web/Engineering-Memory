@@ -515,6 +515,13 @@ class CandidateStore:
                     # compaction must never replace an alternate hardlink name.
                     self._path = context["path"]
                 self._load()
+                if context is not None and context.get("first_write"):
+                    if self._partial_tail:
+                        raise CandidateStoreReadOnlyError("FIRST_WRITE_PARTIAL_TAIL_REQUIRES_EXPLICIT_RECOVERY")
+                    # Preserve the physical first-write chain until attribution
+                    # has been resolved; ordinary compaction remains unchanged.
+                    yield
+                    return
                 self._truncate_partial_tail()
                 self._compact_if_needed()
                 yield

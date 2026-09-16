@@ -17,6 +17,47 @@ from console_runtime.gateway_lifecycle import _task_xml
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows platform backend")
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_m7_structured_task_enabled(enabled):
+    import xml.etree.ElementTree as ET
+    xml = _task_xml(user="fixture", pythonw="C:/fixture/pythonw.exe", arguments=["-I", "-B"],
+        working_directory="C:/fixture", enabled=enabled)
+    assert ET.fromstring(xml).find("{*}Settings/{*}Enabled").text == str(enabled).lower()
+    with pytest.raises(ValueError):
+        _task_xml(user="fixture", pythonw="x", arguments=[], working_directory="x", enabled="false")
+
+
+@pytest.mark.parametrize("identity,enabled,result", [
+    ("before", False, "BEFORE_MATCH"), ("target", False, "TARGET_MATCH"),
+    ("target", True, "UNKNOWN_EFFECT"), ("other", False, "UNKNOWN_EFFECT")])
+def test_m7_task_migration_classification(identity, enabled, result):
+    assert windows.task_migration_effect({"identity": identity, "enabled": enabled}, "before", "target") == result
+
+
+def test_m7_ipv6_cold_listener_proof_uses_disposable_port():
+    import socket
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as listener:
+        listener.bind(("::1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        assert port not in (8787, 8790)
+        assert os.getpid() in windows.cold_listener_pids(port)
+
+
+def test_m7_boot_and_source_root_observation(monkeypatch):
+    from types import SimpleNamespace
+    import win32com.client
+    rows = [SimpleNamespace(ProcessId=os.getpid() + 100000, Name="python.exe",
+        ExecutablePath="C:\\old-source\\.venv\\python.exe", CommandLine='python.exe -m console_runtime')]
+    monkeypatch.setattr(win32com.client, "GetObject", lambda _: SimpleNamespace(ExecQuery=lambda query:
+        [SimpleNamespace(LastBootUpTime="new-boot")] if "OperatingSystem" in query else rows))
+    assert windows.boot_identity() == "new-boot"
+    assert windows.source_writer_processes(["C:/old-source"]) == [os.getpid() + 100000]
+    rows[0].CommandLine = None
+    with pytest.raises(windows.WindowsInstallationError, match="OBSERVATION_UNAVAILABLE"):
+        windows.source_writer_processes(["C:/old-source"])
+
+
 @pytest.mark.parametrize("failure", ["create", "set", "assign", "none"])
 def test_single_child_job_failure_is_diagnostic_only(monkeypatch, failure):
     calls = []
