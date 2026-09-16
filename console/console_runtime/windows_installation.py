@@ -84,13 +84,77 @@ class ChildJob:
 
 
 class SuspendedApplicationChild:
-    """Create one child suspended so exact stop identity precedes application entry."""
-    def __init__(self, argv, environment, cwd):
-        import win32process
-        self.process, self.thread, self.pid, _thread_id = win32process.CreateProcess(
-            argv[0], subprocess.list2cmdline(argv), None, None, False,
-            0x4 | 0x08000000, environment, str(cwd), win32process.STARTUPINFO())
-        self.observer = ProcessHandle(self.pid)
+    """Create the fixed application suspended and already contained by its Job."""
+    def __init__(self, argv, environment, cwd, *, job):
+        if job.diagnostic or not job.handle:
+            raise WindowsInstallationError(job.diagnostic or "JOB_UNAVAILABLE")
+        if job.assigned:
+            raise WindowsInstallationError("SINGLE_CHILD_JOB_ONLY")
+        kernel = job.kernel
+        class StartupInfo(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("reserved", wintypes.LPWSTR),
+                ("desktop", wintypes.LPWSTR), ("title", wintypes.LPWSTR),
+                ("x", wintypes.DWORD), ("y", wintypes.DWORD),
+                ("xsize", wintypes.DWORD), ("ysize", wintypes.DWORD),
+                ("xchars", wintypes.DWORD), ("ychars", wintypes.DWORD),
+                ("fill", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("show", wintypes.WORD), ("reserved_size", wintypes.WORD),
+                ("reserved_bytes", ctypes.c_void_p), ("stdin", wintypes.HANDLE),
+                ("stdout", wintypes.HANDLE), ("stderr", wintypes.HANDLE)]
+        class StartupInfoEx(ctypes.Structure):
+            _fields_ = [("startup", StartupInfo), ("attributes", ctypes.c_void_p)]
+        class ProcessInfo(ctypes.Structure):
+            _fields_ = [("process", wintypes.HANDLE), ("thread", wintypes.HANDLE),
+                ("pid", wintypes.DWORD), ("tid", wintypes.DWORD)]
+        kernel.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, wintypes.DWORD,
+            wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)]
+        kernel.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+        kernel.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wintypes.DWORD,
+            ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+        kernel.UpdateProcThreadAttribute.restype = wintypes.BOOL
+        kernel.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+        kernel.DeleteProcThreadAttributeList.restype = None
+        kernel.CreateProcessW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p,
+            ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.LPCWSTR, ctypes.POINTER(StartupInfoEx), ctypes.POINTER(ProcessInfo)]
+        kernel.CreateProcessW.restype = wintypes.BOOL
+        size = ctypes.c_size_t()
+        kernel.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+        if not size.value:
+            raise WindowsInstallationError("AT_BIRTH_JOB_UNAVAILABLE")
+        attributes = ctypes.create_string_buffer(size.value)
+        if not kernel.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size)):
+            raise WindowsInstallationError("AT_BIRTH_JOB_UNAVAILABLE")
+        info = ProcessInfo()
+        try:
+            jobs = (wintypes.HANDLE * 1)(job.handle)
+            # PROC_THREAD_ATTRIBUTE_JOB_LIST: assignment is part of CreateProcess.
+            if not kernel.UpdateProcThreadAttribute(attributes, 0, 0x0002000D,
+                    jobs, ctypes.sizeof(jobs), None, None):
+                raise WindowsInstallationError("AT_BIRTH_JOB_UNAVAILABLE")
+            startup = StartupInfoEx()
+            startup.startup.cb = ctypes.sizeof(startup)
+            startup.attributes = ctypes.cast(attributes, ctypes.c_void_p)
+            command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+            env = ctypes.create_unicode_buffer("\0".join(
+                "%s=%s" % (key, value) for key, value in sorted(environment.items(),
+                    key=lambda item: item[0].upper())) + "\0\0")
+            if not kernel.CreateProcessW(argv[0], command, None, None, False,
+                    0x4 | 0x08000000 | 0x80000 | 0x400, env, str(cwd),
+                    ctypes.byref(startup), ctypes.byref(info)):
+                raise WindowsInstallationError("AT_BIRTH_JOB_CREATE_FAILED")
+            job.assigned = True
+        finally:
+            kernel.DeleteProcThreadAttributeList(attributes)
+        self.kernel = kernel
+        self.process, self.thread, self.pid = info.process, info.thread, info.pid
+        try:
+            self.observer = ProcessHandle(self.pid)
+        except BaseException:
+            job.close()
+            kernel.CloseHandle(self.thread)
+            kernel.CloseHandle(self.process)
+            raise
         self.resumed = False
 
     def resume(self, stop_identity):
@@ -103,8 +167,20 @@ class SuspendedApplicationChild:
 
     def close(self):
         self.observer.close()
-        self.thread.Close()
-        self.process.Close()
+        self.kernel.CloseHandle(self.thread)
+        self.kernel.CloseHandle(self.process)
+
+
+def same_file_identity(requested, expected):
+    """True/False for existing objects, None only for absent objects; errors deny."""
+    try:
+        requested_info = os.stat(requested)
+        expected_info = os.stat(expected)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise WindowsInstallationError("AMBIGUOUS_PRODUCTION_PATH") from exc
+    return os.path.samestat(requested_info, expected_info)
 
 
 def current_sid():

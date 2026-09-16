@@ -15,7 +15,22 @@ param(
 
 $ErrorActionPreference = "Stop"
 # This legacy installer must refuse before creating even its resident directory.
-$InstallationControlRoots = @((Join-Path $env:USERPROFILE ".emh-installation"))
+try {
+    $InstallationProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    if ([string]::IsNullOrWhiteSpace($InstallationProfile) -or
+        -not [System.IO.Path]::IsPathRooted($InstallationProfile) -or
+        -not (Test-Path -LiteralPath $InstallationProfile -PathType Container)) {
+        throw "EMH_INSTALLATION_PROFILE_UNRESOLVED"
+    }
+    $InstallationProfile = (Resolve-Path -LiteralPath $InstallationProfile -ErrorAction Stop).ProviderPath
+    if ([string]::IsNullOrWhiteSpace($InstallationProfile) -or
+        -not [System.IO.Path]::IsPathRooted($InstallationProfile)) {
+        throw "EMH_INSTALLATION_PROFILE_UNRESOLVED"
+    }
+} catch {
+    throw "EMH_INSTALLATION_PROFILE_UNRESOLVED"
+}
+$InstallationControlRoots = @((Join-Path $InstallationProfile ".emh-installation"))
 if (Test-Path Env:EMH_CONTROL_ROOT) {
     if ([string]::IsNullOrWhiteSpace($env:EMH_CONTROL_ROOT) -or
         -not [System.IO.Path]::IsPathRooted($env:EMH_CONTROL_ROOT)) {

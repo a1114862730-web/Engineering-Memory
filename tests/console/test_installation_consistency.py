@@ -163,10 +163,17 @@ def test_scheduler_suppression_identity_change_is_not_adopted(guard_control):
     assert calls == [("ISOLATED", "a" * 64, False)]
 
 
-@pytest.mark.parametrize("attack", ["none", "stop-consumed-still-alive", "job-failure", "spawn-before-assignment",
+@pytest.mark.parametrize("attack", ["none", "stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout", "job-failure",
     "CRASH_BEFORE_SPAWN", "CRASH_AFTER_SPAWN_BEFORE_RUNTIME_RECORD",
     "CRASH_AFTER_RUNTIME_RECORD_BEFORE_RESUME", "CRASH_AFTER_RESUME_BEFORE_READY"])
 def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkeypatch, attack):
+    if attack == "real-timeout" and os.name != "nt":
+        pytest.skip("Windows physical timeout cleanup")
+    real_child_type = install.windows.SuspendedApplicationChild
+    real_job_type = install.windows.ChildJob
+    real_handle_type = install.windows.ProcessHandle
+    real_python = sys.executable
+    physical_child = None
     manager, path, _, record = guard_control
     record["guard"]["mode"] = "V2_WRITABLE"
     record["pending"] = {"id": "a" * 32, "kind": "start", "before": record["current"],
@@ -199,8 +206,9 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
             nonlocal child_exited
             if timeout == 100:
                 pending = manager.read()
-                pending["pending"] = {"id": "f" * 32, "kind": "stop", "before": selected,
-                    "target": selected, "stage": "intent", "retirement": {}}
+                pending["pending"] = {"id": "f" * 32, "kind": "transfer" if attack == "real-timeout" else "stop", "before": selected,
+                    "target": {**selected, "selection_id": "e" * 32} if attack == "real-timeout" else selected,
+                    "stage": "intent", "retirement": {}}
                 manager.save(pending)
                 return False
             if timeout == 30000:
@@ -210,29 +218,58 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
                 runtime = {**install.read_record(manager.root / install.RUNTIME_RECORD), "control_root": str(manager.root)}
                 assert install.matching_stop_request(request_path, runtime)
                 request_path.unlink()  # Consumption is not an exit oracle.
-                child_exited = attack != "stop-consumed-still-alive"
+                child_exited = (physical_child.observer.exited(50) if physical_child else
+                    attack not in ("stop-consumed-still-alive", "abort-cleanup-unknown"))
                 return child_exited
+            if timeout == 5000:
+                events.append("observe-after-job-close")
+                assert "close-job" in events
+                if physical_child:
+                    child_exited = physical_child.observer.exited(5000)
             return child_exited
     class Child:
-        def __init__(self, argv, env, cwd):
+        def __init__(self, argv, env, cwd, *, job):
+            nonlocal physical_child, child_identity
+            if attack == "job-failure":
+                raise install.windows.WindowsInstallationError("AT_BIRTH_JOB_CREATE_FAILED")
             events.append("spawn")
             intent = install.read_record(manager.root / install.LAUNCH_INTENT)
             assert intent["status"] == "LAUNCH_PENDING"
             assert intent["expected_child_spec"] == argv
             assert intent["operation_id"] == record["pending"]["id"]
             assert env["EMH_CONTROL_ROOT"] == str(manager.root)
+            if attack == "real-timeout":
+                with monkeypatch.context() as patch:
+                    patch.setattr(install.windows, "ProcessHandle", real_handle_type)
+                    physical_child = real_child_type([real_python, "-c", "import time; time.sleep(60)"],
+                        dict(os.environ), cwd, job=job.real)
+                child_identity = physical_child.observer.identity()
             self.observer, self.process = Observer(), 77
         def resume(self, identity):
             assert identity and identity["process"] == child_identity
             events.append("resume")
-        def close(self): events.append("close-child")
+            if physical_child:
+                physical_child.resume(identity)
+        def close(self):
+            events.append("close-child")
+            if physical_child:
+                physical_child.close()
     class Job:
-        diagnostic = "ASSIGN_JOB_FAILED"
-        def assign(self, process):
-            if attack == "spawn-before-assignment":
-                raise OSError("synthetic assignment crash")
-            return attack != "job-failure"
-        def close(self): events.append("close-job")
+        def __init__(self):
+            if attack == "real-timeout":
+                self.real = real_job_type()
+        def close(self):
+            nonlocal child_exited
+            events.append("close-job")
+            if attack == "real-timeout":
+                try:
+                    assert manager.read()["guard"]["mode"] == "RECOVERY_REQUIRED"
+                    assert not physical_child.observer.exited()
+                finally:
+                    self.real.close()
+            if attack in ("stop-consumed-still-alive", "abort-cleanup-unknown"):
+                assert manager.read()["guard"]["mode"] == "RECOVERY_REQUIRED"
+                child_exited = attack == "stop-consumed-still-alive"
     monkeypatch.setattr(install.windows, "SuspendedApplicationChild", Child)
     monkeypatch.setattr(install.windows, "ChildJob", Job)
     monkeypatch.setattr(manager, "observe_v2", lambda record, **kw: {"status": "INSTALLED_STOPPED" if child_exited else "RUNNING"})
@@ -275,12 +312,19 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
             assert not (manager.root / install.RUNTIME_RECORD_V2).exists()
             assert not (manager.root / install.LAUNCH_INTENT).exists()
         else:
-            with pytest.raises((install.InstallationError, OSError)):
+            with pytest.raises((install.InstallationError, install.windows.WindowsInstallationError)) as failure:
                 install.run_controller(manager, record)
             assert manager.read()["guard"]["mode"] == "RECOVERY_REQUIRED"
-            assert (manager.root / install.RUNTIME_RECORD_V2).exists()
-        assert events.count("spawn") == 1
-        assert ("resume" in events) == (attack in ("none", "stop-consumed-still-alive"))
+            assert (manager.root / install.RUNTIME_RECORD_V2).exists() == (attack != "job-failure")
+            if attack in ("stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout"):
+                outcome = "TERMINATED_BY_ABORT_CLEANUP" if child_exited else "STILL_ALIVE_OR_UNKNOWN"
+                assert str(failure.value) == "GRACEFUL_STOP_TIMEOUT_" + outcome
+                assert "observe-after-job-close" in events
+                if attack == "real-timeout":
+                    assert child_exited
+                    assert manager.read()["current"] == selected
+        assert events.count("spawn") == (0 if attack == "job-failure" else 1)
+        assert ("resume" in events) == (attack in ("none", "stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout"))
     finally:
         manager._runtime_owner.release()
 

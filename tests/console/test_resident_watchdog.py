@@ -24,32 +24,67 @@ CONSOLE_DIR = Path(__file__).resolve().parents[2] / "console"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell installer logic")
-@pytest.mark.parametrize("explicit", [False, True])
-def test_active_installation_refuses_installer_before_all_side_effects(tmp_path, explicit):
-    home = tmp_path / "home"
-    home.mkdir()
-    control = tmp_path / "explicit-control" if explicit else home / ".emh-installation"
-    control.mkdir()
-    (control / "selection.json").write_text('{"synthetic":true}')
+@pytest.mark.parametrize("scenario", ["spoof", "explicit", "empty", "relative", "invalid", "missing", "locator-failure", "resolution-failure", "allow"])
+def test_installer_locator_and_scope_safe_side_effect_spies(tmp_path, scenario):
+    profile = tmp_path / "os-profile"
+    profile.mkdir()
+    fake = tmp_path / "fake-profile"
+    fake.mkdir()
+    control = profile / ".emh-installation"
+    if scenario in ("spoof", "explicit"):
+        control.mkdir()
+        (control / "selection.json").write_text('{"synthetic":true}')
+    source = (CONSOLE_DIR / "install_emh_autostart.ps1").read_text("utf-8-sig")
+    locator = "[Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)"
+    assert source.count(locator) == 1
+    # Replace only the OS API boundary in the executed copy. The spoof case
+    # executes the unmodified locator and redirects its read-only filesystem
+    # observations to the real isolated fixture, never the production profile.
+    if scenario != "spoof":
+        expression = {"empty": "''", "relative": "'relative'", "invalid": "[string][char]0", "missing": "(Join-Path $env:EMH_TEST_PROFILE missing)",
+            "locator-failure": "$(throw 'OS_LOCATOR_FAILED')"}.get(
+            scenario, "$env:EMH_TEST_PROFILE")
+        source = source.replace(locator, expression)
+    installer = tmp_path / "installer.ps1"
+    installer.write_text(source, encoding="utf-8-sig")
     script = r'''
 $ErrorActionPreference = 'Stop'
-$script:effects = 0
-function New-Item { $script:effects++; throw 'SIDE_EFFECT_DIRECTORY' }
-function Set-Content { $script:effects++; throw 'SIDE_EFFECT_CONTENT' }
-function Start-Process { $script:effects++; throw 'SIDE_EFFECT_PROCESS' }
-function schtasks.exe { $script:effects++; throw 'SIDE_EFFECT_TASK' }
-try { & $env:EMH_TEST_INSTALLER; throw 'INSTALLER_DID_NOT_REFUSE' }
-catch {
-    if ($_.Exception.Message -ne 'EMH_PROTECTED_INSTALLATION_ACTIVE_LEGACY_INSTALLER_REFUSED') { throw }
+$global:effects = @{directory_creation=0; process_spawn=0; content_write=0; task_mutation=0}
+function global:New-Item { $global:effects.directory_creation++; throw 'SPY_DIRECTORY' }
+function global:Set-Content { $global:effects.content_write++; throw 'SPY_CONTENT' }
+function global:Start-Process { $global:effects.process_spawn++; throw 'SPY_PROCESS' }
+function global:schtasks.exe { $global:effects.task_mutation++; throw 'SPY_TASK' }
+$global:actualProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+function global:Test-Path {
+    param($LiteralPath, $Path, $PathType)
+    if ($env:EMH_TEST_SCENARIO -eq 'spoof' -and $LiteralPath -eq (Join-Path $global:actualProfile '.emh-installation')) {
+        return Microsoft.PowerShell.Management\Test-Path -LiteralPath (Join-Path $env:EMH_TEST_PROFILE '.emh-installation')
+    }
+    if ($LiteralPath) {
+        if ($PathType) { return Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath -PathType $PathType }
+        return Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath
+    }
+    return Microsoft.PowerShell.Management\Test-Path $Path
 }
-if ($script:effects -ne 0) { throw 'SIDE_EFFECT_OBSERVED' }
-'ZERO_SIDE_EFFECTS'
+function global:Resolve-Path {
+    param($LiteralPath, $ErrorAction)
+    if ($env:EMH_TEST_SCENARIO -eq 'resolution-failure') { throw 'OS_RESOLUTION_FAILED' }
+    Microsoft.PowerShell.Management\Resolve-Path -LiteralPath $LiteralPath -ErrorAction Stop
+}
+try { & $env:EMH_TEST_INSTALLER; throw 'INSTALLER_DID_NOT_STOP' }
+catch {
+    if ($_.Exception.Message -ne $env:EMH_TEST_EXPECTED) { throw }
+}
+$global:effects | ConvertTo-Json -Compress
 '''
-    environment = dict(os.environ, USERPROFILE=str(home), EMH_TEST_INSTALLER=str(CONSOLE_DIR / "install_emh_autostart.ps1"))
+    expected = ("SPY_DIRECTORY" if scenario == "allow" else
+        "EMH_PROTECTED_INSTALLATION_ACTIVE_LEGACY_INSTALLER_REFUSED" if scenario in ("spoof", "explicit") else
+        "EMH_INSTALLATION_PROFILE_UNRESOLVED")
+    environment = dict(os.environ, USERPROFILE=str(fake), EMH_TEST_PROFILE=str(profile),
+        EMH_TEST_INSTALLER=str(installer), EMH_TEST_SCENARIO=scenario, EMH_TEST_EXPECTED=expected)
     environment.pop("EMH_CONTROL_ROOT", None)
-    if explicit:
+    if scenario == "explicit":
         environment["EMH_CONTROL_ROOT"] = str(control)
-    # Establish the host's own per-profile folders before measuring the installer.
     carrier = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "'CARRIER_READY'"],
         env=environment, capture_output=True, text=True, timeout=15,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -59,7 +94,8 @@ if ($script:effects -ne 0) { throw 'SIDE_EFFECT_OBSERVED' }
         env=environment, capture_output=True, text=True, timeout=15,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "ZERO_SIDE_EFFECTS"
+    assert json.loads(result.stdout) == {"directory_creation": int(scenario == "allow"),
+        "process_spawn": 0, "content_write": 0, "task_mutation": 0}
     assert before == sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*"))
 
 

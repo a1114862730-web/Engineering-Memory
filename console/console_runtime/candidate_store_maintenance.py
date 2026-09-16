@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from runtime.jcs import canonical_json
+from runtime.jcs import canonical_json, JcsNumberDomainError
 from .candidate_store import (CandidateStore, CandidateStoreCorruptError,
                               _CHAINED_RECORD_PREFIX, _STORE_RECORD_KEY)
 
@@ -39,7 +39,8 @@ def scan_bytes(raw):
                 raise ValueError("EMPTY_PHYSICAL_ROW")
             try:
                 row = json.loads(line.decode("utf-8"), object_pairs_hook=_unique,
-                                 parse_constant=lambda _: (_ for _ in ()).throw(ValueError("NONFINITE")))
+                                 parse_constant=lambda _: (_ for _ in ()).throw(
+                                     JcsNumberDomainError("JCS_DOMAIN_UNSUPPORTED")))
             except json.JSONDecodeError:
                 if (index == len(lines) - 1 and not line.endswith(b"\n")
                         and (_CHAINED_RECORD_PREFIX.startswith(line)
@@ -56,11 +57,18 @@ def scan_bytes(raw):
         state = CandidateStore._decode_snapshot(io.BytesIO(raw))
         if state[4] != partial:
             raise ValueError("READER_SCANNER_TAIL_MISMATCH")
+        try:
+            for candidate in state[0].values():
+                (canonical_json(candidate) + "\n").encode("utf-8")
+        except (ValueError, UnicodeError, TypeError, RecursionError):
+            result["diagnostic"] = "JCS_DOMAIN_UNSUPPORTED"
+            return result
         classification = (PARTIAL_TAIL if partial else VALID_CHAIN if chained else
                           NONCANONICAL_LEGACY if raw and not raw.endswith(b"\n") else PURE_LEGACY)
         result.update(physical_class=classification, legacy_safe=classification == PURE_LEGACY)
-    except (ValueError, UnicodeError, CandidateStoreCorruptError):
-        pass
+    except (ValueError, UnicodeError, CandidateStoreCorruptError, RecursionError) as exc:
+        if isinstance(exc, (JcsNumberDomainError, UnicodeEncodeError, RecursionError)):
+            result["diagnostic"] = "JCS_DOMAIN_UNSUPPORTED"
     return result
 
 

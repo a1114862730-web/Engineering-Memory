@@ -168,6 +168,91 @@ def test_production_ignores_caller_lock_and_compaction_file_id(control, tmp_path
     assert install.candidate_mutation_context(path)["lock_root"] == str(path.parent / ".candidates.jsonl.lock")
 
 
+@pytest.mark.parametrize("identity", [False, None])
+def test_case_collision_identity_or_absence_denies(control, monkeypatch, identity):
+    manager, path, _ = control
+    writable(manager)
+    path.write_bytes(b"")
+    alternate = path.with_name("CANDIDATES.jsonl")
+    monkeypatch.setattr(install.windows, "same_file_identity", lambda *args: identity)
+    monkeypatch.setattr(install.windows, "path_key", lambda value: os.path.abspath(value).lower())
+    with pytest.raises(install.InstallationError, match="AMBIGUOUS_PRODUCTION_PATH"):
+        install.candidate_mutation_context(alternate)
+
+
+def test_case_variant_and_relative_alias_use_selected_lock(control, monkeypatch):
+    manager, path, _ = control
+    writable(manager)
+    path.write_bytes(b"")
+    monkeypatch.chdir(path.parent)
+    relative = Path("candidates.jsonl")
+    assert install.candidate_mutation_context(relative)["path"] == str(path)
+    variant = path.with_name("CANDIDATES.jsonl")
+    if os.name == "nt":
+        assert os.path.samefile(path, variant)
+        assert install.candidate_mutation_context(variant) == install.candidate_mutation_context(path)
+
+
+def test_production_hardlink_uses_one_authoritative_path_and_lock(control, tmp_path, monkeypatch):
+    manager, path, _ = control
+    writable(manager)
+    first = create(module.CandidateStore(path))
+    alias = tmp_path / "alias.jsonl"
+    os.link(path, alias)
+    assert install.candidate_mutation_context(alias) == install.candidate_mutation_context(path)
+    store = module.CandidateStore(alias, lock_root=tmp_path / "wrong-lock")
+    before_alias = alias.read_bytes()
+    monkeypatch.setattr(store, "_compact_if_needed", store._compact)
+    store.update(first["candidate_id"], status="FAILED")
+    assert store._path == str(path)
+    assert alias.read_bytes() == before_alias
+    assert module.CandidateStore(path).get(first["candidate_id"])["status"] == "FAILED"
+    assert not (tmp_path / "wrong-lock").exists()
+    assert not (tmp_path / ".alias.jsonl.lock").exists()
+
+
+def test_file_identity_errors_deny(control, monkeypatch):
+    manager, path, _ = control
+    writable(manager)
+    def unknown(*args):
+        raise install.windows.WindowsInstallationError("AMBIGUOUS_PRODUCTION_PATH")
+    monkeypatch.setattr(install.windows, "same_file_identity", unknown)
+    with pytest.raises(install.windows.WindowsInstallationError, match="AMBIGUOUS_PRODUCTION_PATH"):
+        install.candidate_mutation_context(path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory case-sensitive integration gate")
+def test_real_case_sensitive_collision_denied(control):
+    import subprocess
+    manager, path, _ = control
+    writable(manager)
+    result = subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", str(path.parent), "enable"],
+        capture_output=True, text=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        pytest.skip("PLATFORM_CASE_SENSITIVE_INTEGRATION_GATE_UNAVAILABLE: " + result.stdout.strip())
+    path.write_bytes(b"")
+    alternate = path.with_name("CANDIDATES.jsonl")
+    alternate.write_bytes(b"distinct")
+    assert not os.path.samefile(path, alternate)
+    assert install.windows.same_file_identity(path, alternate) is False
+    with pytest.raises(install.InstallationError, match="AMBIGUOUS_PRODUCTION_PATH"):
+        install.candidate_mutation_context(alternate)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junction refusal")
+def test_junction_alias_denied(control, tmp_path):
+    import _winapi
+    manager, path, _ = control
+    writable(manager)
+    junction = tmp_path / "junction"
+    _winapi.CreateJunction(str(path.parent), str(junction))
+    try:
+        with pytest.raises(install.InstallationError, match="STORE_PATH_ALIAS_REJECTED"):
+            install.candidate_mutation_context(junction / path.name)
+    finally:
+        junction.rmdir()
+
+
 @pytest.mark.parametrize("mode", ["WRITE_BLOCKED", "LEGACY_ACTIVE", "RECOVERY_REQUIRED"])
 def test_blocked_modes_deny_before_data_io(control, monkeypatch, mode):
     manager, path, _ = control

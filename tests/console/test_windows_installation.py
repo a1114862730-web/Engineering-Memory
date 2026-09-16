@@ -53,6 +53,93 @@ def test_suspended_child_denies_null_or_mismatched_stop_identity():
     assert not child.resumed
 
 
+def test_at_birth_job_real_child_cleanup_and_single_child(tmp_path):
+    job = windows.ChildJob()
+    child = None
+    try:
+        child = windows.SuspendedApplicationChild([sys.executable, "-c", "import time; time.sleep(60)"],
+            dict(os.environ), tmp_path, job=job)
+        assert job.assigned and not child.observer.exited()
+        with pytest.raises(windows.WindowsInstallationError, match="SINGLE_CHILD_JOB_ONLY"):
+            windows.SuspendedApplicationChild([sys.executable, "-c", "pass"], dict(os.environ), tmp_path, job=job)
+        child.resume({"process": child.observer.identity()})
+        assert not child.observer.exited(50)
+        job.close()
+        assert child.observer.exited(5000)
+    finally:
+        job.close()
+        if child:
+            child.close()
+
+
+def test_controller_killed_inside_create_process_return_has_no_suspended_orphan(tmp_path):
+    # The OS CreateProcess has succeeded; Python has not received its return,
+    # assigned self.pid, constructed an observer, or written a runtime record.
+    # Only the controller owns the non-inheritable kill-on-close Job handle.
+    script = r'''
+import ctypes, json, os, sys, time
+sys.path.insert(0, sys.argv[1])
+from console_runtime import windows_installation as w
+job = w.ChildJob()
+real = job.kernel.CreateProcessW
+class CreateBoundary:
+    def __call__(self, *args):
+        ok = real(*args)
+        if ok:
+            print(json.dumps({"pid": args[-1]._obj.pid}), flush=True)
+            time.sleep(60)
+        return ok
+    def __setattr__(self, name, value):
+        setattr(real, name, value)
+class KernelProxy:
+    CreateProcessW = CreateBoundary()
+    def __getattr__(self, name): return getattr(kernel, name)
+kernel = job.kernel
+job.kernel = KernelProxy()
+w.SuspendedApplicationChild([sys.executable, '-c', 'import time; time.sleep(60)'],
+    dict(os.environ), sys.argv[2], job=job)
+'''
+    controller = subprocess.Popen([sys.executable, "-B", "-c", script,
+        str(Path(windows.__file__).parents[1]), str(tmp_path)], stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    child = None
+    try:
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            line = pool.submit(controller.stdout.readline)
+            try:
+                pid = json.loads(line.result(timeout=15))["pid"]
+            except BaseException:
+                controller.kill()
+                raise
+        child = windows.ProcessHandle(pid)
+        assert not child.exited()
+        controller.kill()  # Exact test-owned controller Popen handle.
+        controller.wait(10)
+        assert child.exited(5000), "PERMANENT_SUSPENDED_ORPHAN"
+    finally:
+        if controller.poll() is None:
+            controller.kill()
+        controller.communicate(timeout=10)
+        if child:
+            child.close()
+
+
+def test_same_file_identity_existing_missing_and_errors(tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.write_bytes(b"one")
+    assert windows.same_file_identity(first, second) is None
+    second.write_bytes(b"two")
+    assert windows.same_file_identity(first, second) is False
+    alias = tmp_path / "alias"
+    os.link(first, alias)
+    assert windows.same_file_identity(first, alias) is True
+    with monkeypatch.context() as patch:
+        patch.setattr(windows.os, "stat", lambda *a, **kw: (_ for _ in ()).throw(PermissionError()))
+        with pytest.raises(windows.WindowsInstallationError, match="AMBIGUOUS_PRODUCTION_PATH"):
+            windows.same_file_identity(first, second)
+
+
 def test_token_profile_locator_closes_handle_and_ignores_home(tmp_path, monkeypatch):
     import win32profile
     import win32security

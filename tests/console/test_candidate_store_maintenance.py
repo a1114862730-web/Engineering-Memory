@@ -41,6 +41,39 @@ def test_physical_closed_classes(raw, expected):
     assert result["legacy_safe"] == (expected == maintenance.PURE_LEGACY)
 
 
+@pytest.mark.parametrize("value", ["1.5", "1e999", "NaN", "Infinity", "-Infinity", "9007199254740992", '"\\ud800"',
+    '{"nested":[1.5]}', '{"nested":["\\udfff"]}', "9007199254740991", "-9007199254740991",
+    "0", '"normal"', '{"nested":[true,null,"正常",1]}'])
+def test_scanner_legacy_safe_implies_exact_flatten_jcs_domain(value):
+    raw = ('{"candidate_id":"A","value":' + value + '}\n').encode("utf-8")
+    candidate = json.loads(raw)
+    try:
+        expected = (maintenance.canonical_json(candidate) + "\n").encode("utf-8")
+    except (ValueError, UnicodeError):
+        expected = None
+    scan = maintenance.scan_bytes(raw)
+    assert scan["legacy_safe"] == (expected is not None)
+    if expected is None:
+        assert scan["physical_class"] == maintenance.CORRUPT
+        assert scan["diagnostic"] == "JCS_DOMAIN_UNSUPPORTED"
+        with pytest.raises(ValueError, match="STORE_NOT_FLATTENABLE"):
+            maintenance.flatten_bytes(raw)
+    else:
+        assert maintenance.flatten_bytes(raw) == expected
+
+
+def test_scanner_flattenability_representative_nested_cross_product():
+    from runtime.jcs import SAFE_INT_MIN, SAFE_INT_MAX
+    values = [None, False, True, 0, SAFE_INT_MIN, SAFE_INT_MAX, "正常", "\U0001f600",
+              1.5, float("inf"), SAFE_INT_MAX + 1, "\ud800"]
+    for value in values:
+        for payload in (value, [value], {"x": [value]}, {"nested": {"x": value}}):
+            raw = (json.dumps({"candidate_id": "A", "value": payload}) + "\n").encode("utf-8")
+            scan = maintenance.scan_bytes(raw)
+            if scan["legacy_safe"]:
+                assert maintenance.scan_bytes(maintenance.flatten_bytes(raw))["legacy_safe"]
+
+
 def test_flatten_deterministic_and_replacement_binding(tmp_path):
     raw = b'{"candidate_id":"B","x":2}\n{"candidate_id":"A","x":1}\n'
     payload = maintenance.flatten_bytes(raw)

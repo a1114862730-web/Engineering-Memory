@@ -116,8 +116,6 @@ def _plain_path(path):
             info = part.lstat()
             if part.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
                 raise InstallationError("STORE_PATH_ALIAS_REJECTED")
-    if path.is_file() and path.stat().st_nlink != 1:
-        raise InstallationError("STORE_PATH_ALIAS_REJECTED")
     return windows.path_key(path)
 
 
@@ -137,6 +135,8 @@ def candidate_mutation_context(path):
         # This is a path role, never an opt-out flag on production callers.
         scratch = Path(tempfile.gettempdir()).resolve()
         if target.is_relative_to(scratch) and explicit is None:
+            if target.is_file() and target.stat().st_nlink != 1:
+                raise InstallationError("STORE_PATH_ALIAS_REJECTED")
             return None
         raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE")
     with windows.path_guard(root):
@@ -146,14 +146,23 @@ def candidate_mutation_context(path):
         selected = record["current"]
         binding = production_binding(selected)
         production_key = _plain_path(binding["path"])
-        if target_key != production_key:
+        same_object = windows.same_file_identity(target, binding["path"])
+        if target_key == production_key and same_object is False:
+            raise InstallationError("AMBIGUOUS_PRODUCTION_PATH")
+        # A missing exact selected name can be created under the authoritative
+        # lock. A different spelling needs physical identity, even if normcase
+        # collapses it (Windows directories can be case sensitive).
+        exact_name = os.path.abspath(target) == os.path.abspath(binding["path"])
+        if same_object is not True and not exact_name:
+            if target_key == production_key:
+                raise InstallationError("AMBIGUOUS_PRODUCTION_PATH")
             roots = _roots(selected)
             if any(target.is_relative_to(value) for value in (roots.data_root, roots.runtime_root,
                                                               roots.install_root, roots.config_root)):
                 raise InstallationError("ALTERNATE_PRODUCTION_STORE_DENIED")
-            if target.exists() and Path(binding["path"]).exists() and os.path.samefile(target, binding["path"]):
-                raise InstallationError("STORE_PATH_ALIAS_REJECTED")
             if target.is_relative_to(Path(tempfile.gettempdir()).resolve()):
+                if target.is_file() and target.stat().st_nlink != 1:
+                    raise InstallationError("STORE_PATH_ALIAS_REJECTED")
                 return None
             raise InstallationError("STORE_ROLE_UNRESOLVED")
         if record["version"] != VERSION_V2:
@@ -1652,7 +1661,7 @@ def run_controller(manager, record):
             launch_checkpoint("CRASH_BEFORE_SPAWN")
             job = windows.ChildJob()
             child = windows.SuspendedApplicationChild(argv, child_environment(application, manager.root),
-                                                       _roots(application).install_root)
+                                                       _roots(application).install_root, job=job)
             launch_checkpoint("CRASH_AFTER_SPAWN_BEFORE_RUNTIME_RECORD")
             identity = {"version": VERSION, "selection_id": application["selection_id"],
                         "incarnation": incarnation, "process": child.observer.identity()}
@@ -1664,8 +1673,6 @@ def run_controller(manager, record):
                 "controller_artifact": controller["artifact"], "application_artifact": application["artifact"]}
             atomic_record(manager.root / RUNTIME_RECORD, identity)
             atomic_record(manager.root / RUNTIME_RECORD_V2, runtime)
-            if not job.assign(child.process):
-                raise InstallationError(job.diagnostic or "JOB_ASSIGNMENT_UNKNOWN")
             launch_checkpoint("CRASH_AFTER_RUNTIME_RECORD_BEFORE_RESUME")
             if manager.read() != record:
                 raise InstallationError("CONTROL_CHANGED_BEFORE_CHILD_LAUNCH")
@@ -1697,7 +1704,7 @@ def run_controller(manager, record):
             validate_stop_request(request)
             atomic_record(_roots(application).runtime_root / "gateway-stop.request", request)
             if not child.observer.exited(30000):
-                raise InstallationError("GRACEFUL_STOP_TIMEOUT_NO_FORCE_FALLBACK")
+                raise InstallationError("GRACEFUL_STOP_TIMEOUT_ABORT_REQUIRED")
             if manager.observe_v2(manager.read())["status"] != "INSTALLED_STOPPED":
                 raise InstallationError("CHILD_EXIT_NOT_CONFIRMED")
             child.close()
@@ -1719,18 +1726,29 @@ def run_controller(manager, record):
                 fresh["guard"]["revision"] += 1
                 manager.save(fresh)
             # Exactly one next child for this explicit operation, never failure restart.
-    except Exception:
+    except Exception as exc:
         with manager.locked():
             failed = manager.read()
             failed["guard"]["mode"] = "RECOVERY_REQUIRED"
             failed["guard"]["revision"] += 1
             manager.save(failed)
+            if manager.read() != failed:
+                raise InstallationError("DURABLE_RECOVERY_STATE_NOT_PROVEN") from exc
+        if isinstance(exc, InstallationError) and exc.code == "GRACEFUL_STOP_TIMEOUT_ABORT_REQUIRED":
+            job.close()
+            job = None
+            try:
+                terminated = child.observer.exited(5000)
+            except Exception:
+                terminated = False
+            outcome = "TERMINATED_BY_ABORT_CLEANUP" if terminated else "STILL_ALIVE_OR_UNKNOWN"
+            raise InstallationError("GRACEFUL_STOP_TIMEOUT_" + outcome) from exc
         raise
     finally:
-        if child is not None:
-            child.close()
         if job is not None:
             job.close()
+        if child is not None:
+            child.close()
 
 
 def run_selected(control_root, selection_id):

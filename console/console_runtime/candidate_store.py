@@ -508,9 +508,13 @@ class CandidateStore:
             lock = None
             try:
                 lock = self._acquire_process_lock()
-                self._load()
                 if candidate_mutation_context(self._path) != context:
                     raise CandidateStoreReadOnlyError("PRODUCTION_CONTROL_CHANGED")
+                if context is not None:
+                    # Physical aliases share both the selected path and lock;
+                    # compaction must never replace an alternate hardlink name.
+                    self._path = context["path"]
+                self._load()
                 self._truncate_partial_tail()
                 self._compact_if_needed()
                 yield
