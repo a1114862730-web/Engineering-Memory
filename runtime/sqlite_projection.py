@@ -140,7 +140,11 @@ def _open_read_only_snapshot(database, error_type, label):
 
     The returned connection owns an active read transaction.  Its first SELECT
     has established the SQLite snapshot.  A caller may perform its initial
-    reads in that transaction and must then COMMIT or ROLLBACK it.
+    reads in that transaction and must then ROLLBACK it (``close()`` does).
+
+    MUST NOT COMMIT: committing ends the pinned read transaction and every
+    later SELECT on that connection re-establishes a **new** snapshot, so a
+    verified-then-consumed read would mix generations (IR-C1-F01).
     """
     if not database.is_file():
         raise error_type(
@@ -250,6 +254,13 @@ class SQLiteProjection:
         A lone WAL/SHM or rollback journal is ambiguous and fails before
         sqlite3.connect can create a recovery sidecar.  immutable=1 is never
         used when live WAL frames exist because it can silently ignore them.
+
+        **The pinned read transaction is held for the whole read-only
+        lifetime** (IR-C1-F01).  A verified read must consume exactly the
+        snapshot that was verified; releasing it after the restore would let a
+        concurrent writer commit between verification and consumption and the
+        reader would then serve unverified rows under the old authority label.
+        The transaction is ended by ROLLBACK in ``close()``.
         """
         database = Path(self.db_path)
         conn = _open_read_only_snapshot(
@@ -257,7 +268,6 @@ class SQLiteProjection:
         try:
             self._conn = conn
             self._restore_state()
-            conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -335,10 +345,21 @@ class SQLiteProjection:
                 (PROJECTION_SCHEMA_VERSION, CANONICAL_SCHEMA_VERSION))
 
     def close(self):
-        """关闭连接（幂等）。"""
+        """关闭连接（幂等）。
+
+        只读连接持有为整段读取而 pin 住的读事务（IR-C1-F01）；关闭前显式
+        ROLLBACK，使"验证的快照"与"消费的内容"在同一段事务内结束。ROLLBACK
+        只是结束读事务，不写 canonical、不改投影字节。
+        """
         if self._conn is not None:
-            self._conn.close()
+            conn = self._conn
             self._conn = None
+            if self._read_only and conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass  # 结束读事务失败不影响句柄释放；连接随后的 close 会兜底
+            conn.close()
 
     def discard(self):
         """丢弃投影：关闭连接并删除 SQLite 文件（含 WAL/SHM/journal 残留）。

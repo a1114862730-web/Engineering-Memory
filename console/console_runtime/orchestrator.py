@@ -10,7 +10,7 @@ from .actor_project_bindings import ActorProjectBindings
 from .actor_registry import ActorRegistry, ActorRegistryError, ENABLED
 from .audit import GatewayAudit
 from .candidate_store import CandidateStore
-from .canonical import CanonicalSession
+from .canonical import CanonicalProjectionStaleError, CanonicalSession
 from .goal_ledger import GoalLedgerStore
 from .goal_projection import GoalTreeProjection
 from .contracts import DEFAULT_RECALL_BUDGET
@@ -991,7 +991,7 @@ class OrchestratorGateway:
             project_id = request.get("project_id") or (
                 candidate.get("project_id") if candidate else None)
             project, scope, before, _context = self._context(
-                project_id, require_current=False)
+                project_id, require_current=False, authority_scope=True)
             if (candidate is not None
                     and (candidate.get("project_id") != project["project_id"]
                          or candidate.get("room_id") not in set(scope["room_ids"]))):
@@ -1172,7 +1172,7 @@ class OrchestratorGateway:
             project_id = request.get("project_id") or (
                 operation.get("project_id") if operation else None)
             project, scope, before, _context = self._context(
-                project_id, require_current=False)
+                project_id, require_current=False, authority_scope=True)
             if (operation is not None
                     and operation.get("project_id") != project["project_id"]):
                 raise GatewayError("RELATION_OPERATION_NOT_FOUND",
@@ -1292,7 +1292,7 @@ class OrchestratorGateway:
     # ------------------------------------------------------------------
     # Shared mechanics
     # ------------------------------------------------------------------
-    def _context(self, project_id, *, require_current=True):
+    def _context(self, project_id, *, require_current=True, authority_scope=False):
         """Project context。
 
         `require_current`：读侧调用方（recall / context / inspect / discover / API）
@@ -1303,11 +1303,29 @@ class OrchestratorGateway:
           * 写路径正要**修复**一次落后的投影（例如 relation commit 的 checkpoint
             续跑），若在这里因落后而拒绝，就变成"因为要修，所以不许修"；
           * health 的职责正是**报告**落后，不应因落后而抛错。
+
+        `authority_scope`（IR-C1-F06，Correction #2）：写路径还必须传 True。豁免
+        "必须与 Journal 同代"**不等于**"派生状态可以随便写"：project / Room / scope
+        的解析结果会决定候选与关系的**归属**，因此它必须来自有权威依据的状态。这里
+        用 `CanonicalSession.projection_binding_consistency()` 把两种情况分开：
+
+          * **合法落后**（写路径要修的正是这种）：投影行仍与其自声明来源状态自洽；
+          * **语义伪造**：行被改成 Journal 里并不存在的状态（例如把一个 CLOSED Room
+            改成 ACTIVE），于是"需要 ACTIVE scope"的路径会接受一个假 scope。
+
+        默认 False 保持诊断/恢复路径可用；它不代替 `read_gate`，也不把上下文层
+        证明升级成"内容等于 Journal 权威状态"。
         """
         with CanonicalSession(self.data_dir) as canon:
             # 共用读门（RC-13）：读侧强制，写侧/health 豁免（见 docstring）。
             if require_current:
                 canon.require_current_projection()
+            if authority_scope:
+                consistency = canon.projection_binding_consistency()
+                if not consistency["consistent"]:
+                    raise CanonicalProjectionStaleError(
+                        "CANONICAL_PROJECTION_NOT_CURRENT: %s"
+                        % consistency["reason"], detail=consistency)
             if project_id is None:
                 project_id = self._only_active_project_id(canon)
             resolved = resolve_project(

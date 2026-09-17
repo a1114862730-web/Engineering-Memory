@@ -83,14 +83,23 @@ def _write_complete_readmodel(output, revision):
     还必须满足文件清单齐备、非空、逐文件 SHA-256 一致、manifest 自绑定。
     本用例关心的是 revision 收敛，所以夹具必须给出一个本来健康的制品，
     否则测的就不是收敛语义了。
+
+    IR-C1-F03（Correction #2）：只证明"清单里列出的文件都对"仍不足以判就绪——
+    还必须具备消费方实际读取的**载体**（README 锚点 + 四个 catalog 载体）与
+    可解析的 catalog 指针。空房间列表时四个 catalog 载体即最小合法集合。
     """
     import hashlib
 
     from runtime.jcs import jcs_sha256_hex
 
     (output / "catalog").mkdir(parents=True, exist_ok=True)
+    catalog = json.dumps({"rooms": []}, ensure_ascii=False)
+    registry = json.dumps({"rooms": []}, ensure_ascii=False)
     files = {
-        "catalog/catalog.json": json.dumps({"rooms": []}, ensure_ascii=False).encode(),
+        "catalog/catalog.json": catalog.encode(),
+        "catalog/room-registry.json": registry.encode(),
+        "catalog/knowledge-map.jsonl": b"",
+        "catalog/lineage-index.md": b"# Lineage\n",
         "README.md": b"# Read Model\n\nEMH_FRONTDOOR_V1\n",
     }
     hashes = {}

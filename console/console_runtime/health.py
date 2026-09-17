@@ -202,6 +202,15 @@ def readmodel_health(rm_dir, expected_canonical_revision=None):
     RC-26/RC-25 修复：manifest 的 `build_status=READY` 是**自报**，不足以证明
     制品完备。这里追加内容级校验（存在性 / 非空 / SHA-256 / manifest 自绑定），
     任一不成立即降级为对应状态，绝不把空壳制品报成 OK。
+
+    IR-C1-F03（Correction #2）：内容级校验只覆盖"清单自己列出的文件"，因此
+    "删文件 + 缩小清单 + 重算 output_digest" 仍能自洽。补齐合同级结构证明
+    （必需载体 / 指针可解析 / 前端锚点 / 实际文件已被声明）后，这类空壳降级为
+    `INCOMPLETE_ARTIFACT`（artifact_status=STRUCTURE_MISMATCH）。
+
+    另：`expected_canonical_revision=None` 表示**调用方没有权威 revision 可比**。
+    此时制品内容可以自洽，但"它是否代表当前 canonical"无从判定，因此返回
+    `UNVERIFIED_AUTHORITY` 而不是 OK——不得把"没检查"表达成"检查通过"。
     """
     if not rm_dir.exists():
         return {"status": "MISSING", "path": str(rm_dir)}
@@ -223,7 +232,7 @@ def readmodel_health(rm_dir, expected_canonical_revision=None):
     if not isinstance(rooms, list):
         return {"status": "CORRUPT", "path": str(rm_dir)}
 
-    # 内容级完备性：空壳 / 缺文件 / 哈希不符 / manifest 未自绑定都不算就绪。
+    # 内容级 + 结构级完备性：空壳 / 缺文件 / 哈希不符 / 未自绑定 / 缺载体都不算就绪。
     from .readmodel_artifact import verify_readmodel_artifact, STATUS_OK
     artifact = verify_readmodel_artifact(rm_dir)
     if artifact["status"] != STATUS_OK:
@@ -235,6 +244,8 @@ def readmodel_health(rm_dir, expected_canonical_revision=None):
             "empty_or_truncated": artifact["completeness"]["empty_or_truncated"][:20],
             "content_mismatches": artifact["content"]["mismatched"][:20],
             "manifest_binding": artifact["manifest_binding"],
+            "structure_problems": artifact["structure"]["problems"][:5],
+            "undeclared_files": artifact["inventory"]["undeclared"][:20],
             "declared_file_count": artifact["declared_file_count"],
             "observed_file_count": artifact["observed_file_count"],
             "canonical_revision": manifest_data["canonical_revision"],
@@ -250,8 +261,13 @@ def readmodel_health(rm_dir, expected_canonical_revision=None):
         "declared_file_count": artifact["declared_file_count"],
         "observed_file_count": artifact["observed_file_count"],
     }
-    if (expected_canonical_revision is not None
-            and projected_revision != expected_canonical_revision):
+    if expected_canonical_revision is None:
+        # 内容与结构都通过了，但没有权威 revision 可对照：这不是"当前"的证明。
+        result.update({
+            "status": "UNVERIFIED_AUTHORITY",
+            "reason": "NO_EXPECTED_CANONICAL_REVISION",
+        })
+    elif projected_revision != expected_canonical_revision:
         result.update({
             "status": "STALE",
             "expected_canonical_revision": expected_canonical_revision,

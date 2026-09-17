@@ -173,6 +173,31 @@ DERIVED_FIELD_NAMES = ("supersedes", "superseded_by", "referenced_by",
 # 改变 rule_id 所指规则，并令按索引断言 UNC/本地路径的既有测试误判
 # （本卡阶段 A 第一版就踩过这个坑，已用实测记录）。
 # 需要按语义取用时，请使用下面的 _pattern_containing()，不要新增魔法索引。
+# 例外：凭据键名赋值规则按**对象身份**引用（见 CREDENTIAL_KEY_ASSIGNMENT_PATTERN），
+# 因为 `_pattern_containing()` 是子串匹配，会被更早的复合键名赋值规则抢走。
+CREDENTIAL_KEY_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)(?:^|[\s\"'\[{,])"
+    r"(api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|"
+    r"secret[_-]?key|client[_-]?secret|aws[_-]?secret[_-]?access[_-]?key|"
+    r"password|passwd)"
+    # 分隔符后必须紧跟**值或引号包裹的值**。键名后接普通词尾（散文，如
+    # `password field` / `password rotation policy`）不算；`api_key=\n…` 这种
+    # 字面两字符转义也不算（`\` 不在值字符域内）。
+    r"\s*[:=]\s*"
+    # 键名后**什么都没有**（`api_key:` / `api_key:   ` / `api_key: ""` / `api_key: ''`）
+    # 不是凭据材料：它只声明了一个字段名。用**不消费**的负向前瞻排除，
+    # 避免行尾空格或空引号被后续分支当成"值"。
+    r"(?!['\"]?\s*$|['\"]['\"]?\s*$)"
+    r"['\"]?"
+    # 值与"没有值"的判定必须**原子**：如果先消费一个值字符再看后续，
+    # `api_key: null` 会先吃掉 `n`，负向前瞻就再也看不到 `null`。因此这里先用
+    # 前瞻断言把 `null` / `none`（可带引号）整体排除，再消费内容。
+    r"(?![A-Za-z_]*\s*['\"]?(?:null|none)\b)"
+    # 值可以是引号包裹的内容（`client_secret: "…"`）或裸值（`password = hunter2`）。
+    # 裸值不接受 `\`：字面 `api_key=\n…` 不是赋值（既有语义，由本规则第一条分支
+    # 的正则回顾处理），而真实的高熵值由更早的形态规则负责。
+    r"(?:['\"][^'\"]*['\"]?|[^'\"\s\\]+)")
+
 HIGH_RISK_SECRET_PATTERNS = [
     # ---- 原始冻结集合（索引 0..7，顺序不得改动）----
     re.compile(r"(?i)\b(sk|pk|ghp|gho|ghu|github_pat|xox[baprs])-[A-Za-z0-9]{16,}"),
@@ -213,17 +238,69 @@ HIGH_RISK_SECRET_PATTERNS = [
                r"aws[_-]?secret[_-]?access[_-]?key)\b\s*[:=]\s*[\"']?"
                r"(?![A-Za-z_]*\b(?:true|false|null|none)\b)"
                r"[A-Za-z0-9_\-/+.]{8,}"),
-    # 凭据键名单独出现（结构化扫描会把 dict 的 key 当作独立字符串检查，此时
-    # key 不含 `=`，上面的赋值规则与其它形态规则都匹配不到）。
-    # 容忍「键名 + 赋值 + 真实值」与「键名 + 行尾」；但**不**把
-    # `api_key=\n...`（字面两字符转义）当作赋值——既有语义明确要求两字符 "\n"
-    # 不是 whitespace，不得发明第二套规则把它判为 secret。
-    re.compile(r"(?i)(?:^|[\s\"'\[{,])"
-               r"(api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|"
-               r"secret[_-]?key|client[_-]?secret|aws[_-]?secret[_-]?access[_-]?key|"
-               r"password|passwd)"
-               r"(?=$|[\s\"'\]},]|[:=]\s*[\"']?[A-Za-z0-9])"),
+    # 凭据键名的**赋值/声明**形态（IR-C1-F04 修正）。
+    #
+    # 旧版（Correction #1）只要求"键名 + 分隔符 + 任意一个字符"，于是把普通工程
+    # 散文当成秘密：`The password field is optional.` 里 `password` 后面是空格，
+    # 空格后是普通单词，照样命中；`api_key: null` 这类开关/空值声明也被拦。
+    # 这是**新增的合法输入误伤**，而且不在原冻结集合里。
+    #
+    # 修正后的判定保留"真实凭据赋值"覆盖，只排除非凭据材料：
+    #   * 命中：`password = <值>`、`api_key: <值>`、`client_secret: "<值>"`
+    #           （分隔符后紧跟值或引号，无论值长短——含 4 字符短口令，含 null/true
+    #           这类字面值：写出来的字面量本身就是"这里有值"的证据）；
+    #   * 不命中：`password field`（键名后直接是普通词尾）这类自然语言；
+    #   * 不命中：`api_key=\n...`（字面两字符转义）——既有语义明确要求两字符
+    #     `\n` 不是 whitespace，不得发明第二套规则把它判为 secret；
+    #   * 不命中：`api_key: null`（分隔符后是**值终结**而不是值）——它声明"没有
+    #     凭据材料"，属于合法的开关/空值写法，与 `token: true` 同类。
+    # 结构化扫描里"dict 的 key 就是键名本身"的情形由
+    # `credential_key_name_of()` 按结构判定，不依赖本正则的行内上下文。
+    CREDENTIAL_KEY_ASSIGNMENT_PATTERN,
 ]
+
+
+#: 凭据**键名**（结构化语义面）。`classify_structured_source` 用它判断"某个 dict
+#: 的 key 本身就是凭据键名"，也用于"整段文本就是一个键名"的情形——后者是
+#: `token=\n…` 这类**字面转义**文本的唯一覆盖点（两字符 `\n` 不是 whitespace，
+#: 值扫描不会命中），因此 `token` 必须留在集合里。
+#: 注意与索引 18 的**行内**赋值规则的区别：这里描述的是"独立出现的键名"，
+#: 不要求分隔符，因此 `password` 这种裸字段名仍按既有语义算凭据键。
+CREDENTIAL_KEY_NAME_PATTERN = re.compile(
+    r"(?i)^(api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|"
+    r"secret[_-]?key|client[_-]?secret|aws[_-]?secret[_-]?access[_-]?key|"
+    r"password|passwd|token)$")
+
+
+#: **字面转义**赋值（`key=\n<内容>`）里，哪些键名被视为凭据键的声明位置。
+#: 这份键名集合沿用既有分类器语义：`token=\n…` 被拦，而 `api_key=\n…` 不被拦
+#: （`tests/ingestion/test_sensitivity.py` 与
+#: `tests/ingestion/test_structured_secret_classification.py` 分别守护这两侧）。
+#: `api_key` / `apikey` 因此**刻意不在**本集合内——既有分类器对
+#: `api_key=\\n…` 明确不判为 secret（字面两字符 `\\n` 不是 whitespace），
+#: 沿用该语义比在此发明新判定更安全。
+LITERAL_ESCAPE_CREDENTIAL_KEYS = frozenset({
+    "access_key", "secret_access_key", "secret_key", "client_secret",
+    "aws_secret_access_key", "password", "passwd", "token",
+})
+
+
+def is_literal_escape_credential_key(name):
+    """`name` 是否是"字面转义赋值"左侧被视为凭据键的键名。"""
+    if not isinstance(name, str):
+        return False
+    return name.strip().casefold() in LITERAL_ESCAPE_CREDENTIAL_KEYS
+
+
+def credential_key_name_of(text):
+    """text 是否是**独立的凭据键名**；是则返回对应规则，否则 None。
+
+    返回值**按对象身份**解析：上面那条赋值规则也含 `secret[_-]?key` 片段，用
+    `_pattern_containing()` 按子串取会拿到赋值规则而不是这一条。
+    """
+    if not isinstance(text, str) or not CREDENTIAL_KEY_NAME_PATTERN.match(text):
+        return None
+    return CREDENTIAL_KEY_ASSIGNMENT_PATTERN
 
 
 def _pattern_containing(fragment):

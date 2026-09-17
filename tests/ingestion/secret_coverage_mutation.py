@@ -42,6 +42,15 @@ MUTATIONS = {
         "fragment": r"://[^\s/@:]+:[^\s/@]+@",
         "expect_fail_substring": "dsn_with_password",
     },
+    # IR-C1-F04（Correction #2）：凭据键名的赋值/结构判定。
+    # 削弱这条必须让"键名后跟真实值"的覆盖消失——那正是本轮修好过拦时
+    # **不能**一起丢掉的保护。fragment 取该规则独有的片段，避免连带删掉
+    # 更早的复合形态规则而使变异失去针对性。
+    "DROP_credential_key_assignment_rule": {
+        "fragment": r"(?!['\"]?\s*$|['\"]['\"]?\s*$)",
+        "expect_fail_substring": "credential_key_name_as_dict_key",
+        "target_test": "tests/console/test_c2_correction_findings.py",
+    },
 }
 
 CHILD = r'''
@@ -66,7 +75,8 @@ sys.exit(code)
 
 
 def run_arm(name, spec):
-    child = CHILD.format(root=str(ROOT), fragment=spec["fragment"], target=TARGET_TEST)
+    target = spec.get("target_test", TARGET_TEST)
+    child = CHILD.format(root=str(ROOT), fragment=spec["fragment"], target=target)
     proc = subprocess.run([sys.executable, "-c", child], cwd=str(ROOT),
                           capture_output=True, text=True, timeout=900,
                           env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})

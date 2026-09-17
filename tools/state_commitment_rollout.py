@@ -8,6 +8,7 @@ publication path.  It never enables projection restore while operating.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -32,6 +33,19 @@ from runtime.state_commitment import (  # noqa: E402
 FIRST_FORMAT_BOOTSTRAP = "FIRST_FORMAT_BOOTSTRAP"
 CURRENT_REANCHOR = "CURRENT_REANCHOR"
 OPERATIONS = (FIRST_FORMAT_BOOTSTRAP, CURRENT_REANCHOR)
+
+
+def _file_identity(path):
+    """底层文件身份（不同路径指向同一文件时相等）。
+
+    POSIX 用 ``(st_dev, st_ino)``；Windows 上 Python 的 ``os.stat`` 已经把
+    ``BY_HANDLE_FILE_INFORMATION`` 的卷序列号与文件索引映射到 ``st_dev`` /
+    ``st_ino``，因此同一表达式在两端都能区分"两个路径 = 一个文件"。
+
+    取不到身份时返回 ``None``；调用方必须把它当**不可验证**而不是"不同文件"。
+    """
+    stat = os.stat(path)
+    return (stat.st_dev, stat.st_ino)
 
 
 class RolloutOperationError(EngineError):
@@ -82,11 +96,19 @@ def _assert_recoverable_backup(assets, canonical_root, expected_sequence,
         resolved_assets.append((resolved, asset))
 
     # ---- 1) physical separation ------------------------------------------
-    live_files = set()
+    #
+    # IR-C1-F02：只比较 `Path.resolve()` 后的**路径**不足以证明物理分离。
+    # `resolve()` 会消掉符号链接/目录别名，但**硬链接**是两个不同路径指向同一个
+    # 底层文件，两个 resolved 路径既不相等、也都不在 live root 之内，于是旧检查
+    # 放行，而格式操作会连同"所谓备份"一起改写。因此这里追加**底层文件身份**
+    # （POSIX: st_dev/st_ino；Windows: os.stat 报表已给出同一文件索引）比较，
+    # 并对无法取得身份的情况 fail-closed——不得用"取不到就跳过"代替分离证明。
     try:
         live_files = {p.resolve() for p in live_root.rglob("*") if p.is_file()}
-    except OSError:
-        live_files = set()
+        live_identities = {_file_identity(p) for p in live_root.rglob("*")
+                           if p.is_file()}
+    except OSError as exc:
+        fail("BACKUP_SEPARATION_UNVERIFIABLE", type(exc).__name__)
     for resolved, asset in resolved_assets:
         try:
             resolved.relative_to(live_root)
@@ -96,6 +118,25 @@ def _assert_recoverable_backup(assets, canonical_root, expected_sequence,
             fail("BACKUP_INSIDE_LIVE_CANONICAL_ROOT", asset["path"])
         if resolved in live_files:
             fail("BACKUP_ALIASES_LIVE_CANONICAL_FILE", asset["path"])
+        try:
+            # `islink` 同时覆盖 POSIX 符号链接与 Windows NTFS 符号链接；Windows 上
+            # 目录联接（junction）由 `os.path.isjunction` 判定，两者都取不到时
+            # 不是"肯定不是别名"，因此用 getattr 兜底后仍继续做底层身份比较——
+            # 身份比较本身就能发现解析后的别名指向同一文件。
+            is_alias = os.path.islink(asset["path"])
+            is_junction = getattr(os.path, "isjunction", None)
+            if is_junction is not None and is_junction(asset["path"]):
+                is_alias = True
+            if is_alias:
+                fail("BACKUP_ASSET_IS_AN_ALIAS", asset["path"])
+            identity = _file_identity(resolved)
+            if identity is None or identity in live_identities:
+                fail("BACKUP_SHARES_UNDERLYING_FILE_WITH_LIVE", asset["path"])
+        except RolloutOperationError:
+            raise
+        except OSError as exc:
+            fail("BACKUP_SEPARATION_UNVERIFIABLE",
+                 "%s: %s" % (asset["path"], type(exc).__name__))
 
     # ---- 2) minimal recoverable asset set --------------------------------
     names = {Path(asset["path"]).name for _r, asset in resolved_assets}

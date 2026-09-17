@@ -217,7 +217,10 @@ class CanonicalSession:
         self._projection = SQLiteProjection(self.data_dir, read_only=True)
         self._projection.open()
         self._fts = Fts5DiscoveryIndex(self.data_dir, projection=self._projection,
-                                       tokenizer=self._tokenizer, read_only=True)
+                                       tokenizer=self._tokenizer, read_only=True,
+                                       # 本会话把投影快照 pin 到会话结束（IR-C1-F01），
+                                       # FTS 复用同一份快照而不是另开事务。
+                                       projection_pinned=True)
         return self
 
     def close(self):
@@ -304,6 +307,70 @@ class CanonicalSession:
             detail["reason"] = integrity["projection_content_reason"]
             return READ_GATE_INTEGRITY, detail
         return READ_GATE_OK, detail
+
+    def projection_binding_consistency(self):
+        """派生投影是否与其**自声明来源状态**一致（IR-C1-F06 的上下文层证明）。
+
+        读门（`read_gate`）需要投影与 Journal 的**序列**相等；写侧/health 不能要求
+        这一点——落后的投影正是它们要修复或报告的对象。但"落后"不等于"内容可以被
+        任意改写"：`projection_metadata.state_digest` 是投影在自己声明的序列上对实体集
+        算出的聚合摘要，因此把**当前行**重算一遍即可机械地判断"投影自上次应用以来是
+        否被改过"。
+
+        这条检查把两件事分开：
+
+          * **合法落后**：行仍与 metadata 自洽（例如投影尚未 apply 到最新事件）；
+          * **语义伪造**：行被改成别的状态而 metadata 未变——例如把一个 CLOSED Room
+            改成 ACTIVE，从而让"需要 ACTIVE scope"的路径接受一个 Journal 里并不存在
+            的 scope。
+
+        注意它的**证明范围**：这是"派生状态未被改写"的自洽证明，不是"派生状态等于
+        Journal 权威状态"的证明——后者只有 `read_gate` 的集合级对照能给出。返回结构
+        明确区分 `consistent` 与 `authority_verified`，调用方不得把前者当后者用。
+
+        只读、有界（一次 metadata 读 + 一次全表聚合，与 `state_digest()` 同阶）。
+        """
+        meta = self._projection.metadata()
+        if meta is None:
+            return {
+                "consistent": False,
+                "reason": "NO_PROJECTION_METADATA_ROW",
+                "authority_verified": False,
+                "last_applied_sequence": None,
+            }
+        applied = meta.get("last_applied_sequence")
+        declared = meta.get("state_digest")
+        try:
+            observed = self._projection.state_digest()
+        except Exception as exc:  # noqa: BLE001 - 拿不到投影内容即 fail-closed
+            return {
+                "consistent": False,
+                "reason": "PROJECTION_DIGEST_UNAVAILABLE",
+                "projection_error": type(exc).__name__,
+                "authority_verified": False,
+                "last_applied_sequence": applied,
+                "declared_state_digest": declared,
+                "observed_state_digest": None,
+            }
+        if declared is None:
+            return {
+                "consistent": False,
+                "reason": "PROJECTION_METADATA_HAS_NO_BOUND_STATE_DIGEST",
+                "authority_verified": False,
+                "last_applied_sequence": applied,
+                "declared_state_digest": None,
+                "observed_state_digest": observed,
+            }
+        consistent = (declared == observed)
+        return {
+            "consistent": consistent,
+            "reason": "OK" if consistent else "PROJECTION_CONTENT_DIVERGES_FROM_ITS_BINDING",
+            "authority_verified": False,
+            "last_applied_sequence": applied,
+            "declared_state_digest": declared,
+            "observed_state_digest": observed,
+            "source_canonical_revision": meta.get("source_canonical_revision"),
+        }
 
     def _authority_digest(self):
         """本会话权威聚合摘要，**每次会话只算一次**。

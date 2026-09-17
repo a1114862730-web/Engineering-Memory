@@ -22,7 +22,10 @@ canonical 映射（Normalizer 调用）：
 import json
 import re
 
-from runtime.readmodel_builder import HIGH_RISK_SECRET_PATTERNS
+from runtime.readmodel_builder import (
+    HIGH_RISK_SECRET_PATTERNS, credential_key_name_of,
+    is_literal_escape_credential_key,
+)
 from runtime.jcs import SAFE_INT_MAX, SAFE_INT_MIN
 
 PUBLIC_SAFE = "PUBLIC_SAFE"
@@ -146,6 +149,81 @@ _SENSITIVITY_RANK = {
 }
 
 
+#: 结构化扫描的内部标记：该字符串是某个 dict 的 **key**。用 NUL 前缀把"结构位置"
+#: 传给叶子判定，而不是靠行内上下文猜——散文里的字段名与真正的键名必须分开。
+_STRUCTURAL_KEY_MARKER = "\x00KEY\x00"
+
+
+def _credential_key_specimen(text):
+    """把"键名 + **分隔符 + 值**"归一成纯键名（仅限凭据键名），否则 None。
+
+    适用的两类值：
+
+      * **字面转义**：`token=\\nabcdefghijklmnop`（两字符 `\\n`）。它不是
+        whitespace，因此行内赋值规则与其它形态规则都不命中；
+      * **真实控制字符**：`token=\\n…` 里的 `\\n` 是真正的换行。行内规则能命中
+        它，但结构化扫描是按叶子逐个检查的，key 叶子里的换行值不该被放过。
+
+    两种情况都只在"整段文本就是这个键名的声明位置"时算数。`api_key` 系键名
+    按既有分类器语义**不参与**字面转义判定（`api_key=\\n…` 一直是 SAFE）。
+    返回归一后的键名，供调用方按内容取规则（诊断不得回显叶子原文）。
+    """
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    for separator in ("=", ":"):
+        if separator not in stripped:
+            continue
+        head, _sep, tail = stripped.partition(separator)
+        literal_escape = (len(tail) > 2 and tail[0] == "\\"
+                          and tail[1] in "nrt" and tail[2:].strip())
+        real_control = any(character in tail for character in "\n\r\t")
+        if literal_escape:
+            if is_literal_escape_credential_key(head):
+                return head.strip()
+        elif real_control and credential_key_name_of(head.strip()) is not None:
+            return head.strip()
+    return stripped if credential_key_name_of(stripped) is not None else None
+
+
+def _is_credential_key(leaf):
+    """该 leaf 是否是**独立出现的凭据键名**（键名本身，而不是散文里的字段提及）。
+
+    两种情形算数：(a) 扫描器标记过的 dict key；(b) 一个恰好就是键名（可带**字面
+    转义值**后缀）的独立字符串——例如 `token=\\n…`，那里两字符 `\\n` 不是
+    whitespace，其它值规则都不命中，覆盖只能来自键名本身。散文（`The password
+    field is optional.`）、"键名 + 普通词尾"，以及**只有转义没有内容**的
+    `api_key=\\n` 都不算。
+    """
+    if not isinstance(leaf, str):
+        return False
+    return _structural_key_name(leaf) is not None
+
+
+def _structural_key_name(leaf):
+    """取出"结构化键名"（dict key 或独立键名文本）；不是键名则 None。
+
+    两种情况都按**内容**归一：标记过的 dict key 去掉内部标记后同样要剥离
+    `键名=\\n…` 这类字面转义后缀，否则 payload 只要把转义写进 key 就能绕过。
+    """
+    if not isinstance(leaf, str):
+        return None
+    if leaf.startswith(_STRUCTURAL_KEY_MARKER):
+        return _credential_key_specimen(leaf[len(_STRUCTURAL_KEY_MARKER):])
+    return _credential_key_specimen(leaf)
+
+
+def _credential_key_rule_index():
+    """凭据键名规则在冻结规则集里的索引（按**对象身份**取，不按子串猜）。"""
+    pattern = credential_key_name_of("password")
+    for index, candidate in enumerate(HIGH_RISK_SECRET_PATTERNS):
+        if candidate is pattern:
+            return index
+    raise KeyError("credential key-name rule is not part of the frozen rule set")
+
+
 def _secret_diagnostic(text, field_path):
     """返回零原文 secret diagnostic；规则仍唯一来自 frozen pattern list。"""
     for index, pattern in enumerate(HIGH_RISK_SECRET_PATTERNS):
@@ -244,6 +322,30 @@ def classify_structured_source(value, classifier=None, *, hint=None,
                         SECRET_BLOCKED,
                         ("structured_invalid:INVALID_UNICODE",))
                 masked = mask_known_project_paths(current, project_roots)
+                specimen = _structural_key_name(current)
+                if specimen is not None:
+                    # 键名的证明依据是**结构位置或"整段就是一个键名"**，因此直接
+                    # 命中该规则，不再用行内上下文规则去猜——散文里的同名单词不是
+                    # 键名。注意：标记前缀不属于键名，判定与诊断都用归一后的键名。
+                    index = _credential_key_rule_index()
+                    # 诊断长度带**负号**表示"这是被抹掉前缀的键名文本"（例如
+                    # `token=\n…`），从而既不回显叶子原文，也不给出误导性的长度。
+                    reported_length = (len(current) if current.startswith(
+                        _STRUCTURAL_KEY_MARKER) else -len(current))
+                    return result(
+                        SEMANTIC_SECRET_BLOCKED, "SECRET_PATTERN_MATCH",
+                        SECRET_BLOCKED,
+                        ("secret_pattern_hit:HIGH_RISK_SECRET_PATTERNS[%d]" % index,),
+                        {
+                            "field_path": field_path,
+                            "rule_id": "HIGH_RISK_SECRET_PATTERNS[%d]" % index,
+                            "value_type": "string",
+                            "value_length": reported_length,
+                            "redacted_shape": "STRING_REDACTED",
+                        })
+                if isinstance(current, str) and current.startswith(_STRUCTURAL_KEY_MARKER):
+                    # 被标记为 key 但不是凭据键名：它只是字段名，不作值扫描。
+                    continue
                 diagnostic = _secret_diagnostic(masked, field_path)
                 if diagnostic is not None:
                     return result(
@@ -298,11 +400,13 @@ def classify_structured_source(value, classifier=None, *, hint=None,
                             SECRET_BLOCKED,
                             ("structured_invalid:NON_STRING_KEY",))
                     # key 与 value 都是外部可控语义面；分别以 raw string 检查。
+                    # key 额外带上"这是结构键名"的标记：散文里的同名字段名不得
+                    # 因词汇本身被判为凭据（IR-C1-F04）。
                     stack.append((
                         "value", item, depth + 1,
                         "%s[%d].value" % (field_path, index)))
                     stack.append((
-                        "value", key, depth + 1,
+                        "value", _STRUCTURAL_KEY_MARKER + key, depth + 1,
                         "%s[%d].key" % (field_path, index)))
                 continue
             return result(

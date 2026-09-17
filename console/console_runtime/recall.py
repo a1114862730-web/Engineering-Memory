@@ -145,7 +145,8 @@ class RecallEngine:
                 },
                 "query": req["query"],
                 "intent": req["intent"],
-                "scope": self._scope_block(canon, scope_rooms, req),
+                "scope": self._scope_block(canon, scope_rooms, req,
+                                          project["project_id"]),
             }
             superseded_ids = self._superseded_ids(canon)
             l1 = self._l1_bootstrap(
@@ -317,7 +318,7 @@ class RecallEngine:
         room = canon.active_project_room(project_id)
         return room.get("title") if room else project_id
 
-    def _scope_block(self, canon, scope_rooms, req):
+    def _scope_block(self, canon, scope_rooms, req, scope_project_id=None):
         """scope 块（RC-34）。
 
         修复要点：CLOSED/ARCHIVED 的可见性**不能只由 status 决定**。
@@ -333,6 +334,16 @@ class RecallEngine:
 
         注意：这不改变"公开且可发现的 CLOSED room 仍可被发现"的既有语义，
         也不把所有跨项目 CLOSED room 一律删掉——只让显式隐藏意图生效。
+
+        IR-C1-F05（Correction #2）：`hidden_room_count` 过去遍历**全体** Room，
+        因此另一个项目新增一个不可发现的 CLOSED Room 就会让本项目的响应计数从
+        0 变成 1。原始声明"`canon.rooms()` 是本项目 Room 集合、计数不跨项目"与
+        源码事实不符（`CanonicalSession.rooms()` 返回全部 ROOM 实体，没有项目
+        过滤）。这里先纠正事实：计数只在**调用方本项目**（含 GLOBAL）范围内成立。
+
+        作用域外的不可发现 Room **不**计入该计数，也不回传身份；"过滤后不可见"
+        不是故障，不披露自己无权看到的东西才是正确行为。是否应允许任何调用方看到
+        跨项目聚合，现有合同不足以裁决，按任务卡登记为待裁决，不在此处擅自放宽。
         """
         def _discoverable(room):
             return room.get("catalog_discoverable") is not False
@@ -340,6 +351,12 @@ class RecallEngine:
         def _summary_readable(room):
             return room.get("summary_readable") is not False
 
+        def _in_caller_scope(room, project_id):
+            # 调用方本项目的 Room 与 GLOBAL Room 属于其授权范围；其余不算。
+            return (room.get("project_id") == project_id
+                    or room.get("room_type") == "GLOBAL")
+
+        caller_project_id = scope_project_id
         rooms = []
         discoverable = []
         hidden = []
@@ -360,8 +377,10 @@ class RecallEngine:
             if room.get("status") not in ("CLOSED", "ARCHIVED"):
                 continue
             if not _discoverable(room):
-                # 显式不可发现：连存在性都不暴露
-                hidden.append(rid)
+                # 显式不可发现：连存在性都不暴露。只有调用方本项目范围内的
+                # 隐藏 Room 才计入聚合——跨项目聚合不受现有合同支持。
+                if _in_caller_scope(room, caller_project_id):
+                    hidden.append(rid)
                 continue
             if _summary_readable(room):
                 discoverable.append(dict(base, title=room.get("title"),
@@ -375,7 +394,8 @@ class RecallEngine:
             "room_ids": sorted(scope_rooms),
             "rooms": rooms,
             "discoverable_closed_rooms": discoverable,
-            # 只报"有多少个被显式隐藏"，不回传其身份——隐藏本身也不泄漏 room_id
+            # 只报"本项目范围内有多少个被显式隐藏"，不回传其身份——隐藏本身也不
+            # 泄漏 room_id，且不受其他项目 Room 数量影响。
             "hidden_room_count": len(hidden),
             "budget": req["budget"],
             "include_history": req["include_history"],

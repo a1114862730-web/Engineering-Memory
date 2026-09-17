@@ -194,13 +194,17 @@ class Fts5DiscoveryIndex:
     """可丢弃、可重建的 FTS5 Discovery Index（SQLite Projection -> FTS 单向派生）。"""
 
     def __init__(self, data_dir, projection=None, tokenizer=TOKENIZER_TRIGRAM,
-                 *, read_only=False):
+                 *, read_only=False, projection_pinned=False):
         self.data_dir = data_dir
         self.db_path = os.path.join(data_dir, DEFAULT_FTS_FILENAME)
         if tokenizer not in (TOKENIZER_TRIGRAM, TOKENIZER_UNICODE61):
             raise FtsDiscoveryError("不支持的 tokenizer: %r" % (tokenizer,))
         self._tokenizer = tokenizer
         self._read_only = bool(read_only)
+        #: 注入的 projection 是否由外层只读会话**持有快照**（IR-C1-F01）。
+        #: 这是**显式的所有权声明**，不是从 `in_transaction` 推断出来的：任意调用方
+        #: 自己 BEGIN 的事务仍然必须被拒绝（caller transaction is never borrowed）。
+        self._projection_pinned = bool(projection_pinned)
         # 复用 SQLiteProjection 已验证的读取器（entities/metadata/state_digest/health），
         # 不复制第二套投影读取逻辑
         self._projection = (projection if projection is not None
@@ -932,29 +936,58 @@ class Fts5DiscoveryIndex:
         self.open()
         connections = ((self._projection._conn, self._projection.db_path),
                        (self._conn, self.db_path))
-        # Never borrow a caller's transaction or roll it back on exit.
-        if any(conn.in_transaction for conn, _path in connections):
+        projection_conn = self._projection._conn
+        # 外层只读会话 pin 住的快照（IR-C1-F01）：它本来就是这段读取要用的
+        # 同一份内容，因此**不再另开**事务，也不再把它当成调用方借来的事务拒绝。
+        pinned = self._projection_pinned and projection_conn.in_transaction
+        # 其它调用方自己 BEGIN 的事务仍然必须拒绝：既不借用也不回滚（既有语义）。
+        if not pinned and projection_conn.in_transaction:
             raise FtsIndexNotReadyError("FTS discovery operation requires independent transactions")
+        if self._conn is not None and self._conn.in_transaction and self._conn is not projection_conn:
+            # FTS 自身连接上残留的事务同样是"别人的事务"，不得吞掉。
+            raise FtsIndexNotReadyError("FTS discovery operation requires independent transactions")
+        own_transactions = [self._conn] if self._conn is not projection_conn else []
         before = tuple(self._search_snapshot_identity(conn, path)
                        for conn, path in connections)
         with ExitStack() as stack:
             for conn, _path in connections:
+                if conn is projection_conn and pinned:
+                    # 快照已由外层 pin；本操作只消费它，不结束它。
+                    continue
                 query_only = conn.execute("PRAGMA query_only").fetchone()[0]
                 stack.callback(conn.execute, "PRAGMA query_only=%d" % query_only)
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("BEGIN")
                 stack.callback(conn.rollback)
+                own_transactions.append(conn)
                 # BEGIN is deferred: an actual read pins each database snapshot.
                 conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
             health = self.health()
             results = [self._search_validated(
                 query, allowed_room_scope, entity_types, limit, health) for query in queries]
         # Check outside the read transactions: inside, data_version is snapshot-bound.
+        # 只对**本操作自己开的事务**做这项检查；外层 pin 的快照没有可释放的事务，
+        # 对它做同样检查会在"另一连接此刻恰好提交"时误报状态变化，因此用
+        # `_assert_borrowed_snapshot_stable()` 以快照自身的绑定性代替。
         after = tuple(self._search_snapshot_identity(conn, path)
-                      for conn, path in connections)
-        if before != after:
+                      for conn, path in connections if conn in own_transactions)
+        before_owned = tuple(identity for identity, (conn, _path)
+                             in zip(before, connections) if conn in own_transactions)
+        if before_owned != after:
             raise FtsIndexNotReadyError("FTS discovery state changed during operation")
+        if pinned:
+            self._assert_borrowed_snapshot_stable(projection_conn, before[0][4])
         return results
+
+    def _assert_borrowed_snapshot_stable(self, conn, total_changes_before):
+        """外层 pin 的快照在一次读取操作期间不得被本进程就地改写。
+
+        `total_changes` 是**每连接**的本地写计数；快照被 pin 时不允许读连接写任何
+        行，因此它必须保持不变。外部 writer 的新提交不进这段快照（这正是 pin 的
+        意义），不构成"状态变化"。
+        """
+        if conn.total_changes != total_changes_before:
+            raise FtsIndexNotReadyError("FTS discovery state changed during operation")
 
     @staticmethod
     def _search_snapshot_identity(conn, path):
