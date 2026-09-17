@@ -1,5 +1,19 @@
 # REPAIR_CONSTRUCTION_HANDOFF — TASK-EMH-CONFIRMED-TRUST-BOUNDARY-REPAIR-1
 
+> ## ⚠️ 当前结论以 Correction-2 入口为准
+>
+> 本文件的第 1–11 章是**建立轮 + Correction-1 的历史事实**，保留不改。
+> 它记录的终态（`881489f` / `d67238e` / `200d1a53` 三种身份、`hidden_room_count`
+> 权限取舍、"豁免没有信任坏投影"等结论）**已被替代**。
+>
+> **当前终态与结论请看：**
+> `.repair/correction2/pkg/00_ENTRY/REPAIR_CONSTRUCTION_HANDOFF.md` §12
+> —— 它是本包**唯一**的当前入口，包含身份收口的机械证据、IR-C1-F01..F06 的根因与
+> 证明、`FRICTION_FEEDBACK` 与 `UNRESOLVED` 清单。两处冲突时以 §12 为准。
+>
+> 终态源码身份：`7adc15fef49afc250c5eb4796f99a89d26ac450f`（tree
+> `3c06e578ceeee8ab7f95369df2631837f05ec798`）。
+
 > **本文件是本轮施工的唯一入口交付物。** 结构化账本、可重跑驱动、原始测试输出作为依赖随之提供。
 > **施工者不给自己签发独立 PASS。** 最终变更范围仍须走独立复核。
 
