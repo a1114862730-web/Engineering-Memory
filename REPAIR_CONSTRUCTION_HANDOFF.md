@@ -458,3 +458,93 @@ PRODUCT_RELEASE_VERDICT:          NOT_ISSUED
 | `RT-01` 静默声明 | "锁释放即失去阻断" | 复核者已用反例推翻该推论；本轮**只**把声称范围说准确（只覆盖 Candidate Store 准入锁、且返回前已释放），**未**改行为 |
 | `W-02` 读放大 | 曾被读成生产端到端延迟 | 是**合成 store、热缓存、单次 `all()`** 的测量；生产端延迟为外推 |
 | `RC-13` 内容证明 | —— | 本轮新增的逐行证明**抓不住"整行缺失/多余"**，该维度保留在 health/verify 路径 |
+
+---
+
+## 11. 修正轮 CORRECTION-1（不推倒已建成成果）
+
+基线保持：`dffc280b` 起的 17 个提交**全部保留**，本轮为**增量**提交。
+建立轮次（`dffc280b48de50aa01bf570b25f50fee99b2f68d`）在修正开始时记录：
+仅 `.repair/correction1/` 未跟踪，工作树其余部分干净。
+
+### 11.1 C1-R1：读门 B1 的完整性证明被作者自己打穿（**本轮新确认的 P0**）
+
+作者在建立轮声称 B1 读门"证明内容一致"。该声称**过强**，且被作者自己的攻击推翻：
+
+原证明只做**逐行自洽**（`entity_digest == jcs(entity)`）。
+派生数据可以自洽**却与 Journal 不一致**，于是：
+
+| 攻击 | 原读门结果 | 修复后 |
+|---|---|---|
+| 删除一条实体 | **OK**（漏放） | `PROJECTION_INTEGRITY_FAILED` |
+| 插入一条实体 | **OK**（漏放） | `PROJECTION_INTEGRITY_FAILED` |
+| 等数量替换（删一加一，行数不变） | **OK**（漏放） | `PROJECTION_INTEGRITY_FAILED` |
+| 改内容并**重算**该行摘要 | **OK**（漏放） | `PROJECTION_INTEGRITY_FAILED` |
+| Journal 前进、投影未重建（热缓存） | **OK**（漏放） | `STALE_PROJECTION` |
+| 同代次正常读 | OK | OK（不误报） |
+
+**修复**：证明改绑**权威**——投影 state digest 与
+`engine.state.aggregate_digest()`（自 Journal 重建）对照。集合级任何分歧 fail-closed。
+
+**被否决的更便宜见证（诚实登记）**：曾尝试用 `PRAGMA data_version` 代替全量对照。
+它是**每连接**计数器：外来写入者的提交对**已读过的连接**不可见，且连接关闭后条目会被复用。
+该路径让 6 个攻击中的 4 个**重新通过**，已**回滚**，并作为注释留在源码中说明为何不用。
+（"便宜到漏放"不是优化，是退化。）
+
+**成本（诚实）**：828 实体下冷启 **181.6 ms**、热态 **61.5 ms**。
+本轮**未**重跑建立轮的 W-02 合成基准，因此该对比只说明量级，不作严格同环境对照。
+
+**证据**：
+- 产品回归 `tests/console/test_read_gate_set_integrity.py`（6/6 通过，已提交）
+- 修正前复现 `.repair/correction1/R1_PRE.json`；修正后 `.repair/correction1/R1_POST*.json`
+- 定级为 **P0**：读到的事实与声称的身份不符，且是**读到旧数据配新标签**（RC-13 的同一后果面）
+
+### 11.2 C1-R2：`require_current=False` 豁免审计（**审计确认，非修复**）
+
+豁免点共 3 处（`health` ~490、`memory_work` ~994、`relation_work` ~1175）。
+详见 `.repair/correction1/C1R2_EXEMPTION_AUDIT.md`，结论：
+
+- 豁免是**修复能力**，不是**信任升级**：只放宽"代次须最新"，不放宽"投影须能解析出正确 scope"。
+- 机器证明（4 件武器全 fail-closed）：投影被破坏时豁免路径仍 `PROJECT_CONTEXT_REQUIRED`；
+  被删除的行**确实**消失；损伤态读门 `PROJECTION_INTEGRITY_FAILED`。
+- **`write_path_trusts_bad_projection = false`**：无一行代码需要改动。
+- 残留 **COVERAGE_GAP**（未验证，不声称安全）：若损伤恰好保留一条语义错误的 ACTIVE Room，
+  scope 可能解析到错误 room。权威对照点应在 `resolve_project` 的 verified 判定，非在读门。
+
+### 11.3 给复核者的**勘误**：`d74593b7` 归因作废
+
+建立轮（及更早审计）把"旧读取器拒绝新格式"的归因挂到 `d74593b7`。**该归因不成立**，本轮撤回。
+
+机械证据（可重跑）：
+
+```
+git cat-file -e d74593b7:runtime/state_commitment.py
+  -> fatal: path 'runtime/state_commitment.py' exists on disk,
+     but not in 'd74593b7'          # 该提交下文件【不存在】
+git log --oneline -1 13d9cfd~1
+  -> e8c77a7 feat(runtime): trial v0.2 Journal-bound state commitments
+```
+
+推论链：
+
+1. `e8c77a7` 引入 `runtime/state_commitment.py` 并改 `engine.py`（+65 行）等 10 个文件 —— 引入者。
+2. `13d9cfd` **直接以 `e8c77a7` 为父提交**，新增 `tools/state_commitment_rollout.py`，
+   该工具 `from runtime.state_commitment import (...)` —— 模块装载链的起点。
+3. `d74593b7` 下该模块**不存在**，因此该版本的读取器**不可能**认识 `STATE_COMMITMENT`。
+   它拒绝新格式是**正确的 fail-closed**，不是缺陷。
+4. 该提交的父提交（修正时的 `HEAD~1`）**已经认识** `STATE_COMMITMENT`。
+
+**结论**：`e8c77a7` 是**引入点**；`d74593b7` 仅因**运行了不含该模块的旧版本**才拒绝。
+先前"旧版本拒绝新格式 = 兼容性缺陷"的泛化断言**撤回**，`RT-03` 的复核者分割裁决
+（旧读取器拒绝新格式是正确 fail-closed）**成立**。
+
+### 11.4 本轮**未**完成（不隐瞒）
+
+| 项 | 状态 |
+|---|---|
+| C1-R3 同语义同环境成本重测 | 只测了量级（冷 181.6 / 热 61.5 ms @828）；**未**重跑建立轮基准做严格对照 |
+| 剩余用例（缓存热重复、跨连接/重开、WAL-only 提交） | 其中"Journal 前进"已并入 11.1 矩阵；`WAL-only` 与"跨连接重开"**未**单独构造 |
+| `CAND-COPY` 基线 vs 最终同环境对照 | **仍未做**；不视为"已妥善延期"，是**未完成项** |
+| `RT-02` Windows 完整停机路径 | **仍未**端到端验证（单列为残余缺口） |
+| `M7-C1` 精确区间独立复核 | **未**进行，也**未**被任何自审替代（执行体为 CONSTRUCTOR） |
+| `D2` 本地/远程信任模型 | 仍为**待人类裁决点**；真实缺口是"无单一声明处"，不是二选一 |
