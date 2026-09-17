@@ -1,0 +1,23 @@
+{
+  "project_id": "project:sandbox-alpha",
+  "room_id": "ROOM-01M2R1FDATHWFGBB2KA4R9K75H",
+  "weapon1_exempt_context": {
+    "returned": false,
+    "fail_closed": true,
+    "error": "ProjectResolutionError",
+    "message": "PROJECT_CONTEXT_REQUIRED"
+  },
+  "weapon1_read_side": {
+    "blocked": true,
+    "error": "CanonicalProjectionStaleError",
+    "code": "CANONICAL_PROJECTION_NOT_CURRENT"
+  },
+  "weapon2_victim": "MEM-01M2R1FDAT0FAXZ3RXT754E7GR",
+  "weapon2_exempt_context_continues": {
+    "error": "ProjectResolutionError",
+    "message": "PROJECT_CONTEXT_REQUIRED"
+  },
+  "weapon2_row_gone": true,
+  "weapon3_read_gate": "PROJECTION_INTEGRITY_FAILED",
+  "write_path_trusts_bad_projection": false
+}

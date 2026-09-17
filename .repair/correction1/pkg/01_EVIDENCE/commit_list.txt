@@ -1,0 +1,19 @@
+17b272d 2026-09-17 fix(sensitivity): close SECRET_SENSITIVITY_COVERAGE root family (W-01 = IDCHAIN-003)
+60110f0 2026-09-17 fix(read): bind served entities to the generation they are labelled with (RC-13/RC-17)
+a1244ba 2026-09-17 fix(recall): respect explicit room hiding intent in the scope block (RC-34)
+73a1a1c 2026-09-17 test(health): make the readmodel fixture a real artifact, not a hollow shell
+485efd3 2026-09-17 docs(repair): record the located console regression and the root-family ledger
+19b3af8 2026-09-17 docs(repair): preserve stage C evidence and the not-landed backup gate
+08210fd 2026-09-17 fix(installation): state the real scope of the quiescence claim (RT-01)
+30004c8 2026-09-17 docs(repair): stage D2 local/remote trust boundary assessment (IDCHAIN-001/002)
+75fb641 2026-09-17 fix(rollout): require a recoverable restore point, scoped to real mutations (IR-RT-04-A)
+9542bb7 2026-09-17 fix(readmodel): stop treating a legal zero-byte artifact file as a defect
+0d9e639 2026-09-17 test(rollout): replace the self-raising old-binary assertion with real boundary verification
+ef02750 2026-09-17 docs(repair): record stage C landing, the compatibility boundary finding, and scope narrowing
+e8f2668 2026-09-17 docs(repair): add the read gate's measured cost and its semantic contraction
+6b2a73b 2026-09-17 fix(orchestrator): exempt write paths and health from the read gate (RC-13 over-application)
+f50e175 2026-09-17 docs(repair): record the read-gate over-application defect and why the full run found it
+ebbf58a 2026-09-17 docs(repair): record the frozen full-domain results and void the mid-edit runs
+dffc280 2026-09-17 docs(repair): final verification results on frozen code
+ca3a8ab 2026-09-17 fix(read): gate read authority by canonical digest, not row self-consistency
+881489f 2026-09-18 docs(handoff): Correction-1 record, exemption audit, and d74593b7 attribution retraction

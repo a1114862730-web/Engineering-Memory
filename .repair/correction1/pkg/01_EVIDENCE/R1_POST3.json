@@ -1,0 +1,90 @@
+{
+  "cases": {
+    "1_same_generation_undamaged": {
+      "gate": "OK",
+      "expected": "OK",
+      "correct": true,
+      "journal_seq": 28,
+      "projection_seq": 28,
+      "files": {
+        "canonical_projection.sqlite3": {
+          "size": 45056,
+          "mtime_ns": 1789660544237884200
+        },
+        "canonical_projection.sqlite3-wal": {
+          "size": 0,
+          "mtime_ns": 1789660544239386500
+        },
+        "canonical_projection.sqlite3-shm": {
+          "size": 32768,
+          "mtime_ns": 1789660544239886800
+        }
+      }
+    },
+    "3_delete_entity_metadata_untouched": {
+      "deleted": "MEM-01M2R19FAW04RRSCN5ZJ8NWABW",
+      "gate": "OK",
+      "expected": "NOT OK (row set incomplete)",
+      "correct": false,
+      "main_file_identity_unchanged": true,
+      "wal_changed": true,
+      "files_before": {
+        "canonical_projection.sqlite3": {
+          "size": 45056,
+          "mtime_ns": 1789660544605405700
+        },
+        "canonical_projection.sqlite3-wal": {
+          "size": 0,
+          "mtime_ns": 1789660544607868200
+        },
+        "canonical_projection.sqlite3-shm": {
+          "size": 32768,
+          "mtime_ns": 1789660544608369200
+        }
+      },
+      "files_after": {
+        "canonical_projection.sqlite3": {
+          "size": 45056,
+          "mtime_ns": 1789660544605405700
+        },
+        "canonical_projection.sqlite3-wal": {
+          "size": 8272,
+          "mtime_ns": 1789660544716911200
+        },
+        "canonical_projection.sqlite3-shm": {
+          "size": 32768,
+          "mtime_ns": 1789660544608369200
+        }
+      },
+      "cache_size_before": 4
+    },
+    "4_insert_unauthorised_entity": {
+      "inserted": "MEM-INJECTED000000000000000000",
+      "gate": "OK",
+      "expected": "NOT OK",
+      "correct": false,
+      "main_file_identity_unchanged": false
+    },
+    "5_equal_count_swap": {
+      "rows_before": 28,
+      "rows_after": 28,
+      "count_unchanged": true,
+      "gate": "OK",
+      "expected": "NOT OK",
+      "correct": false,
+      "main_file_identity_unchanged": true
+    },
+    "6_rewrite_content_and_recompute_digest": {
+      "gate": "OK",
+      "expected": "NOT OK (authority comparison, not self-consistency)",
+      "correct": false
+    },
+    "2_journal_ahead_projection_lag_with_warm_cache": {
+      "gate": "STALE_PROJECTION",
+      "expected": "STALE_PROJECTION",
+      "correct": true,
+      "journal_seq": 29,
+      "projection_seq": 28
+    }
+  }
+}
