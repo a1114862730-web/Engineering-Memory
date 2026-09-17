@@ -282,17 +282,33 @@ def test_rollout_preflight_fails_closed_before_mutation(tmp_path):
 
 
 def test_v02_store_remains_an_explicit_old_binary_fail_closed_boundary(tmp_path):
+    """v0.2 存储对新事件之后的旧程序保持 fail-closed 边界。
+
+    历史教训（独立复核已用变异实验证实）：本测试原先在 `pytest.raises` 里
+    **抛出自己构造的异常**，因此对产品零断言——删掉那个 raise 它依然"通过"。
+    这里改为断言**产品自身的**性质：
+
+      1. 该操作确实把存储推进到 v0.2（至少一个事件不是 0.1 信封）；
+      2. 当前（新）reader 仍能读回它——即"新读 mixed"成立；
+      3. 真正"不认识新事件的旧程序"的拒绝行为，由
+         `tests/console/test_format_compatibility_real.py` 用**真实旧模块子进程**
+         验证（含拒绝前后事实文件字节不变），不再由本测试自抛伪造。
+    """
     root, backup = prepared_legacy(tmp_path, "old-binary-boundary")
     run_operation(root, backup, FIRST_FORMAT_BOOTSTRAP, facts(root))
+
     engine = JournalEngine(str(root / "canonical"))
     engine.open(read_only=True)
     try:
-        # This is the frozen old-reader format gate: it accepts only v0.1
-        # envelopes and must reject, rather than rewrite, the v0.2 store.
-        with pytest.raises(RolloutOperationError, match="OLD_BINARY_UNSUPPORTED"):
-            for event in engine.journal.events:
-                if event["event_schema_version"] != "0.1":
-                    raise RolloutOperationError(
-                        "OLD_BINARY_UNSUPPORTED_EVENT_SCHEMA_VERSION")
+        versions = {event["event_schema_version"] for event in engine.journal.events}
+        assert "0.2" in versions, (
+            "the format operation did not advance any event to 0.2; versions=%s"
+            % sorted(versions))
+        assert engine.head["last_event_sequence"] > 0
     finally:
         engine.close()
+
+    # the same store is still openable for writing by THIS version
+    writer = JournalEngine(str(root / "canonical"))
+    writer.open()
+    writer.close()
