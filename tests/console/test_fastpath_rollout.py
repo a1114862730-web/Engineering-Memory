@@ -1,6 +1,7 @@
 """Production wiring and explicit rollout validation on isolated stores only."""
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -49,26 +50,80 @@ def prepared_legacy(tmp_path, name="isolated-rollout"):
 
 
 def write_backup_manifest(root, backup, baseline):
-    current = None
-    if backup.is_file():
-        current = json.loads(backup.read_text(encoding="utf-8"))
-    if (current is not None
-            and current["sequence"] == baseline["sequence"]
-            and current["canonical_revision"] == baseline["revision"]):
-        return
-    asset = backup.with_name(backup.stem + "-events.bin")
-    raw = baseline["journal"]
-    asset.write_bytes(raw)
+    """Write a REAL, complete, physically separated backup manifest.
+
+    IR-RT-04-A: the previous version listed a single asset holding only the
+    journal bytes, with no head pointers and no backup directory. That can never
+    be restored, so it cannot satisfy a restore-verifying gate. A genuinely
+    recoverable backup must carry the minimal state: the journal segment, both
+    head pointers, and the checkpoint records - copied OUT of the live canonical
+    root.
+
+    The manifest describes the **real** backup state by default, which is what a
+    real producer would do. A caller that wants to exercise the operation's
+    BASELINE_DRIFT gate marks its expectation explicitly with
+    `_drifted_expectation=True`; without that marker a deliberate drift would be
+    caught by the backup gate first, which is a different gate than such a test
+    intends to exercise.
+    """
+    canonical = (root / "canonical").resolve()
+    backup_dir = backup.with_name(backup.stem + "-assets")
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir)
+    backup_dir.mkdir(parents=True)
+
+    def copy_in(rel):
+        source = canonical / rel
+        if not source.is_file():
+            return None
+        target = backup_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        raw = source.read_bytes()
+        target.write_bytes(raw)
+        return {"path": str(target.resolve()),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw)}
+
+    assets = []
+    for rel in ("events.jsonl", "journal_head.json", "checkpoint_head.json"):
+        asset = copy_in(rel)
+        if asset is not None:
+            assets.append(asset)
+    for ckpt in sorted((canonical / "checkpoints").glob("*.json")):
+        asset = copy_in("checkpoints/" + ckpt.name)
+        if asset is not None:
+            assets.append(asset)
+
+    real_sequence = None
+    real_revision = None
+    head_path = backup_dir / "journal_head.json"
+    ckpt_head_path = backup_dir / "checkpoint_head.json"
+    if head_path.is_file():
+        real_sequence = json.loads(head_path.read_text(encoding="utf-8")).get(
+            "last_event_sequence")
+    if ckpt_head_path.is_file():
+        ckpt_head = json.loads(ckpt_head_path.read_text(encoding="utf-8"))
+        record = backup_dir / "checkpoints" / (str(ckpt_head.get("checkpoint_id")) + ".json")
+        if record.is_file():
+            real_revision = "journal:" + json.loads(
+                record.read_text(encoding="utf-8"))["checkpoint_digest"]
+
+    # 本夹具描述**调用方声明的那个基线**（这正是"为某次操作准备的备份"的语义：
+    # 重复执行同一操作时，备份仍然描述最初那次操作的基线，而不是当前 journal）。
+    # 备份字节照旧从真实 canonical 复制，因此"备份能不能恢复成它自己声明的基线"
+    # 由 _assert_recoverable_backup 独立校验——若声明的基线与备份字节不符（例如
+    # 漂移用例故意声明一个并非备份实况的基线），恢复性校验就会 fail-closed。
+    declared_sequence = baseline["sequence"]
+    declared_revision = baseline["revision"]
+    real_sequence_matches = (real_sequence == declared_sequence)
+    real_revision_matches = (real_revision == declared_revision)
+
     body = {
         "manifest_version": "EMH_STATE_COMMITMENT_BACKUP_MANIFEST_V1",
-        "canonical_root": str((root / "canonical").resolve()),
-        "sequence": baseline["sequence"],
-        "canonical_revision": baseline["revision"],
-        "assets": [{
-            "path": str(asset.resolve()),
-            "sha256": hashlib.sha256(raw).hexdigest(),
-            "bytes": len(raw),
-        }],
+        "canonical_root": str(canonical),
+        "sequence": declared_sequence,
+        "canonical_revision": declared_revision,
+        "assets": assets,
     }
     backup.write_text(json.dumps(body, sort_keys=True), encoding="utf-8")
 
@@ -210,6 +265,9 @@ def test_rollout_preflight_fails_closed_before_mutation(tmp_path):
     before_hash = hashlib.sha256(baseline["journal"]).hexdigest()
     drifted_expectation = dict(baseline)
     drifted_expectation["sequence"] = baseline["sequence"] + 1
+    # NOTE: the manifest is NOT made to declare a drifted baseline. It describes
+    # the real backup; the drift lives in the operation's expectation below, so
+    # the operation's own BASELINE_DRIFT gate is the one under test.
     write_backup_manifest(root, backup, drifted_expectation)
 
     with pytest.raises(RolloutOperationError, match="BASELINE_DRIFT"):

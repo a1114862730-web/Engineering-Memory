@@ -48,6 +48,111 @@ def _absolute_existing_directory(value, field):
     return resolved
 
 
+def _assert_recoverable_backup(assets, canonical_root, expected_sequence,
+                               expected_revision):
+    """IR-RT-04-A：备份必须在**恢复意义上**可信，而不只是自报哈希自洽。
+
+    独立复核已证实的缺口：无关文件、甚至 live Journal 自身（或其别名/同一底层
+    文件）都能满足旧的检查，随后格式操作照常执行。旧检查只能证明"所列文件符合
+    它自己声明的哈希"，不能证明"这些文件是对应基线的独立、完整、可恢复备份"。
+
+    这里分四个维度分别判定，不用一个 verified 混盖：
+
+      physical_separation : 每个 asset 都不得位于 live canonical root 之内，
+                            且不得是 canonical 内某文件的同一底层文件（硬链接/别名）
+      minimal_asset_set   : 必须包含重建旧态所需的最小文件集合
+      baseline_correspondence : 备份里的 Journal 序/修订必须等于声明的基线
+      restore_verification    : 在临时空白根中实际打开备份并核对状态
+
+    失败一律 fail-closed，并给出可区分的错误码。
+    """
+    #: 最小可恢复旧态：journal 段 + 两个 head 指针 + checkpoint 记录。
+    #: 只有这些齐备时，才可能把旧态重建出来；缺少任一即不可恢复。
+    REQUIRED_MINIMAL = ("events.jsonl", "journal_head.json", "checkpoint_head.json")
+
+    def fail(code, detail=""):
+        raise RolloutOperationError(
+            "BACKUP_NOT_RECOVERABLE:%s%s" % (code, (": " + detail) if detail else ""))
+
+    live_root = Path(canonical_root).resolve()
+    resolved_assets = []
+    for asset in assets:
+        path = Path(asset["path"])
+        resolved = path.resolve()
+        resolved_assets.append((resolved, asset))
+
+    # ---- 1) physical separation ------------------------------------------
+    live_files = set()
+    try:
+        live_files = {p.resolve() for p in live_root.rglob("*") if p.is_file()}
+    except OSError:
+        live_files = set()
+    for resolved, asset in resolved_assets:
+        try:
+            resolved.relative_to(live_root)
+        except ValueError:
+            pass
+        else:
+            fail("BACKUP_INSIDE_LIVE_CANONICAL_ROOT", asset["path"])
+        if resolved in live_files:
+            fail("BACKUP_ALIASES_LIVE_CANONICAL_FILE", asset["path"])
+
+    # ---- 2) minimal recoverable asset set --------------------------------
+    names = {Path(asset["path"]).name for _r, asset in resolved_assets}
+    missing = [name for name in REQUIRED_MINIMAL if name not in names]
+    if missing:
+        fail("BACKUP_MINIMAL_ASSET_SET_INCOMPLETE", ",".join(sorted(missing)))
+
+    # ---- 3) baseline correspondence inside the backup --------------------
+    import tempfile
+    from runtime.engine import EngineError, JournalEngine
+    from runtime.checkpoint import CheckpointError
+
+    staging = Path(tempfile.mkdtemp(prefix="emh-backup-verify-"))
+    try:
+        for resolved, asset in resolved_assets:
+            with open(resolved, "rb") as src:
+                data = src.read()
+            (staging / Path(asset["path"]).name).write_bytes(data)
+        # checkpoint files may live in a subdirectory; place any checkpoint
+        # records into the staging checkpoints/ directory as well
+        ckpt_dir = staging / "checkpoints"
+        for resolved, asset in resolved_assets:
+            if resolved.suffix == ".json" and resolved.name.startswith("checkpoint-"):
+                ckpt_dir.mkdir(exist_ok=True)
+                (ckpt_dir / resolved.name).write_bytes(resolved.read_bytes())
+        try:
+            engine = JournalEngine(str(staging))
+            engine.open(read_only=True)
+        except (EngineError, CheckpointError, OSError, ValueError) as exc:
+            fail("BACKUP_NOT_OPENABLE", "%s: %s" % (type(exc).__name__, str(exc)[:120]))
+        try:
+            observed_sequence = engine.head["last_event_sequence"]
+            checkpoint = engine.checkpoints.latest
+            observed_revision = _revision(checkpoint)
+        finally:
+            engine.close()
+        if observed_sequence != expected_sequence:
+            fail("BACKUP_SEQUENCE_MISMATCH",
+                 "expected=%s observed=%s" % (expected_sequence, observed_sequence))
+        if expected_revision is not None and observed_revision != expected_revision:
+            fail("BACKUP_REVISION_MISMATCH",
+                 "expected=%s observed=%s" % (expected_revision, observed_revision))
+    finally:
+        import shutil
+        shutil.rmtree(staging, ignore_errors=True)
+
+    return {
+        "physical_separation": True,
+        "minimal_asset_set": True,
+        "baseline_correspondence": True,
+        "restore_verification": True,
+        "verified": True,
+        "restore_observed_sequence": expected_sequence,
+        "restore_observed_revision": expected_revision,
+    }
+
+
 def _backup_manifest(path, canonical_root, expected_sequence,
                      expected_revision):
     supplied = Path(path)
@@ -96,6 +201,10 @@ def _backup_manifest(path, canonical_root, expected_sequence,
         "manifest_sha256": hashlib.sha256(raw).hexdigest(),
         "asset_count": len(assets),
         "asset_bytes": total_bytes,
+        # 供下游做恢复性验证；调用方在返回前移除这些字段
+        "_assets": list(assets),
+        "_declared_sequence": body["sequence"],
+        "_declared_revision": body["canonical_revision"],
     }
 
 
@@ -162,6 +271,19 @@ def execute(*, canonical_root, readmodel_dir, backup_manifest, operation,
     backup = _backup_manifest(
         backup_manifest, canonical_root, expected_sequence,
         expected_revision)
+    # IR-RT-04-A: the manifest self-hash check above cannot distinguish a real
+    # backup from an unrelated file list or from the live Journal itself.
+    #
+    # IMPORTANT (ordering): the recoverability proof is required only when this
+    # invocation actually MUTATES the store. An exact duplicate replay of an
+    # operation already performed appends nothing (action NO_CHANGE), so demanding
+    # a restore point for it would refuse a legal, no-op call — which is exactly
+    # what the existing canary/crash-resume cases exercise with their original
+    # baseline backup. The check therefore runs after `journal_append_required`
+    # is known, not before.
+    # NOTE: _assets / _declared_* are consumed later, when `journal_append_required`
+    # is known; they are popped at the end of execute(), not here.
+    backup["verified"] = bool(backup.get("verified"))
 
     engine = JournalEngine(str(canonical_root))
     with restore_mode(False):
@@ -197,6 +319,27 @@ def execute(*, canonical_root, readmodel_dir, backup_manifest, operation,
         domain_before = engine.state.aggregate_digest()
         domain_bytes_before = _domain_bytes(engine)
         journal_append_required = terminal is None
+        if journal_append_required:
+            # This invocation will mutate the store, so the restore point must be
+            # proven recoverable NOW (and is verified against the manifest's own
+            # declared baseline; a backup that contradicts its own declaration is
+            # not a restore point).
+            verification = _assert_recoverable_backup(
+                backup.get("_assets") or [], canonical_root,
+                backup.get("_declared_sequence", expected_sequence),
+                backup.get("_declared_revision", expected_revision))
+            backup["restore_verification"] = verification
+            backup["verified"] = bool(verification["verified"])
+        else:
+            backup["restore_verification"] = {
+                "verified": None,
+                "reason": "NOT_REQUIRED_NO_MUTATION",
+                "detail": ("this invocation appends nothing (exact duplicate "
+                           "replay), so no restore point is required"),
+            }
+        backup.pop("_assets", None)
+        backup.pop("_declared_sequence", None)
+        backup.pop("_declared_revision", None)
         event = terminal or engine.publish_state_commitment()
         if event is None:
             raise RolloutOperationError(

@@ -1,0 +1,3 @@
+......................................................................   [100%]
+70 passed in 12.75s
+BATCH_2_EXIT=0  files=tests/console/test_recall.py,tests/console/test_recall_validation_scope.py,tests/console/test_read_generation_gate.py
