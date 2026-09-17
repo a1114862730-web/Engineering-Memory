@@ -394,6 +394,18 @@ class SQLiteProjection:
         self.open()
         return self._conn.execute("PRAGMA journal_mode").fetchone()[0]
 
+    def data_version(self):
+        """`PRAGMA data_version`：**失效见证**，不是完整性权威。
+
+        真实作用域（本机实测 + SQLite 官方文档）：同一连接在不同时点可比；
+        **其他连接**提交后该值改变；**本连接自身**的提交不改变它。
+        投影读连接的用途是"内容是否被外部改动过"，因此可作失效见证；
+        权威性仍必须来自与 Journal 的聚合对照。
+        """
+        self.open()
+        row = self._conn.execute("PRAGMA data_version").fetchone()
+        return None if row is None else row[0]
+
     def _assert_writable(self, operation):
         if self._read_only:
             raise ProjectionReadOnlyError(

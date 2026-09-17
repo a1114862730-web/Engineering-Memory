@@ -295,9 +295,9 @@ class CanonicalSession:
         if not isinstance(applied, int) or applied != engine_seq:
             detail["reason"] = "PROJECTION_LAGS_JOURNAL"
             return READ_GATE_STALE, detail
-        # 代次一致 → 再做内容级证明（RC-17）：投影行被改写而 journal 未变时，
-        # 仅比对序列无法发现。verify() 逐行重算 entity_digest，实测 28 实体约
-        # 3.4 ms；结果按「投影文件身份 + journal 序」缓存，文件一旦变化即换键。
+        # 代次一致 → 再做内容级证明（RC-17 / C1-R1）：投影行被改写、整行被删除、
+        # 等数量替换，都必须被发现。**关键是必须有权威对照**——只证明派生数据
+        # 自洽（逐行 digest 与自身一致）挡不住"改内容并重算该行摘要"。
         integrity = self._attest_projection(meta, engine_seq)
         detail.update(integrity)
         if not integrity["projection_content_verified"]:
@@ -305,65 +305,106 @@ class CanonicalSession:
             return READ_GATE_INTEGRITY, detail
         return READ_GATE_OK, detail
 
-    def _attest_projection(self, meta, engine_seq):
-        """内容级证明，带按文件身份的缓存；失败一律 fail-closed。
+    def _authority_digest(self):
+        """本会话权威聚合摘要，**每次会话只算一次**。
 
-        缓存键**只取投影自身的身份**（路径 + 大小 + mtime + ctime）与投影自报的
-        已应用序列/绑定摘要。**刻意不含 journal 序列**：一次 journal 前进并不改变
-        投影文件的字节；若把 engine_seq 计入键，写入之后紧接着的每一次读都会白白
-        重算一次全表证明（实测 828 实体约 112 ms/次）。投影文件只要有任何变化，
-        键即改变、证明会重算——因此这不削弱 RC-17 的语义。
+        正确性依据：`CanonicalSession` 以 read_only 打开，`engine._state` 只在
+        `engine.open()` 期间被赋值（`runtime/engine.py:113`），此后本会话不会再
+        `apply_event`。因此该摘要在本会话内是**冻结值**，缓存它不引入失效风险，
+        而省下每次读约 57 ms（828 实体）的重复聚合。
+        """
+        cached = getattr(self, "_authority_digest_cache", None)
+        if cached is None:
+            cached = self._engine.state.aggregate_digest()
+            self._authority_digest_cache = cached
+        return cached
+
+    def _attest_projection(self, meta, engine_seq):
+        """对**确定的投影可见快照**做集合+内容证明，并与权威状态对照。
+
+        证明内容（不可缩减）：
+          1. 投影可见实体集合的聚合摘要 == Journal 重建出的权威聚合摘要。
+             这一步同时覆盖**内容被改**、**整行被删**、**等数量替换**、
+             **多出不属于权威状态的行**——独立复核与本轮复现都证实，逐行自洽
+             证明挡不住后两者中除"插入"之外的情形。
+          2. 逐行 digest 自洽（保留原检查，用于给出更具体的诊断定位）。
+
+        缓存（**可以优化复用，不能缩小证明范围**）：
+          * 键包含**权威聚合**与**投影内容聚合**两侧，因此：
+            - Journal 前进而投影未跟上 -> 权威侧变化 -> 键变 -> 重算；
+            - 投影被增删改（哪怕主库文件元数据未变，例如 WAL-only 提交）
+              -> 投影内容聚合变化 -> 键变 -> 重算。
+          * 键**不再**把"主库文件 mtime/size"当作完整性权威，只在键里作为
+            辅助失效见证之一；权威性来自两侧聚合的相等，而不是文件元数据。
         """
         try:
-            stat = os.stat(self._projection.db_path)
-            cache_key = (str(self._projection.db_path), stat.st_size, stat.st_mtime_ns,
-                         stat.st_ctime_ns,
-                         meta.get("last_applied_sequence"),
-                         meta.get("source_checkpoint_digest"))
-        except OSError:
+            authority = self._authority_digest()
+        except Exception as exc:  # noqa: BLE001 - 拿不到权威即 fail-closed
             return {"projection_content_verified": False,
-                    "projection_content_reason": "PROJECTION_FILE_UNREADABLE"}
+                    "projection_content_reason": "AUTHORITY_STATE_UNAVAILABLE",
+                    "authority_error": type(exc).__name__}
+        # ---- 已尝试并**否决**的优化：用 PRAGMA data_version 复用证明 ----
+        #
+        # 我一度在此处以 `(data_version, seq, authority)` 作为廉价缓存键，跳过全表
+        # 聚合。**实测证明它会把漏洞放回来**：本机 6 用例攻击矩阵中，删除一行、
+        # 插入一行、等数量替换、改内容并重算摘要 —— 4 例重新变成 `OK`。
+        #
+        # 根因：`data_version` 是**每连接**的计数器。读门的投影连接在每次请求
+        # 结束时关闭，下一次请求新开连接，其计数可能与被关闭的连接相同，于是命中
+        # 了那条陈旧证明。跨连接它根本不能当版本标识。
+        #
+        # 因此本门**不使用**它，代价是全表聚合留在读路径上（828 实体热态约 54 ms，
+        # 见 handoff 的成本表）。卡片要求"可以优化证明的复用方式，不能降低证明
+        # 覆盖范围"——我选择不降低覆盖范围。
+        try:
+            projection_digest = self._projection.state_digest()
+        except Exception as exc:  # noqa: BLE001
+            return {"projection_content_verified": False,
+                    "projection_content_reason": "PROJECTION_DIGEST_UNAVAILABLE",
+                    "projection_error": type(exc).__name__}
+        try:
+            stat = os.stat(self._projection.db_path)
+            file_witness = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        except OSError:
+            file_witness = None
+        cache_key = ("full", str(self._projection.db_path), file_witness,
+                     meta.get("last_applied_sequence"),
+                     authority, projection_digest)
         cached = _PROJECTION_ATTESTATION_CACHE.get(cache_key)
         if cached is not None:
             return dict(cached)
-        # 每读必做：逐行内容证明（便宜、且足以抓住"行被改写"）。实测 828 行
-        # 约 58 ms，而含全表聚合的 verify() 约 112 ms——主线正在做延迟，读热路径
-        # 不能背全表聚合的成本。
-        #
-        # ⚠️ 语义收缩（诚实登记，供独立复核）：逐行证明**抓不住"整行缺失或多余"**
-        # ——那种情况需要在册行数与聚合 state_digest 比较，已由
-        # `_aggregate_attestation()` 保留在 health/verify 路径。
-        # 因此本门的覆盖是：代次一致 + 每行内容可信；**不是**"行集合完备"。
-        try:
-            rows_ok, row_problems = self._projection.verify_rows()
-        except Exception as exc:  # noqa: BLE001 - 证明失败即 fail-closed
-            result = {"projection_content_verified": False,
-                      "projection_content_reason": "PROJECTION_VERIFY_ROWS_RAISED",
-                      "projection_verify_error": type(exc).__name__}
-        else:
+
+        detail = {
+            "authority_state_digest": authority,
+            "projection_state_digest": projection_digest,
+        }
+        if projection_digest != authority:
             result = {
-                "projection_content_verified": bool(rows_ok),
-                "projection_content_reason": ("OK" if rows_ok else "PROJECTION_ROW_INTEGRITY"),
-                "projection_verify_problems": [str(p)[:120] for p in (row_problems or [])][:5],
-                "projection_row_check": "PER_READ",
+                "projection_content_verified": False,
+                "projection_content_reason": "PROJECTION_SET_OR_CONTENT_MISMATCH",
+                **detail,
             }
-        _PROJECTION_ATTESTATION_CACHE[cache_key] = dict(result)
-        if len(_PROJECTION_ATTESTATION_CACHE) > _PROJECTION_ATTESTATION_CACHE_MAX:
+        else:
+            # 权威对照已通过；逐行自洽检查保留，用于给出更具体的诊断定位。
+            try:
+                rows_ok, row_problems = self._projection.verify_rows()
+            except Exception as exc:  # noqa: BLE001
+                result = {"projection_content_verified": False,
+                          "projection_content_reason": "PROJECTION_VERIFY_ROWS_RAISED",
+                          "projection_verify_error": type(exc).__name__, **detail}
+            else:
+                result = {
+                    "projection_content_verified": bool(rows_ok),
+                    "projection_content_reason": ("OK" if rows_ok
+                                                  else "PROJECTION_ROW_INTEGRITY"),
+                    "projection_verify_problems": [str(p)[:120]
+                                                   for p in (row_problems or [])][:5],
+                    **detail,
+                }
+        if len(_PROJECTION_ATTESTATION_CACHE) >= _PROJECTION_ATTESTATION_CACHE_MAX:
             _PROJECTION_ATTESTATION_CACHE.clear()
+        _PROJECTION_ATTESTATION_CACHE[cache_key] = dict(result)
         return result
-
-    def _aggregate_attestation(self, meta):
-        """追加保证：全表聚合 state_digest 比较（抓"整行缺失/多余"）。
-
-        由 health/verify 路径按需调用，**不进读热路径**。
-        """
-        try:
-            ok, problems = self._projection.verify()
-        except Exception as exc:  # noqa: BLE001
-            return {"aggregate_verified": False,
-                    "aggregate_error": type(exc).__name__}
-        return {"aggregate_verified": bool(ok),
-                "aggregate_problems": [str(p)[:120] for p in (problems or [])][:5]}
 
     def require_current_projection(self):
         """读路径强制门：不同代即 fail-closed，绝不返回带新标签的旧实体。"""
