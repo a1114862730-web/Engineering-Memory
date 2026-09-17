@@ -570,8 +570,38 @@ class Installation:
             record["guard"]["revision"] += 1
             self.save(record)
         # Publication alone does not prove drain; admission owns this same lock.
+        #
+        # RT-01 作用域修正（独立复核裁决）：`store_exclusive` 取的锁来自
+        # `production_binding()`，其 `lock_root` 是 **Candidate Store** 的 admission
+        # 锁（<data_root>/candidates/.candidates.jsonl.lock），**不是** canonical
+        # Journal 的 writer lock（后者在 runtime/engine.py 里对 journal root 取锁，
+        # 是另一条路径、另一把锁）。
+        #
+        # 因此原来的 `admitted_writers_drained: True` 是**范围过宽**的措辞：它能
+        # 证明的只是"Candidate Store 的准入写入者当时已排空"，而且锁在本函数返回
+        # 前就已释放。它**不能**证明 canonical Journal 没有写入者。
+        #
+        # 这里不改行为（不改锁、不改持久化的 WRITE_BLOCKED，实测该持久态会继续
+        # 拒绝后续写入），只把**声称的范围说准确**：保留旧字段以免破坏既有消费者，
+        # 同时给出带范围信息的字段与显式否定项。
         with self.store_exclusive(record):
-            return {"mode": "WRITE_BLOCKED", "admitted_writers_drained": True}
+            lock_root = record["guard"]["production"]["lock_root"]
+            return {
+                "mode": "WRITE_BLOCKED",
+                # 保留：既有消费者语义不变
+                "admitted_writers_drained": True,
+                # 新增：把范围说清楚，供下游门判断它是否够用
+                "admitted_writers_drained_scope": "CANDIDATE_STORE_ADMISSION_LOCK",
+                "admitted_writers_drained_lock_root": str(lock_root),
+                "admitted_writers_drained_released_before_return": True,
+                "canonical_journal_writer_observed": False,
+                "scope_note": (
+                    "Candidate Store admission writers were drained under this lock. "
+                    "The canonical Journal writer lock is a different lock and is NOT "
+                    "observed here; a quiescence claim covering all writers must "
+                    "additionally check the journal root writer lock."
+                ),
+            }
 
     def suppress_task(self, name):
         observed = self.scheduler.observe(name)

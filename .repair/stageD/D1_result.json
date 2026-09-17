@@ -1,0 +1,66 @@
+{
+  "checks": [
+    {
+      "check": "claim_mode_write_blocked",
+      "ok": true,
+      "detail": "WRITE_BLOCKED"
+    },
+    {
+      "check": "legacy_field_preserved",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "scope_stated_as_candidate_store",
+      "ok": true,
+      "detail": "CANDIDATE_STORE_ADMISSION_LOCK"
+    },
+    {
+      "check": "lock_release_disclosed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "canonical_journal_explicitly_not_observed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "scope_note_present",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "lock_root_is_candidate_store_lock",
+      "ok": true,
+      "detail": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\emh-rt01-s0rrzlag\\product\\console\\run\\.candidates.jsonl.lock"
+    },
+    {
+      "check": "subsequent_write_still_refused_after_return",
+      "ok": true,
+      "detail": "InstallationError: PRODUCTION_WRITE_BLOCKED"
+    },
+    {
+      "check": "refusal_is_production_write_blocked",
+      "ok": true,
+      "detail": "InstallationError: PRODUCTION_WRITE_BLOCKED"
+    },
+    {
+      "check": "candidate_store_bytes_unchanged",
+      "ok": true,
+      "detail": "before=855 after=855"
+    }
+  ],
+  "claim": {
+    "mode": "WRITE_BLOCKED",
+    "admitted_writers_drained": true,
+    "admitted_writers_drained_scope": "CANDIDATE_STORE_ADMISSION_LOCK",
+    "admitted_writers_drained_lock_root": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\emh-rt01-s0rrzlag\\product\\console\\run\\.candidates.jsonl.lock",
+    "admitted_writers_drained_released_before_return": true,
+    "canonical_journal_writer_observed": false,
+    "scope_note": "Candidate Store admission writers were drained under this lock. The canonical Journal writer lock is a different lock and is NOT observed here; a quiescence claim covering all writers must additionally check the journal root writer lock."
+  },
+  "refusal": "InstallationError: PRODUCTION_WRITE_BLOCKED",
+  "passed": true,
+  "failed": []
+}
