@@ -349,25 +349,33 @@ e8c77a7  feat(runtime): trial v0.2 Journal-bound state commitments
 | 8 | 阶段 A 的 15 例只是回归样本 | 残余缺口 | 不是完整安全证明 |
 | 9 | ~~读门被过度应用到写路径与 health~~ | **已修复** | `6b2a73b`。见 §4.4：**这是全量套件才抓出来的真实缺陷**，定向子集当时全绿 |
 
-### 6.1 分域回归（本文件定稿时）
+### 6.1 分域回归
 
-| 域 | 命令 | 结果 |
-|---|---|---|
-| console（冻结代码后重跑） | `pytest -q tests/console` | 见 `.repair/FROZEN_console.txt` |
-| mcp + contracts + goal | `pytest -q tests/mcp tests/contracts tests/goal_ledger tests/goal0` | 见 `.repair/FROZEN_rest.txt` |
-| ingestion + runtime | `pytest -q tests/ingestion tests/runtime` | **606 passed + 96 subtests** |
-| setup/genesis（假阳性修复后） | `pytest -q tests/console/test_setup_phase3.py` | **100 passed** |
-| rollout + commitment（阶段 C 后） | `pytest -q tests/console/test_fastpath_rollout.py tests/console/test_state_commitment.py` | **35 passed** |
-| 读路径 + projection 子集 | `pytest -q` 8 个读侧/projection 文件 | **272 passed** |
-| readmodel + health 子集 | `pytest -q` 5 个文件 | **159 passed** |
-| A 域 | `pytest -q` 6 个 secret/readmodel 文件 | **80 passed + 36 subtests** |
+**冻结代码后的一次完整运行（修复 `6b2a73b` 之前）**
 
-> 上述分域运行各自落盘，命令可原样复跑。**施工者不把这些自跑结果当作独立 PASS。**
+| 域 | 结果 |
+|---|---|
+| `tests/console` | **1073 passed / 1 failed / 11 skipped**（失败=§12 的 `CAND-COPY`，按卡暂缓） |
+| `tests/mcp` + `tests/contracts` + `tests/goal_ledger` + `tests/goal0` | **282 passed / 1 failed** → 那 1 个是 `test_relation_gateway` 的真实缺陷，已由 `6b2a73b` 修复 |
+| `tests/ingestion` + `tests/runtime` | **606 passed + 96 subtests**，0 failed |
+
+**修复后的最终运行**：见 `.repair/FINAL2_all.txt` 与 `.repair/FINAL2_ing.txt`（本文件定稿时正在运行）。
+
+**定向子集（用于定位，不用于结论）**
+
+| 子集 | 结果 |
+|---|---|
+| setup/genesis（假阳性修复后） | **100 passed** |
+| rollout + commitment + 真实兼容矩阵 | **40 passed** |
+| 读路径 + projection | **272 passed** |
+| readmodel + health | **159 passed** |
+| A 域 secret/readmodel | **80 passed + 36 subtests** |
+
+> 上述运行各自落盘，命令可原样复跑。**施工者不把这些自跑结果当作独立 PASS。**
 >
-> ⚠️ 一次**不可信的中途运行**已作废并登记：`console_FINAL.txt` 记录的
-> `30 failed / 1044 passed` 是在我**编辑产品代码的过程中**跑的（编辑了读门、
-> 缓存键、备份门）。其中 29 个集中在当时正在执行的 `test_setup_phase3.py`。
-> **冻结代码后的 `FROZEN_console.txt` 才是有效结果。**
+> ⚠️ 两次**不可信的中途运行**已作废并登记（`console_FINAL.txt`、
+> `reg_console3.txt`）：它们是在我**编辑产品代码的过程中**跑的。
+> **只认冻结代码后的运行。**
 
 ---
 
