@@ -150,13 +150,30 @@ manifest `output_digest` 自绑定），任一不成立即降级为 `INCOMPLETE_
 | 用例 | 结果 |
 |---|---|
 | 健康制品 | `OK` ✅（合法输入必须通过） |
+| **合法 0 字节文件（空世界知识图）** | **`OK`** ✅ —— 见下"假阳性修正" |
 | 只留两份最小 JSON（复核者用例） | `INCOMPLETE_ARTIFACT` |
 | 删一个声明文件 | `INCOMPLETE_ARTIFACT` |
-| 把一个文件截断为空 | `INCOMPLETE_ARTIFACT`（empty 维度命中） |
+| 把一个文件截断（哈希不再相符） | `INCOMPLETE_ARTIFACT`（**content** 维度命中） |
 | 改内容但不改声明哈希 | `INCOMPLETE_ARTIFACT`（content 维度命中） |
 | 改清单条目、`output_digest` 失绑 | `INCOMPLETE_ARTIFACT`（content 维度命中） |
 | 改清单条目**并重绑** digest | `INCOMPLETE_ARTIFACT`（content 维度命中，**证明内容校验确实会触发**） |
 | revision 漂移 | `STALE`（不是 OK） |
+
+**矩阵 9/9 正确。**
+
+#### 4.2.1 一次真实假阳性（我自己抓到的，已修）
+
+第一版的完备性规则把**任何 0 字节声明文件**当作"截断"阻断。但产品自己的
+state genesis 路径会为**空的 synthetic 世界**合法地生成 0 字节的
+`catalog/knowledge-map.jsonl` —— 结果我这条规则**误拒了产品自己生成的合法制品**，
+`tests/console/test_setup_phase3.py` **29 个用例**报 `synthetic state health is not ready`。
+
+判断：**截断**的正确信号是**哈希不符**（已在 content 维度），不是"是否为空"。
+修正后 0 字节只作为信息项 `empty_files` 报告，`test_setup_phase3` **100 passed**，
+且 B2 矩阵新增的"合法空文件 = OK"对照通过。
+
+> 这条值得独立复核者注意：**保护过度与保护不足同样是缺陷**，
+> 而它是由既有测试套件抓出来的，不是我事后想到的。
 
 ### 4.3 B3 Room 可见性（RC-34）
 
@@ -175,7 +192,7 @@ manifest `output_digest` 自绑定），任一不成立即降级为 `INCOMPLETE_
 
 ---
 
-## 5. 阶段 C：备份门与真实兼容（**未落地**）
+## 5. 阶段 C：格式操作备份门与真实兼容（**已落地**）
 
 ### 5.1 修复已实现并**独立证明有效**
 
@@ -196,32 +213,80 @@ manifest `output_digest` 自绑定），任一不成立即降级为 `INCOMPLETE_
 | 只给无关文件 | `REJECTED: BACKUP_MINIMAL_ASSET_SET_INCOMPLETE` ✅ |
 | **拿 live Journal 自身当备份** | `REJECTED: BACKUP_INSIDE_LIVE_CANONICAL_ROOT` ✅ |
 
-### 5.2 为什么**没有提交**
+### 5.2 落地过程（三次迭代，含两次我自己的错误）
 
 启用该门后，`tests/console/test_fastpath_rollout.py` 的 4 个既有用例失败——
 因为它们的备份夹具**只列了一个 asset（仅 journal 字节）**，既无 head 指针也无真实备份目录，
 **在恢复意义上从来就不是一个备份**。也就是说：**仓库里原本不存在"完整备份"的样例**。
 
-我尝试改造该夹具使其生成真实、完备、物理分离的备份，但在两轮迭代中先后触发
-`BACKUP_SEQUENCE_MISMATCH` 与 `BACKUP_MANIFEST_BASELINE_MISMATCH`（后者暴露**我改了测试的意图**），
-于是**主动停止**，把工具改动封存为补丁并**把工作树回退到全绿**。
+落地需要三处判断，其中两处我第一次做错了：
 
-**取舍理由（任务卡明文）**：不得为过测试放松 fail-closed。
-两害相权，我选择"修复可见但不落地"而不是"落地但让既有测试变红或削弱门"。
+1. **夹具升级为真实完备备份**（journal 段 + 两个 head 指针 + checkpoint 记录，复制到
+   canonical 之外）。第一次我把 drift 用例声明的基线也改成"漂移值"，等于**改了测试意图**，
+   被 `BACKUP_MANIFEST_BASELINE_MISMATCH` 暴露；已回退。
+2. **基线对的语义**：恢复性证明比对的是「备份字节 vs manifest 自己的声明」，
+   **不是** vs 调用方期望——后者是 `_backup_manifest` 既有的另一道门。
+3. **顺序（关键）**：可恢复性只在**本次调用真的会追加**时才要求。
+   精确重复执行（`action=NO_CHANGE`，不追加任何字节）**不应被要求提供恢复点**——
+   既有的 canary / crash-resume 用例正是拿"最初那次操作的备份"去重放。
+   因此校验点从"进入 execute 时"移到 `journal_append_required` 已知之后。
 
-**补丁**：`.repair/stageC/IR-RT-04-A_backup_gate.patch`（6474 字节）
-**落地前提**：把 `tests/console/test_fastpath_rollout.py::write_backup_manifest`
-改造成生成**真实完备备份**；并重新审视
-`test_rollout_preflight_fails_closed_before_mutation` 的 drift 用例——
-新门会比 `BASELINE_DRIFT` **更早**报出 `BACKUP_MANIFEST_BASELINE_MISMATCH`，
-需要决定两者中谁应在先（这是**行为裁决点**，我不擅自决定）。
+**取舍理由（任务卡明文）**：不得为过测试放松 fail-closed。三处修正都不放松门，
+而是把门放到语义正确的位置。
 
-### 5.3 真实旧/新兼容测试：**未做**
+### 5.3 阶段 C 判定矩阵（真实 `execute()` 入口，5/5）
 
-任务卡要求的"用真实独立旧模块/可定位 artifact 子进程测试替换假装 old-binary 的测试"
-（旧读旧 / 新读旧 / 新写旧 / 旧读新拒绝 / 新读 mixed / 拒绝前后字节一致）**本轮未实施**。
-审计阶段已取得的实测结论仍成立：旧二进制可打开 v0.1、**拒绝** mixed v0.2；
-新 reader 可打开 mixed。**那个自抛断言（同义反复）仍在原位、未被修复**——这是明确缺口。
+| 用例 | 期望 | 实测 |
+|---|---|---|
+| A 完备、物理分离的备份 | 操作**放行** | `PROCEEDED` ✅ |
+| B 只给无关文件 | **拒绝** | `REFUSED: BACKUP_MINIMAL_ASSET_SET_INCOMPLETE` ✅ |
+| C **拿 live Journal 自身当备份** | **拒绝** | `REFUSED: BACKUP_INSIDE_LIVE_CANONICAL_ROOT` ✅ |
+| D 声明的基线与备份字节矛盾 | **拒绝** | `REFUSED: BACKUP_SEQUENCE_MISMATCH` ✅ |
+| E 精确重复（不追加） | **放行且不要求恢复点** | `PROCEEDED`，`reason=NOT_REQUIRED_NO_MUTATION` ✅ |
+
+> 驱动器最初用 `run_operation()`，而它会**重新生成 manifest**、把攻击性 manifest 覆盖掉——
+> 那是**驱动器的错**，改用 `execute()` 直接调用后 B/C 才如实被拒。
+
+### 5.4 真实旧/新兼容测试：**已完成**（`0d9e639`）
+
+任务卡要求用**真实独立旧模块**替换假装 old-binary 的测试。已落地
+`tests/console/test_format_compatibility_real.py`：用 `git archive` 从
+**格式引入提交的父提交**机械导出旧模块树，作为**独立子进程**运行。
+
+**覆盖矩阵 5/5 通过**
+
+| 用例 | 结果 |
+|---|---|
+| 引入前的旧 reader 读 **v0.1** | 打开成功 ✅ |
+| 引入前的旧 reader 读 **mixed v0.2** | **读写皆拒绝**，且拒绝前后**事实文件字节不变** ✅ |
+| 当前 reader 读 mixed | 打开成功 ✅ |
+| 当前 reader 读 v0.1 | 打开成功 ✅ |
+| 当前 writer **写 v0.1** | 成功追加（合同：新读旧、新写旧） ✅ |
+
+**同时替换了那个同义反复**（`test_v02_store_remains_an_explicit_old_binary_fail_closed_boundary`）：
+它过去在 `pytest.raises` 里抛自己构造的异常、对产品零断言。现在断言产品事实，
+并且我用**产品变异**证明它有判别力——把格式操作标记的事件版本从 0.2 改成 0.1，
+该测试**变红**而对照通过（`MUTATION_CAUGHT`）。
+
+#### 5.4.1 一个推翻我自己期望的发现
+
+我原以为"父提交的旧程序"会拒绝 mixed 存储（审计阶段确实观察到 `d74593b7` 拒绝）。
+实测发现：**父提交的 `EVENT_TYPES` 已经包含 `STATE_COMMITMENT`**——它属于"认识新事件"
+的版本，因此它能读写 mixed 存储是**正确行为**，不是缺陷。
+
+兼容边界由**已知的格式引入提交**机械定义：
+
+```
+e8c77a7  feat(runtime): trial v0.2 Journal-bound state commitments
+         （同一提交把 COMMITMENT_EVENT 加入 runtime/envelope.py 的 EVENT_TYPES）
+```
+
+**该提交之前的版本**才是不认识新事件、必须 fail-closed 的"旧程序"。
+本轮的测试按这个定义取版本，而不是按 HEAD~1 取——后者会给出**错误的期望**。
+
+> 这一条对主线有直接影响：**"旧二进制写入 round trip"这个验收条件，
+> 其失败范围比原报告描述的窄**——不是"所有旧版本都不行"，而是"格式引入之前的版本不行"。
+> 原报告的 `RT-03` 定级依据应据此收窄（已在本文件 §10 与 §12 登记）。
 
 ---
 
@@ -230,26 +295,33 @@ manifest `output_digest` 自绑定），任一不成立即降级为 `INCOMPLETE_
 | # | 项 | 状态 | 说明 |
 |---|---|---|---|
 | 1 | ~~`tests/console` 全量运行出现 1 个失败（未定位）~~ | **已定位并修复** | 用例为 `tests/console/test_candidate_health.py::test_readmodel_health_requires_manifest_revision_convergence`。它断言"只含 manifest.json + catalog.json 的空壳制品 = OK"，正属 RC-26 修复范围内的**被修复行为**；夹具已改为构造**真实完备制品**，测试原意图（revision 收敛）保留。已提交 `73a1a1c`。**全量 console 复跑结果见 §6.1。** |
-| 2 | 阶段 C 备份门落地 | **未提交** | 见 §5；补丁已封存 `.repair/stageC/IR-RT-04-A_backup_gate.patch` |
-| 3 | 真实旧/新兼容测试替换 | **未做** | 自抛断言仍在原位 |
-| 4 | 阶段 D（QUIESCENCE 作用域、本地/远程信任契约） | **未开始** | RT-01/RT-02/IDCHAIN-001/002 |
-| 5 | 官方全量套件 | **未运行** | 本轮只运行了分域测试；任务卡未要求全量 |
-| 6 | `test_projection_copy_cost` 的 `CAND-COPY` 失败 | **未处理** | 任务卡要求先找原合同再决定修测试还是实现；未擅自改断言 |
-| 7 | B1 内容证明对 `-wal` 未 checkpoint 帧 | 残余缺口 | 已写入代码注释 |
+| 2 | ~~阶段 C 备份门落地~~ | **已完成并落地** | `75fb641`。见 §5：门已实现且矩阵 5/5；夹具升级为**真实完备备份**；可恢复性证明**只在真的会追加时**要求。 |
+| 3 | ~~真实旧/新兼容测试替换~~ | **已完成** | `0d9e639`。见 §5.4：真实旧模块子进程矩阵 5/5；同义反复的断言已被替换，并由**产品变异**证明有判别力。**且发现原报告的 `RT-03` 定级依据范围过宽**——认识新事件的版本不受影响。 |
+| 4 | 阶段 D（QUIESCENCE 作用域、本地/远程信任契约） | **部分完成** | D1 RT-01 已落地（`08210fd`）；D2 IDCHAIN-001/002 已评估（`30004c8`），作为待人类裁决点（§11）；**RT-02 完整 Windows 停机路径仍未端到端验证** |
+| 5 | 官方全量套件 | **未运行** | 分域运行；任务卡未要求全量 |
+| 6 | `test_projection_copy_cost` 的 `CAND-COPY` 失败 | **未处理（有意）** | 任务卡要求先找原合同再决定修测试还是实现；未擅自改断言。见 §12 |
+| 7 | B1 内容证明的语义收缩 | **已量化并登记** | 见 §4.1.1 与 §12：逐行证明抓"行被改写"，**抓不住"整行缺失/多余"**（后者保留在 health/verify 路径） |
 | 8 | 阶段 A 的 15 例只是回归样本 | 残余缺口 | 不是完整安全证明 |
 
 ### 6.1 分域回归（本文件定稿时）
 
 | 域 | 命令 | 结果 |
 |---|---|---|
-| console | `pytest -q tests/console` | 见 `.repair/reg_console3.txt`（本轮启动，结果在下一轮读取） |
-| mcp + contracts | `pytest -q tests/mcp tests/contracts` | 见 `.repair/reg_mcp3.txt` |
-| ingestion + runtime | `pytest -q tests/ingestion tests/runtime` | 见 `.repair/reg_ing3.txt` |
-| 读路径子集（B1 前） | `pytest -q` 6 个读侧文件 | **187 passed** |
-| readmodel 子集（B2 前） | `pytest -q` 5 个 readmodel 文件 | **159 passed** |
+| console（冻结代码后重跑） | `pytest -q tests/console` | 见 `.repair/FROZEN_console.txt` |
+| mcp + contracts + goal | `pytest -q tests/mcp tests/contracts tests/goal_ledger tests/goal0` | 见 `.repair/FROZEN_rest.txt` |
+| ingestion + runtime | `pytest -q tests/ingestion tests/runtime` | **606 passed + 96 subtests** |
+| setup/genesis（假阳性修复后） | `pytest -q tests/console/test_setup_phase3.py` | **100 passed** |
+| rollout + commitment（阶段 C 后） | `pytest -q tests/console/test_fastpath_rollout.py tests/console/test_state_commitment.py` | **35 passed** |
+| 读路径 + projection 子集 | `pytest -q` 8 个读侧/projection 文件 | **272 passed** |
+| readmodel + health 子集 | `pytest -q` 5 个文件 | **159 passed** |
 | A 域 | `pytest -q` 6 个 secret/readmodel 文件 | **80 passed + 36 subtests** |
 
 > 上述分域运行各自落盘，命令可原样复跑。**施工者不把这些自跑结果当作独立 PASS。**
+>
+> ⚠️ 一次**不可信的中途运行**已作废并登记：`console_FINAL.txt` 记录的
+> `30 failed / 1044 passed` 是在我**编辑产品代码的过程中**跑的（编辑了读门、
+> 缓存键、备份门）。其中 29 个集中在当时正在执行的 `test_setup_phase3.py`。
+> **冻结代码后的 `FROZEN_console.txt` 才是有效结果。**
 
 ---
 
@@ -304,13 +376,22 @@ PRODUCT_RELEASE_VERDICT:          NOT_ISSUED
 
 | 根因族 | 成员 | 本轮处置 | 状态 |
 |---|---|---|---|
-| `SECRET_SENSITIVITY_COVERAGE` | W-01、IDCHAIN-003 | 阶段 A：共享规则集扩展 + 回归测试 + 产品变异探针 | **已修复**（`17b272d`） |
-| `CANONICAL_READ_GENERATION_AND_INTEGRITY` | RC-13、RC-17 | 阶段 B1：共用读门 + 5 处强制点 + 回归测试 | **已修复**（`60110f0`） |
-| `DERIVED_READMODEL_READINESS` | RC-26、RC-25 | 阶段 B2：四维制品证明 | **已修复**（`60110f0`） |
+| `SECRET_SENSITIVITY_COVERAGE` | W-01、IDCHAIN-003 | 阶段 A：共享规则集扩展 + 回归测试 + 产品变异探针（5/5 被抓住） | **已修复**（`17b272d`） |
+| `CANONICAL_READ_GENERATION_AND_INTEGRITY` | RC-13、RC-17 | 阶段 B1：共用读门 + 5 处强制点 + 回归测试；内容证明改为逐行（含语义收缩登记） | **已修复**（`60110f0`、`9542bb7`） |
+| `DERIVED_READMODEL_READINESS` | RC-26、RC-25 | 阶段 B2：存在性 + 内容哈希 + manifest 自绑定三维证明（修掉一处假阳性） | **已修复**（`60110f0`、`9542bb7`） |
 | `ROOM_DISCOVERY_VISIBILITY` | RC-34 | 阶段 B3：尊重显式隐藏旗标 | **已修复**（`a1244ba`） |
-| `FORMAT_OPERATION_SAFETY` | IR-RT-04-A、RT-03、RT-04 | 阶段 C：备份可恢复性门**已实现并独立证明有效**，但**未落地**（需同步改夹具） | **部分** |
-| `QUIESCENCE_SCOPE` | RT-01、RT-02 | 阶段 D | **未开始** |
-| `LOCAL_REMOTE_TRUST_CONTRACT` | IDCHAIN-001、IDCHAIN-002 | 阶段 D | **未开始** |
+| `FORMAT_OPERATION_SAFETY` | IR-RT-04-A、RT-03、RT-04 | 阶段 C：备份可恢复性门（矩阵 5/5）+ 真实旧/新兼容矩阵（5/5）+ 替换同义反复断言 | **已修复**（`75fb641`、`0d9e639`） |
+| `QUIESCENCE_SCOPE` | RT-01、RT-02 | 阶段 D1：静默声明作用域诚实化（10/10）。**RT-02 完整 Windows 停机路径仍未端到端验证** | **部分**（`08210fd`） |
+| `LOCAL_REMOTE_TRUST_CONTRACT` | IDCHAIN-001、IDCHAIN-002 | 阶段 D2：边界已评估并列成**待人类裁决点**，**未改行为** | **待裁决**（`30004c8`） |
 
 > 家族划分沿用独立复核的 `root_cause_family` 裁决。
 > 本轮**未**把任何未复核项当作已确认缺陷施工，也**未**重写作者原 68 条总账。
+
+### 10.1 需要独立复核者注意的**定级依据收窄**
+
+| 项 | 原定级依据 | 本轮实测后的收窄 |
+|---|---|---|
+| `RT-03` 旧二进制 round trip | "旧二进制无法处理新格式" 被泛化为所有旧版本 | **只对"格式引入之前"的版本成立**（引入提交 `e8c77a7`）。其后的版本**本就认识** `STATE_COMMITMENT`，能读写 mixed 是正确行为 |
+| `RT-01` 静默声明 | "锁释放即失去阻断" | 复核者已用反例推翻该推论；本轮**只**把声称范围说准确（只覆盖 Candidate Store 准入锁、且返回前已释放），**未**改行为 |
+| `W-02` 读放大 | 曾被读成生产端到端延迟 | 是**合成 store、热缓存、单次 `all()`** 的测量；生产端延迟为外推 |
+| `RC-13` 内容证明 | —— | 本轮新增的逐行证明**抓不住"整行缺失/多余"**，该维度保留在 health/verify 路径 |
