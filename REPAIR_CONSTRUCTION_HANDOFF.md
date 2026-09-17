@@ -214,6 +214,27 @@ state genesis 路径会为**空的 synthetic 世界**合法地生成 0 字节的
 结果被 B1 的新读门正确拦下（`CANONICAL_PROJECTION_NOT_CURRENT`）。**是驱动器错，不是门错**；
 改为追加后绑定投影，矩阵随即全绿。这同时是读门的一次真实正向验证。
 
+### 4.4 一次只有全量套件才抓得到的真实缺陷（`6b2a73b`）
+
+**现象**：`tests/mcp/test_relation_gateway.py::test_checkpoint_failure_retry_heals_without_duplicate_relation_event`
+报 `assert 'ERROR' == 'COMMITTED_CHECKPOINTED'`。
+
+**根因（是我的过度应用）**：读门被放在 `_context()` 里，而 `_context()` **同时被读侧和
+写侧调用**。于是：
+
+- **relation commit 的 checkpoint 续跑**：该用例故意注入一次 checkpoint 失败，产生
+  "journal 已前进、投影落后"的状态，**随后由重试去修复它**。但重试要先取上下文，
+  而取上下文时读门因"投影落后"拒绝——**变成"因为要修，所以不许修"**。
+- **`health()` 同样被拒**：它的职责恰恰是**报告**落后状态。
+
+**修法**：`_context(project_id, *, require_current=True)`；`memory_work`、`relation_work`
+与 `health` 传 `False`；**所有读入口保持强制**。
+
+**为什么值得单独记一笔**：当时我跑的定向子集（读门 4 例 + 读路径 272 例 + rollout 40 例）
+**全绿**，只有 console+mcp 全量才把它打出来。
+这直接说明任务卡要求"官方全量运行前完成测试域清单"是有代价依据的——
+**定向绿灯不等于没坏**。
+
 ---
 
 ## 5. 阶段 C：格式操作备份门与真实兼容（**已落地**）
@@ -326,6 +347,7 @@ e8c77a7  feat(runtime): trial v0.2 Journal-bound state commitments
 | 6 | `test_projection_copy_cost` 的 `CAND-COPY` 失败 | **未处理（有意）** | 任务卡要求先找原合同再决定修测试还是实现；未擅自改断言。见 §12 |
 | 7 | B1 内容证明的语义收缩 | **已量化并登记** | 见 §4.1.1 与 §12：逐行证明抓"行被改写"，**抓不住"整行缺失/多余"**（后者保留在 health/verify 路径） |
 | 8 | 阶段 A 的 15 例只是回归样本 | 残余缺口 | 不是完整安全证明 |
+| 9 | ~~读门被过度应用到写路径与 health~~ | **已修复** | `6b2a73b`。见 §4.4：**这是全量套件才抓出来的真实缺陷**，定向子集当时全绿 |
 
 ### 6.1 分域回归（本文件定稿时）
 
