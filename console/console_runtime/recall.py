@@ -128,6 +128,9 @@ class RecallEngine:
             req["include_provenance"] = True
         deep = (req["intent"] in DEEP_HISTORY_INTENTS) or req["include_history"]
         with CanonicalSession(self.data_dir, tokenizer=self._tokenizer) as canon:
+            # 共用读门（RC-13）：投影与 journal 不同代时 fail-closed，绝不返回
+            # 贴了最新 revision / state_digest 的旧投影实体。
+            canon.require_current_projection()
             project = self._resolve_project(canon, req)
             req["project_id"] = project["project_id"]  # 解析结果回写（后续层复用）
             scope_rooms = self._scope_rooms(canon, project, req)

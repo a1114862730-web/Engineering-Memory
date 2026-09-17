@@ -197,7 +197,12 @@ def self_entity_count(canon):
 
 
 def readmodel_health(rm_dir, expected_canonical_revision=None):
-    """派生 Read Model 健康：结构完整且 revision 与 Canonical 一致才是 OK。"""
+    """派生 Read Model 健康：结构完整且 revision 与 Canonical 一致才是 OK。
+
+    RC-26/RC-25 修复：manifest 的 `build_status=READY` 是**自报**，不足以证明
+    制品完备。这里追加内容级校验（存在性 / 非空 / SHA-256 / manifest 自绑定），
+    任一不成立即降级为对应状态，绝不把空壳制品报成 OK。
+    """
     if not rm_dir.exists():
         return {"status": "MISSING", "path": str(rm_dir)}
     manifest = rm_dir / "manifest.json"
@@ -217,11 +222,33 @@ def readmodel_health(rm_dir, expected_canonical_revision=None):
     rooms = catalog_data.get("rooms") if isinstance(catalog_data, dict) else None
     if not isinstance(rooms, list):
         return {"status": "CORRUPT", "path": str(rm_dir)}
+
+    # 内容级完备性：空壳 / 缺文件 / 哈希不符 / manifest 未自绑定都不算就绪。
+    from .readmodel_artifact import verify_readmodel_artifact, STATUS_OK
+    artifact = verify_readmodel_artifact(rm_dir)
+    if artifact["status"] != STATUS_OK:
+        return {
+            "status": "INCOMPLETE_ARTIFACT",
+            "path": str(rm_dir),
+            "artifact_status": artifact["status"],
+            "missing_files": artifact["existence"]["missing"][:20],
+            "empty_or_truncated": artifact["completeness"]["empty_or_truncated"][:20],
+            "content_mismatches": artifact["content"]["mismatched"][:20],
+            "manifest_binding": artifact["manifest_binding"],
+            "declared_file_count": artifact["declared_file_count"],
+            "observed_file_count": artifact["observed_file_count"],
+            "canonical_revision": manifest_data["canonical_revision"],
+        }
+
     projected_revision = manifest_data["canonical_revision"]
     result = {
         "status": "OK", "path": str(rm_dir),
         "room_count": len(rooms),
         "canonical_revision": projected_revision,
+        # 自报 READY 已被内容级校验取代；保留数字供诊断
+        "verified_files": artifact["content"]["verified_files"],
+        "declared_file_count": artifact["declared_file_count"],
+        "observed_file_count": artifact["observed_file_count"],
     }
     if (expected_canonical_revision is not None
             and projected_revision != expected_canonical_revision):

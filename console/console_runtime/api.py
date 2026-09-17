@@ -346,11 +346,13 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     @app.get("/api/projects")
     def api_projects():
         with CanonicalSession(data_dir) as canon:
+            canon.require_current_projection()
             return {"projects": known_projects(canonical=canon)}
 
     @app.get("/api/rooms")
     def api_rooms():
         with CanonicalSession(data_dir) as canon:
+            canon.require_current_projection()
             return {"rooms": canon.rooms()}
 
     @app.get("/api/memories")
@@ -359,6 +361,7 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
                      source_type: str = None, claim_domain: str = None,
                      limit: int = 200):
         with CanonicalSession(data_dir) as canon:
+            canon.require_current_projection()
             entities = canon.entities_by_type("MEMORY")
             if project_id is not None:
                 room_ids = {r["room_id"] for r in canon.project_rooms(project_id)}
@@ -377,6 +380,7 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     @app.get("/api/memories/{entity_id}")
     def api_memory(entity_id: str):
         with CanonicalSession(data_dir) as canon:
+            canon.require_current_projection()
             entity = canon.get_entity(entity_id)
             if entity is None or "memory_id" not in entity:
                 raise HTTPException(404, "memory 不存在: %s" % entity_id)
@@ -386,6 +390,7 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     def api_decisions(project_id: str = None, decision_status: str = None,
                       limit: int = 200):
         with CanonicalSession(data_dir) as canon:
+            canon.require_current_projection()
             entities = canon.entities_by_type("DECISION")
             if project_id is not None:
                 room_ids = {r["room_id"] for r in canon.project_rooms(project_id)}
@@ -400,6 +405,7 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     @app.get("/api/decisions/{decision_id}")
     def api_decision(decision_id: str):
         with CanonicalSession(data_dir) as canon:
+            canon.require_current_projection()
             entity = canon.get_entity(decision_id)
             if entity is None or "decision_id" not in entity:
                 raise HTTPException(404, "decision 不存在: %s" % decision_id)
@@ -408,11 +414,13 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     @app.get("/api/decisions/{decision_id}/lineage")
     def api_decision_lineage(decision_id: str):
         with CanonicalSession(data_dir) as canon:
+            canon.require_current_projection()
             return _decision_lineage(canon, decision_id)
 
     @app.get("/api/incidents")
     def api_incidents(limit: int = 200):
         with CanonicalSession(data_dir) as canon:
+            canon.require_current_projection()
             entities = canon.entities_by_type("INCIDENT")
             entities.sort(key=lambda e: e["incident_id"])
             return {"entities": entities[-limit:]}
@@ -420,6 +428,7 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     @app.get("/api/relations")
     def api_relations(entity_id: str = None):
         with CanonicalSession(data_dir) as canon:
+            canon.require_current_projection()
             rels = canon.entities_by_type("RELATION")
             if entity_id is not None:
                 rels = [r for r in rels if entity_id in (
@@ -430,6 +439,7 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
     @app.get("/api/timeline")
     def api_timeline(limit: int = 300):
         with CanonicalSession(data_dir) as canon:
+            canon.require_current_projection()
             events = _journal_events(canon, limit)
             return {"events": events}
 

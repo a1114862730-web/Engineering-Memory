@@ -369,6 +369,7 @@ class OrchestratorGateway:
             validate_payload_shape({"project_id": project_id, "query": query,
                                     "working_dir": working_dir})
             with CanonicalSession(self.data_dir) as canon:
+                canon.require_current_projection()
                 candidates = sanitize_remote(self._known_projects(canon))
                 revision = canon.canonical_revision()
                 explicit = None
@@ -559,6 +560,7 @@ class OrchestratorGateway:
             elif kind == "relations":
                 allowed = set(scope["room_ids"])
                 with CanonicalSession(self.data_dir) as canon:
+                    canon.require_current_projection()
                     rows = []
                     for relation in canon.entities_by_type("RELATION"):
                         left = canon.get_entity(relation.get("from_entity_id"))
@@ -574,6 +576,7 @@ class OrchestratorGateway:
             elif kind == "authority":
                 allowed = set(scope["room_ids"])
                 with CanonicalSession(self.data_dir) as canon:
+                    canon.require_current_projection()
                     decisions = [{
                         "decision_id": item.get("decision_id"),
                         "title": item.get("title"),
@@ -1288,6 +1291,9 @@ class OrchestratorGateway:
     # ------------------------------------------------------------------
     def _context(self, project_id):
         with CanonicalSession(self.data_dir) as canon:
+            # 共用读门（RC-13）：project_context / snapshot 与 recall 使用同一个
+            # 代次校验，避免"有的读入口守、有的不守"。
+            canon.require_current_projection()
             if project_id is None:
                 project_id = self._only_active_project_id(canon)
             resolved = resolve_project(

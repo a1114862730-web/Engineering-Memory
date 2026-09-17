@@ -10,6 +10,7 @@ Read-only 会话退出自动 close（with 语句），保证 Windows 下 SQLite 
 """
 import json
 import hashlib
+import os
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -34,6 +35,34 @@ def _task_identity():
 
 class CanonicalReadConflict(EngineError):
     """The sources changed while a verified Bootstrap view was in use."""
+
+
+class CanonicalProjectionStaleError(EngineError):
+    """投影与 journal 不同代：返回的实体会被贴上更新的版本标签（RC-13）。
+
+    这是**读侧 fail-closed**：不允许"旧数据 + 新标签"。需要历史/陈旧读取时，
+    必须走显式来源（例如 Journal 重放或 bootstrap 的既有关卡），不得静默返回。
+    """
+
+    #: 稳定错误码：客户端可用它区分"投影落后"与"投影内容不可信"。
+    code = "CANONICAL_PROJECTION_NOT_CURRENT"
+    status = "ERROR"
+
+    def __init__(self, message, *, detail=None):
+        super().__init__(message)
+        self.detail = detail or {}
+
+
+# 读门状态：投影可用性的四态，供调用方决策与诊断使用。
+READ_GATE_OK = "OK"
+READ_GATE_STALE = "STALE_PROJECTION"
+READ_GATE_ABSENT = "NO_PROJECTION"
+READ_GATE_INTEGRITY = "PROJECTION_INTEGRITY_FAILED"
+
+#: 内容级证明的缓存：键为投影文件身份 + journal 序，值为 verify() 结论。
+#: 仅在文件身份未变时复用；任何字节变化都会换键，因此不会掩盖篡改。
+_PROJECTION_ATTESTATION_CACHE = {}
+_PROJECTION_ATTESTATION_CACHE_MAX = 8
 
 
 class _RequestRead:
@@ -225,6 +254,96 @@ class CanonicalSession:
 
     def canonical_revision(self):
         return self._engine.canonical_revision()
+
+    # ---- 共用读门（RC-13 / RC-17）----
+    #
+    # 机制：engine 由 Journal 全量重放建立内存态，SQLite 投影是**另一条链**，由
+    # ingestion 管道在 approve 之后推进。两者可以不同代——此时 CanonicalSession
+    # 会把**旧投影的实体**连同**engine 的最新 revision / state_digest** 一起返回，
+    # 即"旧数据 + 新标签"。本门在返回实体之前机械比对两边的**已应用事件序**。
+    #
+    # 设计取舍（见 REPAIR_CONSTRUCTION_HANDOFF.md §B1）：
+    #   * 只比对序列，不重新校验每个实体的 digest —— 全表校验是 O(实体数)，
+    #     会把每次读都变成全量校验；内容级完整性由 health().verify() 承担。
+    #   * 不做隐式 rebuild、不获取 writer lock、不重试 —— 读路径保持只读且有界。
+    #   * 投影文件完全不存在时记为 ABSENT：那是"世界尚未构建投影"，与"投影落后"
+    #     是不同的缺口，单独登记而不是伪装成同一类。
+    def read_gate(self):
+        """返回 (state, detail)。detail 含两侧序列与投影绑定身份，且不含内容。"""
+        engine_seq = self._engine.head["last_event_sequence"]
+        if not os.path.exists(self._projection.db_path):
+            return READ_GATE_ABSENT, {
+                "journal_sequence": engine_seq,
+                "projection_present": False,
+                "reason": "NO_PROJECTION_FILE",
+            }
+        meta = self._projection.metadata()
+        if meta is None:
+            return READ_GATE_ABSENT, {
+                "journal_sequence": engine_seq,
+                "projection_present": True,
+                "reason": "NO_PROJECTION_METADATA_ROW",
+            }
+        applied = meta.get("last_applied_sequence")
+        detail = {
+            "journal_sequence": engine_seq,
+            "projection_last_applied_sequence": applied,
+            "projection_binding_revision": meta.get("source_canonical_revision"),
+            "projection_binding_checkpoint_digest": meta.get("source_checkpoint_digest"),
+            "canonical_revision": self.canonical_revision(),
+        }
+        if not isinstance(applied, int) or applied != engine_seq:
+            detail["reason"] = "PROJECTION_LAGS_JOURNAL"
+            return READ_GATE_STALE, detail
+        # 代次一致 → 再做内容级证明（RC-17）：投影行被改写而 journal 未变时，
+        # 仅比对序列无法发现。verify() 逐行重算 entity_digest，实测 28 实体约
+        # 3.4 ms；结果按「投影文件身份 + journal 序」缓存，文件一旦变化即换键。
+        integrity = self._attest_projection(meta, engine_seq)
+        detail.update(integrity)
+        if not integrity["projection_content_verified"]:
+            detail["reason"] = integrity["projection_content_reason"]
+            return READ_GATE_INTEGRITY, detail
+        return READ_GATE_OK, detail
+
+    def _attest_projection(self, meta, engine_seq):
+        """内容级证明，带按文件身份的缓存；失败一律 fail-closed。"""
+        try:
+            stat = os.stat(self._projection.db_path)
+            cache_key = (str(self._projection.db_path), stat.st_size, stat.st_mtime_ns,
+                         stat.st_ctime_ns, engine_seq,
+                         meta.get("last_applied_sequence"),
+                         meta.get("source_checkpoint_digest"))
+        except OSError:
+            return {"projection_content_verified": False,
+                    "projection_content_reason": "PROJECTION_FILE_UNREADABLE"}
+        cached = _PROJECTION_ATTESTATION_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+        try:
+            ok, problems = self._projection.verify()
+        except Exception as exc:  # noqa: BLE001 - 证明失败即 fail-closed
+            result = {"projection_content_verified": False,
+                      "projection_content_reason": "PROJECTION_VERIFY_RAISED",
+                      "projection_verify_error": type(exc).__name__}
+        else:
+            result = {
+                "projection_content_verified": bool(ok),
+                "projection_content_reason": ("OK" if ok else "PROJECTION_ROW_INTEGRITY"),
+                "projection_verify_problems": [str(p)[:120] for p in (problems or [])][:5],
+            }
+        if len(_PROJECTION_ATTESTATION_CACHE) >= _PROJECTION_ATTESTATION_CACHE_MAX:
+            _PROJECTION_ATTESTATION_CACHE.clear()
+        _PROJECTION_ATTESTATION_CACHE[cache_key] = dict(result)
+        return result
+
+    def require_current_projection(self):
+        """读路径强制门：不同代即 fail-closed，绝不返回带新标签的旧实体。"""
+        state, detail = self.read_gate()
+        if state == READ_GATE_OK:
+            return detail
+        raise CanonicalProjectionStaleError(
+            "CANONICAL_PROJECTION_NOT_CURRENT: %s" % detail.get("reason"),
+            detail=detail)
 
     def state_digest(self):
         view = _REQUEST_READ.get()
