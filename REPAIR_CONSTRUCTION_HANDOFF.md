@@ -590,13 +590,41 @@ git log --oneline -1 13d9cfd~1
 该消息很可能是"投影确实不健康时的 fail-closed 提示"。
 登记为 `OBSERVED_UNEXPLAINED`：不当作产品缺陷，也不声称已排除。
 
+### 11.3.2 `CAND-COPY`：**基线既有测试缺陷**，已按公共 API 修正
+
+上一轮把它记为"未完成项"。本轮做了**同环境基线对照**，结论明确：
+
+| 环境 | 结果 |
+|---|---|
+| 基线 `dc0c34d`（`git stash` 切过去原样跑） | `FAILED … KeyError: 'CAND-COPY'` @ `test_projection_copy_cost.py:156` |
+| 终态（修正前，同一解释器） | `FAILED … KeyError: 'CAND-COPY'` @ **同一行** |
+
+⇒ **非本卡引入**，是基线既有缺陷。
+
+**根因（机械定位）**：`a22e576 setup: make read surfaces genuinely non-mutating`，
+`git rev-list --count dc0c34d..a22e576` = **0**（早于基线）。该提交后
+`CandidateStore.__init__` 只做 `self._candidates = {}`，**不再调用 `_load()`**；
+`get()`/`all()` 改走 `_read_snapshot()` 直接读文件，`all()` 返回深拷贝。
+于是 `self._candidates` 恒为空，测试读私有状态的断言**必然** `KeyError`。
+
+**处置**：两处断言改用公共 API，表达同一不变量（改写返回快照不得影响存储）：
+
+```python
+assert store.all() == [expected]          # 原：store._candidates["CAND-COPY"] == expected
+assert store.get("CAND-COPY") == expected
+```
+
+结果：`tests/console/test_projection_copy_cost.py` **27 passed in 17.88s**。
+
+**诚实边界**：这是**测试修正**，产品代码**一行未改**；修正后全绿**不**等于"失败被掩盖"，
+根因已由基线复现钉死。完整记录见 `.repair/correction1/CAND_COPY_BASELINE_COMPARISON.txt`。
 ### 11.4 本轮**未**完成（不隐瞒）
 
 | 项 | 状态 |
 |---|---|
 | C1-R3 同语义同环境成本重测 | 只测了量级（冷 181.6 / 热 61.5 ms @828）；**未**重跑建立轮基准做严格对照 |`r`n| 并发下"门放行但消费到另一代" | **覆盖 0**：并发段 60 轮中门从未放行。属**未测量**，非"已证明不存在" |
 | 剩余用例（缓存热重复、跨连接/重开） | "Journal 前进"并入 11.1；**真实 WAL-only 提交已补齐并证实**（11.3.1）；跨连接/重开仍未单独构造 |
-| `CAND-COPY` 基线 vs 最终同环境对照 | **仍未做**；不视为"已妥善延期"，是**未完成项** |
+| `CAND-COPY` 基线 vs 最终同环境对照 | **已完成**（11.3.2）：基线复现同样失败 ⇒ 基线既有测试缺陷，已改公共 API，27/27 通过。产品代码未改 |
 | `RT-02` Windows 完整停机路径 | **仍未**端到端验证（单列为残余缺口） |
 | `M7-C1` 精确区间独立复核 | **未**进行，也**未**被任何自审替代（执行体为 CONSTRUCTOR） |
 | `D2` 本地/远程信任模型 | 仍为**待人类裁决点**；真实缺口是"无单一声明处"，不是二选一 |

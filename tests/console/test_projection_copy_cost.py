@@ -153,10 +153,18 @@ def test_store_all_isolation_filters_and_persistent_identity(history):
     first[0]["canonical_refs"]["provenance_ids"].clear()
     first[0]["envelope"]["payload"].clear()
     assert second == store.all() == [expected]
-    assert store._candidates["CAND-COPY"] == expected
+    # 直接读私有 `store._candidates` 是**基线既有缺陷**：`CandidateStore.__init__`
+    # 自 `a22e576`（`dc0c34d` 之前）起不再调用 `_load()`，读表面改走
+    # `_read_snapshot()`，因此 `_candidates` 恒为空，该断言必然 KeyError。
+    # 在基线 `dc0c34d` 上已复现同样失败（见
+    # .repair/correction1/CAND_COPY_BASELINE_COMPARISON.txt）。
+    # 改用公共 API 表达**同一个不变量**：改写返回的快照不得影响存储。
+    assert store.all() == [expected]
+    assert store.get("CAND-COPY") == expected
     retained = store.all()
     retained[0]["evidence"]["nested"].append("before-next-load")
-    assert store._candidates["CAND-COPY"] == expected
+    assert store.all() == [expected]
+    assert store.get("CAND-COPY") == expected
     assert candidate_digest(second[0]) == expected["candidate_digest"]
     assert normalize_receipt(receipt)[1] == receipt_digest
     assert store.all(status="REJECTED") == []
