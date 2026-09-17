@@ -154,7 +154,27 @@ DERIVED_FIELD_NAMES = ("supersedes", "superseded_by", "referenced_by",
 
 # 高风险 secret pattern：命中 -> READMODEL_PUBLISH_BLOCKED（宁可不生成该 Detail）。
 # 与关键词过滤不同：这里是内容形态（真实 secret 材料 / 本地绝对路径），不依赖否定上下文。
+#
+# ROOT FAMILY SECRET_SENSITIVITY_COVERAGE（W-01 = IDCHAIN-003，一个修复族）：
+# 本列表是**唯一共享根因点**——ingestion/sensitivity.py 的 classify()、
+# _secret_diagnostic() 与 classify_structured_source() 全部消费它，readmodel
+# publish gate 亦复用同一列表。因此修复只在此处扩展形态覆盖，不在各 receipt
+# 入口分别贴规则。
+#
+# 设计约束（防止"补正则"变成"过拦"）：
+#   * 每一条都锚定到**已知凭据形态**，不引入"任意高熵串一律封禁"。
+#   * 合法工程文本必须继续通过：git commit SHA、JCS/内容 digest、UUID、
+#     版本号、候选/实体 ULID 后缀、开关型 `token: true`、带占位符的连接串。
+#   * 高熵但合法的 digest 不在本列表；无法判定的文本走 UNKNOWN_REVIEW_REQUIRED
+#     （既有语义），不在这里猜。
+#
+# 索引稳定性（重要）：本列表**前 8 条是原始冻结集合，索引 0..7 被现有测试与
+# 诊断字符串引用**。新增形态必须**追加到末尾**，不得插入中间——插入会静默
+# 改变 rule_id 所指规则，并令按索引断言 UNC/本地路径的既有测试误判
+# （本卡阶段 A 第一版就踩过这个坑，已用实测记录）。
+# 需要按语义取用时，请使用下面的 _pattern_containing()，不要新增魔法索引。
 HIGH_RISK_SECRET_PATTERNS = [
+    # ---- 原始冻结集合（索引 0..7，顺序不得改动）----
     re.compile(r"(?i)\b(sk|pk|ghp|gho|ghu|github_pat|xox[baprs])-[A-Za-z0-9]{16,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -164,7 +184,60 @@ HIGH_RISK_SECRET_PATTERNS = [
                r"client[_-]?secret)\b\s*[:=]\s*[\"']?[A-Za-z0-9_\-/+.]{16,}"),
     re.compile(r"(?i)\b[A-Za-z]:\\[^\s\"']+"),        # 本地绝对路径（反斜杠形式）
     re.compile(r"(?i)\\\\[^\\\s]+\\[^\\\s]*"),        # UNC 路径
+    # ---- SECRET_SENSITIVITY_COVERAGE 修复族新增（索引 8..，只许追加）----
+    # GitHub PAT 两种前缀形态：classic 用 `ghp_<alnum>`，fine-grained 用
+    # `github_pat_<alnum_underscore>`。索引 0 的 dash 系列只覆盖 `ghp-` 形态。
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bghp_[A-Za-z0-9]{30,}"),
+    # Slack token：真实形态 `xoxb-<数字段>-<数字段>-<字母数字段>`，中间还有连字符，
+    # 索引 0 的 `[A-Za-z0-9]{16,}` 会在第二个连字符处断开而漏判。
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9]{9,}(?:-[A-Za-z0-9]{9,})+"),
+    # GitLab PAT（独立前缀）。
+    re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}"),
+    # Stripe live secret key：下划线夹在 sk 与 key 之间，索引 0 覆盖不到。
+    re.compile(r"\bsk_live_[A-Za-z0-9]{16,}"),
+    # Google API key：固定 4 字符前缀 + 35 字符载荷。
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"),
+    # npm access token。
+    re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),
+    # 裸 JWT：三段 base64url（第三段可省略，容忍行尾省略号）。段长下限刻意保守，
+    # 避免误伤普通 base64 工程文本。
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}"
+               r"(?:\.[A-Za-z0-9_\-]{10,}\.?(?:\.\.\.)?|\.[A-Za-z0-9_\-]{10,}\.\.\.)"),
+    # 带内嵌凭据的连接串：scheme 不限于 http/ftp（postgres/mysql/mongodb/redis…）。
+    re.compile(r"(?i)\b[a-z][a-z0-9+.\-]{1,31}://[^\s/@:]+:[^\s/@]+@"),
+    # 复合键名赋值：显式列出 `secret_access_key` 这类复合名——下划线是词字符，
+    # `\b<prefix>*secret` 的写法对它们无效（已实测证伪）。值下限 8 覆盖较短口令；
+    # 负向前瞻排除 `token: true/null/none` 开关型合法文本。
+    re.compile(r"(?i)\b(secret[_-]?access[_-]?key|secret[_-]?key|client[_-]?secret|"
+               r"aws[_-]?secret[_-]?access[_-]?key)\b\s*[:=]\s*[\"']?"
+               r"(?![A-Za-z_]*\b(?:true|false|null|none)\b)"
+               r"[A-Za-z0-9_\-/+.]{8,}"),
+    # 凭据键名单独出现（结构化扫描会把 dict 的 key 当作独立字符串检查，此时
+    # key 不含 `=`，上面的赋值规则与其它形态规则都匹配不到）。
+    # 容忍「键名 + 赋值 + 真实值」与「键名 + 行尾」；但**不**把
+    # `api_key=\n...`（字面两字符转义）当作赋值——既有语义明确要求两字符 "\n"
+    # 不是 whitespace，不得发明第二套规则把它判为 secret。
+    re.compile(r"(?i)(?:^|[\s\"'\[{,])"
+               r"(api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|"
+               r"secret[_-]?key|client[_-]?secret|aws[_-]?secret[_-]?access[_-]?key|"
+               r"password|passwd)"
+               r"(?=$|[\s\"'\]},]|[:=]\s*[\"']?[A-Za-z0-9])"),
 ]
+
+
+def _pattern_containing(fragment):
+    """按内容取规则，供测试与诊断使用——避免再引入魔法索引。"""
+    for pattern in HIGH_RISK_SECRET_PATTERNS:
+        if fragment in pattern.pattern:
+            return pattern
+    raise KeyError("no HIGH_RISK_SECRET_PATTERNS entry contains %r" % (fragment,))
+
+
+#: 稳定的语义句柄：UNC 路径规则（原索引 7）。
+UNC_PATH_SECRET_PATTERN = _pattern_containing(r"\\\\[^\\\s]+\\[^\\\s]*")
+#: 稳定的语义句柄：本地绝对路径规则（原索引 6）。
+LOCAL_ABSOLUTE_PATH_SECRET_PATTERN = _pattern_containing(r"[A-Za-z]:\\")
 
 # 关键词级提示：只进入 sanitization 报告（flagged_keyword_only），不单独决定 BLOCK
 KEYWORD_ONLY_PATTERNS = [
