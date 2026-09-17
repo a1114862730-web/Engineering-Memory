@@ -3,7 +3,7 @@
   "worktree": "D:\\Engineering-Memory-wt-repair-1",
   "worlds": {
     "W1_same_generation": {
-      "isolation_root": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\emh-b1-w1-ijjvrq4i",
+      "isolation_root": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\emh-b1-w1-pk50cnrn",
       "submit": {
         "status": "ACCEPTED",
         "reason": "MACHINE_CONTRACT_COMMITTED"
@@ -12,14 +12,14 @@
         "recall": {
           "status": "OK",
           "reason": null,
-          "canonical_revision": "journal:ff6d14c8779277d2b35ea8ccdbd8ac4279585877a92175bc761be4b9ec6a5853",
+          "canonical_revision": "journal:03740dd0988528b04431e504f8228521c97667391ce9fede62bfeddae1eb8754",
           "served_entities": true,
           "failed_closed": false
         },
         "project_context": {
           "status": "OK",
           "reason": null,
-          "canonical_revision": "journal:ff6d14c8779277d2b35ea8ccdbd8ac4279585877a92175bc761be4b9ec6a5853",
+          "canonical_revision": "journal:03740dd0988528b04431e504f8228521c97667391ce9fede62bfeddae1eb8754",
           "failed_closed": false
         },
         "read_gate": {
@@ -27,18 +27,19 @@
           "detail": {
             "journal_sequence": 30,
             "projection_last_applied_sequence": 30,
-            "projection_binding_revision": "journal:ff6d14c8779277d2b35ea8ccdbd8ac4279585877a92175bc761be4b9ec6a5853",
-            "projection_binding_checkpoint_digest": "ff6d14c8779277d2b35ea8ccdbd8ac4279585877a92175bc761be4b9ec6a5853",
-            "canonical_revision": "journal:ff6d14c8779277d2b35ea8ccdbd8ac4279585877a92175bc761be4b9ec6a5853",
+            "projection_binding_revision": "journal:03740dd0988528b04431e504f8228521c97667391ce9fede62bfeddae1eb8754",
+            "projection_binding_checkpoint_digest": "03740dd0988528b04431e504f8228521c97667391ce9fede62bfeddae1eb8754",
+            "canonical_revision": "journal:03740dd0988528b04431e504f8228521c97667391ce9fede62bfeddae1eb8754",
             "projection_content_verified": true,
             "projection_content_reason": "OK",
-            "projection_verify_problems": []
+            "projection_verify_problems": [],
+            "projection_row_check": "PER_READ"
           }
         }
       }
     },
     "W2_downstream_failure": {
-      "isolation_root": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\emh-b1-w2-oz5frzi3",
+      "isolation_root": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\emh-b1-w2-lousfxmv",
       "injection_point": "_apply_transaction",
       "submit": {
         "status": "CONFLICT",
@@ -49,14 +50,14 @@
         "recall": {
           "status": "ERROR",
           "reason": "CANONICAL_PROJECTION_NOT_CURRENT",
-          "canonical_revision": "journal:cc89a8f84d92ac9947dc5a363bbf35bfa5838347385b894fe2cd2f6986a334c5",
+          "canonical_revision": "journal:37917b1c5573a2385399e8f12767073d57011d330e2a8c3811453f4435bf3a27",
           "served_entities": false,
           "failed_closed": true
         },
         "project_context": {
           "status": "ERROR",
           "reason": "CANONICAL_PROJECTION_NOT_CURRENT",
-          "canonical_revision": "journal:cc89a8f84d92ac9947dc5a363bbf35bfa5838347385b894fe2cd2f6986a334c5",
+          "canonical_revision": "journal:37917b1c5573a2385399e8f12767073d57011d330e2a8c3811453f4435bf3a27",
           "failed_closed": true
         },
         "read_gate": {
@@ -64,29 +65,29 @@
           "detail": {
             "journal_sequence": 30,
             "projection_last_applied_sequence": 28,
-            "projection_binding_revision": "journal:a72c07989d3abd0f0fccbbbbcb920b86438b85d19b099431f723db8446be5245",
-            "projection_binding_checkpoint_digest": "a72c07989d3abd0f0fccbbbbcb920b86438b85d19b099431f723db8446be5245",
-            "canonical_revision": "journal:cc89a8f84d92ac9947dc5a363bbf35bfa5838347385b894fe2cd2f6986a334c5",
+            "projection_binding_revision": "journal:69174166a40fbfdcc728bb17473b1b0e602d45510c320b2bec9344a7d6af021e",
+            "projection_binding_checkpoint_digest": "69174166a40fbfdcc728bb17473b1b0e602d45510c320b2bec9344a7d6af021e",
+            "canonical_revision": "journal:37917b1c5573a2385399e8f12767073d57011d330e2a8c3811453f4435bf3a27",
             "reason": "PROJECTION_LAGS_JOURNAL"
           }
         }
       }
     },
     "W3_poisoned_projection": {
-      "isolation_root": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\emh-b1-w3-0fah5vlz",
+      "isolation_root": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\emh-b1-w3-xe2_32tt",
       "poisoned_rows": 1,
       "reads": {
         "recall": {
           "status": "ERROR",
           "reason": "CANONICAL_PROJECTION_NOT_CURRENT",
-          "canonical_revision": "journal:ec5bb77cc2e922518f80a43300842273d97fc4f8bc071a07463f33525c659c9c",
+          "canonical_revision": "journal:ce0c6ce0c07ad27f260fa7df344f790cbd191d656929ff9decbaa43bf5d56b54",
           "served_entities": false,
           "failed_closed": true
         },
         "project_context": {
           "status": "ERROR",
           "reason": "CANONICAL_PROJECTION_NOT_CURRENT",
-          "canonical_revision": "journal:ec5bb77cc2e922518f80a43300842273d97fc4f8bc071a07463f33525c659c9c",
+          "canonical_revision": "journal:ce0c6ce0c07ad27f260fa7df344f790cbd191d656929ff9decbaa43bf5d56b54",
           "failed_closed": true
         },
         "read_gate": {
@@ -94,20 +95,20 @@
           "detail": {
             "journal_sequence": 28,
             "projection_last_applied_sequence": 28,
-            "projection_binding_revision": "journal:ec5bb77cc2e922518f80a43300842273d97fc4f8bc071a07463f33525c659c9c",
-            "projection_binding_checkpoint_digest": "ec5bb77cc2e922518f80a43300842273d97fc4f8bc071a07463f33525c659c9c",
-            "canonical_revision": "journal:ec5bb77cc2e922518f80a43300842273d97fc4f8bc071a07463f33525c659c9c",
+            "projection_binding_revision": "journal:ce0c6ce0c07ad27f260fa7df344f790cbd191d656929ff9decbaa43bf5d56b54",
+            "projection_binding_checkpoint_digest": "ce0c6ce0c07ad27f260fa7df344f790cbd191d656929ff9decbaa43bf5d56b54",
+            "canonical_revision": "journal:ce0c6ce0c07ad27f260fa7df344f790cbd191d656929ff9decbaa43bf5d56b54",
             "projection_content_verified": false,
             "projection_content_reason": "PROJECTION_ROW_INTEGRITY",
             "projection_verify_problems": [
-              "行 MEM-01M2QQS45T1ZFR2HE3Y4RV33WY entity_digest 与 canonical_json 内容不一致",
-              "state_digest 与实体集不一致（缺失/多余/篡改行）: 计算=d2db37f0dd2952df6acbe6f318a08cd4b733966b957a0970121046b95fc2ad1b metadata=f9417caa06"
+              "行 MEM-01M2QY9W7X2RP2HYANS85S08C5 entity_digest 与 canonical_json 内容不一致"
             ],
+            "projection_row_check": "PER_READ",
             "reason": "PROJECTION_ROW_INTEGRITY"
           }
         }
       },
-      "health_rebuild_required": "{\"status\": \"ERROR\", \"actor\": {\"actor_id\": \"WEB_CHATGPT\", \"role\": \"ENGINEERING_ORCHESTRATOR\"}, \"project\": {}, \"scope\": {}, \"canonical_revision\": \"journal:ec5bb77cc2e922518f80a43300842273d97fc4f8bc071a07463f33525c659c9c\", \"evidence\": [], \"result\": {\"error_code\": \"CANONICAL_PROJECTION_NOT_CURRENT\", \"me"
+      "health_rebuild_required": "{\"status\": \"OK\", \"actor\": {\"actor_id\": \"WEB_CHATGPT\", \"role\": \"ENGINEERING_ORCHESTRATOR\"}, \"project\": {\"project_id\": \"project:sandbox-alpha\", \"method\": \"explicit_project_id\", \"title\": \"Sandbox Alpha\"}, \"scope\": {\"room_ids\": [\"ROOM-01M2QY9W7X408E4DMD1TATM0MN\", \"ROOM-01M2QY9W7XR6HC0MHEEJDF4Q4M\"], \"glo"
     }
   }
 }

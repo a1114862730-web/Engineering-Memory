@@ -486,7 +486,8 @@ class OrchestratorGateway:
 
     def health(self, project_id=None):
         try:
-            project, scope, snapshot, _result = self._context(project_id)
+            project, scope, snapshot, _result = self._context(
+                project_id, require_current=False)
             report = build_health(
                 canonical_root_dir=self.data_dir, run_dir_path=str(self.run_dir),
                 readmodel_dir_path=self.readmodel_dir,
@@ -989,7 +990,8 @@ class OrchestratorGateway:
                 raise GatewayError("CANDIDATE_NOT_FOUND", "candidate not found")
             project_id = request.get("project_id") or (
                 candidate.get("project_id") if candidate else None)
-            project, scope, before, _context = self._context(project_id)
+            project, scope, before, _context = self._context(
+                project_id, require_current=False)
             if (candidate is not None
                     and (candidate.get("project_id") != project["project_id"]
                          or candidate.get("room_id") not in set(scope["room_ids"]))):
@@ -1169,7 +1171,8 @@ class OrchestratorGateway:
                 self.relations.heal_checkpoint_for_continuation(operation)
             project_id = request.get("project_id") or (
                 operation.get("project_id") if operation else None)
-            project, scope, before, _context = self._context(project_id)
+            project, scope, before, _context = self._context(
+                project_id, require_current=False)
             if (operation is not None
                     and operation.get("project_id") != project["project_id"]):
                 raise GatewayError("RELATION_OPERATION_NOT_FOUND",
@@ -1289,11 +1292,22 @@ class OrchestratorGateway:
     # ------------------------------------------------------------------
     # Shared mechanics
     # ------------------------------------------------------------------
-    def _context(self, project_id):
+    def _context(self, project_id, *, require_current=True):
+        """Project context。
+
+        `require_current`：读侧调用方（recall / context / inspect / discover / API）
+        必须保持默认 True——它们把实体与 revision **一起**呈现给使用者，代次不一致
+        就是"旧数据 + 新标签"（RC-13）。写侧（memory_work / relation_work）与 health
+        必须传 False：
+
+          * 写路径正要**修复**一次落后的投影（例如 relation commit 的 checkpoint
+            续跑），若在这里因落后而拒绝，就变成"因为要修，所以不许修"；
+          * health 的职责正是**报告**落后，不应因落后而抛错。
+        """
         with CanonicalSession(self.data_dir) as canon:
-            # 共用读门（RC-13）：project_context / snapshot 与 recall 使用同一个
-            # 代次校验，避免"有的读入口守、有的不守"。
-            canon.require_current_projection()
+            # 共用读门（RC-13）：读侧强制，写侧/health 豁免（见 docstring）。
+            if require_current:
+                canon.require_current_projection()
             if project_id is None:
                 project_id = self._only_active_project_id(canon)
             resolved = resolve_project(
