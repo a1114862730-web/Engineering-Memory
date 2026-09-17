@@ -538,12 +538,64 @@ git log --oneline -1 13d9cfd~1
 先前"旧版本拒绝新格式 = 兼容性缺陷"的泛化断言**撤回**，`RT-03` 的复核者分割裁决
 （旧读取器拒绝新格式是正确 fail-closed）**成立**。
 
+### 11.3.1 C1-R1 两个**新补齐**的维度（本轮真实取得）
+
+目标卡要求"真实 WAL-only 提交"与"验证与消费同一快照"，这两项在上一轮**没有**做到。
+本轮补测，且**两次都先失败再修正**，过程一并登记。
+
+**(1) 真实 WAL-only 提交：已证（`caught_by_authority_not_by_stale = true`）**
+
+第一次尝试**失败**，且失败方式是"侥幸拦住"：
+投影落在 Journal 后面（`journal_sequence=30` / `projection_last_applied_sequence=28`），
+门先报 `STALE_PROJECTION` —— 于是这次 WAL 重写**根本没轮到**权威摘要对照就被拦下了，
+**证明不了**目标要证的东西。第二次又因我多追了一条 `STATE_COMMITMENT` 事件而重复同一问题
+（`30 / 29`）。第三次才干净：
+
+| 步骤 | 观察 |
+|---|---|
+| 合法推进 Journal + 重建投影（**不**追加 commitment 事件） | 基线门 = **OK** |
+| `wal_autocheckpoint=0`，外来连接**真提交**等数量内容重写，连接保持打开 | `wal_bytes=4152`，主库 45056 B |
+| 改动对另一连接**可见**；行数**不变**；序号**不变** | `true_wal_only=true` |
+| 门 | `PROJECTION_INTEGRITY_FAILED`，`reason=PROJECTION_SET_OR_CONTENT_MISMATCH` |
+
+门明细给出两侧摘要：`authority_state_digest=4ff05447…` vs
+`projection_state_digest=bd12e911…` —— **拦截完全来自权威对照**，与序号落后无关。
+这才是"真实 WAL-only 提交"该有的证明。
+
+**(2) 验证与消费同一快照：顺序段已证（200/200）**
+
+- **顺序段**：单会话内连续 200 轮 `gate → consume → 再取权威摘要`，
+  `same_generation_reads = 200`，`mismatches = []`，
+  `VERIFY_CONSUME_SAME_SNAPSHOT_OK = true`。
+  （首版实现有缺陷：我用 `_authority_digest()`，它是**同会话备忘录**，
+  于是 `a1 != a2` 恒为假 —— 那是**同义反复**，已改为 fresh
+  `engine.state.aggregate_digest()`。）
+- **并发段**：60 轮中 `gate_ok_reads = 0` —— 写线程持续造成内容分歧，
+  门每次都报 `PROJECTION_INTEGRITY_FAILED`，**从未放行**。
+  因此并发下"门放行但消费到另一代"这一情形**没有被观察到**，
+  但它的**覆盖为 0**，属于**未测量**，不是"已证明不存在"。
+  并发段唯一可下的结论是：**门没有把坏数据当好消息放过去**。
+
+**(3) 新观察 `READ_SNAPSHOT_UNAVAILABLE`：未能复现 —— `OBSERVED_UNEXPLAINED`**
+
+并发段曾出现
+`ProjectionReadOnlyError: READ_SNAPSHOT_UNAVAILABLE: unsafe SQLite projection recovery sidecar state`（2 次）。
+随后专门构造复现实验（`.repair/correction1/r5_sidecar_refusal.py`）：诚实读**先** OK，
+260 次并发重写期间与停写之后各 12 次读**全部**是 `PROJECTION_INTEGRITY_FAILED`，
+**没有任何** sidecar/recovery 文件出现 —— 该消息**未复现**。
+
+倾向解释（**未证实，故不写为结论**）：首次出现的同一驱动当时正在做
+`DELETE` + `INSERT` 的非原子等数量替换，并另外产生了
+`database disk image is malformed` —— 即**测试世界是我自己弄坏的**，
+该消息很可能是"投影确实不健康时的 fail-closed 提示"。
+登记为 `OBSERVED_UNEXPLAINED`：不当作产品缺陷，也不声称已排除。
+
 ### 11.4 本轮**未**完成（不隐瞒）
 
 | 项 | 状态 |
 |---|---|
-| C1-R3 同语义同环境成本重测 | 只测了量级（冷 181.6 / 热 61.5 ms @828）；**未**重跑建立轮基准做严格对照 |
-| 剩余用例（缓存热重复、跨连接/重开、WAL-only 提交） | 其中"Journal 前进"已并入 11.1 矩阵；`WAL-only` 与"跨连接重开"**未**单独构造 |
+| C1-R3 同语义同环境成本重测 | 只测了量级（冷 181.6 / 热 61.5 ms @828）；**未**重跑建立轮基准做严格对照 |`r`n| 并发下"门放行但消费到另一代" | **覆盖 0**：并发段 60 轮中门从未放行。属**未测量**，非"已证明不存在" |
+| 剩余用例（缓存热重复、跨连接/重开） | "Journal 前进"并入 11.1；**真实 WAL-only 提交已补齐并证实**（11.3.1）；跨连接/重开仍未单独构造 |
 | `CAND-COPY` 基线 vs 最终同环境对照 | **仍未做**；不视为"已妥善延期"，是**未完成项** |
 | `RT-02` Windows 完整停机路径 | **仍未**端到端验证（单列为残余缺口） |
 | `M7-C1` 精确区间独立复核 | **未**进行，也**未**被任何自审替代（执行体为 CONSTRUCTOR） |

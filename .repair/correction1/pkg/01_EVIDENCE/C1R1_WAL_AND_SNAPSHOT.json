@@ -1,0 +1,56 @@
+{
+  "A_true_wal_only": {
+    "victim": "MEM-01M2R2HSQ4T503AGWY79RM534Q",
+    "journal_advanced_legitimately": true,
+    "projection_rebuilt_to_journal_head": true,
+    "baseline_gate": "OK",
+    "baseline_authority_digest": "191a2dad9ec050f62f8a7eefdf74bee489b10fd766c04ee56b25c90e84fad348",
+    "wal_exists": true,
+    "wal_bytes": 4152,
+    "main_db_bytes": 45056,
+    "change_visible_to_other_connection": true,
+    "row_count_unchanged": true,
+    "true_wal_only": true,
+    "sequence_unchanged": true,
+    "gate": "PROJECTION_INTEGRITY_FAILED",
+    "gate_detail": {
+      "journal_sequence": 29,
+      "projection_last_applied_sequence": 29,
+      "projection_binding_revision": "journal:4ff30040decd2ca6d8cfb0ddc305e39435cdd3936af27aa18c2454e1696a1db5",
+      "projection_binding_checkpoint_digest": "4ff30040decd2ca6d8cfb0ddc305e39435cdd3936af27aa18c2454e1696a1db5",
+      "canonical_revision": "journal:4ff30040decd2ca6d8cfb0ddc305e39435cdd3936af27aa18c2454e1696a1db5",
+      "projection_content_verified": false,
+      "projection_content_reason": "PROJECTION_SET_OR_CONTENT_MISMATCH",
+      "authority_state_digest": "191a2dad9ec050f62f8a7eefdf74bee489b10fd766c04ee56b25c90e84fad348",
+      "projection_state_digest": "4970c48e3ac5d38159aa032308c9fc46190fff21d66eb3d4444ca5c591758772",
+      "reason": "PROJECTION_SET_OR_CONTENT_MISMATCH"
+    },
+    "post_authority_digest": "191a2dad9ec050f62f8a7eefdf74bee489b10fd766c04ee56b25c90e84fad348",
+    "caught_by_authority_not_by_stale": true
+  },
+  "B1_sequential_same_snapshot": {
+    "rounds": 200,
+    "gate_distribution": {
+      "OK": 200
+    },
+    "same_generation_reads": 200,
+    "mismatches": [],
+    "VERIFY_CONSUME_SAME_SNAPSHOT_OK": true
+  },
+  "B_verify_consume_same_snapshot": {
+    "iterations": 60,
+    "concurrent_writes": 1169,
+    "writer_errors": [],
+    "gate_distribution": {
+      "PROJECTION_INTEGRITY_FAILED": 60
+    },
+    "gate_ok_reads": 0,
+    "verify_consume_skips": [],
+    "VERIFY_CONSUME_SKIP": false,
+    "toctou_authority_shifted_during_read": [],
+    "toctou_count": 0,
+    "toctou_assessment": "（已改为 fresh state.aggregate_digest()，避免同会话备忘录造成同义反复）消费拿到的是 A2 那一代。本驱动如实登记，不掩盖。",
+    "UNEXPLAINED_CONCURRENCY_ERROR": false,
+    "vsce_races": []
+  }
+}
