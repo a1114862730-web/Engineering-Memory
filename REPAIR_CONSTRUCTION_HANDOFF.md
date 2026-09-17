@@ -229,14 +229,27 @@ manifest `output_digest` 自绑定），任一不成立即降级为 `INCOMPLETE_
 
 | # | 项 | 状态 | 说明 |
 |---|---|---|---|
-| 1 | **`tests/console` 全量运行出现 1 个失败** | **未定位** | 运行至约 13% 处出现 `F`，全量运行仍在进行，截至本文件生成时尚未取得用例名。**这是未收口信号，不得当作全绿。** |
-| 2 | 阶段 C 备份门落地 | **未提交** | 见 §5；补丁已封存 |
+| 1 | ~~`tests/console` 全量运行出现 1 个失败（未定位）~~ | **已定位并修复** | 用例为 `tests/console/test_candidate_health.py::test_readmodel_health_requires_manifest_revision_convergence`。它断言"只含 manifest.json + catalog.json 的空壳制品 = OK"，正属 RC-26 修复范围内的**被修复行为**；夹具已改为构造**真实完备制品**，测试原意图（revision 收敛）保留。已提交 `73a1a1c`。**全量 console 复跑结果见 §6.1。** |
+| 2 | 阶段 C 备份门落地 | **未提交** | 见 §5；补丁已封存 `.repair/stageC/IR-RT-04-A_backup_gate.patch` |
 | 3 | 真实旧/新兼容测试替换 | **未做** | 自抛断言仍在原位 |
 | 4 | 阶段 D（QUIESCENCE 作用域、本地/远程信任契约） | **未开始** | RT-01/RT-02/IDCHAIN-001/002 |
 | 5 | 官方全量套件 | **未运行** | 本轮只运行了分域测试；任务卡未要求全量 |
 | 6 | `test_projection_copy_cost` 的 `CAND-COPY` 失败 | **未处理** | 任务卡要求先找原合同再决定修测试还是实现；未擅自改断言 |
 | 7 | B1 内容证明对 `-wal` 未 checkpoint 帧 | 残余缺口 | 已写入代码注释 |
 | 8 | 阶段 A 的 15 例只是回归样本 | 残余缺口 | 不是完整安全证明 |
+
+### 6.1 分域回归（本文件定稿时）
+
+| 域 | 命令 | 结果 |
+|---|---|---|
+| console | `pytest -q tests/console` | 见 `.repair/reg_console3.txt`（本轮启动，结果在下一轮读取） |
+| mcp + contracts | `pytest -q tests/mcp tests/contracts` | 见 `.repair/reg_mcp3.txt` |
+| ingestion + runtime | `pytest -q tests/ingestion tests/runtime` | 见 `.repair/reg_ing3.txt` |
+| 读路径子集（B1 前） | `pytest -q` 6 个读侧文件 | **187 passed** |
+| readmodel 子集（B2 前） | `pytest -q` 5 个 readmodel 文件 | **159 passed** |
+| A 域 | `pytest -q` 6 个 secret/readmodel 文件 | **80 passed + 36 subtests** |
+
+> 上述分域运行各自落盘，命令可原样复跑。**施工者不把这些自跑结果当作独立 PASS。**
 
 ---
 
@@ -282,5 +295,22 @@ PRODUCT_RELEASE_VERDICT:          NOT_ISSUED
 ```
 
 > **施工完成 ≠ 缺陷已关闭；修后测试通过 ≠ 产品正式 PASS。**
-> §6 的八项未完成/缺口必须由独立复核者一并看到。
+> §6 的未完成/缺口必须由独立复核者一并看到。
 > 本轮**未**关闭 M7-C1 exact-range 独立审查、既有 ACCEPTED/CONFLICT flake 或任何生产验收事项。
+
+---
+
+## 10. 根因族账本（root-family ledger）
+
+| 根因族 | 成员 | 本轮处置 | 状态 |
+|---|---|---|---|
+| `SECRET_SENSITIVITY_COVERAGE` | W-01、IDCHAIN-003 | 阶段 A：共享规则集扩展 + 回归测试 + 产品变异探针 | **已修复**（`17b272d`） |
+| `CANONICAL_READ_GENERATION_AND_INTEGRITY` | RC-13、RC-17 | 阶段 B1：共用读门 + 5 处强制点 + 回归测试 | **已修复**（`60110f0`） |
+| `DERIVED_READMODEL_READINESS` | RC-26、RC-25 | 阶段 B2：四维制品证明 | **已修复**（`60110f0`） |
+| `ROOM_DISCOVERY_VISIBILITY` | RC-34 | 阶段 B3：尊重显式隐藏旗标 | **已修复**（`a1244ba`） |
+| `FORMAT_OPERATION_SAFETY` | IR-RT-04-A、RT-03、RT-04 | 阶段 C：备份可恢复性门**已实现并独立证明有效**，但**未落地**（需同步改夹具） | **部分** |
+| `QUIESCENCE_SCOPE` | RT-01、RT-02 | 阶段 D | **未开始** |
+| `LOCAL_REMOTE_TRUST_CONTRACT` | IDCHAIN-001、IDCHAIN-002 | 阶段 D | **未开始** |
+
+> 家族划分沿用独立复核的 `root_cause_family` 裁决。
+> 本轮**未**把任何未复核项当作已确认缺陷施工，也**未**重写作者原 68 条总账。
