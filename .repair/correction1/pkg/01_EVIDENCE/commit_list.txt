@@ -17,3 +17,11 @@ ebbf58a 2026-09-17 docs(repair): record the frozen full-domain results and void 
 dffc280 2026-09-17 docs(repair): final verification results on frozen code
 ca3a8ab 2026-09-17 fix(read): gate read authority by canonical digest, not row self-consistency
 881489f 2026-09-18 docs(handoff): Correction-1 record, exemption audit, and d74593b7 attribution retraction
+605bcb2 2026-09-18 docs(repair): freeze correction-round review package and delivery manifest
+413000a 2026-09-18 docs(repair): add frozen full-suite regression to the review package
+050e140 2026-09-18 fix(package): include the 03_DIFFS range patches in the review archive
+10804a5 2026-09-18 test(read): prove the WAL-only case and same-snapshot reads; record what stayed unproven
+3853409 2026-09-18 test(copy): fix CAND-COPY by asserting through the public API
+538b248 2026-09-18 perf(read): re-measure the gate cost with the build-round driver
+8028a18 2026-09-18 test(recall): guard the B3 hidden-room identity ruling
+d67238e 2026-09-18 test(health): give B2 readiness its missing product regression
