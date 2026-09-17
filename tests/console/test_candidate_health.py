@@ -76,6 +76,40 @@ def test_emh_status_displays_candidate_health(monkeypatch, capsys):
     assert "oldest_pending : CAND-OLD age_seconds=604801" in output
 
 
+def _write_complete_readmodel(output, revision):
+    """写一个**真的完备**的派生制品（不是空壳）。
+
+    RC-26 修复后，`build_status=READY` 是自报值，不足以让制品判为就绪：
+    还必须满足文件清单齐备、非空、逐文件 SHA-256 一致、manifest 自绑定。
+    本用例关心的是 revision 收敛，所以夹具必须给出一个本来健康的制品，
+    否则测的就不是收敛语义了。
+    """
+    import hashlib
+
+    from runtime.jcs import jcs_sha256_hex
+
+    (output / "catalog").mkdir(parents=True, exist_ok=True)
+    files = {
+        "catalog/catalog.json": json.dumps({"rooms": []}, ensure_ascii=False).encode(),
+        "README.md": b"# Read Model\n\nEMH_FRONTDOOR_V1\n",
+    }
+    hashes = {}
+    for rel, payload in files.items():
+        target = output / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        hashes[rel] = hashlib.sha256(payload).hexdigest()
+    manifest_body = {
+        "build_status": "READY",
+        "canonical_revision": revision,
+        "file_count": len(hashes),
+        "files": hashes,
+        "output_digest": jcs_sha256_hex({"files": hashes}),
+    }
+    (output / "manifest.json").write_text(
+        json.dumps(manifest_body), encoding="utf-8")
+
+
 def test_readmodel_health_requires_manifest_revision_convergence(tmp_path):
     expected = "journal:" + "a" * 64
     stale = "journal:" + "b" * 64
@@ -84,24 +118,14 @@ def test_readmodel_health_requires_manifest_revision_convergence(tmp_path):
         missing, expected_canonical_revision=expected)["status"] == "MISSING"
 
     output = tmp_path / "readmodel"
-    (output / "catalog").mkdir(parents=True)
-    (output / "catalog" / "catalog.json").write_text(
-        json.dumps({"rooms": []}), encoding="utf-8")
-    manifest = output / "manifest.json"
-    manifest.write_text(json.dumps({
-        "build_status": "READY",
-        "canonical_revision": expected,
-    }), encoding="utf-8")
+    _write_complete_readmodel(output, expected)
 
     matching = readmodel_health(
         output, expected_canonical_revision=expected)
     assert matching["status"] == "OK"
     assert matching["canonical_revision"] == expected
 
-    manifest.write_text(json.dumps({
-        "build_status": "READY",
-        "canonical_revision": stale,
-    }), encoding="utf-8")
+    _write_complete_readmodel(output, stale)
     divergent = readmodel_health(
         output, expected_canonical_revision=expected)
     assert divergent["status"] == "STALE"

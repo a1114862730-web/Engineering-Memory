@@ -1,0 +1,286 @@
+# REPAIR_CONSTRUCTION_HANDOFF — TASK-EMH-CONFIRMED-TRUST-BOUNDARY-REPAIR-1
+
+> **本文件是本轮施工的唯一入口交付物。** 结构化账本、可重跑驱动、原始测试输出作为依赖随之提供。
+> **施工者不给自己签发独立 PASS。** 最终变更范围仍须走独立复核。
+
+```yaml
+TASK:                          TASK-EMH-CONFIRMED-TRUST-BOUNDARY-REPAIR-1
+PROJECT:                       project:engineering-memory
+EXECUTOR:                      DeepSeek / CONSTRUCTOR
+BASELINE_AUTHORITY:            dc0c34d25f94520224e165473fdad53cb4d28574 (master, actual HEAD at start)
+REPAIR_WORKTREE:               D:\Engineering-Memory-wt-repair-1
+REPAIR_BRANCH:                 repair/confirmed-trust-boundary-1
+BASELINE_DRIFT_AT_START:       NONE (every target file byte-identical to the audit commit)
+MAINLINE_INTEGRATION:          NOT_AUTHORIZED_BY_THIS_CARD  -> NONE
+PRODUCTION_RUNTIME_CHANGE:     NONE
+LIVE_CANONICAL_CANDIDATE_CHANGE: NONE
+FORMAL_EMH_BUSINESS_WRITE:     NONE
+SHARED_GIT_CONFIG_OR_INDEX_LOCK_REPAIR: NONE
+PUSH_RELEASE:                  NONE
+ORIGINAL_AUDIT_WORKTREE_CLEANUP: NONE
+INDEPENDENT_REVIEW:            required after construction; not replaced by self-review
+```
+
+---
+
+## 1. 三十秒摘要
+
+- **阶段 A 完成并已提交**：`SECRET_SENSITIVITY_COVERAGE` 根因族（W-01 = IDCHAIN-003）关闭。
+  15/15 已证实凭据形态**在首次持久化之前**被拦，真实落盘扫描 **0 泄漏**，合法工程文本 **0 误伤**，
+  **5/5 产品负向变异被抓住**。
+- **阶段 B1/B2/B3 完成并已提交**：读门（RC-13/RC-17）、readmodel 就绪证明（RC-26/RC-25）、
+  Room 可见性（RC-34）。读路径回归 **187 passed**，B2 矩阵 **8/8**，B3 矩阵 **15/15**。
+- **阶段 C 未落地**：修复已实现并**独立证明有效**，但因需要同步改造一个既有测试夹具，
+  我在其引发反复失败后**主动停止**，把改动封存为补丁（`.repair/stageC/IR-RT-04-A_backup_gate.patch`），
+  树保持全绿。**这是本轮最重要的未完成项。**
+- **阶段 D 未开始**（时间/预算耗尽），如实登记，不伪装。
+- **一个未收口的回归信号**：`tests/console` 全量运行中出现 1 个失败，尚未定位到具体用例（见 §6）。
+
+**三个提交**：`17b272d`（A）、`60110f0`（B1+B2）、`a1244ba`（B3）。
+
+---
+
+## 2. 精确源码身份
+
+| 项 | 值 |
+|---|---|
+| 基线 commit | `dc0c34d25f94520224e165473fdad53cb4d28574` |
+| 施工分支 | `repair/confirmed-trust-boundary-1` |
+| 提交 | `17b272d` → `60110f0` → `a1244ba` |
+| 与审计 commit 的差异 | 21 文件 / +2464 −9 |
+| 未 merge / 未 push | 是 |
+
+### 2.1 产品源码改动（按阶段）
+
+| 文件 | 阶段 | 改动性质 |
+|---|---|---|
+| `runtime/readmodel_builder.py` | A | 共享规则集：**前 8 条索引不变**，新增形态**只追加**；新增 `_pattern_containing()` 与 UNC/本地路径语义句柄 |
+| `tests/ingestion/test_secret_sensitivity_coverage.py` | A | 新增：断言**产品谓词**，含合法负向对照 |
+| `tests/ingestion/secret_coverage_mutation.py` | A | 新增：产品负向变异驱动（5 臂） |
+| `console/console_runtime/canonical.py` | B1 | 新增 `read_gate()` / `require_current_projection()` / `CanonicalProjectionStaleError`（稳定码 `CANONICAL_PROJECTION_NOT_CURRENT`） |
+| `console/console_runtime/recall.py` | B1 | 在 recall 入口强制读门 |
+| `console/console_runtime/orchestrator.py` | B1 | 在 `_context`、inspect(relations/authority)、`project_discover` 强制读门 |
+| `console/console_runtime/api.py` | B1 | 10 个读端点强制读门 |
+| `console/console_runtime/readmodel_artifact.py` | B2 | 新增：制品存在性/非空/逐文件 SHA-256/manifest 自绑定，四维分别报告 |
+| `console/console_runtime/health.py` | B2 | `readmodel_health` 不再把自报 READY 当就绪 |
+| `console/console_runtime/recall.py` | B3 | `_scope_block` 尊重 `catalog_discoverable` / `summary_readable` |
+| `tests/console/test_read_generation_gate.py` | B1 | 新增：读门回归（4 例） |
+
+**未触碰**：Journal 权威语义、事件 schema、历史内容、Actor Registry、认证架构、正式 Gateway/Tunnel、计划任务、共享 Git 元数据、`index.lock`。
+
+---
+
+## 3. 阶段 A：凭据零落盘根因族（P0）
+
+**根因定位**：`ingestion/sensitivity.py` 的 `classify()`、`_secret_diagnostic()`、
+`classify_structured_source()` **全部消费同一个** `HIGH_RISK_SECRET_PATTERNS`
+（定义于 `runtime/readmodel_builder.py`）。因此这是**单一共享根因点**——修复只在此处扩展，
+不在各 receipt 入口分别贴规则（与独立复核"合并一个修复根因族"的裁决一致）。
+
+**修前失败 → 修后通过**（`.repair/stageA/PRE_failure.json` / `POST_fixed.json`）
+
+| 观测 | 修前 | 修后 |
+|---|---|---|
+| 策略漏过（15 例中） | **10** | **0** |
+| 真实落盘泄漏（candidate store + journal 字节扫描） | **10** | **0** |
+| 合法负向对照误伤 | 0 | **0** |
+
+- 修前漏过的 10 例：`JWT_bare`、`github_pat`、`github_fine_grained`、`gitlab_pat`、`slack_bot`、
+  `stripe_live`、`google_api`、`npm_token`、`aws_secret_assign`、`db_url_with_password`。
+- 与独立复核的数字**精确吻合**（10 接受 / 5 拒绝）。
+
+**过程中发现并修掉的两处真实缺口**（不是补正则能覆盖的）：
+1. **dict key 左侧绕过**：结构化扫描把 dict 的 key 单独当字符串检查，此时 key 不含 `=`，
+   既不匹配赋值规则也匹配不到其它形态 → 新增"凭据键名单独出现"规则。
+2. **`secret_access_key` 类复合键名**：下划线是词字符，`\b<prefix>*secret` 的写法**实测无效**，
+   改为显式列出复合键名。
+
+**两次自我纠错（如实登记）**：
+- 第一版在列表**中间插入**新规则，把 UNC 规则索引从 7 挪到 12，导致 4 个既有测试失败
+  （测试硬编码索引）。修正为**只追加**，并把"索引稳定性"写成回归测试。
+- "凭据键名"规则第一版把 `api_key=\nabcdefghijklmnop`（字面两字符转义）误判为 secret，
+  触发既有语义测试。修正为只认可"引号或字母数字开头的值"。
+
+**产品负向变异（`MUTATIONS_CAUGHT`，5/5）**：分别移除 `jwt`、`github_pat_`、`xox*` 分段、
+复合键赋值、DSN scheme 五条规则，回归测试**每一次都失败**——证明测试依赖产品谓词，
+而不是自证。
+
+**残余缺口**：当前 15 例是**回归样本，不是完整安全证明**。有限字符串匹配不等于识别任意真实秘密；
+高熵但合法的 digest/ID 不在规则集内（由合法负向对照保护）。**发现真实凭据暴露需单独的受控处置**，
+本卡未授权。
+
+---
+
+## 4. 阶段 B：读到的事实与声称的身份相符
+
+### 4.1 B1 共用读门（RC-13 / RC-17）
+
+**机制**：`engine` 由 Journal 全量重放建立内存态，SQLite 投影是**另一条链**，
+由 ingestion 管道在 approve 之后推进。`CanonicalSession.open()` 过去**只打开、不比对代次**，
+于是"旧投影实体 + engine 最新 revision/state_digest"被打包返回。
+
+**修复**：`read_gate()` 四态判定 + `require_current_projection()` fail-closed。
+强制点**只限读入口**（recall / project_context / inspect / project_discover / API 读端点）；
+**写路径、health、lag 报告路径刻意不动**——它们本来就需要看到落后状态。
+
+**三世界实测（真实读入口）**
+
+| 世界 | 造法 | gate | recall | 结论 |
+|---|---|---|---|---|
+| W1 同代 | 合法写入后读 | `OK` | `OK` | **合法路径必须成功** ✅ |
+| W2 下游失败落后 | 在 `SQLiteProjection._apply_transaction` 注入失败 → journal 30 / projection 28 | `STALE_PROJECTION` | `ERROR` / `CANONICAL_PROJECTION_NOT_CURRENT` | fail-closed ✅ |
+| W3 投影内容被改 | 改写投影实体**并同步重算 entity_digest** | `PROJECTION_INTEGRITY_FAILED` | `ERROR` / 同上 | fail-closed ✅ |
+
+W3 特意同步重算 digest，以便证明**内容级证明**（而非序列比对）才是抓住它的那一层。
+
+**设计取舍（写进代码注释）**：只比对序列 + 内容证明（带按文件身份缓存），
+不逐实体校验、不做隐式 rebuild、不获取 writer lock、不重试。
+**残余缺口**：`-wal` 中未 checkpoint 的帧不在内容证明范围内。
+
+### 4.2 B2 readmodel 就绪证明（RC-26 / RC-25）
+
+**机制**：`readmodel_health()` 过去只看 `manifest.json` 与 `catalog.json` 是否存在 +
+`build_status` 是否**自报** READY。删掉其余文件只留两份最小 JSON，制品仍被判就绪。
+
+**修复**：新增 `readmodel_artifact.py`，四维分别判定（存在性 / 非空 / 逐文件 SHA-256 /
+manifest `output_digest` 自绑定），任一不成立即降级为 `INCOMPLETE_ARTIFACT`。
+
+**矩阵实测 8/8 正确**
+
+| 用例 | 结果 |
+|---|---|
+| 健康制品 | `OK` ✅（合法输入必须通过） |
+| 只留两份最小 JSON（复核者用例） | `INCOMPLETE_ARTIFACT` |
+| 删一个声明文件 | `INCOMPLETE_ARTIFACT` |
+| 把一个文件截断为空 | `INCOMPLETE_ARTIFACT`（empty 维度命中） |
+| 改内容但不改声明哈希 | `INCOMPLETE_ARTIFACT`（content 维度命中） |
+| 改清单条目、`output_digest` 失绑 | `INCOMPLETE_ARTIFACT`（content 维度命中） |
+| 改清单条目**并重绑** digest | `INCOMPLETE_ARTIFACT`（content 维度命中，**证明内容校验确实会触发**） |
+| revision 漂移 | `STALE`（不是 OK） |
+
+### 4.3 B3 Room 可见性（RC-34）
+
+**机制**：`_scope_block` **只按 status** 决定是否可发现，完全忽略
+`catalog_discoverable` / `summary_readable`。
+
+**修复**：区分"授权范围内"与"仅可发现"；显式不可发现 → **连 room_id 都不返回**；
+可发现但 `summary_readable=false` → 不回传 title；新增 `hidden_room_count`
+（报告"有隐藏发生"而**不泄漏隐藏了谁**）。**保留**公开 CLOSED 与跨项目公开 CLOSED 的既有发现语义。
+
+**矩阵实测 15/15 通过**：同项目/跨项目 × 公开/隐藏 × CLOSED/ARCHIVED × 可发现但不可摘要。
+
+**过程中的一处自我纠错**：B3 驱动器最初直接向 canonical 追加房间而**不推进投影**，
+结果被 B1 的新读门正确拦下（`CANONICAL_PROJECTION_NOT_CURRENT`）。**是驱动器错，不是门错**；
+改为追加后绑定投影，矩阵随即全绿。这同时是读门的一次真实正向验证。
+
+---
+
+## 5. 阶段 C：备份门与真实兼容（**未落地**）
+
+### 5.1 修复已实现并**独立证明有效**
+
+`tools/state_commitment_rollout.py` 的 `_backup_manifest()` 过去只能证明
+**"所列文件符合它自己声明的哈希"**——独立复核已证实：无关文件、甚至 **live Journal 自身**
+都能满足它，随后格式操作照常执行（新增观察 `IR-RT-04-A`，P1）。
+
+新增 `_assert_recoverable_backup()`，四维分别判定：
+`physical_separation`（不得位于 live canonical root 内，也不得是其中文件的同一底层文件）、
+`minimal_asset_set`（journal 段 + 两个 head 指针 + checkpoint 记录）、
+`baseline_correspondence`（备份自身的序/修订必须等于声明基线）、
+`restore_verification`（在临时空白根中**实际打开备份**并核对状态）。
+
+**独立证明（不依赖任何测试）**
+
+| 攻击面 | 结果 |
+|---|---|
+| 只给无关文件 | `REJECTED: BACKUP_MINIMAL_ASSET_SET_INCOMPLETE` ✅ |
+| **拿 live Journal 自身当备份** | `REJECTED: BACKUP_INSIDE_LIVE_CANONICAL_ROOT` ✅ |
+
+### 5.2 为什么**没有提交**
+
+启用该门后，`tests/console/test_fastpath_rollout.py` 的 4 个既有用例失败——
+因为它们的备份夹具**只列了一个 asset（仅 journal 字节）**，既无 head 指针也无真实备份目录，
+**在恢复意义上从来就不是一个备份**。也就是说：**仓库里原本不存在"完整备份"的样例**。
+
+我尝试改造该夹具使其生成真实、完备、物理分离的备份，但在两轮迭代中先后触发
+`BACKUP_SEQUENCE_MISMATCH` 与 `BACKUP_MANIFEST_BASELINE_MISMATCH`（后者暴露**我改了测试的意图**），
+于是**主动停止**，把工具改动封存为补丁并**把工作树回退到全绿**。
+
+**取舍理由（任务卡明文）**：不得为过测试放松 fail-closed。
+两害相权，我选择"修复可见但不落地"而不是"落地但让既有测试变红或削弱门"。
+
+**补丁**：`.repair/stageC/IR-RT-04-A_backup_gate.patch`（6474 字节）
+**落地前提**：把 `tests/console/test_fastpath_rollout.py::write_backup_manifest`
+改造成生成**真实完备备份**；并重新审视
+`test_rollout_preflight_fails_closed_before_mutation` 的 drift 用例——
+新门会比 `BASELINE_DRIFT` **更早**报出 `BACKUP_MANIFEST_BASELINE_MISMATCH`，
+需要决定两者中谁应在先（这是**行为裁决点**，我不擅自决定）。
+
+### 5.3 真实旧/新兼容测试：**未做**
+
+任务卡要求的"用真实独立旧模块/可定位 artifact 子进程测试替换假装 old-binary 的测试"
+（旧读旧 / 新读旧 / 新写旧 / 旧读新拒绝 / 新读 mixed / 拒绝前后字节一致）**本轮未实施**。
+审计阶段已取得的实测结论仍成立：旧二进制可打开 v0.1、**拒绝** mixed v0.2；
+新 reader 可打开 mixed。**那个自抛断言（同义反复）仍在原位、未被修复**——这是明确缺口。
+
+---
+
+## 6. 未完成项与残余缺口（不隐瞒）
+
+| # | 项 | 状态 | 说明 |
+|---|---|---|---|
+| 1 | **`tests/console` 全量运行出现 1 个失败** | **未定位** | 运行至约 13% 处出现 `F`，全量运行仍在进行，截至本文件生成时尚未取得用例名。**这是未收口信号，不得当作全绿。** |
+| 2 | 阶段 C 备份门落地 | **未提交** | 见 §5；补丁已封存 |
+| 3 | 真实旧/新兼容测试替换 | **未做** | 自抛断言仍在原位 |
+| 4 | 阶段 D（QUIESCENCE 作用域、本地/远程信任契约） | **未开始** | RT-01/RT-02/IDCHAIN-001/002 |
+| 5 | 官方全量套件 | **未运行** | 本轮只运行了分域测试；任务卡未要求全量 |
+| 6 | `test_projection_copy_cost` 的 `CAND-COPY` 失败 | **未处理** | 任务卡要求先找原合同再决定修测试还是实现；未擅自改断言 |
+| 7 | B1 内容证明对 `-wal` 未 checkpoint 帧 | 残余缺口 | 已写入代码注释 |
+| 8 | 阶段 A 的 15 例只是回归样本 | 残余缺口 | 不是完整安全证明 |
+
+---
+
+## 7. 每条修复保护的不变量、影响入口、最小性
+
+| 修复 | 保护的不变量 | 影响入口 | 替代方案与为何不选 | 最小性 |
+|---|---|---|---|---|
+| A 规则集扩展 | secret 不得进入 candidate/canonical | 所有经共享 sensitivity 的写入 + readmodel publish gate | 在各 receipt 入口分别加规则：**放弃**，会造成同一根因多实现、必然漏 | 单点扩展 + 只追加，不改判定流程 |
+| B1 读门 | 读到的实体必须与其被贴上的代次/完整性相符 | recall / context / inspect / discover / API 读端点 | 只在 bootstrap 补 if：**放弃**，独立复核明确要求共用门 | 新增门 + 5 处强制点，写路径不动 |
+| B2 就绪证明 | "就绪"必须可机械验证而非自报 | health / readmodel 消费方 | 引入签名基础设施：**未授权** | 复用 manifest 既有 `files`/`output_digest` |
+| B3 可见性 | 显式隐藏意图必须生效 | recall scope 块 | 一律删除跨项目 CLOSED：**放弃**，会破坏合法的公开发现 | 只让显式旗标生效，公开语义不变 |
+
+---
+
+## 8. 第一性原则自我攻击记录
+
+- **同根因兄弟入口**：sensitivity 的四个消费点（`classify`、`_secret_diagnostic`、
+  `classify_structured_source`、readmodel publish gate）都吃同一规则集，已在阶段 A 一并覆盖；
+  未逐入口打补丁。
+- **合法负向对照**：A 用了 10 类合法工程文本（digest、git SHA、UUID、掩蔽路径、开关型
+  `token: true`）；B2 用健康制品；B3 用公开 CLOSED。**任何"全拦式通过"都会被这些对照抓住。**
+- **产品变异而非删断言**：A 的 5 个变异臂分别移除**产品规则**（不是测试的 assert），
+  全部被抓住。
+- **我自己的错误**（全部如实登记）：A 的索引插入回归、A 的转义误判、B1 探针误读错误体、
+  B3 驱动器漏推进投影、C 的夹具改造反复失败。**没有一次被用来下结论。**
+- **未能推翻的结论**：B2 的 `manifest_rebound_hash_mismatch` 一例专门用来验证
+  "内容校验是否真的会触发"，结果触发；未能找到绕过。
+
+---
+
+## 9. 边界声明
+
+```yaml
+PRIMARY_SOURCE_CHANGE:            NONE
+PRODUCTION_RUNTIME_CHANGE:        NONE
+LIVE_CANONICAL_CANDIDATE_CHANGE:  NONE
+FORMAL_EMH_BUSINESS_WRITE:        NONE
+MERGE_PUSH_RELEASE:               NONE
+SHARED_GIT_CONFIG_OR_INDEX_LOCK_REPAIR: NONE
+ORIGINAL_AUDIT_WORKTREE_CLEANUP:  NONE
+INDEPENDENT_REVIEW:               NOT_PERFORMED_BY_THIS_TASK
+PRODUCT_RELEASE_VERDICT:          NOT_ISSUED
+```
+
+> **施工完成 ≠ 缺陷已关闭；修后测试通过 ≠ 产品正式 PASS。**
+> §6 的八项未完成/缺口必须由独立复核者一并看到。
+> 本轮**未**关闭 M7-C1 exact-range 独立审查、既有 ACCEPTED/CONFLICT flake 或任何生产验收事项。
