@@ -313,6 +313,56 @@ class R2ExemptionDoesNotUpgradeAuthority(unittest.TestCase):
         body = gateway.health("project:sandbox-alpha")
         self.assertEqual(body.get("status"), "OK", body)
 
+    def test_real_write_entry_refuses_the_forged_scope(self):
+        """真实写入口（`memory_work`）必须拒绝由伪造 Room 撑起的 scope。
+
+        这是 IR-C1-F06 的下游落地：不是在 `_context` 内部自证，而是从一个真实
+        写 action 进入，验证**候选归属决策**没有信任错误派生状态，并且确实
+        **没有产生任何候选写入**。
+        """
+        from tools.sqlite_restore_lab import freeze_seed, gateway_for
+
+        root = Path(self._tmp.name) / "write"
+        freeze_seed(root, commitment=False)
+        gateway = gateway_for(root)
+        self._forge_beta_room_active(root)
+        before = len(gateway.write_loop.store.all())
+
+        body = gateway.memory_work(
+            action="create",
+            request={"project_id": "project:sandbox-beta",
+                     "candidate_type": "EXPLICIT_REMEMBER",
+                     "claim": "forged scope must not own this candidate",
+                     "claim_domain": "INTERPRETATION",
+                     "evidence_text": "synthetic evidence for the forged-scope arm",
+                     "actor": "WEB_CHATGPT"})
+        self.assertNotEqual(body.get("status"), "OK", body)
+        self.assertEqual((body.get("result") or {}).get("error_code"),
+                         "CANONICAL_PROJECTION_NOT_CURRENT")
+        self.assertEqual(len(gateway.write_loop.store.all()), before,
+                         "被拒绝的写入口不得留下任何候选")
+
+    def test_write_entry_still_works_on_a_healthy_projection(self):
+        """正向对照：健康世界里同一个写入口必须照常工作（不是全拦）。"""
+        from tools.sqlite_restore_lab import freeze_seed, gateway_for
+
+        root = Path(self._tmp.name) / "write-ok"
+        freeze_seed(root, commitment=False)
+        gateway = gateway_for(root)
+        body = gateway.memory_work(
+            action="create",
+            request={"project_id": "project:sandbox-alpha",
+                     "candidate_type": "EXPLICIT_REMEMBER",
+                     "claim": "healthy projection keeps the write entry usable",
+                     "claim_domain": "INTERPRETATION",
+                     "evidence_text": "synthetic evidence for the healthy control arm",
+                     "actor": "WEB_CHATGPT"})
+        result = body.get("result") or {}
+        self.assertTrue(result.get("candidate_id"), body)
+        self.assertEqual(result.get("status"), "DETECTED", body)
+        self.assertEqual(result.get("room_id"),
+                         body.get("scope", {}).get("active_project_room_id"), body)
+
     def test_legitimate_lag_is_still_accepted_for_recovery(self):
         """合法落后（行仍与自声明状态自洽）不得被误拦。"""
         from tools.sqlite_restore_lab import freeze_seed, gateway_for
