@@ -638,6 +638,70 @@ assert store.get("CAND-COPY") == expected
 
 **诚实边界**：建立轮只有单次记录、方差未知，Δ 的解释力受限；
 这是**合成 store** 测量（与 W-02 同性质），不是生产端到端延迟。
+### 11.3.4 B3 `hidden_room_count` 权限问题（此前挂起，本轮给出证据与裁决建议）
+
+**实现事实**（`console/console_runtime/recall.py:343-383`，逐行核对）：
+
+| 分支 | 条件 | 返回什么 |
+|---|---|---|
+| 在 scope 内 | `rid in scope_rooms` | 完整标识 + `summary_available`（`summary_readable=False` 时 `summary_withheld=True`） |
+| 不在 scope 且非 CLOSED/ARCHIVED | `status not in ("CLOSED","ARCHIVED")` | **`continue`——任何列表都不出现** |
+| 显式不可发现 | `catalog_discoverable is False` | **`hidden.append(rid)`，但只回传 `len(hidden)`** |
+| 可发现但摘要不可读 | 否则 | room_id/状态/类型/项目 + `summary_withheld=True`（**不回传 title**） |
+
+**问题**：报出"有多少个被隐藏"是否等于泄漏？
+
+**证据**：
+1. 回传字段是 `hidden_room_count: len(hidden)`，**不是** `hidden` 列表本身；
+   该列表在函数作用域内结束，**没有**任何返回路径携带其元素。
+   返回字典的键集合为 `room_ids / rooms / discoverable_closed_rooms /
+   hidden_room_count / budget / include_history / include_provenance`。
+2. 被隐藏 room 的 `room_id` **不出现在**上述任何列表中（第 364 行 `continue`
+   跳过了 `rooms` 与 `discoverable` 两个 append）。
+3. `canon.rooms()` 是**本项目**的 room 集合（与 `_context` 的 scope 解析同源），
+   因此计数**不跨项目**。
+
+**裁决建议（未施工，属权限模型问题，需你或总控确认）**：
+
+- 计数本身**不等于**身份泄漏：它只说明"存在被显式隐藏的 room"。
+- 反过来，**不报**计数会让"无隐藏 room"与"有隐藏但被静默过滤"**不可区分**——
+  调用方无法判断自己看到的是全部还是被裁剪过的视图。这正是 B3 要修的
+  "静默降级"问题。
+- 因此当前折中（**聚合可见、身份不可见**）是正确的第一性取舍。
+- 定级建议 **P3**：暴露的是存在性聚合，**不含**任何 room_id、title 或内容。
+
+**若总控要求完全不可见**，最小改法是把 `hidden_room_count` 也去掉；
+代价是重新引入上述不可区分性。此改动**未**执行（会改变权限模型的对外表现，
+超出本卡"不扩成新项目"的边界）。
+### 11.3.5 B3 权限裁决现在**有测试守护**（此前为零）
+
+**缺口（本轮新发现）**：`grep hidden_room_count tests/console/*.py` **无任何命中** ——
+"隐藏 room 身份不得泄漏"这条不变量此前**没有一条测试守护**，
+把 `hidden` 列表直接接进返回值不会被任何用例抓住。
+
+**新增**：`tests/console/test_b3_hidden_room_identity.py`（7 例）锁定：
+
+1. 隐藏 room 的 `room_id` 不出现在返回值**任何位置**（含 JSON 字符串化）；
+2. 隐藏 room 的 `title` 不泄漏；
+3. 隐藏 room 不被 `rooms` / `discoverable_closed_rooms` 收录；
+4. 返回**键集合**恰好是声明的 7 个（多接一个字段就是新泄漏面）；
+5. `hidden_room_count` 仍可见且是 `int`（不是容器）；
+6. scope 内 room 保留完整标识；可发现 CLOSED room 仍可发现（Closed != Invisible）；
+7. scope 外且非 CLOSED/ARCHIVED 的 room 连存在性都不暴露。
+
+**该测试自带变异探针（本轮实测，非声称）**：
+
+| 变异 | 结果 |
+|---|---|
+| 把 `hidden` 列表接进返回值 | **2 failed**（`id_never_appears_anywhere`、`return_keys_exactly_declared`） |
+| 退回"只看 status"（RC-34 原缺陷） | **3 failed** |
+| 还原 | **7 passed**，`git status` 对 `recall.py` 干净 |
+
+即该守护**既防身份泄漏，也防 RC-34 回归**；且证明它不是因为写得太松而"恒绿"。
+
+**承载点论证**：`_scope_block` 是 RC-34 修复的**唯一**承载点
+（`recall.py:320` 定义，仅被 `:148` 调用），因此以最小 fake canon 直接驱动它
+即可精确锁定该不变量，无需构造完整世界 —— 测试 7 例 0.03 s。
 ### 11.4 本轮**未**完成（不隐瞒）
 
 | 项 | 状态 |
