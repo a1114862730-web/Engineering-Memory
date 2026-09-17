@@ -46,6 +46,7 @@
 | `diff_range_full.patch` | `dc0c34d..HEAD`（80 文件，+11653/−51） |
 | `reg_readgate_FROZEN.txt` | **10 passed**（新 6 例 + 原 4 例读门回归） |
 | `reg_runtime_ingestion_FROZEN.txt` | **606 passed + 96 subtests** —— 与建立轮基线一致，**无退步** |
+| `reg_full_FROZEN.txt` | **2043 passed / 1 failed / 11 skipped + 96 subtests**（834s）。唯一失败仍是**故意延期**的 `CAND-COPY`（`test_projection_copy_cost::test_store_all_isolation_filters_and_persistent_identity`）—— 与建立轮同一项，**零新失败** |
 | `R1_PRE.json` / `R1_POST*.json` | 读门攻击**修正前**复现与**修正后**结果 |
 | `C1R2_EXEMPTION_AUDIT.md` / `.json` | 豁免审计代码事实 + 4 件武器机器结果 |
 
