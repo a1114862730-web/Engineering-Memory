@@ -359,7 +359,16 @@ e8c77a7  feat(runtime): trial v0.2 Journal-bound state commitments
 | `tests/mcp` + `tests/contracts` + `tests/goal_ledger` + `tests/goal0` | **282 passed / 1 failed** → 那 1 个是 `test_relation_gateway` 的真实缺陷，已由 `6b2a73b` 修复 |
 | `tests/ingestion` + `tests/runtime` | **606 passed + 96 subtests**，0 failed |
 
-**修复后的最终运行**：见 `.repair/FINAL2_all.txt` 与 `.repair/FINAL2_ing.txt`（本文件定稿时正在运行）。
+**修复后的最终运行（`6b2a73b` 之后，代码冻结）**
+
+| 域 | 结果 |
+|---|---|
+| `tests/console` + `tests/mcp` + `tests/contracts` + `tests/goal_ledger` + `tests/goal0` | **1361 passed / 1 failed / 11 skipped**（12 分 03 秒） |
+| `tests/ingestion` + `tests/runtime` | **606 passed + 96 subtests / 0 failed** |
+
+> **唯一失败** = `tests/console/test_projection_copy_cost.py::test_store_all_isolation_filters_and_persistent_identity`
+> —— 即 §12 中**按任务卡要求有意暂缓**的那一个（先找原合同，再决定修测试还是修实现）。
+> **除它之外全绿。** 施工者不把这当作独立 PASS；原始日志见 `.repair/FINAL2_all.txt`、`.repair/FINAL2_ing.txt`。
 
 **定向子集（用于定位，不用于结论）**
 
