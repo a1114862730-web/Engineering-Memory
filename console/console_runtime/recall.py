@@ -318,24 +318,65 @@ class RecallEngine:
         return room.get("title") if room else project_id
 
     def _scope_block(self, canon, scope_rooms, req):
+        """scope 块（RC-34）。
+
+        修复要点：CLOSED/ARCHIVED 的可见性**不能只由 status 决定**。
+        `catalog_discoverable` / `summary_readable` 是显式的发布意图，必须被尊重：
+
+          * 未在 scope 内且 `catalog_discoverable` 为假 -> **完全不出现**，
+            连 room_id 都不返回（不出现在 rooms / discoverable 两处）。
+          * 未在 scope 内且可发现但 `summary_readable` 为假 -> **只给可发现性本身**，
+            不回传 title（身份元数据）。
+          * 已在 scope 内（调用方已获授权）-> 保留完整标识；但若该 room 显式声明
+            `summary_readable` 为假，则标记 `summary_available: false` 而不是静默
+            照旧返回标题。
+
+        注意：这不改变"公开且可发现的 CLOSED room 仍可被发现"的既有语义，
+        也不把所有跨项目 CLOSED room 一律删掉——只让显式隐藏意图生效。
+        """
+        def _discoverable(room):
+            return room.get("catalog_discoverable") is not False
+
+        def _summary_readable(room):
+            return room.get("summary_readable") is not False
+
         rooms = []
         discoverable = []
+        hidden = []
         for room in canon.rooms():
-            summary = {"room_id": room["room_id"], "title": room.get("title"),
-                       "status": room.get("status"),
-                       "room_type": room.get("room_type"),
-                       "project_id": room.get("project_id")}
-            if room["room_id"] in scope_rooms:
+            rid = room["room_id"]
+            base = {"room_id": rid, "status": room.get("status"),
+                    "room_type": room.get("room_type"),
+                    "project_id": room.get("project_id")}
+            if rid in scope_rooms:
+                if _summary_readable(room):
+                    summary = dict(base, title=room.get("title"),
+                                   summary_available=True)
+                else:
+                    summary = dict(base, summary_available=False,
+                                   summary_withheld=True)
                 rooms.append(summary)
-            elif room.get("status") in ("CLOSED", "ARCHIVED"):
-                # Closed != Invisible：只允许 room summary 发现，detail 不消费
-                discoverable.append(summary)
+                continue
+            if room.get("status") not in ("CLOSED", "ARCHIVED"):
+                continue
+            if not _discoverable(room):
+                # 显式不可发现：连存在性都不暴露
+                hidden.append(rid)
+                continue
+            if _summary_readable(room):
+                discoverable.append(dict(base, title=room.get("title"),
+                                         summary_available=True))
+            else:
+                discoverable.append(dict(base, summary_available=False,
+                                         summary_withheld=True))
         rooms.sort(key=lambda r: r["room_id"])
         discoverable.sort(key=lambda r: r["room_id"])
         return {
             "room_ids": sorted(scope_rooms),
             "rooms": rooms,
             "discoverable_closed_rooms": discoverable,
+            # 只报"有多少个被显式隐藏"，不回传其身份——隐藏本身也不泄漏 room_id
+            "hidden_room_count": len(hidden),
             "budget": req["budget"],
             "include_history": req["include_history"],
             "include_provenance": req["include_provenance"],
