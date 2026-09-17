@@ -702,6 +702,45 @@ assert store.get("CAND-COPY") == expected
 **承载点论证**：`_scope_block` 是 RC-34 修复的**唯一**承载点
 （`recall.py:320` 定义，仅被 `:148` 调用），因此以最小 fake canon 直接驱动它
 即可精确锁定该不变量，无需构造完整世界 —— 测试 7 例 0.03 s。
+### 11.3.6 最终范围复核发现：**B2 此前没有产品守护**（已补）
+
+复核方法：逐阶段核对"该阶段的修复是否有产品测试守护"。
+
+| 阶段 | 产品守护 | 复核结果 |
+|---|---|---|
+| A（凭据零落盘） | `tests/ingestion/test_secret_sensitivity_coverage.py`、`secret_coverage_mutation.py` | **齐全**，另有 5/5 变异探针 |
+| **B2（RC-26 / RC-25 就绪证明）** | —— | **缺失** |
+| B3（RC-34） | 本轮新增 `test_b3_hidden_room_identity.py` | 本轮补齐（11.3.5） |
+| C（格式操作备份门 / 真实兼容） | `tests/console/test_format_compatibility_real.py`、`test_fastpath_rollout.py` | **齐全** |
+
+**缺口事实**：`verify_readmodel_artifact` 与 `readmodel_health` 在
+`tests/console` / `tests/runtime` 下 **`Select-String` 零命中** ——
+建立轮只留下独立驱动 `.repair/stageB/b2_readmodel_ready.py`，
+**没有可回归的产品测试**。驱动证明过的东西，回归时无人守护。
+
+**已补**：`tests/console/test_readmodel_readiness.py`（6 例，0.42 s），
+用**真实 `ReadModelBuilder`** 构建产物后逐维攻击：
+
+| 用例 | 攻击维度 |
+|---|---|
+| `test_healthy_artifact_is_ok` | 基线对照（不误报） |
+| `test_hollow_shell_is_incomplete` | 存在性（复核者原用例：只留 2 个文件） |
+| `test_one_declared_file_missing_is_incomplete` | 存在性 + 诊断含缺失文件名 |
+| `test_tampered_content_is_detected` | 内容（改字节不动清单） |
+| `test_wrong_expected_revision_is_not_ok` | 绑定（revision 不符） |
+| `test_self_reported_ready_is_not_trusted` | **自报 `build_status=READY` 不得覆盖机器事实** |
+
+**变异探针（本轮实测）**：
+
+| 变异 | 结果 |
+|---|---|
+| `readmodel_health` 内产物核验恒判 `OK`（等价于只看自报/存在性） | **6 failed** |
+| `verify_readmodel_artifact` 恒返回 `OK` | **6 failed** |
+| 还原 | **6 passed**，`git status console/` 干净 |
+
+**过程诚实登记**：第一次探针我**改的是函数名**，结果只是收集期报错，
+**不构成有效探针**；重做为"削弱语义"后才是上表结果。这条记下来是因为
+"改名式变异"容易伪装成"探针有效"。
 ### 11.4 本轮**未**完成（不隐瞒）
 
 | 项 | 状态 |
