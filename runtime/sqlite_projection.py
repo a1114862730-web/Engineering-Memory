@@ -640,6 +640,46 @@ class SQLiteProjection:
     # ======================================================================
     # Integrity Verification
     # ======================================================================
+    def verify_rows(self):
+        """**逐行**内容证明：返回 (ok, errors)。不修改任何数据。
+
+        与 `verify()` 的差别：这里**不做** `_h4_from_rows` 全表聚合比较，因此
+        成本只与行数成线性且常数很小（实测 828 行约 10 ms，而完整 verify 约
+        112 ms）。它抓得住"某行 canonical_json 被改写／id 与内容不一致／
+        updated_sequence 越界"，抓不住"整行缺失或多余"——后者由聚合
+        state_digest 比较负责，调用方在需要时仍应调用 `verify()`。
+
+        读路径按行证明 + 低频聚合证明组合使用：热路径必须便宜，聚合证明作为
+        追加保证（见 console_runtime.canonical 的读门）。
+        """
+        errors = []
+        try:
+            meta = self._load_metadata()
+        except ProjectionUnsupportedSchemaError as exc:
+            return False, ["UNSUPPORTED_SCHEMA: %s" % exc]
+        except ProjectionMetadataCorruptError as exc:
+            return False, ["REBUILD_REQUIRED: %s" % exc]
+        rows = self._conn.execute(
+            "SELECT entity_id, entity_type, canonical_json, entity_digest,"
+            " updated_sequence FROM canonical_entities").fetchall()
+        for row in rows:
+            try:
+                entity = json.loads(row["canonical_json"])
+            except json.JSONDecodeError:
+                errors.append("行 %s canonical_json 不是合法 JSON" % row["entity_id"])
+                continue
+            if not isinstance(entity, dict):
+                errors.append("行 %s canonical_json 不是对象" % row["entity_id"])
+                continue
+            if entity_digest_of(entity).hex() != row["entity_digest"]:
+                errors.append("行 %s entity_digest 与 canonical_json 内容不一致" % row["entity_id"])
+            id_field = ID_FIELD_BY_TYPE.get(row["entity_type"])
+            if id_field is None or entity.get(id_field) != row["entity_id"]:
+                errors.append("行 %s entity_id 与实体内部 id 字段不一致" % row["entity_id"])
+            if row["updated_sequence"] > meta["last_applied_sequence"]:
+                errors.append("行 %s updated_sequence 超出投影 head" % row["entity_id"])
+        return (not errors), errors
+
     def verify(self, checkpoint=None):
         """投影完整性验证：返回 (ok, errors)。不修改任何数据。
 

@@ -1,7 +1,7 @@
 {
   "baseline_file_count": 19,
   "declared_file_count": 19,
-  "revision": "journal:dff3cf8a5ebead9af1167ccbc1c0d5de8c60fcf5d555578fd0aba015291b3e07",
+  "revision": "journal:c34f2efde7c0ad26979636bd6cfd84992dc09643634dc9232df6fbad9a3587e6",
   "cases": {
     "healthy": {
       "mutation": "unmodified",
@@ -18,7 +18,7 @@
       "mutation": {
         "removed_files": 18,
         "removed_sample": [
-          "catalog/closed-room-summaries/room-01m2qrg8dyxf8jmjtsrx5ec0h3.md",
+          "catalog/closed-room-summaries/room-01m2qxhz06680wt1wphmeh7phg.md",
           "catalog/knowledge-map.jsonl",
           "catalog/lineage-index.md",
           "catalog/room-registry.json",
@@ -33,23 +33,23 @@
         "artifact_status": "MISSING",
         "missing_files": [
           "README.md",
-          "catalog/closed-room-summaries/room-01m2qrg8dyxf8jmjtsrx5ec0h3.md",
+          "catalog/closed-room-summaries/room-01m2qxhz06680wt1wphmeh7phg.md",
           "catalog/knowledge-map.jsonl",
           "catalog/lineage-index.md",
           "catalog/room-registry.json",
-          "rooms/room-01m2qrg8dy7zcn655p87wymjbs/README.md",
-          "rooms/room-01m2qrg8dy7zcn655p87wymjbs/memories.json",
-          "rooms/room-01m2qrg8dy7zcn655p87wymjbs/provenance.json",
-          "rooms/room-01m2qrg8dyxf8jmjtsrx5ec0h3/README.md",
-          "rooms/room-01m2qrg8dyxf8jmjtsrx5ec0h3/memories.json",
-          "rooms/room-01m2qrg8dyxf8jmjtsrx5ec0h3/provenance.json",
-          "rooms/room-01m2qrg8dyzz4bmrgxyjq4ywh1/README.md",
-          "rooms/room-01m2qrg8dyzz4bmrgxyjq4ywh1/decisions.json",
-          "rooms/room-01m2qrg8dyzz4bmrgxyjq4ywh1/incidents.json",
-          "rooms/room-01m2qrg8dyzz4bmrgxyjq4ywh1/memories.json",
-          "rooms/room-01m2qrg8dyzz4bmrgxyjq4ywh1/promotions.json",
-          "rooms/room-01m2qrg8dyzz4bmrgxyjq4ywh1/provenance.json",
-          "rooms/room-01m2qrg8dyzz4bmrgxyjq4ywh1/relations.json"
+          "rooms/room-01m2qxhz06680wt1wphmeh7phg/README.md",
+          "rooms/room-01m2qxhz06680wt1wphmeh7phg/memories.json",
+          "rooms/room-01m2qxhz06680wt1wphmeh7phg/provenance.json",
+          "rooms/room-01m2qxhz06q2ysjsvmv85xw9zw/README.md",
+          "rooms/room-01m2qxhz06q2ysjsvmv85xw9zw/memories.json",
+          "rooms/room-01m2qxhz06q2ysjsvmv85xw9zw/provenance.json",
+          "rooms/room-01m2qxhz06zdwg8d2spy0f6bs4/README.md",
+          "rooms/room-01m2qxhz06zdwg8d2spy0f6bs4/decisions.json",
+          "rooms/room-01m2qxhz06zdwg8d2spy0f6bs4/incidents.json",
+          "rooms/room-01m2qxhz06zdwg8d2spy0f6bs4/memories.json",
+          "rooms/room-01m2qxhz06zdwg8d2spy0f6bs4/promotions.json",
+          "rooms/room-01m2qxhz06zdwg8d2spy0f6bs4/provenance.json",
+          "rooms/room-01m2qxhz06zdwg8d2spy0f6bs4/relations.json"
         ],
         "empty_or_truncated": [],
         "content_mismatches": [],
@@ -59,7 +59,7 @@
     },
     "one_declared_file_missing": {
       "mutation": {
-        "deleted": "README.md"
+        "deleted": "catalog/closed-room-summaries/room-01m2qxhz06680wt1wphmeh7phg.md"
       },
       "health_status": "INCOMPLETE_ARTIFACT",
       "artifact_status": "MISSING",
@@ -68,7 +68,7 @@
       "health_detail": {
         "artifact_status": "MISSING",
         "missing_files": [
-          "README.md"
+          "catalog/closed-room-summaries/room-01m2qxhz06680wt1wphmeh7phg.md"
         ],
         "empty_or_truncated": [],
         "content_mismatches": [],
@@ -76,21 +76,40 @@
         "observed_file_count": 19
       }
     },
-    "declared_file_emptied": {
+    "declared_file_truncated": {
       "mutation": {
-        "emptied": "catalog/closed-room-summaries/room-01m2qrg8dyxf8jmjtsrx5ec0h3.md"
+        "emptied": "catalog/closed-room-summaries/room-01m2qxhz06680wt1wphmeh7phg.md",
+        "expected_dimension": "content (hash mismatch)"
       },
       "health_status": "INCOMPLETE_ARTIFACT",
-      "artifact_status": "INCOMPLETE",
+      "artifact_status": "CONTENT_MISMATCH",
       "expected": "INCOMPLETE_ARTIFACT",
       "correct": true,
       "health_detail": {
-        "artifact_status": "INCOMPLETE",
+        "artifact_status": "CONTENT_MISMATCH",
         "missing_files": [],
-        "empty_or_truncated": [
-          "catalog/closed-room-summaries/room-01m2qrg8dyxf8jmjtsrx5ec0h3.md"
+        "empty_or_truncated": [],
+        "content_mismatches": [
+          {
+            "path": "catalog/closed-room-summaries/room-01m2qxhz06680wt1wphmeh7phg.md",
+            "declared": "e55d51105734b202",
+            "actual": "e3b0c44298fc1c14",
+            "bytes": 0
+          }
         ],
-        "content_mismatches": [],
+        "declared_file_count": 19,
+        "observed_file_count": 20
+      }
+    },
+    "legal_empty_file_is_not_a_defect": {
+      "mutation": {
+        "unmodified": "the built world already contains a legal 0-byte knowledge map"
+      },
+      "health_status": "OK",
+      "artifact_status": "OK",
+      "expected": "OK",
+      "correct": true,
+      "health_detail": {
         "declared_file_count": 19,
         "observed_file_count": 20
       }
@@ -110,8 +129,8 @@
         "content_mismatches": [
           {
             "path": "catalog/catalog.json",
-            "declared": "b157472f07190017",
-            "actual": "72e8998d2a27935d",
+            "declared": "ddb29eb10c2a9a38",
+            "actual": "50d85abc2a1a5624",
             "bytes": 8192
           }
         ],
@@ -136,7 +155,7 @@
           {
             "path": "catalog/catalog.json",
             "declared": "0000000000000000",
-            "actual": "b157472f07190017",
+            "actual": "ddb29eb10c2a9a38",
             "bytes": 7745
           }
         ],
@@ -161,7 +180,7 @@
           {
             "path": "catalog/catalog.json",
             "declared": "0000000000000000",
-            "actual": "b157472f07190017",
+            "actual": "ddb29eb10c2a9a38",
             "bytes": 7745
           }
         ],

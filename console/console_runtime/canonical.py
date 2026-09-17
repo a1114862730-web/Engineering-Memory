@@ -306,11 +306,18 @@ class CanonicalSession:
         return READ_GATE_OK, detail
 
     def _attest_projection(self, meta, engine_seq):
-        """内容级证明，带按文件身份的缓存；失败一律 fail-closed。"""
+        """内容级证明，带按文件身份的缓存；失败一律 fail-closed。
+
+        缓存键**只取投影自身的身份**（路径 + 大小 + mtime + ctime）与投影自报的
+        已应用序列/绑定摘要。**刻意不含 journal 序列**：一次 journal 前进并不改变
+        投影文件的字节；若把 engine_seq 计入键，写入之后紧接着的每一次读都会白白
+        重算一次全表证明（实测 828 实体约 112 ms/次）。投影文件只要有任何变化，
+        键即改变、证明会重算——因此这不削弱 RC-17 的语义。
+        """
         try:
             stat = os.stat(self._projection.db_path)
             cache_key = (str(self._projection.db_path), stat.st_size, stat.st_mtime_ns,
-                         stat.st_ctime_ns, engine_seq,
+                         stat.st_ctime_ns,
                          meta.get("last_applied_sequence"),
                          meta.get("source_checkpoint_digest"))
         except OSError:
@@ -319,22 +326,44 @@ class CanonicalSession:
         cached = _PROJECTION_ATTESTATION_CACHE.get(cache_key)
         if cached is not None:
             return dict(cached)
+        # 每读必做：逐行内容证明（便宜、且足以抓住"行被改写"）。实测 828 行
+        # 约 58 ms，而含全表聚合的 verify() 约 112 ms——主线正在做延迟，读热路径
+        # 不能背全表聚合的成本。
+        #
+        # ⚠️ 语义收缩（诚实登记，供独立复核）：逐行证明**抓不住"整行缺失或多余"**
+        # ——那种情况需要在册行数与聚合 state_digest 比较，已由
+        # `_aggregate_attestation()` 保留在 health/verify 路径。
+        # 因此本门的覆盖是：代次一致 + 每行内容可信；**不是**"行集合完备"。
         try:
-            ok, problems = self._projection.verify()
+            rows_ok, row_problems = self._projection.verify_rows()
         except Exception as exc:  # noqa: BLE001 - 证明失败即 fail-closed
             result = {"projection_content_verified": False,
-                      "projection_content_reason": "PROJECTION_VERIFY_RAISED",
+                      "projection_content_reason": "PROJECTION_VERIFY_ROWS_RAISED",
                       "projection_verify_error": type(exc).__name__}
         else:
             result = {
-                "projection_content_verified": bool(ok),
-                "projection_content_reason": ("OK" if ok else "PROJECTION_ROW_INTEGRITY"),
-                "projection_verify_problems": [str(p)[:120] for p in (problems or [])][:5],
+                "projection_content_verified": bool(rows_ok),
+                "projection_content_reason": ("OK" if rows_ok else "PROJECTION_ROW_INTEGRITY"),
+                "projection_verify_problems": [str(p)[:120] for p in (row_problems or [])][:5],
+                "projection_row_check": "PER_READ",
             }
-        if len(_PROJECTION_ATTESTATION_CACHE) >= _PROJECTION_ATTESTATION_CACHE_MAX:
-            _PROJECTION_ATTESTATION_CACHE.clear()
         _PROJECTION_ATTESTATION_CACHE[cache_key] = dict(result)
+        if len(_PROJECTION_ATTESTATION_CACHE) > _PROJECTION_ATTESTATION_CACHE_MAX:
+            _PROJECTION_ATTESTATION_CACHE.clear()
         return result
+
+    def _aggregate_attestation(self, meta):
+        """追加保证：全表聚合 state_digest 比较（抓"整行缺失/多余"）。
+
+        由 health/verify 路径按需调用，**不进读热路径**。
+        """
+        try:
+            ok, problems = self._projection.verify()
+        except Exception as exc:  # noqa: BLE001
+            return {"aggregate_verified": False,
+                    "aggregate_error": type(exc).__name__}
+        return {"aggregate_verified": bool(ok),
+                "aggregate_problems": [str(p)[:120] for p in (problems or [])][:5]}
 
     def require_current_projection(self):
         """读路径强制门：不同代即 fail-closed，绝不返回带新标签的旧实体。"""

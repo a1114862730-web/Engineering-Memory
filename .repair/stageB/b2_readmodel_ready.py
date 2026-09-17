@@ -73,11 +73,11 @@ def hollow(d):
 case("hollow_two_files_only", hollow, "INCOMPLETE_ARTIFACT")
 
 
-# 3) one declared file deleted
+# 3) one declared file deleted (the real "incomplete" case)
 def one_missing(d):
     target = None
     for rel in sorted(manifest["files"]):
-        if rel != "catalog/catalog.json":
+        if rel not in ("catalog/catalog.json", "README.md"):
             target = rel
             break
     (d / target).unlink()
@@ -87,7 +87,9 @@ def one_missing(d):
 case("one_declared_file_missing", one_missing, "INCOMPLETE_ARTIFACT")
 
 
-# 4) one file truncated to empty
+# 4) a declared file TRUNCATED so its bytes no longer match the declared hash.
+#    NOTE: zero-byte alone is NOT a defect (an empty knowledge map is legal), so
+#    truncation is caught by the CONTENT dimension, not by an "is it empty" rule.
 def emptied(d):
     target = None
     for rel in sorted(manifest["files"]):
@@ -95,10 +97,18 @@ def emptied(d):
             target = rel
             break
     (d / target).write_bytes(b"")
-    return {"emptied": target}
+    return {"emptied": target, "expected_dimension": "content (hash mismatch)"}
 
 
-case("declared_file_emptied", emptied, "INCOMPLETE_ARTIFACT")
+case("declared_file_truncated", emptied, "INCOMPLETE_ARTIFACT")
+
+
+# 4b) legitimate zero-byte file: must NOT be treated as a defect
+def legal_empty(d):
+    return {"unmodified": "the built world already contains a legal 0-byte knowledge map"}
+
+
+case("legal_empty_file_is_not_a_defect", legal_empty, "OK")
 
 
 # 5) content changed but hash left as declared

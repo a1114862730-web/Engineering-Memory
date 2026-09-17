@@ -1,0 +1,24 @@
+{
+  "artifact": "READ_GATE_COST",
+  "rows": [
+    {
+      "added_entities": 200,
+      "projection_entities": 228,
+      "verify_ms": 30.2,
+      "read_gate_cold_ms": 15.5,
+      "read_gate_warm_ms": 0.1,
+      "state": "OK",
+      "content_verified": true
+    },
+    {
+      "added_entities": 800,
+      "projection_entities": 828,
+      "verify_ms": 124.1,
+      "read_gate_cold_ms": 58.4,
+      "read_gate_warm_ms": 0.1,
+      "state": "OK",
+      "content_verified": true
+    }
+  ],
+  "note": "read_gate() cold includes one projection.verify(); warm hits the cache keyed on the projection file identity + journal sequence."
+}
