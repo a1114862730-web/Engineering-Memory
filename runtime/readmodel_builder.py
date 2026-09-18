@@ -419,6 +419,24 @@ def _reuse_build_scans(function):
     return scoped
 
 
+def _canonical_dump_present(content, dump, starts):
+    """Exact substring check, reusing positions in this immutable output only.
+
+    A complete dump must begin at one of its prefix positions. Prefix matches
+    are only candidates; the complete match remains the rejection condition.
+    """
+    prefix = dump[:16]
+    positions = starts.get(prefix)
+    if positions is None:
+        positions = []
+        offset = content.find(prefix)
+        while offset != -1:
+            positions.append(offset)
+            offset = content.find(prefix, offset + 1)
+        starts[prefix] = positions
+    return any(content.startswith(dump, offset) for offset in positions)
+
+
 def _scan_content(value, high=None, kw=None):
     """递归扫描实体所有字符串内容（含 extensions 等未发布字段——BLOCK 判定必须基于
     完整 canonical 内容，而不是已白名单化后的子集）。"""
@@ -1379,10 +1397,11 @@ class ReadModelBuilder:
                     "READ MODEL INVALID: 输出文件 %s 命中高风险 pattern %s"
                     % (path, sorted(high)))
         # §12 禁止 dump 完整 canonical_json：逐实体机械校验
+        dump_starts = {path: {} for path in files}
         for eid, rec in sorted(self._snapshot_cache.items()):
             dump = canonical_json(rec["entity"])
             for path, content in files.items():
-                if dump in content:
+                if _canonical_dump_present(content, dump, dump_starts[path]):
                     raise BuildInvalidError(
                         "READ MODEL INVALID: %s 包含完整 canonical_json dump（%s）" % (path, eid))
 

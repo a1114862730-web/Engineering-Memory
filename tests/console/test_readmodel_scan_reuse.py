@@ -82,3 +82,21 @@ def test_full_reuse_cache_still_scans_new_values(limit):
         assert len(cache['values']) == count
     full_cache()
     assert module._BUILD_SCAN_CACHE.get() is None
+
+
+def test_indexed_dump_check_equals_complete_substring_search():
+    import random
+    from runtime.jcs import canonical_json
+    rng = random.Random(20260919)
+    dumps = [canonical_json({'authority_scope': 'ROOM', 'entity_id': str(index),
+                             'claim': '中文 😀 ' + str(index)}) for index in range(30)]
+    dumps += ['', '{}', 'aaaa', 'aaaaa', 'a' * 20, 'a' * 20 + 'b']
+    contents = ['nothing disclosed', 'a' * 31, ''.join(dumps), '\\"escaped\\"']
+    for _ in range(60):
+        chosen = rng.sample(dumps, 5)
+        contents.append('before|' + '|between|'.join(chosen) + '|after')
+        contents.append('before|' + '|'.join(value[:-1] + 'X' for value in chosen) + '|after')
+    for content in contents:
+        starts = {}
+        for dump in dumps:
+            assert module._canonical_dump_present(content, dump, starts) == (dump in content)
