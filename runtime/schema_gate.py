@@ -60,21 +60,28 @@ class SchemaGate:
             raise SchemaGateError("schema gate 无法定位冻结 schema 目录: %s" % schema_dir)
         self.schema_dir = schema_dir
 
+        # One gate owns a coherent snapshot of the immutable release resources.
+        # Previously every $ref re-read and decoded its file for every field of
+        # every historical entity. Keep full validation, remove repeated IO.
+        resources = {
+            path.name: Resource.from_contents(json.loads(path.read_text(encoding="utf-8")))
+            for path in sorted(schema_dir.glob("*.schema.json"))
+        }
+
         def _retrieve(uri, registry=None):
             """按文件名解析 $ref（common.schema.json / enums.schema.json 等）。"""
-            path = schema_dir / uri
-            if path.is_file():
-                return Resource.from_contents(json.loads(path.read_text(encoding="utf-8")))
+            if uri in resources:
+                return resources[uri]
             raise NoSuchResource(uri)
 
-        self._registry = Registry(retrieve=_retrieve)
+        self._registry = Registry(retrieve=_retrieve).with_resources(resources.items())
         self._validators = {}
         for entity_type in ENTITY_TYPES:
             path = schema_dir / ENTITY_SCHEMA_FILES[entity_type]
             if not path.is_file():
                 raise SchemaGateError(
                     "schema gate 缺冻结实体 schema 文件: %s（%s）" % (path, entity_type))
-            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc = resources[path.name].contents
             self._validators[entity_type] = Draft202012Validator(doc, registry=self._registry)
 
     def validate_entity(self, entity_type, entity):

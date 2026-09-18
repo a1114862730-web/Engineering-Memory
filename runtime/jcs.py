@@ -15,6 +15,7 @@
 - 输出紧凑（逗号/冒号无空白），UTF-8 编码
 """
 import hashlib
+from json.encoder import encode_basestring
 
 # G2: JCS_NUMERIC_DOMAIN 边界 = ±(2^53 - 1)（IEEE-754 double 可无损表示的最大整数，
 # 跨运行时一致；超出即依赖实现特定的 arbitrary precision，契约禁止）
@@ -35,6 +36,11 @@ def _utf16_sort_key(s):
 
 
 def _dump_string(s):
+    # CPython's JSON string encoder uses the identical shortest escapes and
+    # leaves non-ASCII code points unchanged. Keep subclass iteration semantics
+    # on the original path; only plain immutable strings use the native loop.
+    if type(s) is str:
+        return encode_basestring(s)
     out = ['"']
     for ch in s:
         o = ord(ch)

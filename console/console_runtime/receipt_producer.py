@@ -34,7 +34,7 @@ PRODUCER_REQUIRED_FIELDS = frozenset({
     "executor", "receipt_type", "outcome", "git_evidence_mode", *_SECTIONS,
 })
 PRODUCER_OPTIONAL_FIELDS = frozenset({
-    "baseline_starting_state", "extensions", "working_dir",
+    "baseline_starting_state", "extensions", "working_dir", "submission_key",
 })
 MACHINE_OWNED_FIELDS = frozenset({
     "receipt_version", "receipt_id", "baseline", "git",
@@ -327,6 +327,11 @@ def submit_receipt_input(gateway, raw_input, *, transport="MCP",
             "INPUT_DISCRIMINATOR_REQUIRED", "input discriminator is missing",
             field_path=None, rule_id="INPUT_DISCRIMINATOR_REQUIRED"))
     try:
+        if "submission_key" in raw_input:
+            from .submission_identity import submit_keyed
+            return submit_keyed(gateway, raw_input, transport=transport,
+                                transport_actor=transport_actor,
+                                compiler=ReceiptInputCompiler(gateway))
         compiled, _digest, selected_root = \
             ReceiptInputCompiler(gateway).compile_for_submit(raw_input)
     except ReceiptProducerError as exc:

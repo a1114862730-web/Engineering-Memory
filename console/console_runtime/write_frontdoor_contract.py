@@ -156,6 +156,7 @@ def _producer_input_example():
         "evidence": [],
         "git_evidence_mode": "NOT_APPLICABLE",
         "baseline_starting_state": {},
+        "submission_key": "example-persist-once-8c17f360",
     }
 
 
@@ -166,6 +167,13 @@ def _receipt_producer_contract():
         "request_shape": {"receipt": _producer_input_example()},
         "required_fields": sorted(PRODUCER_REQUIRED_FIELDS),
         "optional_fields": sorted(PRODUCER_OPTIONAL_FIELDS),
+        "submission_key_semantics": {
+            "create": "CREATE_AND_PERSIST_BEFORE_FIRST_ATTEMPT",
+            "retry": "REUSE_SAME_KEY_AND_ALL_CALLER_FIELDS",
+            "scope": "AUTHENTICATED_MCP_ACTOR_PROJECT_PRODUCER_OPERATION",
+            "unkeyed": "EXACT_RECEIPT_CONTENT_PROTECTION_ONLY",
+            "live_owner": "IN_PROGRESS_NO_LEASE_TAKEOVER",
+        },
         "actor_roles": sorted(ACTOR_ROLES),
         "outcome_values": sorted(OUTCOME_RESULTS),
         "closed_input": True,
@@ -175,7 +183,7 @@ def _receipt_producer_contract():
             "baseline.revision", "git.before", "git.after",
         ],
         "git_evidence_modes": sorted(GIT_EVIDENCE_MODES),
-        "canonical_revision_source": "FRESH_PROJECT_CANONICAL_PER_SUBMIT_CALL",
+        "canonical_revision_source": "FRESH_PROJECT_CANONICAL_ON_COMPILE_REUSED_FOR_KEYED_RETRY",
         "git_root_source": "VALIDATED_REGISTERED_PROJECT_WORKTREE",
         "working_dir_semantics": {
             "required": False,

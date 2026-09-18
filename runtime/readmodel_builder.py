@@ -45,7 +45,9 @@ import json
 import os
 import re
 import shutil
+from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import wraps
 
 from .checkpoint import CheckpointStore
 from .jcs import canonical_json, jcs_sha256_hex
@@ -403,16 +405,51 @@ def _scan_engineering_receipt_claim(text, high, kw):
     return True
 
 
+_BUILD_SCAN_CACHE = ContextVar('readmodel_build_scan_cache', default=None)
+
+
+def _reuse_build_scans(function):
+    @wraps(function)
+    def scoped(*args, **kwargs):
+        token = _BUILD_SCAN_CACHE.set({'rules': None, 'values': {}, 'characters': 0})
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _BUILD_SCAN_CACHE.reset(token)
+    return scoped
+
+
 def _scan_content(value, high=None, kw=None):
     """递归扫描实体所有字符串内容（含 extensions 等未发布字段——BLOCK 判定必须基于
     完整 canonical 内容，而不是已白名单化后的子集）。"""
     high = set() if high is None else high
     kw = set() if kw is None else kw
     if isinstance(value, str):
-        if not _scan_engineering_receipt_claim(value, high, kw):
+        cache = _BUILD_SCAN_CACHE.get() if type(value) is str else None
+        if cache is not None:
+            rules = (tuple(HIGH_RISK_SECRET_PATTERNS), tuple(KEYWORD_ONLY_PATTERNS))
+            if cache['rules'] != rules:
+                cache['values'].clear()
+                cache['characters'] = 0
+                cache['rules'] = rules
+            previous = cache['values'].get(value)
+            if previous is not None:
+                high.update(previous[0])
+                kw.update(previous[1])
+                return high, kw
+        hits, keywords = set(), set()
+        if not _scan_engineering_receipt_claim(value, hits, keywords):
             h, k = _scan_text(value)
-            high.update(h)
-            kw.update(k)
+            hits.update(h)
+            keywords.update(k)
+        # Bound only reuse storage, never the amount of text inspected. Beyond
+        # the bound, the unchanged scanner still runs for every occurrence.
+        if (cache is not None and len(cache['values']) < 32768
+                and cache['characters'] + len(value) <= 16_000_000):
+            cache['values'][value] = (frozenset(hits), frozenset(keywords))
+            cache['characters'] += len(value)
+        high.update(hits)
+        kw.update(keywords)
     elif isinstance(value, list):
         for item in value:
             _scan_content(item, high, kw)
@@ -1444,6 +1481,7 @@ class ReadModelBuilder:
     # ======================================================================
     # 主入口
     # ======================================================================
+    @_reuse_build_scans
     def build(self, commit=True):
         """从 checkpoint-bound projection 构建 Read Model。
 

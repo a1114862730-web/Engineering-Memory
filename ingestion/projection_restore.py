@@ -148,8 +148,7 @@ def open_canonical(engine, read_only=False, *, enabled=None):
             return _open_canonical_once(engine, read_only, enabled=enabled)
         except StateMismatchError:
             latest = engine.checkpoints.latest
-            active = _ENABLED.get() if enabled is None else enabled
-            if (not read_only or not active or attempt == 2 or latest is None
+            if (not read_only or attempt == 2 or latest is None
                     or len(engine.journal.events) <= latest["last_event_sequence"]):
                 raise
             old_digest = latest["checkpoint_digest"]

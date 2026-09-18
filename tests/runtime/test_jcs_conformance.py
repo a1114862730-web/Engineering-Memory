@@ -164,6 +164,31 @@ class JcsConformanceTest(unittest.TestCase):
             with self.assertRaises(JcsNumberDomainError):
                 canonical_json(bad)
 
+    def test_18_native_string_encoder_matches_original_all_code_points(self):
+        # The str subclass intentionally selects the unchanged reference loop.
+        # Cover every Python code point, including unpaired surrogate behavior.
+        class ReferenceString(str):
+            pass
+        for start in range(0, 0x110000, 4096):
+            value = ''.join(chr(code) for code in range(start, min(start + 4096, 0x110000)))
+            self.assertEqual(canonical_json(value), canonical_json(ReferenceString(value)))
+
+    def test_19_native_strings_preserve_nested_digest_and_unicode_rejection(self):
+        from runtime.jcs import jcs_sha256_hex
+        class ReferenceString(str):
+            pass
+        value = 'Receipt \\ " \b\t\n\f\r 中文 \u2028\u2029 😀'
+        native = {'\uE000': [value, True, None, 9007199254740991], '\U0001D11E': value}
+        original = {ReferenceString(key): [ReferenceString(value), True, None, 9007199254740991]
+                    if isinstance(item, list) else ReferenceString(item)
+                    for key, item in native.items()}
+        self.assertEqual(canonical_json(native).encode('utf-8'), canonical_json(original).encode('utf-8'))
+        self.assertEqual(jcs_sha256_hex(native), jcs_sha256_hex(original))
+        for value in ('\ud800', '\udfff', '\ud800\udfff'):
+            for implementation in (value, ReferenceString(value)):
+                with self.assertRaises(UnicodeEncodeError):
+                    jcs_sha256_hex(implementation)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

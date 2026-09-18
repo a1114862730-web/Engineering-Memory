@@ -18,11 +18,11 @@ routine machine-contract promotion | READY_FOR_REVIEW | explicit conflict/reject
 
 ## 输入合同
 
-正式输入由 live `emh_write_contract(section="RECEIPT_PRODUCER")` 定义。顶层必填：`producer_input_version`、`project_id`、`goal_id`、`task_id`、`executor`、`receipt_type`、`outcome`、`git_evidence_mode` 与八个内容 section；只有 `baseline_starting_state`、`extensions`、`working_dir` 可选。未知字段和调用方提供的 machine-owned 字段 fail closed。
+正式输入由 live `emh_write_contract(section="RECEIPT_PRODUCER")` 定义。顶层必填：`producer_input_version`、`project_id`、`goal_id`、`task_id`、`executor`、`receipt_type`、`outcome`、`git_evidence_mode` 与八个内容 section；只有 `baseline_starting_state`、`extensions`、`working_dir`、`submission_key` 可选。未知字段和调用方提供的 machine-owned 字段 fail closed。
 
 `executor` 是只允许 `actor` 与 `actor_role` 的 closed object，两者均必填。`actor_role` 不得缺省、不得由 transport actor 或 Registry 自动推断；缺失时返回 `MISSING_PRODUCER_FIELD`，并以 `field_path=executor.actor_role`、`rule_id=EXECUTOR_REQUIRED_FIELD` 指明 `ACTOR_ROLE_REQUIRED` 语义。
 
-以下最小示例是可执行合同样本；测试会直接交给 `ReceiptInputCompiler`：
+以下最小示例是可执行合同样本；测试会直接交给 `ReceiptInputCompiler`。实际调用方应在首次提交前生成并持久保存自己的 key 和完整业务输入；响应不明时重用这份输入，不在重试循环中生成新 key。示例 key 仅用于隔离演示：
 
 <!-- PRODUCER_MINIMAL_VALID_START -->
 ```json
@@ -43,7 +43,8 @@ routine machine-contract promotion | READY_FOR_REVIEW | explicit conflict/reject
   "constraints": [{"constraint": "NO_DIRECT_CANONICAL_WRITE"}],
   "evidence": [],
   "git_evidence_mode": "NOT_APPLICABLE",
-  "baseline_starting_state": {}
+  "baseline_starting_state": {},
+  "submission_key": "example-persist-once-8c17f360"
 }
 ```
 <!-- PRODUCER_MINIMAL_VALID_END -->
@@ -94,3 +95,44 @@ tools/produce_emh_receipt.ps1 `
 ```
 
 默认使用 `EMH_TEST_PYTHON`，否则使用仓库 `.venv\Scripts\python.exe`。默认拒绝覆盖已有输出；`-Submit` 只调用既有 Receipt Gateway，不提供独立 approve/ingest 权限；Gateway 对 routine 与 `MANUAL`/high-impact 的既有 policy 分流不变。
+
+## Authenticated MCP operation retry
+
+`submission_key` is optional and is supported only on authenticated MCP Producer
+input. Create and persist a non-secret identifier before the first attempt (8–128
+ASCII letters/digits with `.`, `_`, `:`, or `-` separators), then resend the same
+key and all original caller fields after an uncertain result. A key is scoped to
+the authenticated transport actor, project and Producer operation version. It is
+not derived from content: a new key intentionally requests a new operation.
+
+All caller input is fingerprinted, including executor attribution, explicit
+baseline preconditions, Git evidence mode and working-directory locator. Changing
+any of them under an existing key returns `IDEMPOTENCY_KEY_PAYLOAD_MISMATCH`.
+Machine revision and Git facts are collected once, then exact compiled Receipt
+bytes are durably stored before submission. Completed retry returns the original
+Receipt/Candidate and committed revision without compiling new machine facts.
+Access, actor enablement, project binding and policy are checked on every retry.
+The `extensions.producer_operation` binding is machine-owned; caller-provided
+bindings in Producer inputs or full Receipts are rejected.
+
+The operation lock uses the existing native OS ownership primitive and spans
+compile, Gateway effects and durable result persistence. A live paused owner
+cannot be replaced by a timeout lease; contenders receive `SUBMISSION_IN_PROGRESS`.
+Process exit releases the OS lock. An old live owner therefore never coexists
+with a successor owner capable of writing the same operation.
+
+SQLite operation rows are operational locators, not commit authority. Recovery
+checks the original validated envelope and Candidate binding, the ingestion
+report, and its verified Journal checkpoint and created entity IDs. Prepared
+materials alone do not prove commit. Missing, corrupt or stale ledger state may
+reconstruct a completed response from this evidence; unresolved states return
+`UNKNOWN_REQUIRES_RECONCILIATION`. A damaged ledger is not silently replaced, and
+new writes remain blocked until separately authorized operational recovery.
+No new writer, Canonical schema, permission model or production restore default
+is introduced.
+
+Without `submission_key`, compatibility remains exact full-Receipt content
+protection. Recompiling an unkeyed Producer input after revision changes can
+produce a new Receipt and a second logical effect; callers must not treat this
+legacy route as safe retry after an unknown response. Uncertain partial commits
+must be reconciled, not blindly retried with a new key.

@@ -1322,7 +1322,8 @@ def _authenticated_call(tool_name, gateway, ctx, invoke, *, project_id=None,
             # Authentication has completed. Membership is still checked on every
             # request, but Bootstrap may reuse its verified read for composition.
             scope = (gateway.bootstrap_read_scope(project_id, actor_id=actor_id)
-                     if tool_name == "emh_bootstrap" else nullcontext())
+                     if tool_name == "emh_bootstrap" or gateway.read_only
+                     and tool_name in ("emh_recall", "emh_inspect") else nullcontext())
             with scope:
                 access = None
                 if require_membership:
@@ -1571,14 +1572,16 @@ class _GatewayExecution:
     def __init__(self):
         self.work = anyio.CapacityLimiter(1)
         self.observation = anyio.CapacityLimiter(1)
-        self.workers = anyio.CapacityLimiter(2)
+        self.read = anyio.CapacityLimiter(1)
+        self.workers = anyio.CapacityLimiter(3)
 
-    def run(self, *, observation=False):
-        limiter = self.observation if observation else self.work
+    def run(self, *, observation=False, read=False):
 
         def decorate(fn):
             @functools.wraps(fn)
             async def off_loop(*args, **kwargs):
+                is_read = read(kwargs) if callable(read) else read
+                limiter = self.observation if observation else self.read if is_read else self.work
                 queued = perf_counter_ns()
                 async with limiter:
                     admitted = perf_counter_ns()
@@ -1623,6 +1626,10 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode,
         root_routes=root_routes)
     observation_gateway = OrchestratorGateway(
+        canonical_root_dir=canonical_root_dir, run_dir_path=run_dir_path,
+        readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode,
+        root_routes=root_routes, read_only=True)
+    read_gateway = OrchestratorGateway(
         canonical_root_dir=canonical_root_dir, run_dir_path=run_dir_path,
         readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode,
         root_routes=root_routes, read_only=True)
@@ -1679,9 +1686,9 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
 
     def authenticated_call(tool_name, ctx, invoke, *, project_id=None,
                            require_membership=False, allow_sole_binding=False,
-                           invoke_with_project=False, observation=False):
+                           invoke_with_project=False, observation=False, read=False):
         return _authenticated_call(
-            tool_name, observation_gateway if observation else gateway,
+            tool_name, observation_gateway if observation else read_gateway if read else gateway,
             ctx, invoke, project_id=project_id,
             require_membership=require_membership,
             allow_sole_binding=allow_sole_binding,
@@ -1766,7 +1773,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "DECISION, INCIDENT, EVIDENCE, PROVENANCE, TIMELINE."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
-    @execution.run()
+    @execution.run(read=True)
     def emh_recall(query: str, ctx: Context, project_id: str | None = None,
                    intent: str = "CURRENT_CONTEXT", budget: int = 8000,
                    include_history: bool = False,
@@ -1774,13 +1781,13 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                    closed_room_ids: list[str] | None = None) -> dict[str, Any]:
         body = authenticated_call(
             "emh_recall", ctx,
-            lambda _actor, resolved_project_id: gateway.recall(
+            lambda _actor, resolved_project_id: read_gateway.recall(
                 query=query, project_id=resolved_project_id, intent=intent,
                 budget=budget,
                 include_history=include_history, include_provenance=include_provenance,
                 closed_room_ids=closed_room_ids),
             project_id=project_id, require_membership=True,
-            allow_sole_binding=True, invoke_with_project=True)
+            allow_sole_binding=True, invoke_with_project=True, read=True)
         hard_limit = (DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS
                       if budget == 8000
                       else GENERAL_RECALL_MAX_SERIALIZED_CHARS)
@@ -1897,17 +1904,19 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "Use goal_evidence for deterministic Goal evidence recovery."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
-    @execution.run()
+    @execution.run(read=lambda values: values.get("kind") in ("exact_lookup", "receipt_candidate"))
     def emh_inspect(kind: InspectKind, ctx: Context, project_id: str | None = None,
                     limit: int = 50,
                     identifier: str | None = None) -> dict[str, Any]:
+        use_read = kind in ("exact_lookup", "receipt_candidate")
+        selected_gateway = read_gateway if use_read else gateway
         body = authenticated_call(
             "emh_inspect", ctx,
-            lambda actor, resolved_project_id: gateway.inspect(
+            lambda actor, resolved_project_id: selected_gateway.inspect(
                 kind=kind, project_id=resolved_project_id, limit=limit,
                 identifier=identifier, transport_actor=actor),
             project_id=project_id, require_membership=True,
-            allow_sole_binding=True, invoke_with_project=True)
+            allow_sole_binding=True, invoke_with_project=True, read=use_read)
         if kind == "exact_lookup":
             return _bounded_exact_lookup_result(
                 body, EXACT_LOOKUP_MAX_SERIALIZED_CHARS,

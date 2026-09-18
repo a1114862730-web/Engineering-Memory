@@ -513,13 +513,13 @@ class OrchestratorGateway:
                     project["project_id"], identifier, limit=limit)
             elif kind == "candidates":
                 if identifier:
-                    item = self.write_loop.store.get(identifier)
+                    item = self.read_candidate_store().get(identifier)
                     if item is not None and item.get("project_id") != project["project_id"]:
                         raise GatewayError("CANDIDATE_NOT_FOUND", "candidate not found")
                     result = public_candidate(item)
                 else:
                     result = [public_candidate(item) for item in
-                              self.write_loop.store.all()
+                              self.read_candidate_store().all()
                               if item.get("project_id") == project["project_id"]][-limit:]
             elif kind == "receipt_candidate":
                 if not identifier:
@@ -527,7 +527,7 @@ class OrchestratorGateway:
                         "RECEIPT_ID_REQUIRED",
                         "receipt_candidate requires an exact receipt_id")
                 matches = [item for item in
-                           self.write_loop.store.by_receipt_id(identifier)
+                           self.read_candidate_store().by_receipt_id(identifier)
                            if item.get("project_id") == project["project_id"]]
                 if not matches:
                     raise GatewayError(
@@ -689,7 +689,7 @@ class OrchestratorGateway:
             identity_type = "RECEIPT"
             receipt = receipts.get(identifier)
             bound = [item for item in
-                     self.write_loop.store.by_receipt_id(identifier)
+                     self.read_candidate_store().by_receipt_id(identifier)
                      if item.get("project_id") == project_id]
             if receipt is None and not bound:
                 return self._exact_lookup_result(identifier, identity_type)
@@ -707,7 +707,7 @@ class OrchestratorGateway:
 
         if identifier.startswith("CAND-"):
             identity_type = "CANDIDATE"
-            candidate = self.write_loop.store.get(identifier)
+            candidate = self.read_candidate_store().get(identifier)
             if candidate is None or candidate.get("project_id") != project_id:
                 return self._exact_lookup_result(identifier, identity_type)
             receipt_id = (((candidate.get("intake_source") or {}).get("fetch")
@@ -734,7 +734,7 @@ class OrchestratorGateway:
                     for receipt in matching_receipts])
         receipt = matching_receipts[0]
         bound = [item for item in
-                 self.write_loop.store.by_receipt_id(receipt["receipt_id"])
+                 self.read_candidate_store().by_receipt_id(receipt["receipt_id"])
                  if item.get("project_id") == project_id]
         if len(bound) > 1:
             return self._exact_lookup_result(

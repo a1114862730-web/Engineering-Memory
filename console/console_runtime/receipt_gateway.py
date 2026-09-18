@@ -292,6 +292,11 @@ class ReceiptGateway:
             telemetry["_active_detail"] = ("schema_validation_ms", time.perf_counter())
         try:
             receipt, digest = normalize_receipt(raw_receipt)
+            if "producer_operation" in (receipt.get("extensions") or {}):
+                from .submission_identity import operation_is_internal
+                if not operation_is_internal(receipt):
+                    raise ReceiptValidationError("PRODUCER_OPERATION_MACHINE_OWNED",
+                        "operation identity is issued only by the Producer")
             self._validate_registered_actor(receipt)
             self._validate_transport_actor(transport_actor, transport)
             observation = self._validate_observation(receipt)
@@ -475,6 +480,7 @@ class ReceiptGateway:
             telemetry["timing_ms"]["audit_intent_ms"] = \
                 _elapsed_ms(stage_started)
         candidate = None
+        commit_observed = False
         sensitivity_diagnostic = None
         attempt_scope = ExitStack()
         try:
@@ -579,6 +585,7 @@ class ReceiptGateway:
                         telemetry["data_amplification"].update(
                             pipeline_telemetry.get("data_amplification") or {})
                     if promoted.get("status") == "APPROVED":
+                        commit_observed = True
                         status = INGESTION_ACCEPTED
                         reason = "MACHINE_CONTRACT_COMMITTED"
                         canonical_effect = "CANONICAL_COMMITTED"
@@ -600,8 +607,13 @@ class ReceiptGateway:
             stage_started = time.perf_counter()
             if telemetry is not None:
                 telemetry["_active_top"] = ("canonical_readback_ms", stage_started)
-            after = self._snapshot()
-            _record_replay(_replay_counters, "replay_executed")
+            if canonical_effect == "CANONICAL_COMMITTED":
+                after = self._committed_snapshot(promoted)
+                if telemetry is not None:
+                    telemetry["data_amplification"]["commit_checkpoint_readback"] = 1
+            else:
+                after = self._snapshot()
+                _record_replay(_replay_counters, "replay_executed")
             if telemetry is not None:
                 telemetry["timing_ms"]["canonical_readback_ms"] = \
                     _elapsed_ms(stage_started)
@@ -695,6 +707,8 @@ class ReceiptGateway:
                 transport_status=TRANSPORT_RETRYABLE,
                 ingestion_status=None,
                 reason_code="EMH_TEMPORARILY_UNAVAILABLE",
+                candidate=candidate,
+                canonical_effect=("UNKNOWN_REQUIRES_RECONCILIATION" if candidate else "NONE"),
                 message=type(exc).__name__)
             body["audit_receipt"], warning = self._audit_outcome(
                 attempt, project, scope, input_ref, policy, before, after, body,
@@ -711,8 +725,10 @@ class ReceiptGateway:
                 receipt=receipt, digest=digest, project=project, room=room,
                 canonical_revision=after.get("revision"),
                 transport_status=TRANSPORT_OK,
-                ingestion_status=INGESTION_REJECTED,
-                reason_code=reason,
+                ingestion_status=INGESTION_CONFLICT if commit_observed else INGESTION_REJECTED,
+                reason_code="COMMITTED_READBACK_UNAVAILABLE" if commit_observed else reason,
+                candidate=candidate if commit_observed else None,
+                canonical_effect="UNKNOWN_REQUIRES_RECONCILIATION" if commit_observed else "NONE",
                 message="receipt failed controlled intake")
             if reason == "SECRET_BLOCKED" and sensitivity_diagnostic is not None:
                 body["diagnostic"] = {
@@ -802,6 +818,25 @@ class ReceiptGateway:
                 }).encode("utf-8")).hexdigest()
             return (project, room, scope, snapshot, resolved_binding,
                     request_context)
+
+    def _committed_snapshot(self, promoted):
+        # The running Pipeline has already validated and committed this state.
+        # Verify its durable checkpoint chain, retaining this operation's own
+        # revision even if another writer has since advanced Canonical.
+        from runtime.checkpoint import CheckpointStore
+        report = promoted.get('commit_report') or {}
+        identity = report.get('checkpoint') or {}
+        if report.get('status') != 'COMMITTED_CHECKPOINTED':
+            raise ValueError('COMMITTED_CHECKPOINT_PROOF_REQUIRED')
+        checkpoints = CheckpointStore(self.data_dir)
+        checkpoints.load(read_only=True)
+        bound = next((cp for cp in checkpoints.all_checkpoints
+            if cp['checkpoint_id'] == identity.get('checkpoint_id')
+            and 'journal:' + cp['checkpoint_digest'] == identity.get('canonical_revision')), None)
+        if bound is None:
+            raise ValueError('COMMITTED_CHECKPOINT_BINDING_MISMATCH')
+        return {'revision': identity['canonical_revision'],
+                'sequence': bound['last_event_sequence'], 'state_digest': bound['state_digest']}
 
     def _snapshot(self):
         with CanonicalSession(self.data_dir) as canon:

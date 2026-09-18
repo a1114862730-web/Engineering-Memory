@@ -339,12 +339,13 @@ def test_receipt_reuses_atomic_candidate_results_and_validated_journal(
 
     assert result["ingestion_status"] == "ACCEPTED"
     assert calls["get"] == 2
-    assert opens == {"read_only": 4, "write": 1}
+    assert opens == {"read_only": 3, "write": 1}
     sqlite = result["telemetry"]["data_amplification"]["sqlite"]
     assert sqlite["journal_events_scanned"] > 0
     assert sqlite["journal_bytes_scanned"] == 0
     reused = result["telemetry"]["data_amplification"]["request_context"]
-    assert reused["replay_executed"] == 4
+    assert reused["replay_executed"] == 3
+    assert result["telemetry"]["data_amplification"]["commit_checkpoint_readback"] == 1
     assert reused["request_context_reuse_hits"] == 2
     assert reused["replay_avoided"] == 2
     assert reused["reuse_rejected"] == 0
@@ -386,7 +387,7 @@ def test_receipt_replay_counters_follow_no_reuse_and_rejected_paths(
         gateway, task_id="TELEMETRY-NO-REUSE"), transport="CLI")
     counters = result["telemetry"]["data_amplification"]["request_context"]
     assert result["ingestion_status"] == "ACCEPTED"
-    assert counters["replay_executed"] == 6
+    assert counters["replay_executed"] == 5
     assert counters["replay_avoided"] == 0
     assert counters["request_context_reuse_hits"] == 0
 
