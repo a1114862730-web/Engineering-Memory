@@ -21,6 +21,17 @@ from .actor_registry import ActorRegistry, ENABLED
 from .contracts import receipt_candidate_type, receipt_semantic_profile
 from .goal_ledger import GoalLedgerStore
 from .handoff_snapshot import HandoffSnapshotStore
+from .idempotency_ledger import (
+    DECISION_CLAIMED as LEDGER_DECISION_CLAIMED,
+    DECISION_COMPLETED as LEDGER_DECISION_COMPLETED,
+    DECISION_CONFLICT as LEDGER_DECISION_CONFLICT,
+    DECISION_CONTENT_DIVERGENT as LEDGER_DECISION_CONTENT_DIVERGENT,
+    DECISION_IN_PROGRESS as LEDGER_DECISION_IN_PROGRESS,
+    DECISION_MISMATCH as LEDGER_DECISION_MISMATCH,
+    STATE_COMPLETED as LEDGER_STATE_COMPLETED,
+    ActiveClaim, IdempotencyLedger, IdempotencyLedgerError,
+    finalize_exception, finalize_result, set_active_claim,
+)
 from .projects import (SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
                        SUBMISSION_SCOPE_PROJECT, SUBMISSION_SCOPES,
                        ProjectResolutionError,
@@ -54,6 +65,10 @@ _OBSERVATION_FIELDS = frozenset({
 _RFC3339_TIMESTAMP = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 _MAX_OBSERVATION_TARGET_CHARS = 1024
+# Optional client-chosen logical submission identity, carried inside the
+# schema's free-form extensions object.  A key must be usable as a durable
+# cross-retry identity: printable, bounded, no whitespace.
+_IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
 _INCOMPLETE_INGESTION_STATUSES = frozenset({
     "PARTIALLY_COMMITTED",
     "COMMITTED_UNCHECKPOINTED",
@@ -72,6 +87,26 @@ def _elapsed_ms(start):
 def _candidate_incomplete(candidate):
     report = (candidate or {}).get("commit_report") or {}
     return report.get("status") in _INCOMPLETE_INGESTION_STATUSES
+
+
+def _extract_idempotency_key(receipt):
+    """Return the optional logical submission identity from extensions.
+
+    The key is the only signal that survives a client regenerating the
+    receipt content (the receipt_id is content-addressed, so any content
+    change produces a new identity invisible to content-hash dedup).
+    """
+    extensions = receipt.get("extensions") or {}
+    if "idempotency_key" not in extensions:
+        return None
+    value = extensions["idempotency_key"]
+    if not isinstance(value, str) or not _IDEMPOTENCY_KEY_PATTERN.fullmatch(
+            value):
+        raise ReceiptValidationError(
+            "IDEMPOTENCY_KEY_INVALID",
+            "extensions.idempotency_key must match"
+            " ^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+    return value
 
 
 def _new_replay_counters():
@@ -183,7 +218,7 @@ class ReceiptGateway:
                  actor_project_bindings=None, config_root=None,
                  handoff_store_root=None, handoff_lock_root=None,
                  goal_ledger_path=None, goal_ledger_lock_root=None,
-                 candidate_store_path=None):
+                 candidate_store_path=None, idempotency_ledger_path=None):
         self.data_dir = str(Path(data_dir).resolve())
         self.run_dir = Path(run_dir)
         self.config_root = Path(config_root or self.run_dir)
@@ -202,13 +237,24 @@ class ReceiptGateway:
             self.run_dir, canonical_root_dir=self.data_dir,
             path=goal_ledger_path, candidates_path=candidate_store_path,
             lock_root=goal_ledger_lock_root)
+        # Durable idempotency ledger lives next to the candidate store so it
+        # shares the exact cross-instance visibility contract of every other
+        # dedup fact the gateway already relies on.
+        if isinstance(idempotency_ledger_path, IdempotencyLedger):
+            self._idempotency_ledger_instance = idempotency_ledger_path
+            self.idempotency_ledger_path = idempotency_ledger_path.path
+        else:
+            self._idempotency_ledger_instance = None
+            self.idempotency_ledger_path = (
+                Path(idempotency_ledger_path) if idempotency_ledger_path
+                else self.run_dir / "idempotency-ledger.sqlite3")
 
     @gateway_request_boundary
     def submit(self, raw_receipt, *, transport="MCP",
                submission_scope=SUBMISSION_SCOPE_PROJECT,
                transport_actor=None, working_dir=None):
         if not _telemetry_enabled():
-            return self._submit(
+            return self._submit_with_ledger_finalize(
                 raw_receipt, transport=transport,
                 submission_scope=submission_scope,
                 transport_actor=transport_actor, working_dir=working_dir)
@@ -220,7 +266,7 @@ class ReceiptGateway:
         }
         with self.write_loop.store.measure_io() as candidate_store_io, \
                 measure_restore() as canonical_opens:
-            result = self._submit(
+            result = self._submit_with_ledger_finalize(
                 raw_receipt, transport=transport,
                 submission_scope=submission_scope,
                 transport_actor=transport_actor, working_dir=working_dir,
@@ -255,6 +301,27 @@ class ReceiptGateway:
                                    else sum(item["tail_replay_ms"] for item in canonical_opens)),
                 "full_replay_fallbacks": sum(item["full_replay_fallbacks"] for item in canonical_opens),
             }
+        return result
+
+    def _submit_with_ledger_finalize(self, *args, **kwargs):
+        """Run _submit and settle any idempotency claim held by this attempt.
+
+        The claim holder is passed through a ContextVar (per thread/task),
+        never instance state, so concurrent submissions on one gateway never
+        cross-contaminate.  Terminal responses are recorded as the key's
+        outcome; retryable transports and exceptions leave the claim open so
+        the next retry reconciles from durable facts.
+        """
+        try:
+            result = self._submit(*args, **kwargs)
+        except BaseException:
+            finalize_exception()
+            raise
+        warning = finalize_result(result)
+        if warning and isinstance(result, dict):
+            warnings = result.setdefault("warnings", [])
+            if isinstance(warnings, list):
+                warnings.append(warning)
         return result
 
     def _submit(self, raw_receipt, *, transport="MCP",
@@ -295,6 +362,7 @@ class ReceiptGateway:
             self._validate_registered_actor(receipt)
             self._validate_transport_actor(transport_actor, transport)
             observation = self._validate_observation(receipt)
+            idempotency_key = _extract_idempotency_key(receipt)
         except ReceiptValidationError as exc:
             body = self._base(
                 receipt=receipt, digest=digest,
@@ -357,6 +425,22 @@ class ReceiptGateway:
         except InstallationError as exc:
             return self._audited_no_write(receipt, digest, project, scope, before,
                 INGESTION_REJECTED, exc.code, transport, transport_actor=transport_actor)
+        if idempotency_key is not None:
+            stage_started = time.perf_counter()
+            ledger_response = self._idempotency_admit(
+                idempotency_key, receipt, digest, payload_hash,
+                project, room, scope, before, transport, transport_actor)
+            if telemetry is not None:
+                telemetry["timing_ms"]["idempotency_claim_ms"] = \
+                    _elapsed_ms(stage_started)
+            if ledger_response is not None:
+                if telemetry is not None:
+                    telemetry["early_return_reason"] = \
+                        ledger_response.get("reason_code") or "EARLY_RETURN"
+                    _finalize_timing_hierarchy(
+                        telemetry, _elapsed_ms(submit_started))
+                    ledger_response["telemetry"] = telemetry
+                return ledger_response
         existing, identity_conflict, identity_scan = self._existing_candidate(
             receipt, payload_hash, room["room_id"])
         if telemetry is not None:
@@ -930,6 +1014,416 @@ class ReceiptGateway:
                 "Replay audit append pending (%s)." % type(exc).__name__)
         return self._stamp_identity(
             body, receipt, transport_actor, transport, replay_policy)
+
+    def _idempotency_ledger(self):
+        if self._idempotency_ledger_instance is None:
+            self._idempotency_ledger_instance = IdempotencyLedger(
+                self.idempotency_ledger_path)
+        return self._idempotency_ledger_instance
+
+    @staticmethod
+    def _actor_binding(transport_actor, transport):
+        if transport_actor is not None:
+            return "actor:%s" % transport_actor
+        return "transport:%s" % str(transport).upper()
+
+    def _idempotency_admit(self, key, receipt, digest, payload_hash,
+                           project, room, scope, before, transport,
+                           transport_actor):
+        """Ledger admission for keyed submissions.
+
+        Returns None when this attempt holds the durable claim and the
+        pipeline may proceed; otherwise returns a terminal response (exact
+        replay, fail-closed mismatch/conflict, or retryable in-progress).
+        """
+        ledger = self._idempotency_ledger()
+        project_id = project["project_id"]
+        actor_binding = self._actor_binding(transport_actor, transport)
+        try:
+            decision = ledger.claim(
+                key=key, project_id=project_id,
+                actor_binding=actor_binding, normalized_digest=digest,
+                first_receipt_id=receipt["receipt_id"],
+                first_payload_hash=payload_hash)
+        except (IdempotencyLedgerError, OSError) as exc:
+            # Fail closed: a keyed submission must never reach the pipeline
+            # while the ledger that protects it cannot be trusted.
+            return self._ledger_error_response(
+                key, receipt, digest, project, room, scope, before,
+                transport, transport_actor, exc)
+        if decision.kind == LEDGER_DECISION_CLAIMED:
+            set_active_claim(ActiveClaim(
+                ledger=ledger, key=key, project_id=project_id,
+                owner=decision.owner))
+            return None
+        if decision.kind == LEDGER_DECISION_CONFLICT:
+            return self._ledger_conflict_response(
+                key, receipt, digest, project, room, scope, before,
+                transport, transport_actor, decision.record)
+        if decision.kind == LEDGER_DECISION_MISMATCH:
+            return self._ledger_mismatch_response(
+                key, receipt, digest, project, room, scope, before,
+                transport, transport_actor, decision.record,
+                decision.outcome)
+        if decision.kind == LEDGER_DECISION_COMPLETED:
+            return self._ledger_completed_response(
+                ledger, decision.record, key, receipt, digest, project,
+                room, scope, before, transport, transport_actor)
+        # The key is held by an unsettled attempt (concurrent submission or
+        # a crashed holder): bounded wait plus durable-fact recovery.
+        return self._idempotency_wait_or_recover(
+            ledger, decision, key, receipt, digest, project, room, scope,
+            before, transport, transport_actor)
+
+    def _idempotency_wait_or_recover(self, ledger, decision, key, receipt,
+                                     digest, project, room, scope, before,
+                                     transport, transport_actor):
+        project_id = project["project_id"]
+        record = decision.record
+        started = time.monotonic()
+        scan_at = started + ledger.recovery_scan_after_seconds
+        deadline = started + ledger.poll_timeout_seconds
+        effect = None
+        while True:
+            if (record is not None
+                    and record.get("state") == LEDGER_STATE_COMPLETED):
+                return self._ledger_completed_response(
+                    ledger, record, key, receipt, digest, project, room,
+                    scope, before, transport, transport_actor)
+            now = time.monotonic()
+            if effect is None and now >= scan_at:
+                effect = self._ledger_recovery_scan(record, room)
+                if effect is None:
+                    scan_at = now + ledger.recovery_scan_after_seconds
+                else:
+                    break
+            if now >= deadline:
+                if effect is None:
+                    effect = self._ledger_recovery_scan(record, room)
+                break
+            time.sleep(ledger.poll_interval_seconds)
+            try:
+                record = ledger.fetch_record(key, project_id)
+            except (IdempotencyLedgerError, OSError) as exc:
+                return self._ledger_error_response(
+                    key, receipt, digest, project, room, scope, before,
+                    transport, transport_actor, exc)
+        if effect is not None:
+            # Durable facts prove the first attempt's authoritative effect;
+            # bind it to the key so future retries replay without rescan.
+            effect = dict(effect)
+            effect["recovered"] = True
+            try:
+                ledger.complete_recovered(
+                    key=key, project_id=project_id, record=record,
+                    outcome=effect)
+                refreshed = ledger.fetch_record(key, project_id)
+            except (IdempotencyLedgerError, OSError) as exc:
+                return self._ledger_error_response(
+                    key, receipt, digest, project, room, scope, before,
+                    transport, transport_actor, exc)
+            if (refreshed is not None
+                    and refreshed.get("state") == LEDGER_STATE_COMPLETED):
+                return self._ledger_completed_response(
+                    ledger, refreshed, key, receipt, digest, project, room,
+                    scope, before, transport, transport_actor)
+            return self._ledger_in_progress_response(
+                key, receipt, digest, project, room, scope, before,
+                transport, transport_actor, record)
+        # No authoritative effect exists for this key.
+        if decision.kind == LEDGER_DECISION_CONTENT_DIVERGENT:
+            # Never fork different content under one key.  After the stale
+            # threshold a terminal rejection un-bricks the client without
+            # re-execution; the rejection is deliberately NOT recorded as
+            # the key outcome so a late-settling holder stays truthful.
+            if (record is not None
+                    and ledger.record_age_seconds(record)
+                    > ledger.stale_claim_seconds):
+                return self._ledger_mismatch_response(
+                    key, receipt, digest, project, room, scope, before,
+                    transport, transport_actor, record, None, stale=True)
+            return self._ledger_in_progress_response(
+                key, receipt, digest, project, room, scope, before,
+                transport, transport_actor, record)
+        if (record is not None
+                and ledger.record_age_seconds(record)
+                > ledger.stale_claim_seconds):
+            try:
+                new_owner = ledger.take_over(
+                    key=key, project_id=project_id, record=record)
+            except (IdempotencyLedgerError, OSError) as exc:
+                return self._ledger_error_response(
+                    key, receipt, digest, project, room, scope, before,
+                    transport, transport_actor, exc)
+            if new_owner is not None:
+                set_active_claim(ActiveClaim(
+                    ledger=ledger, key=key, project_id=project_id,
+                    owner=new_owner))
+                return None
+        return self._ledger_in_progress_response(
+            key, receipt, digest, project, room, scope, before,
+            transport, transport_actor, record)
+
+    def _ledger_recovery_scan(self, record, room):
+        """Determine from durable facts whether the first attempt produced
+        an authoritative effect.  Mirrors the gateway's existing dedup
+        scans: the candidate store (report_id / evidence content_hash) and
+        the historical ingestion envelopes (written before the canonical
+        commit, so their presence proves a completed commit even when the
+        holder crashed before marking the candidate APPROVED)."""
+        first_receipt_id = record["first_receipt_id"]
+        first_payload_hash = record["first_payload_hash"]
+        project_id = record["project_id"]
+        candidate = None
+        for item in self.write_loop.store.all():
+            if item.get("project_id") != project_id:
+                continue
+            fetch = (item.get("intake_source") or {}).get("fetch") or {}
+            evidence_hash = (item.get("evidence") or {}).get("content_hash")
+            if (fetch.get("report_id") == first_receipt_id
+                    or (item.get("room_id") == room["room_id"]
+                        and evidence_hash == first_payload_hash)):
+                if item.get("status") == "APPROVED":
+                    candidate = item
+                    break
+                if candidate is None:
+                    candidate = item
+        if (candidate is not None
+                and candidate.get("status") == "APPROVED"
+                and not _candidate_incomplete(candidate)):
+            return self._ledger_effect_outcome(
+                record, ingestion_status=INGESTION_ACCEPTED,
+                candidate=candidate, canonical_effect="EXISTING_CANONICAL",
+                reason_code="IDEMPOTENT_REPLAY")
+        historical, _unused = self._historical_ingestion(
+            first_payload_hash, room["room_id"])
+        if historical is not None:
+            status = historical.get("status")
+            if status in ("COMMITTED_CHECKPOINTED", "IDEMPOTENT_REPLAY",
+                          "DUPLICATE_SOURCE"):
+                return self._ledger_effect_outcome(
+                    record, ingestion_status=INGESTION_ACCEPTED,
+                    candidate=candidate,
+                    canonical_effect="EXISTING_HISTORICAL_INGESTION",
+                    reason_code="IDEMPOTENT_REPLAY",
+                    ingestion_id=historical.get("ingestion_id"),
+                    ingestion_status_label=status)
+            if status in _INCOMPLETE_INGESTION_STATUSES:
+                return self._ledger_effect_outcome(
+                    record, ingestion_status=INGESTION_CONFLICT,
+                    candidate=candidate,
+                    canonical_effect="UNKNOWN_REQUIRES_RECONCILIATION",
+                    reason_code="HISTORICAL_INGESTION_INCOMPLETE",
+                    ingestion_id=historical.get("ingestion_id"),
+                    ingestion_status_label=status)
+        if candidate is not None and _candidate_incomplete(candidate):
+            return self._ledger_effect_outcome(
+                record, ingestion_status=INGESTION_CONFLICT,
+                candidate=candidate,
+                canonical_effect="UNKNOWN_REQUIRES_RECONCILIATION",
+                reason_code="CANDIDATE_INCOMPLETE_RECONCILIATION")
+        # A non-approved candidate (DETECTED / READY_FOR_REVIEW / STALE /
+        # FAILED / PREPARED-without-envelope) carries no canonical effect.
+        return None
+
+    @staticmethod
+    def _ledger_effect_outcome(record, *, ingestion_status, candidate,
+                               canonical_effect, reason_code,
+                               ingestion_id=None,
+                               ingestion_status_label=None):
+        outcome = {
+            "transport_status": TRANSPORT_OK,
+            "ingestion_status": ingestion_status,
+            "reason_code": reason_code,
+            "receipt_id": record["first_receipt_id"],
+            "receipt_digest": record["normalized_digest"],
+            "candidate_id": (candidate or {}).get("candidate_id"),
+            "candidate_status": (candidate or {}).get("status"),
+            "canonical_effect": canonical_effect,
+            "canonical_revision": None,
+            "approved_by": (candidate or {}).get("approved_by"),
+        }
+        if ingestion_id is not None:
+            outcome["existing_ingestion_id"] = ingestion_id
+            outcome["existing_ingestion_status"] = ingestion_status_label
+        return outcome
+
+    def _ledger_completed_response(self, ledger, record, key, receipt,
+                                   digest, project, room, scope, before,
+                                   transport, transport_actor):
+        try:
+            outcome = ledger.decode_outcome(record)
+        except IdempotencyLedgerError as exc:
+            return self._ledger_error_response(
+                key, receipt, digest, project, room, scope, before,
+                transport, transport_actor, exc)
+        if record["normalized_digest"] != digest:
+            return self._ledger_mismatch_response(
+                key, receipt, digest, project, room, scope, before,
+                transport, transport_actor, record, outcome)
+        return self._ledger_replay_response(
+            key, receipt, digest, project, room, scope, before, transport,
+            transport_actor, outcome, source="LEDGER", recovered=False)
+
+    def _ledger_replay_response(self, key, receipt, digest, project, room,
+                                scope, before, transport, transport_actor,
+                                outcome, *, source, recovered):
+        body = self._base(
+            receipt=receipt, digest=digest, project=project, room=room,
+            canonical_revision=(outcome.get("canonical_revision")
+                                or before["revision"]),
+            transport_status=(outcome.get("transport_status")
+                              or TRANSPORT_OK),
+            ingestion_status=outcome.get("ingestion_status"),
+            reason_code="IDEMPOTENT_REPLAY",
+            candidate={"candidate_id": outcome.get("candidate_id"),
+                       "status": outcome.get("candidate_status")},
+            idempotent_replay=True,
+            canonical_effect=(outcome.get("canonical_effect") or "NONE"))
+        if outcome.get("handoff_snapshot") is not None:
+            body["handoff_snapshot"] = outcome["handoff_snapshot"]
+        if outcome.get("approved_by"):
+            body["approved_by"] = outcome["approved_by"]
+        if outcome.get("existing_ingestion_id") is not None:
+            body["existing_ingestion_id"] = outcome["existing_ingestion_id"]
+            body["existing_ingestion_status"] = outcome.get(
+                "existing_ingestion_status")
+        body["idempotency"] = {
+            "key": key,
+            "source": source,
+            "state": "COMPLETED",
+            "original_receipt_id": outcome.get("receipt_id"),
+            "original_receipt_digest": outcome.get("receipt_digest"),
+        }
+        if recovered or outcome.get("recovered"):
+            body["idempotency"]["recovered"] = True
+        body["candidate_created"] = False
+        return self._ledger_finalize_body(
+            body, receipt, project, scope, before, transport,
+            transport_actor, canonical_write=False)
+
+    def _ledger_mismatch_response(self, key, receipt, digest, project, room,
+                                  scope, before, transport, transport_actor,
+                                  record, outcome, stale=False):
+        if stale:
+            reason_code = "IDEMPOTENCY_KEY_STALE_CONTENT_MISMATCH"
+            message = ("the unsettled first attempt for this key used "
+                       "different content and left no authoritative effect; "
+                       "submit the new content under a new key")
+            original = {"receipt_id": record["first_receipt_id"],
+                        "state": "CLAIMED_NO_EFFECT"}
+        else:
+            reason_code = "IDEMPOTENCY_PAYLOAD_MISMATCH"
+            message = ("this idempotency key was already completed with "
+                       "different content; the original effect stands; use "
+                       "a new key for new content")
+            original = outcome or {"receipt_id": record["first_receipt_id"]}
+        body = self._base(
+            receipt=receipt, digest=digest, project=project, room=room,
+            canonical_revision=before["revision"],
+            transport_status=TRANSPORT_OK,
+            ingestion_status=INGESTION_REJECTED,
+            reason_code=reason_code,
+            canonical_effect="NONE",
+            message=message)
+        body["idempotency"] = {
+            "key": key,
+            "state": record.get("state"),
+            "original_outcome": original,
+        }
+        body["candidate_created"] = False
+        return self._ledger_finalize_body(
+            body, receipt, project, scope, before, transport,
+            transport_actor, canonical_write=False)
+
+    def _ledger_conflict_response(self, key, receipt, digest, project, room,
+                                  scope, before, transport, transport_actor,
+                                  record):
+        body = self._base(
+            receipt=receipt, digest=digest, project=project, room=room,
+            canonical_revision=before["revision"],
+            transport_status=TRANSPORT_OK,
+            ingestion_status=INGESTION_REJECTED,
+            reason_code="IDEMPOTENCY_KEY_CONFLICT",
+            canonical_effect="NONE",
+            message=("this idempotency key is bound to a different actor "
+                     "binding; the first submission wins"))
+        body["idempotency"] = {
+            "key": key,
+            "state": record.get("state"),
+            "bound_actor_binding": record["actor_binding"],
+        }
+        body["candidate_created"] = False
+        return self._ledger_finalize_body(
+            body, receipt, project, scope, before, transport,
+            transport_actor, canonical_write=False)
+
+    def _ledger_in_progress_response(self, key, receipt, digest, project,
+                                     room, scope, before, transport,
+                                     transport_actor, record):
+        body = self._base(
+            receipt=receipt, digest=digest, project=project, room=room,
+            canonical_revision=before["revision"],
+            transport_status=TRANSPORT_RETRYABLE,
+            ingestion_status=None,
+            reason_code="SUBMISSION_IN_PROGRESS",
+            canonical_effect="NONE",
+            message=("another attempt holds this idempotency key and has "
+                     "not settled; the effect, if any, will be reconciled "
+                     "from durable facts on retry"))
+        body["idempotency"] = {
+            "key": key,
+            "source": "LEDGER",
+            "state": (record or {}).get("state", "CLAIMED"),
+        }
+        body["candidate_created"] = False
+        return self._ledger_finalize_body(
+            body, receipt, project, scope, before, transport,
+            transport_actor, canonical_write=False)
+
+    def _ledger_error_response(self, key, receipt, digest, project, room,
+                               scope, before, transport, transport_actor,
+                               exc):
+        body = self._base(
+            receipt=receipt, digest=digest, project=project, room=room,
+            canonical_revision=before["revision"],
+            transport_status=TRANSPORT_RETRYABLE,
+            ingestion_status=None,
+            reason_code="IDEMPOTENCY_LEDGER_UNAVAILABLE",
+            canonical_effect="NONE",
+            message="idempotency ledger unavailable: %s" % (exc,))
+        body["idempotency"] = {"key": key, "state": "UNAVAILABLE"}
+        body["candidate_created"] = False
+        return self._ledger_finalize_body(
+            body, receipt, project, scope, before, transport,
+            transport_actor, canonical_write=False)
+
+    def _ledger_finalize_body(self, body, receipt, project, scope, before,
+                              transport, transport_actor, canonical_write):
+        policy = self._bind_policy_actor(
+            self.policy.evaluate("receipt.submit", scope=scope),
+            transport_actor)
+        body["policy"] = policy
+        result = {
+            "transport_status": body.get("transport_status"),
+            "ingestion_status": body.get("ingestion_status"),
+            "reason_code": body.get("reason_code"),
+            "candidate_id": body.get("candidate_id"),
+            "canonical_write": canonical_write,
+            "idempotency_key": (body.get("idempotency") or {}).get("key"),
+        }
+        try:
+            body["audit_receipt"] = self.audit.record(
+                action="receipt.submit", project=project, scope=scope,
+                input_reference="receipt:%s" % receipt["receipt_id"],
+                policy=policy, canonical_before=before,
+                canonical_after=before, result=result,
+                actor=self._audit_actor(transport_actor))
+        except Exception as exc:
+            body["warnings"].append(
+                "Ledger audit append pending (%s)." % type(exc).__name__)
+        return self._stamp_identity(
+            body, receipt, transport_actor, transport, policy)
 
     def _emit_goal_ledger(self, candidate, receipt, event_types):
         """Ledger failure never rolls back receipt/candidate/canonical effects."""
