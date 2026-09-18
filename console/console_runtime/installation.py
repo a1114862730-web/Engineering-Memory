@@ -5,6 +5,8 @@ registry. Its record owns desired configuration and pending intent only. Task,
 process and listener observations are never committed as a second RUNNING truth.
 """
 from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 import argparse
 import copy
 import json
@@ -14,6 +16,7 @@ import sys
 import tempfile
 import time
 import uuid
+import threading
 
 from runtime.writer_lock import WriterLock, WriterAlreadyActiveError
 from . import artifact_verification as artifacts
@@ -29,6 +32,155 @@ RUNTIME_RECORD = "incarnation.json"
 TASK = "EMH-MCP-Gateway"
 RUNTIME_RECORD_V2 = "controller-child.json"
 LAUNCH_INTENT = "launch-intent.json"
+ROLLOUT_STAGES = frozenset(("guard_prepared", "writers_suppressed", "cold_pending_reboot",
+    "cold_recovered", "controller_task_migrated", "activation_pending", "waiting_g3",
+    "first_write_admission_open", "first_write_attempt_bound", "first_write_resolved",
+    "containment", "rollback_pre_write", "rollback_post_write", "legacy_ready"))
+_ATTEMPT = ContextVar("emh_gateway_first_write_attempt", default=None)
+
+
+def _execution_identity():
+    import asyncio
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    return (os.getpid(), threading.get_ident(), id(task) if task else None)
+
+
+def gateway_request_boundary(function):
+    """A fresh request cannot inherit a permit, including nested submits."""
+    @wraps(function)
+    def bounded(*args, **kwargs):
+        token = _ATTEMPT.set(None)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _ATTEMPT.reset(token)
+    return bounded
+
+
+def first_write_token(path):
+    from .candidate_store_maintenance import observe_store
+    from .candidate_store import CandidateStore
+    import io
+    observed = observe_store(path)
+    raw = Path(path).read_bytes()
+    if artifacts.digest_bytes(raw) != observed["sha256"]:
+        raise InstallationError("STORE_OBSERVATION_CHANGED")
+    if observed["physical_class"] in ("CORRUPT", "PARTIAL_TAIL", "LEGACY_NONCANONICAL_FINAL_ROW"):
+        raise InstallationError("FIRST_WRITE_STORE_NOT_VALID")
+    decoded = CandidateStore._decode_snapshot(io.BytesIO(raw))
+    return {"store_file_identity": observed["file_identity"], "sha256": observed["sha256"],
+        "bytes": len(raw), "rows": len(raw.splitlines()), "physical_class": observed["physical_class"],
+        "last_sequence": decoded[1], "last_record_digest": decoded[2]}
+
+
+def first_write_request_gate(path):
+    """Reject a later Gateway request before its replay path can do any work."""
+    root = Path(os.environ.get("EMH_CONTROL_ROOT") or default_control_root())
+    if not root.exists():
+        return
+    with windows.path_guard(root):
+        record = Installation(root, scheduler=object()).read()
+    if (not record or record["version"] != VERSION_V2
+            or windows.path_key(path) != windows.path_key(record["guard"]["production"]["path"])):
+        return
+    pending = record["pending"]
+    if pending and pending["kind"] == "rollout":
+        permit = pending["retirement"].get("first_write")
+        if permit and permit["bound_attempt_id"]:
+            raise InstallationError("FIRST_WRITE_ATTEMPT_ALREADY_BOUND")
+        if pending["stage"] != "first_write_admission_open":
+            raise InstallationError("PRODUCTION_WRITE_BLOCKED")
+
+
+def validate_rollout(pending):
+    if (set(pending) != {"id", "kind", "stage", "before", "target", "retirement"}
+            or not _identifier(pending["id"]) or pending["stage"] not in ROLLOUT_STAGES):
+        raise InstallationError("CONTROL_ROLLOUT_INVALID")
+    validate_selection(pending["before"])
+    validate_selection(pending["target"])
+    details = pending["retirement"]
+    if not isinstance(details, dict) or set(details) - {
+            "boot_before", "boot_after", "source_root", "task_before", "task_target",
+            "suppressed", "first_write", "legacy_runtime", "execution_card", "old_artifact"}:
+        raise InstallationError("CONTROL_ROLLOUT_INVALID")
+    permit = details.get("first_write")
+    if permit is not None:
+        if (not isinstance(permit, dict) or set(permit) != {"rollout_operation_id",
+                "expected_request_fingerprint", "bound_attempt_id", "receipt_id", "before_store_token"}
+                or permit["rollout_operation_id"] != pending["id"]
+                or not artifacts.valid_digest(permit["expected_request_fingerprint"])
+                or not isinstance(permit["before_store_token"], dict)
+                or permit["bound_attempt_id"] is not None and not isinstance(permit["bound_attempt_id"], str)):
+            raise InstallationError("FIRST_WRITE_PERMIT_INVALID")
+        before = permit["before_store_token"]
+        if (set(before) != {"store_file_identity", "sha256", "bytes", "rows", "physical_class",
+                            "last_sequence", "last_record_digest"}
+                or not artifacts.valid_digest(before["sha256"])
+                or not isinstance(before["store_file_identity"], list) or len(before["store_file_identity"]) != 2
+                or any(type(before[key]) is not int or before[key] < 0 for key in ("bytes", "rows", "last_sequence"))
+                or before["physical_class"] != "PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT"
+                or before["last_record_digest"] is not None and not artifacts.valid_digest(before["last_record_digest"])):
+            raise InstallationError("FIRST_WRITE_BEFORE_TOKEN_INVALID")
+    if pending["stage"].startswith("first_write_") and permit is None:
+        raise InstallationError("FIRST_WRITE_PERMIT_REQUIRED")
+    if pending["stage"] == "first_write_attempt_bound" and not permit["bound_attempt_id"]:
+        raise InstallationError("FIRST_WRITE_ATTEMPT_REQUIRED")
+
+
+@contextmanager
+def gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
+    """Bind the existing Gateway audit intent exactly once, before business writes.
+
+    No public Receipt field or environment variable supplies the attempt. The
+    request boundary owns this scope; children in another task/thread fail closed.
+    """
+    root = Path(os.environ.get("EMH_CONTROL_ROOT") or default_control_root())
+    manager = None
+    context = None
+    if root.exists():
+        manager = Installation(root, scheduler=object())
+        with windows.path_guard(root):
+            record = manager.read()
+        if record and record["version"] == VERSION_V2 and (
+                windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
+                or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True):
+            pending = record["pending"]
+            if pending and pending["kind"] == "rollout":
+                with manager.locked(timeout=10):
+                    record = manager.read()
+                    pending = record["pending"]
+                    permit = pending["retirement"].get("first_write")
+                    if permit and permit["bound_attempt_id"] is not None:
+                        raise InstallationError("FIRST_WRITE_ATTEMPT_ALREADY_BOUND")
+                    if (record["guard"]["mode"] != "V2_WRITABLE"
+                            or pending["stage"] != "first_write_admission_open" or not permit
+                            or permit["expected_request_fingerprint"] != fingerprint):
+                        raise InstallationError("PRODUCTION_WRITE_BLOCKED")
+                    with manager.store_exclusive(record, first_write=True):
+                        if first_write_token(path) != permit["before_store_token"]:
+                            raise InstallationError("FIRST_WRITE_BEFORE_CHANGED")
+                        if not isinstance(attempt.get("audit_id"), str) or not attempt["audit_id"]:
+                            raise InstallationError("GATEWAY_AUDIT_ATTEMPT_REQUIRED")
+                        permit["bound_attempt_id"] = attempt["audit_id"]
+                        permit["receipt_id"] = receipt_id
+                        pending["stage"] = "first_write_attempt_bound"
+                        record["guard"]["revision"] += 1
+                        manager.save(record)
+                        context = {"audit_attempt_id": attempt["audit_id"],
+                            "rollout_operation_id": pending["id"], "request_fingerprint": fingerprint,
+                            "receipt_identity": receipt_id, "execution": _execution_identity()}
+    token = _ATTEMPT.set(context)
+    try:
+        yield context
+    finally:
+        _ATTEMPT.reset(token)
+        if context is not None:
+            # Publication closes admission before drain. A crashed request leaves
+            # its one-shot binding durable; another attempt cannot take it over.
+            manager.block_writes(lock_timeout=10)
 
 
 class InstallationError(RuntimeError):
@@ -168,10 +320,22 @@ def candidate_mutation_context(path):
         if record["version"] != VERSION_V2:
             raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
         guard = record["guard"]
-        if guard["mode"] != "V2_WRITABLE" or record["pending"] is not None:
+        pending = record["pending"]
+        first_write = None
+        if pending and pending["kind"] == "rollout" and pending["stage"] == "first_write_attempt_bound":
+            permit = pending["retirement"]["first_write"]
+            attempt = _ATTEMPT.get()
+            if (attempt is not None and attempt["execution"] == _execution_identity()
+                    and attempt["audit_attempt_id"] == permit["bound_attempt_id"]
+                    and attempt["rollout_operation_id"] == pending["id"] == permit["rollout_operation_id"]
+                    and attempt["request_fingerprint"] == permit["expected_request_fingerprint"]
+                    and attempt["receipt_identity"] == permit["receipt_id"]):
+                first_write = dict(attempt)
+        if guard["mode"] != "V2_WRITABLE" or pending is not None and first_write is None:
             raise InstallationError("PRODUCTION_WRITE_BLOCKED")
         return {**binding, "control_root": str(root), "revision": guard["revision"],
-                "selection_id": selected["selection_id"], "mode": guard["mode"]}
+                "selection_id": selected["selection_id"], "mode": guard["mode"],
+                **({"first_write": first_write} if first_write is not None else {})}
 
 
 def validate_guard(record):
@@ -197,6 +361,9 @@ def validate_guard(record):
                 or operation["expected_physical_class"] != "PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT"
                 or not isinstance(operation["before"], dict)):
             raise InstallationError("CONTROL_GUARD_OPERATION_INVALID")
+        pending = record.get("pending")
+        if pending and pending.get("kind") == "rollout" and operation["id"] != pending["id"]:
+            raise InstallationError("ROLLOUT_OPERATION_IDENTITY_CONFLICT")
 
 
 def recovery_decision(record, facts):
@@ -412,6 +579,553 @@ class Installation:
             raise InstallationError("ABSOLUTE_CONTROL_ROOT_REQUIRED")
         self.scheduler = scheduler if scheduler is not None else windows.Scheduler()
 
+    def _rollout(self, operation_id, expected_revision=None):
+        record = self.read()
+        if (not record or record["version"] != VERSION_V2 or not record["pending"]
+                or record["pending"]["kind"] != "rollout" or record["pending"]["id"] != operation_id):
+            raise InstallationError("ROLLOUT_OPERATION_IDENTITY_CONFLICT")
+        if expected_revision is not None and record["guard"]["revision"] != expected_revision:
+            raise InstallationError("CONTROL_REVISION_CONFLICT")
+        return record
+
+    def _carrier(self, controller):
+        root = _roots(controller).install_root
+        if (Path(__file__).resolve() != root / "console" / "console_runtime" / "installation.py"
+                or Path(sys.executable).resolve() not in (root / "python.exe", root / "pythonw.exe")):
+            raise InstallationError("PROTECTED_CONTROLLER_CARRIER_REQUIRED")
+        self._verify(controller)
+
+    def materialize_reviewed_artifact(self, *, archive, archive_sha256, manifest_sha256,
+                                      operation_id, execution_card):
+        import subprocess
+        card = execution_card
+        if (not _identifier(operation_id) or not isinstance(card, dict)
+                or set(card) != {"operation_id", "action", "source_root", "commit", "tree"}
+                or card["operation_id"] != operation_id
+                or card["action"] != "materialize-reviewed-artifact"):
+            raise InstallationError("MATERIALIZATION_CARRIER_BINDING_REQUIRED")
+        source = Path(card["source_root"])
+        if (Path(__file__).resolve() != source / "console" / "console_runtime" / "installation.py"
+                or Path(sys.executable).resolve() != source / ".venv" / "Scripts" / "python.exe"):
+            raise InstallationError("REVIEWED_SOURCE_CARRIER_MISMATCH")
+        def git(*args):
+            return subprocess.run(["git", "-C", str(source), *args], check=True,
+                capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
+        if (git("branch", "--show-current") != "master"
+                or git("rev-parse", "HEAD") != card["commit"] or git("rev-parse", "HEAD^{tree}") != card["tree"]
+                or git("diff", "--name-only", "HEAD") or git("diff", "--cached", "--name-only")):
+            raise InstallationError("REVIEWED_SOURCE_CARRIER_DIRTY_OR_CHANGED")
+        manifest = artifacts.verify_archive(archive, archive_sha256=archive_sha256, manifest_sha256=manifest_sha256)
+        if (manifest.get("source", {}).get("commit") != card["commit"]
+                or manifest.get("source", {}).get("tree") != card["tree"]):
+            raise InstallationError("REVIEWED_ARTIFACT_SOURCE_MISMATCH")
+        with self.locked(create=True):
+            parent = self.root / "artifacts"
+            if not parent.exists():
+                windows.protect_new_directory(parent)
+            target = artifacts.materialize(archive, archive_sha256=archive_sha256,
+                manifest_sha256=manifest_sha256, destination_parent=parent)
+        return {"status": "MATERIALIZED", "path": str(target), "closure": "PASS",
+            "selection_mutated": False, "task_mutated": False, "application_started": False}
+
+    def prepare_v2_rollout(self, *, operation_id, expected_v1_sha256, expected_selection_id,
+                           old_artifact, controller_artifact, application_artifact,
+                           production, source_root, execution_card):
+        if not _identifier(operation_id):
+            raise InstallationError("ROLLOUT_OPERATION_IDENTITY_REQUIRED")
+        with self.locked():  # Deliberately no runtime-owner: old V1 may still own it.
+            record = self.read()
+            if (not record or record["version"] != VERSION or record["pending"]
+                    or record["current"]["selection_id"] != expected_selection_id
+                    or artifacts.digest_file(self.root / RECORD) != expected_v1_sha256
+                    or record["current"]["artifact"] != old_artifact):
+                raise InstallationError("EXPECTED_V1_BINDING_CONFLICT")
+            before = copy.deepcopy(record["current"])
+            if production != {"role": "production", **production_binding(before)}:
+                raise InstallationError("PRODUCTION_BINDING_CONFLICT")
+            if not Path(source_root).is_absolute() or not isinstance(execution_card, str) or not execution_card:
+                raise InstallationError("EXECUTION_CARD_BINDING_REQUIRED")
+            def target(identity):
+                value = copy.deepcopy(before)
+                value["artifact"] = identity
+                value["selection_id"] = uuid.uuid4().hex
+                for key in ("install_root", "resource_root"):
+                    value["roots"][key] = str(self.root / "artifacts" / identity["archive_sha256"])
+                validate_selection(value)
+                self._verify(value)
+                return value
+            controller, application = target(controller_artifact), target(application_artifact)
+            self._carrier(controller)
+            if application_write_mode(application) != "V2_WRITABLE":
+                raise InstallationError("V2_APPLICATION_REQUIRED")
+            xml = self._xml(controller)
+            target_identity = self.scheduler.plan(xml)["identity"]
+            record["version"] = VERSION_V2
+            record["guard"] = {"controller": controller, "production": production_binding(before),
+                "mode": "WRITE_BLOCKED", "revision": 1, "operation": None}
+            record["pending"] = {"id": operation_id, "kind": "rollout", "stage": "guard_prepared",
+                "before": before, "target": application, "retirement": {
+                    "boot_before": windows.boot_identity(), "source_root": source_root,
+                    "task_before": before["task_identity"], "task_target": target_identity,
+                    "suppressed": {}, "legacy_runtime": read_record(self.root / RUNTIME_RECORD),
+                    "execution_card": execution_card, "old_artifact": old_artifact}}
+            validate_rollout(record["pending"])
+            validate_guard(record)
+            self.save(record)
+        return {"status": "GUARD_PREPARED", "operation_id": operation_id,
+            "application_start": False, "task_mutation": False}
+
+    def _rollout_health(self, record):
+        # Health is read-only, over the same authority roots as the owned child.
+        from .health import build_projection_health
+        roots = _roots(record["current"])
+        health = build_projection_health(str(roots.data_root / "canonical-main"),
+            str(roots.data_root / "readmodel" / "generated-v0.1"))
+        if (health.get("sqlite") != "CURRENT_AT_CHECKPOINT"
+                or health.get("fts") != "CURRENT_AT_PROJECTION"
+                or (health.get("read_model") or {}).get("status") != "OK"):
+            raise InstallationError("ROLLOUT_HEALTH_NOT_PROVEN")
+        return health
+
+    def rollout_report(self, record):
+        from .candidate_store_maintenance import observe_store
+        pending, guard = record["pending"], record["guard"]
+        stage = pending["stage"]
+        action = {"guard_prepared": "suppress-writers", "cold_pending_reboot": "recover-cold",
+            "cold_recovered": "migrate-controller-task", "controller_task_migrated": "activate",
+            "waiting_g3": "admit-first-write", "first_write_admission_open": "contain",
+            "first_write_attempt_bound": "contain", "containment": "rollback",
+            "rollback_post_write": "rollback"}.get(stage)
+        gate = {"cold_pending_reboot": "G2", "waiting_g3": "G3"}.get(stage)
+        effect = "WAITING_HUMAN_GATE" if gate else "BEFORE_MATCH"
+        if stage == "cold_recovered":
+            details = pending["retirement"]
+            effect = windows.task_migration_effect(self.scheduler.observe(record["current"]["task_name"]),
+                details["task_before"], details["task_target"])
+            if effect == "UNKNOWN_EFFECT":
+                effect, action = "BLOCKED_BY_IDENTITY", None
+        if guard["operation"] is not None:
+            from .candidate_store_maintenance import observe_store, replacement_effect
+            operation = guard["operation"]
+            classified = replacement_effect(operation["before"], operation["expected_after_sha256"],
+                observe_store(guard["production"]["path"]))
+            effect = {"UNCHANGED_BEFORE": "BEFORE_MATCH", "EXPECTED_AFTER": "TARGET_MATCH",
+                "EFFECT_ALREADY_SATISFIED": "TARGET_MATCH", "UNKNOWN_EFFECT": "UNKNOWN_EFFECT"}[classified]
+            if effect == "UNKNOWN_EFFECT":
+                action = None
+        if stage == "containment" and any(read_record(self.root / name) is not None
+                for name in (RUNTIME_RECORD, RUNTIME_RECORD_V2, LAUNCH_INTENT)):
+            action = "recover-control"
+        if action in ("activate", "admit-first-write", "rollback"):
+            from .candidate_store_maintenance import observe_store
+            physical = observe_store(guard["production"]["path"])["physical_class"]
+            if physical in ("PARTIAL_TAIL", "CORRUPT", "LEGACY_NONCANONICAL_FINAL_ROW"):
+                effect, action = "BLOCKED_BY_PHYSICAL_STORE", None
+        runtime, health = None, None
+        ready_g3 = False
+        if stage == "waiting_g3":
+            runtime = self.observe_v2(record)
+            if runtime["status"] == "RUNNING" and guard["mode"] == "V2_WRITABLE":
+                try:
+                    health = self._rollout_health(record)
+                    ready_g3 = action == "admit-first-write" and self.read() == record
+                except (InstallationError, OSError, ValueError):
+                    health = {"status": "NOT_PROVEN"}
+            if not ready_g3:
+                effect, action, gate = "BLOCKED_BY_IDENTITY", "contain", None
+        return {"status": "READY_WAITING_G3" if ready_g3 else "ROLLOUT_PENDING",
+            "operation_id": pending["id"], "rollout_kind": "rollout", "stage": stage,
+            "write_mode": guard["mode"], "control_revision": guard["revision"],
+            "control_sha256": artifacts.digest_file(self.root / RECORD),
+            "before_effect": pending["before"]["artifact"], "target_effect": pending["target"]["artifact"],
+            "effect_classification": effect, "allowed_next_action": action,
+            "physical_store": observe_store(guard["production"]["path"]),
+            "runtime": runtime, "health": health,
+            "candidate_writes": "REQUEST_BOUND_ONLY" if stage == "first_write_attempt_bound"
+                and guard["mode"] == "V2_WRITABLE" else "DENIED",
+            "task_definition": {"before": pending["retirement"].get("task_before"),
+                                "target": pending["retirement"].get("task_target")},
+            "forbidden_actions": ["select-v1", "abort-to-v1", "automatic-restart", "automatic-resubmit"],
+            "human_gate": gate, "first_write_effect": self.first_write_effect(record)}
+
+    def first_write_effect(self, record):
+        try:
+            return self._first_write_effect(record)
+        except (OSError, ValueError, KeyError, TypeError, InstallationError):
+            return "UNKNOWN_EFFECT"
+
+    def _first_write_effect(self, record):
+        from .candidate_store import CandidateStore
+        from .candidate_store_maintenance import observe_store
+        pending = record["pending"]
+        permit = pending["retirement"].get("first_write")
+        if not permit:
+            return "ATTEMPT_NOT_BOUND"
+        path = Path(record["guard"]["production"]["path"])
+        actual = observe_store(path)
+        before = permit["before_store_token"]
+        if not permit["bound_attempt_id"]:
+            return "ATTEMPT_NOT_BOUND" if actual["sha256"] == before["sha256"] else "UNEXPECTED_COMPETING_EFFECT"
+        roots = _roots(record["current"])
+        audit_path = ((roots.runtime_root / "gateway-audit") if record["current"]["layout"] == "legacy"
+                      else roots.data_root / "audit") / "receipts.jsonl"
+        from runtime.jcs import jcs_sha256_hex
+        intents = []
+        with audit_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                row = json.loads(line)
+                if row.get("audit_id") == permit["bound_attempt_id"]:
+                    digest = row.pop("receipt_digest", None)
+                    if (digest != jcs_sha256_hex(row) or row.get("action") != "receipt.submit"
+                            or row.get("metadata", {}).get("audit_phase") != "INTENT"
+                            or row.get("input_reference") != "receipt:" + permit["receipt_id"]):
+                        return "UNKNOWN_EFFECT"
+                    intents.append(row)
+        if len(intents) != 1:
+            return "UNKNOWN_EFFECT"
+        if actual["sha256"] == before["sha256"]:
+            return "ATTEMPT_BOUND_NO_PHYSICAL_EFFECT"
+        if actual["physical_class"] != "V2_OR_MIXED_VALID_CHAIN":
+            return "UNKNOWN_EFFECT"
+        raw = path.read_bytes()
+        if (artifacts.digest_bytes(raw[:before["bytes"]]) != before["sha256"]
+                or actual["sha256"] != artifacts.digest_bytes(raw)):
+            return "UNEXPECTED_COMPETING_EFFECT"
+        rows = [json.loads(line) for line in raw[before["bytes"]:].splitlines()]
+        matches = CandidateStore(path, read_only=True).by_receipt_id(permit["receipt_id"])
+        if (len(matches) != 1 or not rows
+                or matches[0].get("evidence", {}).get("content_hash") != permit["expected_request_fingerprint"]
+                or any(row.get("candidate_id") != matches[0]["candidate_id"]
+                       or ((row.get("intake_source") or {}).get("fetch") or {}).get("report_id") != permit["receipt_id"]
+                       for row in rows)):
+            return "UNEXPECTED_COMPETING_EFFECT"
+        # Product effect needs an exact canonical lookup; a status field alone
+        # is deliberately insufficient to claim Canonical acceptance.
+        if matches[0].get("canonical_refs"):
+            from .canonical import CanonicalSession
+            from ingestion.receipt import load_receipt
+            roots = _roots(record["current"])
+            refs = matches[0]["canonical_refs"]
+            ingestion = load_receipt(str(roots.data_root / "canonical-main" / "ingestion"), refs["ingestion_id"])
+            if (not ingestion or ingestion.get("envelope", {}).get("source_content_hash")
+                    != permit["expected_request_fingerprint"]):
+                return "UNKNOWN_EFFECT"
+            with CanonicalSession(str(roots.data_root / "canonical-main")) as canonical:
+                entity_id = refs.get("memory_id")
+                if entity_id and canonical.get_entity(entity_id):
+                    return "ATTEMPT_BOUND_PRODUCT_EFFECT"
+        return "ATTEMPT_BOUND_PHYSICAL_EFFECT"
+
+    def _real_old_gate(self, selection, payload):
+        """The exact old artifact writes ONLY a byte-exact private scratch copy."""
+        import subprocess
+        from .candidate_store_maintenance import scan_bytes
+        from .candidate_store import CandidateStore
+        root = _roots(selection).install_root
+        with windows.path_guard(root):
+            manifest = artifacts.verify_directory(root, manifest_sha256=selection["artifact"]["manifest_sha256"])
+            if manifest.get("source", {}).get("commit") != "b9c7e7af4f897c4753c4594625639e8a400c33a7":
+                raise InstallationError("EXACT_B9C_ARTIFACT_REQUIRED")
+            expected = root / "console" / "console_runtime" / "candidate_store.py"
+            # A public create in b9c invokes its old full-save implementation.
+            script = """import hashlib,json,pathlib,sys
+import console_runtime.candidate_store as module
+root, name, digest = sys.argv[1:]
+assert pathlib.Path(module.__file__).resolve() == pathlib.Path(root)/'console'/'console_runtime'/'candidate_store.py'
+path = pathlib.Path(name)
+assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+store = module.CandidateStore(str(path))
+before = store.all()
+saves = []
+original = store._save
+def save():
+    saves.append(True)
+    return original()
+store._save = save
+result = store.create(candidate_type='RUNTIME_OBSERVATION', project_id='project:m7-isolated', room_id='room:m7-isolated', claim='isolated old writer compatibility probe', claim_domain='INTERPRETATION', evidence={'source':'isolated'})
+assert len(saves) == 1
+assert len(store.all()) == len(before) + 1
+print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candidate_id':result['candidate_id'],'full_saves':len(saves)}))
+"""
+            with tempfile.TemporaryDirectory(prefix="emh-m7-real-old-") as directory:
+                probe = Path(directory) / "candidates.jsonl"
+                probe.write_bytes(payload)
+                before_records = CandidateStore(probe, read_only=True).all()
+                result = subprocess.run([str(root / "python.exe"), "-I", "-B", "-c", script,
+                    str(root), str(probe), artifacts.digest_bytes(payload)], cwd=directory,
+                    capture_output=True, text=True, timeout=60,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if result.returncode != 0:
+                    raise InstallationError("REAL_OLD_MUTATION_GATE_FAILED")
+                evidence = json.loads(result.stdout)
+                if windows.path_key(evidence.get("module", "")) != windows.path_key(expected):
+                    raise InstallationError("REAL_OLD_MODULE_PROVENANCE_FAILED")
+                if not scan_bytes(probe.read_bytes())["legacy_safe"]:
+                    raise InstallationError("REAL_OLD_FULL_SAVE_NOT_LEGACY_SAFE")
+                reopened = CandidateStore(probe, read_only=True).all()
+                preserved = [item for item in reopened if item["candidate_id"] != evidence["candidate_id"]]
+                if preserved != before_records or len(reopened) != len(before_records) + 1:
+                    raise InstallationError("REAL_OLD_LOGICAL_ROUNDTRIP_FAILED")
+        return {"status": "PASS", "input_sha256": artifacts.digest_bytes(payload), "full_saves": 1}
+
+    def _rollback_rollout(self, record):
+        from . import candidate_store_maintenance as maintenance
+        pending, guard = record["pending"], record["guard"]
+        if (guard["mode"] not in ("WRITE_BLOCKED", "RECOVERY_REQUIRED")
+                or self.observe_v2(record)["status"] != "INSTALLED_STOPPED"):
+            raise InstallationError("ROLLBACK_REQUIRES_STOPPED_BLOCKED")
+        self._assert_no_runtime_owner()
+        old = copy.deepcopy(pending["before"])
+        old["task_identity"] = guard["controller"]["task_identity"]
+        self._verify(old)
+        old_manifest = artifacts.verify_directory(_roots(old).install_root,
+            manifest_sha256=old["artifact"]["manifest_sha256"])
+        if old_manifest.get("source", {}).get("commit") != "b9c7e7af4f897c4753c4594625639e8a400c33a7":
+            raise InstallationError("EXACT_B9C_ARTIFACT_REQUIRED")
+        path = Path(guard["production"]["path"])
+        try:
+            if guard["mode"] == "RECOVERY_REQUIRED":
+                if not guard["operation"] or pending["stage"] != "rollback_post_write":
+                    raise InstallationError("ROLLBACK_RECOVERY_BINDING_REQUIRED")
+                guard["mode"] = "WRITE_BLOCKED"
+                guard["revision"] += 1
+                self.save(record)
+            with self.store_exclusive(record) as lock:
+                before = maintenance.observe_store(path)
+                recovering = guard["operation"]
+                if recovering is not None:
+                    effect = maintenance.replacement_effect(recovering["before"], recovering["expected_after_sha256"], before)
+                    if recovering["id"] != pending["id"] or effect == "UNKNOWN_EFFECT":
+                        raise InstallationError("ROLLBACK_REPLACE_EFFECT_UNKNOWN")
+                    if before["physical_class"] == maintenance.PURE_LEGACY:
+                        payload = path.read_bytes()
+                        self._real_old_gate(old, payload)
+                        if maintenance.observe_store(path) != before:
+                            raise InstallationError("PRODUCTION_CHANGED_DURING_OLD_PROBE")
+                        guard["operation"] = None
+                if before["physical_class"] == maintenance.PURE_LEGACY and recovering is None:
+                    pending["stage"] = "rollback_pre_write"
+                elif before["physical_class"] == maintenance.VALID_CHAIN:
+                    pending["stage"] = "rollback_post_write"
+                    payload = maintenance.flatten_bytes(path.read_bytes())
+                    if recovering and artifacts.digest_bytes(payload) != recovering["expected_after_sha256"]:
+                        raise InstallationError("ROLLBACK_EXPECTED_AFTER_CONFLICT")
+                    operation = {"id": pending["id"], "before": before,
+                        "expected_after_sha256": artifacts.digest_bytes(payload), "expected_physical_class": maintenance.PURE_LEGACY}
+                    guard["operation"] = operation
+                    guard["revision"] += 1
+                    self.save(record)
+                    maintenance.replace_flattened(path, before=before, payload=payload, operation=operation, retained_lock=lock)
+                    flattened = maintenance.observe_store(path)
+                    self._real_old_gate(old, payload)
+                    if maintenance.observe_store(path) != flattened or path.read_bytes() != payload:
+                        raise InstallationError("PRODUCTION_CHANGED_DURING_OLD_PROBE")
+                    guard["operation"] = None
+                elif before["physical_class"] != maintenance.PURE_LEGACY:
+                    raise InstallationError("ROLLBACK_INPUT_" + before["physical_class"])
+                if not maintenance.observe_store(path)["legacy_safe"]:
+                    raise InstallationError("LEGACY_ACTIVE_REQUIRES_PURE_LEGACY")
+                pending["target"] = old
+                record["current"] = copy.deepcopy(old)
+                guard["mode"] = "LEGACY_ACTIVE"
+                guard["revision"] += 1
+                self.save(record)
+        except Exception:
+            guard["mode"] = "RECOVERY_REQUIRED"
+            guard["revision"] += 1
+            self.save(record)
+            raise
+        controller = guard["controller"]
+        self.scheduler.enable(controller["task_name"], controller["task_identity"], True)
+        self.scheduler.start(controller["task_name"], controller["task_identity"])
+        return {"status": "LEGACY_START_PENDING", "operation_id": pending["id"], "stage": pending["stage"]}
+
+    def _cold_proof(self, record):
+        details = record["pending"]["retirement"]
+        boot = windows.boot_identity()
+        if boot == details["boot_before"]:
+            raise InstallationError("NEW_BOOT_REQUIRED")
+        for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart", record["current"]["task_name"]):
+            actual = self.scheduler.observe(name)
+            captured = details["suppressed"].get(name)
+            if captured is None and actual is not None or captured is not None and (
+                    actual is None or actual["identity"] != captured or actual["enabled"]
+                    or actual["instances"] or actual["state"] in (2, 4)):
+                raise InstallationError("COLD_TASK_RESIDUE")
+        if any(windows.cold_listener_pids(port) for port in {8787, 8790, record["current"]["port"]}):
+            raise InstallationError("COLD_LISTENER_RESIDUE")
+        roots = [details["source_root"], record["pending"]["before"]["roots"]["install_root"]]
+        if windows.source_writer_processes(roots):
+            raise InstallationError("COLD_SOURCE_WRITER_RESIDUE")
+        legacy = read_record(self.root / RUNTIME_RECORD)
+        if legacy is not None:
+            if legacy != details["legacy_runtime"]:
+                raise InstallationError("LEGACY_RUNTIME_IDENTITY_CONFLICT")
+            validate_runtime(legacy)
+            try:
+                with windows.ProcessHandle(legacy["process"]["pid"]) as handle:
+                    if not handle.exited():
+                        raise InstallationError("OLD_INCARNATION_PROCESS_PRESENT")
+            except windows.ProcessNotRunning:
+                pass
+        if (read_record(self.root / RUNTIME_RECORD_V2) is not None
+                or read_record(self.root / LAUNCH_INTENT) is not None):
+            raise InstallationError("UNKNOWN_RESIDUE")
+        return boot, legacy
+
+    def continue_v2_rollout(self, *, operation_id, phase, expected_revision,
+                            expected_control_sha256, request_fingerprint=None):
+        phases = {"suppress-writers", "recover-cold", "recover-control", "migrate-controller-task", "activate",
+                  "admit-first-write", "contain", "rollback"}
+        if phase not in phases:
+            raise InstallationError("ROLLOUT_PHASE_INVALID")
+        with self.locked():
+            record = self._rollout(operation_id, expected_revision)
+            self._carrier(record["guard"]["controller"])
+            if artifacts.digest_file(self.root / RECORD) != expected_control_sha256:
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+            pending, guard = record["pending"], record["guard"]
+            stage, details = pending["stage"], pending["retirement"]
+            allowed = {"suppress-writers": {"guard_prepared"},
+                "recover-cold": {"cold_pending_reboot"}, "migrate-controller-task": {"cold_recovered"},
+                "activate": {"controller_task_migrated"}, "admit-first-write": {"waiting_g3"},
+                "contain": {"waiting_g3", "first_write_admission_open", "first_write_attempt_bound", "activation_pending",
+                            "rollback_pre_write", "rollback_post_write", "legacy_ready"},
+                "recover-control": {"containment", "activation_pending", "first_write_attempt_bound",
+                                    "rollback_pre_write", "rollback_post_write"},
+                "rollback": {"containment", "controller_task_migrated", "rollback_post_write"}}
+            if stage not in allowed[phase]:
+                raise InstallationError("ROLLOUT_TRANSITION_REJECTED")
+            if phase == "suppress-writers":
+                for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart", record["current"]["task_name"]):
+                    actual = self.scheduler.observe(name)
+                    identity = actual and actual["identity"]
+                    if name in details["suppressed"] and details["suppressed"][name] != identity:
+                        raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+                    details["suppressed"][name] = identity
+                    self.save(record)  # Capture once before each external effect.
+                    if actual:
+                        self.scheduler.enable(name, identity, False)
+                        fresh = self.scheduler.observe(name)
+                        if not fresh or fresh["identity"] != identity or fresh["enabled"]:
+                            raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+                pending["stage"] = "cold_pending_reboot"
+                guard["revision"] += 1
+                self.save(record)
+                return {"status": "WRITER_RESTART_SOURCES_SUPPRESSED", "human_gate": "G2",
+                    "old_writer_gone": False, "cold_boundary_complete": False, "reboot_executed": False}
+            if phase == "recover-cold":
+                owner = WriterLock(str(self.root / "runtime-owner"))
+                try:
+                    owner.acquire()
+                except WriterAlreadyActiveError as exc:
+                    raise InstallationError("RUNTIME_OWNER_STILL_ACTIVE") from exc
+                try:
+                    boot, legacy = self._cold_proof(record)
+                    with self.store_exclusive(record):
+                        token = first_write_token(guard["production"]["path"])
+                        if token["physical_class"] != "PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT":
+                            raise InstallationError("COLD_STORE_NOT_PURE_LEGACY")
+                        if legacy is not None and not windows.remove_matching_json(
+                                self.root / RUNTIME_RECORD, lambda value: value == legacy):
+                            raise InstallationError("LEGACY_RUNTIME_CHANGED")
+                        details["boot_after"] = boot
+                        pending["stage"] = "cold_recovered"
+                        guard["revision"] += 1
+                        self.save(record)
+                finally:
+                    owner.release()
+                return {"status": "COLD_RECOVERED", "application_start": False, "store": token}
+            if phase == "migrate-controller-task":
+                self._assert_no_runtime_owner()
+                actual = self.scheduler.observe(record["current"]["task_name"])
+                effect = windows.task_migration_effect(actual, details["task_before"], details["task_target"])
+                if effect == "UNKNOWN_EFFECT" or actual["instances"] or actual["state"] in (2, 4):
+                    raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+                xml = self._xml(guard["controller"])
+                if self.scheduler.plan(xml)["identity"] != details["task_target"]:
+                    raise InstallationError("TASK_TARGET_CHANGED")
+                if effect == "BEFORE_MATCH":
+                    self.scheduler.register(record["current"]["task_name"], xml, expected_identity=details["task_before"])
+                after = self.scheduler.observe(record["current"]["task_name"])
+                if windows.task_migration_effect(after, details["task_before"], details["task_target"]) != "TARGET_MATCH":
+                    raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+                for selection in (guard["controller"], record["current"], pending["target"]):
+                    selection["task_identity"] = details["task_target"]
+                pending["stage"] = "controller_task_migrated"
+                guard["revision"] += 1
+                self.save(record)
+                return {"status": "CONTROLLER_TASK_MIGRATED", "effect_classification": effect, "enabled": False}
+            if phase == "activate":
+                self._assert_no_runtime_owner()
+                if windows.boot_identity() != details.get("boot_after"):
+                    raise InstallationError("COLD_BOOT_BINDING_CHANGED")
+                for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart", record["current"]["task_name"]):
+                    task = self.scheduler.observe(name)
+                    identity = (details["task_target"] if name == record["current"]["task_name"]
+                                else details["suppressed"].get(name))
+                    if identity is None and task is not None or identity is not None and (
+                            not task or task["identity"] != identity or task["enabled"]
+                            or task["instances"] or task["state"] in (2, 4)):
+                        raise InstallationError("ACTIVATION_TASK_BINDING_CHANGED")
+                if (any(windows.cold_listener_pids(port) for port in {8787, 8790, record["current"]["port"]})
+                        or windows.source_writer_processes([details["source_root"], pending["before"]["roots"]["install_root"]])):
+                    raise InstallationError("ACTIVATION_WRITER_RESIDUE")
+                with self.store_exclusive(record):
+                    self._verify(pending["target"])
+                    self._verify_stores(pending["target"])
+                    if first_write_token(guard["production"]["path"])["physical_class"] != "PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT":
+                        raise InstallationError("ACTIVATION_STORE_NOT_PURE_LEGACY")
+                    record["current"] = copy.deepcopy(pending["target"])
+                    guard["mode"] = "V2_WRITABLE"
+                    pending["stage"] = "activation_pending"
+                    guard["revision"] += 1
+                    self.save(record)
+            elif phase == "admit-first-write":
+                if (not artifacts.valid_digest(request_fingerprint)
+                        or self.observe_v2(record)["status"] != "RUNNING"):
+                    raise InstallationError("FIRST_WRITE_READINESS_REQUIRED")
+                self._rollout_health(record)
+                with self.store_exclusive(record, first_write=True):
+                    token = first_write_token(guard["production"]["path"])
+                    if token["physical_class"] != "PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT":
+                        raise InstallationError("FIRST_WRITE_BEFORE_NOT_PURE_LEGACY")
+                    details["first_write"] = {"rollout_operation_id": operation_id,
+                        "expected_request_fingerprint": request_fingerprint, "bound_attempt_id": None,
+                        "receipt_id": None, "before_store_token": token}
+                    pending["stage"] = "first_write_admission_open"
+                    guard["revision"] += 1
+                    self.save(record)
+                return {"status": "FIRST_WRITE_ADMISSION_OPEN", "receipt_submitted": False, "before_store_token": token}
+            elif phase == "contain":
+                guard["mode"] = "WRITE_BLOCKED"
+                pending["stage"] = "containment"
+                guard["revision"] += 1
+                self.save(record)
+                controller = guard["controller"]
+                self.scheduler.enable(controller["task_name"], controller["task_identity"], False)
+                observed = self.scheduler.observe(controller["task_name"])
+                if not observed or observed["identity"] != controller["task_identity"] or observed["enabled"]:
+                    raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+            elif phase == "rollback":
+                return self._rollback_rollout(record)
+        if phase == "activate":
+            controller = record["guard"]["controller"]
+            self.scheduler.enable(controller["task_name"], controller["task_identity"], True)
+            self.scheduler.start(controller["task_name"], controller["task_identity"])
+            if not _wait(lambda: self._rollout(operation_id)["pending"]["stage"] == "waiting_g3", 30):
+                raise InstallationError("G3_READINESS_NOT_PROVEN")
+            return self.rollout_report(self._rollout(operation_id))
+        if phase == "contain":
+            with self.store_exclusive(record):
+                pass
+            if not _wait(lambda: self.observe_v2(self.read())["status"] == "INSTALLED_STOPPED", 30):
+                raise InstallationError("CONTAINMENT_CHILD_EXIT_NOT_PROVEN")
+            return self.rollout_report(self.read())
+        if phase == "recover-control":
+            return self.recover_control(expected_operation_id=operation_id,
+                expected_revision=expected_revision, expected_control_sha256=expected_control_sha256)
+
     def read(self):
         record = read_record(self.root / RECORD)
         if record is None:
@@ -428,7 +1142,11 @@ class Installation:
         if record["current"] is not None:
             validate_selection(record["current"])
         pending = record["pending"]
-        if pending is not None:
+        if isinstance(pending, dict) and pending.get("kind") == "rollout":
+            if record["version"] != VERSION_V2:
+                raise InstallationError("CONTROL_ROLLOUT_REQUIRES_V2")
+            validate_rollout(pending)
+        elif pending is not None:
             if (not isinstance(pending, dict) or set(pending) != {
                     "id", "kind", "before", "target", "retirement", "stage"}
                     or pending["kind"] not in ("transfer", "start", "stop", "uninstall")
@@ -499,12 +1217,20 @@ class Installation:
         return record
 
     @contextmanager
-    def locked(self, *, create=False):
+    def locked(self, *, create=False, timeout=0):
         if create and not self.root.exists():
             windows.protect_new_directory(self.root)
         with windows.path_guard(self.root):
             lock = WriterLock(str(self.root))
-            lock.acquire()
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    lock.acquire()
+                    break
+                except WriterAlreadyActiveError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.01)
             try:
                 yield
             finally:
@@ -539,7 +1265,7 @@ class Installation:
                 raise InstallationError("CONTROLLER_IDENTITY_CHANGED")
 
     @contextmanager
-    def store_exclusive(self, record):
+    def store_exclusive(self, record, *, first_write=False):
         """Short-lived data lock, distinct from controller lifetime ownership."""
         validate_guard(record)
         lock = WriterLock(record["guard"]["production"]["lock_root"])
@@ -555,14 +1281,16 @@ class Installation:
         try:
             fresh = self.read()
             if (fresh["guard"]["production"] != record["guard"]["production"]
-                    or fresh["guard"]["mode"] not in ("WRITE_BLOCKED", "RECOVERY_REQUIRED")):
+                    or fresh["guard"]["mode"] not in ("WRITE_BLOCKED", "RECOVERY_REQUIRED")
+                    and not (first_write and fresh == record and fresh["pending"]
+                             and fresh["pending"]["kind"] == "rollout")):
                 raise InstallationError("MAINTENANCE_CONTROL_CHANGED")
             yield lock
         finally:
             lock.release()
 
-    def block_writes(self):
-        with self.locked():
+    def block_writes(self, *, lock_timeout=0):
+        with self.locked(timeout=lock_timeout):
             record = self.read()
             if not record or record["version"] != VERSION_V2:
                 raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
@@ -705,7 +1433,7 @@ class Installation:
             self._retained_owner(self._runtime_owner, self._controller_identity)
         return observe_controller_child(self, record, launch_readiness=launch_readiness)
 
-    def recover_control(self, *, expected_operation_id):
+    def recover_control(self, *, expected_operation_id, expected_revision=None, expected_control_sha256=None):
         """Control-only recovery cannot borrow another controller's ownership."""
         with self.locked():
             record = self.read()
@@ -713,6 +1441,10 @@ class Installation:
             if (not record or record["version"] != VERSION_V2 or not pending
                     or pending["id"] != expected_operation_id):
                 raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
+            if ((expected_revision is not None and record["guard"]["revision"] != expected_revision)
+                    or (expected_control_sha256 is not None
+                        and artifacts.digest_file(self.root / RECORD) != expected_control_sha256)):
+                raise InstallationError("CONTROL_REVISION_CONFLICT")
             owner = WriterLock(str(self.root / "runtime-owner"))
             try:
                 owner.acquire()
@@ -725,6 +1457,18 @@ class Installation:
                         or task["instances"] or task["state"] in (2, 4)
                         or windows.listener_pids(record["current"]["port"])):
                     raise InstallationError("UNKNOWN_RESIDUE")
+                if pending["kind"] == "rollout":
+                    details = pending["retirement"]
+                    for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart"):
+                        observed = self.scheduler.observe(name)
+                        expected = details["suppressed"].get(name)
+                        if ((expected is None and observed is not None) or expected is not None and (
+                                not observed or observed["identity"] != expected or observed["enabled"]
+                                or observed["instances"] or observed["state"] in (2, 4))):
+                            raise InstallationError("COLD_TASK_RESIDUE")
+                    if (any(windows.cold_listener_pids(port) for port in (8787, 8790))
+                            or windows.source_writer_processes([details["source_root"], pending["before"]["roots"]["install_root"]])):
+                        raise InstallationError("UNKNOWN_RESIDUE")
                 runtime = read_record(self.root / RUNTIME_RECORD_V2)
                 legacy = read_record(self.root / RUNTIME_RECORD)
                 intent = read_record(self.root / LAUNCH_INTENT)
@@ -758,11 +1502,14 @@ class Installation:
                             record["guard"]["revision"] += 1
                             self.save(record)
                             raise InstallationError("REPLACE_EFFECT_UNKNOWN")
-                        record["guard"]["operation"] = None
+                        if pending["kind"] != "rollout":
+                            record["guard"]["operation"] = None
                 for name, value in ((RUNTIME_RECORD, legacy), (RUNTIME_RECORD_V2, runtime), (LAUNCH_INTENT, intent)):
                     if value is not None and not windows.remove_matching_json(self.root / name, lambda actual: actual == value):
                         raise InstallationError("RUNTIME_RECORD_CHANGED")
                 record["guard"]["mode"] = "WRITE_BLOCKED"
+                if pending["kind"] == "rollout":
+                    pending["stage"] = "rollback_post_write" if record["guard"]["operation"] else "containment"
                 record["guard"]["revision"] += 1
                 self.save(record)
                 return {"status": "WRITE_BLOCKED", "operation_id": pending["id"], "activation_authorized": False}
@@ -774,12 +1521,10 @@ class Installation:
         roots = _roots(selection)
         return _task_xml(user=windows.current_sid(),
             pythonw=roots.install_root / "pythonw.exe",
-            working_directory=roots.install_root,
+            working_directory=roots.install_root, enabled=False,
             arguments=["-I", "-B", "-m", "console_runtime.installation", "run",
                        "--control-root", str(self.root),
-                       "--selection-id", selection["selection_id"]]).replace(
-                           "<Enabled>true</Enabled>\n    <RestartOnFailure>",
-                           "<Enabled>false</Enabled>\n    <RestartOnFailure>")
+                       "--selection-id", selection["selection_id"]])
 
     def _verify(self, selection):
         roots = _roots(selection)
@@ -882,6 +1627,8 @@ class Installation:
             record = self.read()
             if record is None:
                 return {"status": "UNMANAGED_OWNER" if self.scheduler.observe(TASK) else "NOT_INSTALLED", "pending": None}
+            if record["pending"] and record["pending"]["kind"] == "rollout":
+                return self.rollout_report(record)
             if record["current"]:
                 self._verify(record["current"])
             result = self.observe(record["current"])
@@ -1255,6 +2002,10 @@ class Installation:
                 if windows.writer_lock_active(self.root / 'writer.lock'):
                     raise InstallationError('INSTALLATION_OPERATION_ACTIVE')
                 record = self.read()
+                if record and record["pending"] and record["pending"]["kind"] == "rollout":
+                    if expected_operation_id is not None and record["pending"]["id"] != expected_operation_id:
+                        raise InstallationError("ROLLOUT_OPERATION_IDENTITY_CONFLICT")
+                    return self.rollout_report(record)
                 return self._decide_recovery(record, expected_operation_id=expected_operation_id)
         except (InstallationError, windows.WindowsInstallationError, artifacts.ArtifactVerificationError) as exc:
             return recovery_decision(record, {'error': exc.code})
@@ -1263,6 +2014,8 @@ class Installation:
 
     def resume(self, *, timeout=30, expected_operation_id=None):
         initial = self.read()
+        if initial and initial["pending"] and initial["pending"]["kind"] == "rollout":
+            raise InstallationError("USE_CONTINUE_V2_ROLLOUT")
         if initial and initial["version"] == VERSION_V2:
             return self._resume_v2(timeout=timeout, expected_operation_id=expected_operation_id)
         with self.locked():
@@ -1427,7 +2180,8 @@ def matching_stop_request(path, runtime):
         return bool(request and pending and request.get("version") == VERSION
             and request.get("request") == "GRACEFUL_STOP"
             and request.get("operation_id") == pending.get("id")
-            and pending.get("kind") in ("transfer", "stop", "uninstall")
+            and (pending.get("kind") in ("transfer", "stop", "uninstall")
+                 or pending.get("kind") == "rollout" and pending.get("stage") == "containment")
             and all(request.get(key) == runtime[key]
                     for key in ("selection_id", "incarnation", "process")))
     except (OSError, InstallationError, KeyError, TypeError):
@@ -1638,7 +2392,9 @@ def run_controller(manager, record):
             mode = application_write_mode(application)
             pending = record["pending"]
             if (record["guard"]["mode"] == "RECOVERY_REQUIRED"
-                    or pending and pending["kind"] not in ("start", "transfer")):
+                    or pending and pending["kind"] not in ("start", "transfer", "rollout")
+                    or pending and pending["kind"] == "rollout" and pending["stage"] not in (
+                        "activation_pending", "rollback_pre_write", "rollback_post_write")):
                 raise InstallationError("RUNTIME_NOT_SELECTED_OR_FENCED")
             if record["guard"]["mode"] == "WRITE_BLOCKED":
                 if not pending:
@@ -1677,7 +2433,7 @@ def run_controller(manager, record):
             argv = child_launch_spec(application, manager.root, incarnation)
             with manager.locked():
                 if (manager.read() != record or not pending
-                        or pending["kind"] not in ("start", "transfer")
+                        or pending["kind"] not in ("start", "transfer", "rollout")
                         or pending["target"] != application
                         or read_record(manager.root / LAUNCH_INTENT) is not None):
                     raise InstallationError("EXACT_LAUNCH_OPERATION_REQUIRED")
@@ -1713,18 +2469,26 @@ def run_controller(manager, record):
             with manager.locked():
                 if manager.read() != record:
                     raise InstallationError("CONTROL_CHANGED_AT_READINESS")
-                record["pending"] = None
+                if pending["kind"] == "rollout":
+                    manager._rollout_health(record)
+                    record["pending"]["stage"] = "waiting_g3" if mode == "V2_WRITABLE" else "legacy_ready"
+                    record["guard"]["revision"] += 1
+                else:
+                    record["pending"] = None
                 intent["status"] = "LAUNCH_COMPLETE"
                 atomic_record(manager.root / LAUNCH_INTENT, intent)
                 manager.save(record)
             while not child.observer.exited(100):
                 fresh = manager.read()
                 pending = fresh["pending"]
-                if pending:
+                if pending and not (pending["kind"] == "rollout" and pending["stage"] in (
+                        "waiting_g3", "first_write_admission_open", "first_write_attempt_bound",
+                        "first_write_resolved", "legacy_ready")):
                     break
             else:
                 raise InstallationError("UNEXPECTED_CHILD_EXIT_NO_RESTART")
-            if pending["kind"] not in ("stop", "uninstall", "transfer"):
+            if (pending["kind"] not in ("stop", "uninstall", "transfer")
+                    and not (pending["kind"] == "rollout" and pending["stage"] == "containment")):
                 raise InstallationError("CONTROLLER_OPERATION_CONFLICT")
             manager._retained_owner(manager._runtime_owner, manager._controller_identity)
             if manager.observe_v2(fresh)["status"] != "RUNNING":
@@ -1834,10 +2598,17 @@ def run_selected(control_root, selection_id):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-installation")
-    parser.add_argument("action", choices=("status", "plan", "plan-transfer", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy"))
+    parser.add_argument("action", choices=("status", "plan", "plan-transfer", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy",
+        "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
     parser.add_argument("--operation-id", help="Expected existing pending operation for resume")
+    parser.add_argument("--execution-card", help="External identity binding JSON; never a self-approval flag")
+    parser.add_argument("--phase", choices=("suppress-writers", "recover-cold", "recover-control", "migrate-controller-task",
+        "activate", "admit-first-write", "contain", "rollback"))
+    parser.add_argument("--expected-revision", type=int)
+    parser.add_argument("--expected-control-sha256")
+    parser.add_argument("--request-fingerprint")
     parser.add_argument("--expected-current", help="Optional proposed source fingerprint; compare only, never authorization")
     parser.add_argument("--archive")
     parser.add_argument("--archive-sha256")
@@ -1857,7 +2628,22 @@ def main(argv=None):
             run_selected(args.control_root, args.selection_id)
             return 0
         installation = Installation(args.control_root)
-        if args.action in ("select", "plan-transfer"):
+        if args.action == "materialize-reviewed-artifact":
+            result = installation.materialize_reviewed_artifact(archive=args.archive,
+                archive_sha256=args.archive_sha256, manifest_sha256=args.manifest_sha256,
+                operation_id=args.operation_id, execution_card=read_record(args.execution_card))
+        elif args.action == "prepare-v2-rollout":
+            bindings = read_record(args.execution_card)
+            if not isinstance(bindings, dict) or "operation_id" in bindings:
+                raise InstallationError("ROLLOUT_BINDINGS_INVALID")
+            result = installation.prepare_v2_rollout(operation_id=args.operation_id, **bindings)
+        elif args.action == "continue-v2-rollout":
+            if args.expected_revision is None or not artifacts.valid_digest(args.expected_control_sha256):
+                raise InstallationError("EXACT_CONTROL_BINDING_REQUIRED")
+            result = installation.continue_v2_rollout(operation_id=args.operation_id, phase=args.phase,
+                expected_revision=args.expected_revision, expected_control_sha256=args.expected_control_sha256,
+                request_fingerprint=args.request_fingerprint)
+        elif args.action in ("select", "plan-transfer"):
             if args.operation_id or args.selection_id:
                 raise InstallationError('PROPOSED_AND_EXISTING_OPERATION_INPUT_CONFLICT')
             entry = installation.select if args.action == 'select' else installation.plan_transfer
@@ -1883,7 +2669,10 @@ def main(argv=None):
                 raise InstallationError('USE_PLAN_TRANSFER_FOR_PROPOSED_TARGET')
             result = installation.plan(expected_operation_id=args.operation_id)
         else:
-            result = getattr(installation, args.action)()
+            actions = {"status": installation.status, "abort": installation.abort}
+            if args.action not in actions:
+                raise InstallationError("INSTALLATION_ACTION_INVALID")
+            result = actions[args.action]()
         print(json.dumps(result, ensure_ascii=True))
         return 0 if result["status"] not in ("OWNERSHIP_CONFLICT", "BLOCKED") else 2
     except (InstallationError, artifacts.ArtifactVerificationError,

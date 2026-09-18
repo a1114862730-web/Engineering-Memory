@@ -411,6 +411,64 @@ def process_details(pid):
             "argv": split_command(rows[0].CommandLine)}
 
 
+def boot_identity():
+    import win32com.client
+    rows = list(win32com.client.GetObject("winmgmts:").ExecQuery(
+        "SELECT LastBootUpTime FROM Win32_OperatingSystem"))
+    if len(rows) != 1 or not rows[0].LastBootUpTime:
+        raise WindowsInstallationError("BOOT_IDENTITY_UNAVAILABLE")
+    return str(rows[0].LastBootUpTime)
+
+
+def source_writer_processes(roots):
+    """Fail closed on unreadable Python command lines; never infer from tasks."""
+    import win32com.client
+    rows = win32com.client.GetObject("winmgmts:").ExecQuery(
+        "SELECT ProcessId,Name,ExecutablePath,CommandLine FROM Win32_Process")
+    matches = []
+    root_keys = [path_key(root).rstrip("\\/") for root in roots]
+    for row in rows:
+        name = str(row.Name or "").lower()
+        if not (name.startswith("python") or name in ("emh.exe", "emh-console.exe")):
+            continue
+        if int(row.ProcessId) == os.getpid():
+            continue  # Exact recovery carrier; it holds runtime-owner itself.
+        if row.CommandLine is None or row.ExecutablePath is None:
+            raise WindowsInstallationError("WRITER_PROCESS_OBSERVATION_UNAVAILABLE")
+        values = [str(row.ExecutablePath), *split_command(str(row.CommandLine))]
+        if any(key + "\\" in value.replace("/", "\\").casefold() or value.replace("/", "\\").casefold() == key
+               for value in values for key in root_keys):
+            matches.append(int(row.ProcessId))
+    return sorted(matches)
+
+
+def task_migration_effect(actual, before_identity, target_identity):
+    if actual and actual["identity"] == target_identity and not actual["enabled"]:
+        return "TARGET_MATCH"
+    if actual and actual["identity"] == before_identity and not actual["enabled"]:
+        return "BEFORE_MATCH"
+    return "UNKNOWN_EFFECT"
+
+
+def cold_listener_pids(port):
+    """Cold proof accounts for IPv6 as well as the existing IPv4 observation."""
+    owners = set(listener_pids(port))
+    function = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    function.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                        wintypes.BOOL, wintypes.ULONG, ctypes.c_int, wintypes.ULONG]
+    function.restype = wintypes.DWORD
+    size = wintypes.DWORD()
+    if function(None, ctypes.byref(size), False, 23, 3, 0) not in (0, 122):
+        raise WindowsInstallationError("IPV6_LISTENER_OBSERVATION_FAILED")
+    buffer = ctypes.create_string_buffer(size.value)
+    if function(buffer, ctypes.byref(size), False, 23, 3, 0) != 0:
+        raise WindowsInstallationError("IPV6_LISTENER_OBSERVATION_FAILED")
+    values = ctypes.cast(buffer, ctypes.POINTER(wintypes.DWORD))
+    owners.update(int(values[1 + index * 14 + 13]) for index in range(values[0])
+        if socket.ntohs(values[1 + index * 14 + 5] & 0xFFFF) == port)
+    return sorted(owners)
+
+
 def split_command(command):
     argc = ctypes.c_int()
     shell = ctypes.WinDLL("shell32", use_last_error=True)

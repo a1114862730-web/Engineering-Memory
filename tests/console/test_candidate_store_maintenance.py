@@ -10,6 +10,56 @@ import tarfile
 
 import pytest
 
+
+def test_m7_real_b9c_private_runtime_roundtrip(tmp_path, monkeypatch):
+    import shutil
+    import uuid
+    from contextlib import contextmanager
+    from console_runtime import installation as install
+    from test_candidate_store_write_fence import make_control, writable, create
+    from console_runtime.candidate_store import CandidateStore
+    archive = os.environ.get("EMH_M7_B9C_ARCHIVE")
+    if not archive:
+        pytest.skip("explicit exact b9c archive required for private-runtime integration gate")
+    archive = Path(archive)
+    assert install.artifacts.digest_file(archive) == "f9292b6c92cd883b983e3f7101ee83771457b35c3ab57fb75ade3d36e5b465fe"
+    manifest_digest = "ec47dfd70b0aa41d12dcbf29e8d41844029227292277095830ad81aa61fa0f10"
+    real_sid = install.windows.current_sid()
+    real_path_guard = install.windows.path_guard
+    manager, path, _ = make_control(tmp_path, monkeypatch)
+    writable(manager)
+    create(CandidateStore(path))
+    payload = maintenance.flatten_bytes(path.read_bytes())
+    selection = manager.read()["current"]
+    # The synthetic control owner is not a Windows SID; OS materialization uses
+    # the real test-process SID without changing any host ACL outside the temp.
+    monkeypatch.setattr(install.windows, "current_sid", lambda: real_sid)
+    monkeypatch.setattr(install.windows, "path_guard", real_path_guard)
+    # AppData is intentionally rejected by the production ACL contract. Use an
+    # owned disposable user-root directory; never relax that contract for a test.
+    @contextmanager
+    def protected_temporary_root():
+        directory = Path.home() / (".emh-m7-old-test-" + uuid.uuid4().hex)
+        # Create protected at birth; inheriting then protecting a child is too late.
+        install.windows.protect_new_directory(directory)
+        try:
+            yield directory
+        finally:
+            assert directory.parent == Path.home() and directory.name.startswith(".emh-m7-old-test-")
+            shutil.rmtree(directory)
+    with protected_temporary_root() as parent:
+        root = install.artifacts.materialize(archive, archive_sha256=install.artifacts.digest_file(archive),
+            manifest_sha256=manifest_digest, destination_parent=parent)
+        selection["roots"]["install_root"] = selection["roots"]["resource_root"] = str(root)
+        selection["artifact"] = {"archive_sha256": root.name, "manifest_sha256": manifest_digest}
+        before = path.read_bytes()
+        assert manager._real_old_gate(selection, payload)["status"] == "PASS"
+        assert path.read_bytes() == before
+        # Loading the current checkout instead of b9c must fail provenance/closure.
+        (root / "console" / "console_runtime" / "candidate_store.py").write_bytes(b"# wrong current module")
+        with pytest.raises(install.artifacts.ArtifactVerificationError):
+            manager._real_old_gate(selection, payload)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
 from console_runtime import candidate_store_maintenance as maintenance
 from console_runtime import candidate_store as store_module

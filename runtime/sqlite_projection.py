@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -55,6 +56,16 @@ DEFAULT_DB_FILENAME = "canonical_projection.sqlite3"
 PROJECTION_SCHEMA_VERSION = 1
 CANONICAL_SCHEMA_VERSION = "0.1"
 _READ_SNAPSHOT_ATTEMPTS = 2
+# SQLite adds and removes the -wal/-shm companion pair one file at a time, so a
+# concurrent open or release can briefly leave the set unclassifiable.  That is
+# an in-flight state, not an ambiguous one, so a read waits a bounded interval
+# for it to settle.  The budget bounds the added latency; a set that is still
+# unclassifiable when it expires keeps the original fail-closed result.
+_READ_SIDECAR_SETTLE_SECONDS = 2.0
+_READ_SIDECAR_POLL_SECONDS = 0.002
+# Hard ceiling on classification/read attempts so a continuously mutating
+# database fails closed instead of spinning for the whole settle budget.
+_READ_SNAPSHOT_ATTEMPT_CAP = 512
 
 # §13 Projection Health State（G1 七态，不用模糊 bool）
 HEALTH_EMPTY = "EMPTY"
@@ -125,14 +136,77 @@ def _file_generation(path):
     return identity(before), identity(after), digest.hexdigest()
 
 
+def _sidecar_paths(database):
+    return (Path(str(database) + "-wal"),
+            Path(str(database) + "-shm"),
+            Path(str(database) + "-journal"))
+
+
+def _wal_size(wal):
+    """Size of the WAL companion; 0 when absent, None when it cannot be read.
+
+    An absent WAL and a zero-length WAL are equivalent for read safety: neither
+    carries a committed frame, so neither can be silently ignored.  This mirrors
+    the rule already used for read-view generation in
+    console/console_runtime/canonical.py ("Empty and absent both contain no new
+    committed frames").
+    """
+    try:
+        return wal.stat().st_size
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+
+
+def _unsafe_sidecar_state(database):
+    """Classify the companion set as a hazard, as indeterminate, or as safe.
+
+    The outcomes are mechanically different, and only the first is a hazard a
+    read can never absorb:
+
+    - a rollback journal: read-only recovery would have to write the main file;
+    - a WAL that carries frames while its SHM companion is missing: those frames
+      are the only copy of committed state and their reader index is gone;
+    - an unreadable WAL companion: the set cannot be classified right now, which
+      is what a concurrent add/remove of the pair looks like;
+    - anything else -- no WAL, a zero-length WAL, or a WAL paired with its SHM --
+      is a set SQLite reads without creating recovery state.  Measured directly:
+      every one of those shapes returns the committed rows under mode=ro.
+
+    Returns (kind, reason) with kind in {"hazard", "indeterminate", "safe"}.
+    """
+    wal, shm, rollback = _sidecar_paths(database)
+    if rollback.exists():
+        return "hazard", "unsafe rollback journal recovery sidecar state"
+    if shm.exists():
+        return "safe", None
+    size = _wal_size(wal)
+    if size is None:
+        return "indeterminate", "unreadable WAL recovery sidecar state"
+    if size > 0:
+        return "hazard", "unsafe lone WAL recovery sidecar state"
+    return "safe", None
+
+
+def _raise_read_snapshot(error_type, label, reason):
+    raise error_type(
+        "READ_SNAPSHOT_UNAVAILABLE: unsafe %s recovery sidecar state (%s)"
+        % (label, reason))
+
+
 def _sidecar_mode(database, error_type, label):
-    wal = Path(str(database) + "-wal")
-    shm = Path(str(database) + "-shm")
-    rollback = Path(str(database) + "-journal")
-    if rollback.exists() or wal.exists() != shm.exists():
-        raise error_type(
-            "READ_SNAPSHOT_UNAVAILABLE: unsafe %s recovery sidecar state" % label)
-    return "live" if wal.exists() else "quiet"
+    """Read-safe classification of the companion set, or fail closed.
+
+    "live" means a WAL companion exists and may carry committed frames, so the
+    WAL-aware read-only path is required.  "quiet" means no committed frame can
+    exist outside the main file, so the main file alone is read.
+    """
+    _wal, shm, _rollback = _sidecar_paths(database)
+    kind, reason = _unsafe_sidecar_state(database)
+    if kind != "safe":
+        _raise_read_snapshot(error_type, label, reason)
+    return "live" if shm.exists() else "quiet"
 
 
 def _open_read_only_snapshot(database, error_type, label):
@@ -145,14 +219,45 @@ def _open_read_only_snapshot(database, error_type, label):
     MUST NOT COMMIT: committing ends the pinned read transaction and every
     later SELECT on that connection re-establishes a **new** snapshot, so a
     verified-then-consumed read would mix generations (IR-C1-F01).
+
+    A companion set that cannot be classified yet -- which is what a concurrent
+    add or remove of the -wal/-shm pair looks like -- is waited out rather than
+    rejected, and a quiet snapshot invalidated by a concurrent change is retried
+    rather than reported as a terminal failure.  Both waits are bound to the
+    companion set and the main-file generation, so they follow real machine
+    conditions.  A set that is genuinely hazardous (a rollback journal, or a WAL
+    carrying committed frames with no SHM companion) still fails closed on the
+    first attempt.
     """
     if not database.is_file():
         raise error_type(
             "DERIVED_STORE_UNAVAILABLE: %s database does not exist" % label)
 
-    for _attempt in range(_READ_SNAPSHOT_ATTEMPTS):
+    deadline = time.monotonic() + _READ_SIDECAR_SETTLE_SECONDS
+    attempts = 0
+    quiet_attempts = 0
+    while True:
+        attempts += 1
+        if attempts > _READ_SNAPSHOT_ATTEMPT_CAP:
+            raise error_type(
+                "READ_SNAPSHOT_UNAVAILABLE: %s did not settle into a readable"
+                " snapshot" % label)
+        kind, reason = _unsafe_sidecar_state(database)
+        if kind == "indeterminate":
+            # The pair is being added or removed one file at a time.  Wait for
+            # it to settle; the deadline bounds how long an ambiguous set may
+            # delay the read.
+            if time.monotonic() >= deadline:
+                _raise_read_snapshot(error_type, label, reason)
+            time.sleep(_READ_SIDECAR_POLL_SECONDS)
+            continue
+        if kind == "hazard":
+            # No waiting can make this set readable.
+            _raise_read_snapshot(error_type, label, reason)
         mode = _sidecar_mode(database, error_type, label)
         before = _file_generation(database) if mode == "quiet" else None
+        if mode == "quiet":
+            quiet_attempts += 1
         query = "?mode=ro" if mode == "live" else "?mode=ro&immutable=1"
         try:
             conn = sqlite3.connect(database.resolve().as_uri() + query, uri=True)
@@ -163,7 +268,7 @@ def _open_read_only_snapshot(database, error_type, label):
                                or _file_generation(database) != before)
                 except (OSError, error_type):
                     changed = False
-                if changed:
+                if changed and quiet_attempts < _READ_SNAPSHOT_ATTEMPTS:
                     continue
             raise error_type(
                 "READ_SNAPSHOT_UNAVAILABLE: %s read-only open failed: %s"
@@ -177,12 +282,29 @@ def _open_read_only_snapshot(database, error_type, label):
             # BEGIN is deferred.  This read, not connect(), establishes the
             # snapshot whose generation is checked below.
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
-            if mode == "quiet" and (
-                    _sidecar_mode(database, error_type, label) != "quiet"
-                    or _file_generation(database) != before):
-                conn.execute("ROLLBACK")
-                conn.close()
-                continue
+            if mode == "quiet":
+                try:
+                    settled = (_sidecar_mode(database, error_type, label) == "quiet"
+                               and _file_generation(database) == before)
+                except error_type:
+                    # The set moved to the WAL-aware shape while the quiet
+                    # snapshot was pinned.  That snapshot cannot be shown to
+                    # include those frames, so it is not returned.
+                    settled = False
+                if not settled:
+                    conn.execute("ROLLBACK")
+                    conn.close()
+                    # A concurrent change invalidated a quiet snapshot.  Re-read
+                    # in whatever shape the database now has.  The attempt cap
+                    # above keeps a continuously mutating database bounded, so a
+                    # genuinely busy writer still fails closed instead of
+                    # spinning.
+                    if (quiet_attempts >= _READ_SNAPSHOT_ATTEMPTS
+                            or time.monotonic() >= deadline):
+                        raise error_type(
+                            "READ_SNAPSHOT_UNAVAILABLE: %s changed before the"
+                            " read snapshot" % label)
+                    continue
             return conn
         except BaseException:
             try:
@@ -191,9 +313,6 @@ def _open_read_only_snapshot(database, error_type, label):
             finally:
                 conn.close()
             raise
-    raise error_type(
-        "READ_SNAPSHOT_UNAVAILABLE: %s changed before the read snapshot"
-        % label)
 
 
 class SQLiteProjection:
@@ -247,13 +366,18 @@ class SQLiteProjection:
     def _open_read_only(self):
         """Open an existing consistent SQLite snapshot without creating state.
 
-        A quiet database is opened as an immutable read-only main-file snapshot
-        with no journal-mode PRAGMA.  For a live WAL database, both WAL and SHM
-        must already be owned by the legitimate writer; SQLite may then
-        coordinate through that SHM and the reader sees committed WAL frames.
-        A lone WAL/SHM or rollback journal is ambiguous and fails before
-        sqlite3.connect can create a recovery sidecar.  immutable=1 is never
-        used when live WAL frames exist because it can silently ignore them.
+        A database with no WAL companion is opened as an immutable read-only
+        main-file snapshot with no journal-mode PRAGMA: no committed frame can
+        exist outside the main file, so nothing can be silently ignored.  A
+        zero-length WAL companion is treated the same way -- it carries no
+        frame.  For a WAL that may carry frames, the reader coordinates through
+        the existing SHM and sees committed WAL frames.
+
+        Only two companion shapes stay terminal: a rollback journal, and a WAL
+        that carries frames while its SHM index is missing.  immutable=1 is
+        never used when WAL frames exist because it can silently ignore them.
+        A pair that is merely mid-release is waited out, not rejected; see
+        _open_read_only_snapshot.
 
         **The pinned read transaction is held for the whole read-only
         lifetime** (IR-C1-F01).  A verified read must consume exactly the

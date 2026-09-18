@@ -7,6 +7,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
+from contextlib import ExitStack
 
 from ingestion.receipt import load_receipt
 from ingestion.projection_restore import measure_restore
@@ -27,6 +28,8 @@ from .projects import (SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
 from .projects import validate_project_worktree
 from .receipt_schema import ReceiptValidationError, normalize_receipt
 from .write_loop import WriteLoopError
+from .installation import (gateway_request_boundary, gateway_attempt_scope,
+                           first_write_request_gate, InstallationError)
 
 
 GATEWAY_VERSION = "EMH_RECEIPT_GATEWAY_V1"
@@ -200,6 +203,7 @@ class ReceiptGateway:
             path=goal_ledger_path, candidates_path=candidate_store_path,
             lock_root=goal_ledger_lock_root)
 
+    @gateway_request_boundary
     def submit(self, raw_receipt, *, transport="MCP",
                submission_scope=SUBMISSION_SCOPE_PROJECT,
                transport_actor=None, working_dir=None):
@@ -348,6 +352,11 @@ class ReceiptGateway:
         stage_started = time.perf_counter()
         if telemetry is not None:
             telemetry["_active_detail"] = ("candidate_identity_check_ms", stage_started)
+        try:
+            first_write_request_gate(self.write_loop.store._path)
+        except InstallationError as exc:
+            return self._audited_no_write(receipt, digest, project, scope, before,
+                INGESTION_REJECTED, exc.code, transport, transport_actor=transport_actor)
         existing, identity_conflict, identity_scan = self._existing_candidate(
             receipt, payload_hash, room["room_id"])
         if telemetry is not None:
@@ -467,7 +476,10 @@ class ReceiptGateway:
                 _elapsed_ms(stage_started)
         candidate = None
         sensitivity_diagnostic = None
+        attempt_scope = ExitStack()
         try:
+            attempt_scope.enter_context(gateway_attempt_scope(
+                self.write_loop.store._path, attempt, payload_hash, receipt["receipt_id"]))
             candidate_prepare_started = time.perf_counter()
             if telemetry is not None:
                 telemetry["_active_top"] = ("candidate_prepare_ms", candidate_prepare_started)
@@ -664,6 +676,17 @@ class ReceiptGateway:
                 _finalize_timing_hierarchy(telemetry, total_ms)
                 result["telemetry"] = telemetry
             return result
+        except InstallationError as exc:
+            body = self._base(receipt=receipt, digest=digest, project=project, room=room,
+                canonical_revision=before.get("revision"), transport_status=TRANSPORT_OK,
+                ingestion_status=INGESTION_REJECTED, reason_code=exc.code,
+                message="rollout first-write admission denied")
+            body["audit_receipt"], warning = self._audit_outcome(
+                attempt, project, scope, input_ref, policy, before, self._safe_snapshot(before), body,
+                transport_actor=transport_actor)
+            if warning:
+                body["warnings"].append(warning)
+            return self._stamp_identity(body, receipt, transport_actor, transport, policy)
         except (OSError, TimeoutError) as exc:
             after = self._safe_snapshot(before)
             body = self._base(
@@ -723,6 +746,9 @@ class ReceiptGateway:
             if warning:
                 body["warnings"].append(warning)
             raise
+
+        finally:
+            attempt_scope.close()
 
     def _resolve_binding(self, project_id, submission_scope):
         with CanonicalSession(self.data_dir) as canon:

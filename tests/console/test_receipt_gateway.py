@@ -80,6 +80,128 @@ def make_receipt(gateway, **changes):
     return value
 
 
+@pytest.mark.parametrize("failure", [None, "store", "timeout", "exception", "validation"])
+def test_m7_real_gateway_attempt_propagation_and_cleanup(receipt_world, tmp_path, monkeypatch, failure):
+    from test_candidate_store_write_fence import make_control, open_first_write
+    from console_runtime import installation as install, candidate_store as stores
+    from console_runtime.receipt_schema import normalize_receipt
+    from runtime.jcs import canonical_json
+    import hashlib
+    manager, path, _ = make_control(tmp_path, monkeypatch)
+    gateway = receipt_world["gateway"]
+    gateway.write_loop.store = stores.CandidateStore(path)
+    receipt = make_receipt(gateway)
+    normalized, _ = normalize_receipt(receipt)
+    fingerprint = hashlib.sha256(canonical_json(normalized).encode()).hexdigest()
+    open_first_write(manager, path, fingerprint)
+    observed = []
+    original = stores.CandidateStore._append
+    def append(store, candidate_id):
+        context = install._ATTEMPT.get()
+        assert context is not None
+        observed.append(dict(context))
+        if failure == "store": raise OSError("isolated store failure")
+        if failure == "timeout": raise TimeoutError("isolated timeout")
+        if failure == "exception": raise RuntimeError("isolated exception")
+        return original(store, candidate_id)
+    monkeypatch.setattr(stores.CandidateStore, "_append", append)
+    if failure == "validation": receipt["attempt_id"] = "forged"
+    if failure == "exception":
+        with pytest.raises(RuntimeError, match="isolated exception"):
+            gateway.submit_engineering_receipt(receipt, transport="CLI")
+    else:
+        result = gateway.submit_engineering_receipt(receipt, transport="CLI")
+        if failure is None:
+            assert result["ingestion_status"] == "ACCEPTED"
+            assert len(observed) == 4  # Real intake, prepare, approve and finalize.
+            assert len({json.dumps(item, sort_keys=True) for item in observed}) == 1
+            permit = manager.read()["pending"]["retirement"]["first_write"]
+            assert permit["bound_attempt_id"] == result["audit_receipt"]["attempt_audit_id"]
+            assert permit["receipt_id"] == result["receipt_id"]
+        elif failure == "validation":
+            assert not observed
+    assert install._ATTEMPT.get() is None
+    if failure != "validation":
+        assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
+    with pytest.raises(install.InstallationError, match="PRODUCTION_WRITE_BLOCKED"):
+        stores.CandidateStore(path).create(candidate_type="RUNTIME_OBSERVATION",
+            project_id="project:fixture", room_id="room:fixture", claim="direct",
+            claim_domain="INTERPRETATION", evidence={})
+
+
+def test_m7_same_payload_real_gateway_requests_one_attempt(receipt_world, tmp_path, monkeypatch):
+    from test_candidate_store_write_fence import make_control, open_first_write
+    from console_runtime import installation as install, candidate_store as stores
+    from console_runtime.receipt_schema import normalize_receipt
+    from runtime.jcs import canonical_json
+    import hashlib
+    manager, path, _ = make_control(tmp_path, monkeypatch)
+    gateway = receipt_world["gateway"]
+    gateway.write_loop.store = stores.CandidateStore(path)
+    receipt = make_receipt(gateway)
+    normalized, _ = normalize_receipt(receipt)
+    open_first_write(manager, path, hashlib.sha256(canonical_json(normalized).encode()).hexdigest())
+    # Both requests reach their own durable audit INTENT before either binds.
+    barrier = threading.Barrier(2)
+    receipts = gateway.receipts
+    original = receipts.audit.begin
+    ids = []
+    def begin(**kwargs):
+        result = original(**kwargs)
+        ids.append(result["audit_id"])
+        barrier.wait(timeout=10)
+        return result
+    monkeypatch.setattr(receipts.audit, "begin", begin)
+    def submit(_): return gateway.submit_engineering_receipt(receipt, transport="CLI")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(submit, range(2)))
+    assert len(set(ids)) == 2
+    assert sorted(item["ingestion_status"] for item in results) == ["ACCEPTED", "REJECTED"]
+    loser = next(item for item in results if item["ingestion_status"] == "REJECTED")
+    assert loser["reason_code"] == "FIRST_WRITE_ATTEMPT_ALREADY_BOUND"
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert len(rows) == 4 and len({row["candidate_id"] for row in rows}) == 1
+    permit = manager.read()["pending"]["retirement"]["first_write"]
+    winner = next(item for item in results if item["ingestion_status"] == "ACCEPTED")
+    assert permit["bound_attempt_id"] == winner["audit_receipt"]["attempt_audit_id"]
+    assert install._ATTEMPT.get() is None
+
+
+def test_m7_response_lost_exact_product_effect_readback(receipt_world, tmp_path, monkeypatch):
+    import hashlib
+    import shutil
+    from test_candidate_store_write_fence import make_control, open_first_write
+    from console_runtime import installation as install, candidate_store as stores
+    from console_runtime.receipt_schema import normalize_receipt
+    from runtime.jcs import canonical_json
+    manager, path, _ = make_control(tmp_path, monkeypatch)
+    gateway = receipt_world["gateway"]
+    gateway.write_loop.store = stores.CandidateStore(path)
+    receipt = make_receipt(gateway)
+    normalized, _ = normalize_receipt(receipt)
+    open_first_write(manager, path, hashlib.sha256(canonical_json(normalized).encode()).hexdigest())
+    stamp = gateway.receipts._stamp_identity
+    def lost(body, *args, **kwargs):
+        if body.get("reason_code") == "MACHINE_CONTRACT_COMMITTED":
+            raise RuntimeError("response lost after physical and Canonical effect")
+        return stamp(body, *args, **kwargs)
+    monkeypatch.setattr(gateway.receipts, "_stamp_identity", lost)
+    with pytest.raises(RuntimeError, match="response lost"):
+        gateway.submit_engineering_receipt(receipt, transport="CLI")
+    assert install._ATTEMPT.get() is None
+    assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
+    # Reconcile via a detached, exact fixture copy in the selected layout. The
+    # classifier consumes durable evidence, never the missing response object.
+    selected_data = Path(manager.read()["current"]["roots"]["data_root"])
+    shutil.copytree(receipt_world["root"], selected_data / "canonical-main")
+    shutil.copytree(receipt_world["run"] / "gateway-audit", path.parent / "gateway-audit")
+    assert manager.first_write_effect(manager.read()) == "ATTEMPT_BOUND_PRODUCT_EFFECT"
+    before = path.read_bytes()
+    repeated = gateway.submit_engineering_receipt(receipt, transport="CLI")
+    assert repeated["reason_code"] == "FIRST_WRITE_ATTEMPT_ALREADY_BOUND"
+    assert path.read_bytes() == before
+
+
 def test_concurrent_independent_receipts_wait_for_canonical_writer(
         receipt_world):
     gateway = receipt_world["gateway"]
