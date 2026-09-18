@@ -243,6 +243,114 @@ def summarize(samples):
         'p95_s': values[math.ceil(len(values) * .95)-1], 'max_s': max(values)}
 
 
+class HoldTimeline:
+    """Thread-safe observations from one process-wide perf_counter_ns clock."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.events = {}
+
+    def mark(self, event):
+        with self._lock:
+            self.events[event] = time.perf_counter_ns()
+
+    def signal_release(self, release):
+        with self._lock:
+            self.events['release_signal_ns'] = time.perf_counter_ns()
+            release.set()
+
+    def snapshot(self, release, writer):
+        with self._lock:
+            return {**self.events, 'release_is_set': release.is_set(),
+                    'writer_task_done': writer.done()}
+
+
+def new_read_series(planned_n):
+    if planned_n <= 0:
+        raise ValueError('positive fixed sample count required')
+    return {'planned_n': planned_n, 'attempted_n': 0, 'completed_n': 0,
+            'stop_reason': 'NOT_STARTED', 'samples_s': [], 'attempts': []}
+
+
+def read_verdict(series, hold_events=None):
+    rows = series['attempts']
+    complete = (series['planned_n'] == series['attempted_n'] == series['completed_n']
+                == len(rows) == len(series['samples_s'])
+                and series['stop_reason'] == 'FIXED_COUNT_COMPLETED'
+                and all(row.get('response_valid') for row in rows))
+    result = {'complete': complete, 'truncated': not complete,
+              **(summarize(series['samples_s']) if series['samples_s'] else {'n': 0})}
+    if hold_events is not None:
+        entered = hold_events.get('entered_ns')
+        released = hold_events.get('release_signal_ns')
+        resumed = hold_events.get('writer_resumed_ns')
+        finished = hold_events.get('writer_completed_ns')
+        ordered = (all(value is not None for value in (entered, released, resumed, finished))
+                   and entered <= released <= resumed <= finished
+                   and 'hold_timeout_ns' not in hold_events)
+        result['completed_before_release'] = bool(complete and ordered and all(
+            entered <= row['started_ns'] <= row['response_received_ns'] < released
+            and not row['hold_at_response']['release_is_set']
+            and not row['hold_at_response']['writer_task_done'] for row in rows))
+    result['budget_met'] = bool(complete and result['p95_s'] <= 2
+        and (hold_events is None or result['completed_before_release']))
+    return result
+
+
+async def collect_read_series(series, request, validate, *, observe_hold=None, timeout=10):
+    import anyio
+    series['stop_reason'] = 'RUNNING'
+    try:
+        for index in range(series['planned_n']):
+            row = {'index': index, 'started_ns': time.perf_counter_ns(), 'response_valid': False}
+            series['attempts'].append(row)
+            series['attempted_n'] += 1
+            with anyio.fail_after(timeout):
+                result = await request(index)
+            row['response_received_ns'] = time.perf_counter_ns()
+            row['seconds'] = (row['response_received_ns'] - row['started_ns']) / 1e9
+            series['completed_n'] += 1
+            series['samples_s'].append(row['seconds'])
+            if observe_hold is not None:
+                row['hold_at_response'] = observe_hold()
+            row['response'] = result.structuredContent
+            row['is_error'] = bool(result.isError)
+            validate(result)
+            row['response_valid'] = True
+        series['stop_reason'] = 'FIXED_COUNT_COMPLETED'
+    except BaseException as exc:
+        series['stop_reason'] = 'CALL_OR_RESPONSE_VALIDATION_FAILED'
+        series['attempts'][-1]['error_type'] = type(exc).__name__
+        raise
+
+
+def measurement_verdict(facts):
+    writer = facts.get('held_writer_result') or {}
+    checks = {'scenario_completed': facts['stop_reason'] == 'FIXED_COUNT_COMPLETED',
+              'held_writer_committed': (writer.get('ingestion_status') == 'ACCEPTED'
+                  and writer.get('canonical_effect') == 'CANONICAL_COMMITTED'
+                  and not writer.get('idempotent_replay'))}
+    for name in ('fresh', 'replay'):
+        rows = facts[name]
+        complete = (facts['planned_n'] == facts['attempted_n'][name] == len(rows)
+                    and all(row.get('response_valid') for row in rows))
+        stats = summarize([row['seconds'] for row in rows]) if rows else {'n': 0}
+        facts[name + '_summary'] = {**stats, 'planned_n': facts['planned_n'],
+            'attempted_n': facts['attempted_n'][name], 'completed_n': len(rows),
+            'complete': complete, 'truncated': not complete,
+            'stop_reason': 'FIXED_COUNT_COMPLETED' if complete else facts['stop_reason']}
+        checks[name + '_complete'] = complete
+        checks[name + '_budget'] = bool(complete and stats['p95_s'] <= (10 if name == 'fresh' else 2)
+                                      and (name != 'fresh' or stats['max_s'] <= 15))
+    for category in ('reads', 'held_reads'):
+        groups = facts.get(category, {})
+        checks[category + '_present'] = set(groups) == {'emh_actor_context', 'emh_inspect', 'emh_recall'}
+        for name, series in groups.items():
+            series.update(read_verdict(series, facts.get('hold_events', {}) if category == 'held_reads' else None))
+            checks[category + '/' + name] = series['budget_met']
+    return {'checks': checks, 'passed': all(checks.values()),
+            'result': 'ISOLATED_PERFORMANCE_PASS' if all(checks.values()) else 'PERFORMANCE_FAIL_OR_INCOMPLETE'}
+
+
 def measure(root, count, output, restore, legacy=False, profile=False):
     import anyio
     import logging
@@ -268,7 +376,11 @@ def measure(root, count, output, restore, legacy=False, profile=False):
     logger.propagate = False
     os.environ['EMH_PIPELINE_TELEMETRY'] = '1'  # This diagnostic child only.
     measured_start, cpu_start = time.perf_counter(), time.process_time()
+    if count <= 0:
+        raise ValueError('positive fixed sample count required')
     facts = {'root': str(root), 'pid': os.getpid(), 'source_tree': str(CODE_ROOT), 'restore': restore, 'legacy': legacy,
+        'planned_n': count, 'attempted_n': {'fresh': 0, 'replay': 0}, 'stop_reason': 'RUNNING',
+        'clock': 'perf_counter_ns, same process and clock domain for client and writer thread',
         'max_concurrent_requests': 2, 'sample_deadline_seconds': 180,
         'candidate_bytes_before': (root / 'run/candidates.jsonl').stat().st_size,
         'fresh': [], 'replay': [], 'reads': {}}
@@ -295,6 +407,7 @@ def measure(root, count, output, restore, legacy=False, profile=False):
         async def scenario():
             for index in range(count):
                 with anyio.fail_after(180):
+                    facts['attempted_n']['fresh'] += 1
                     started = time.perf_counter()
                     started_cpu = time.process_time()
                     payload = source(index)
@@ -302,14 +415,18 @@ def measure(root, count, output, restore, legacy=False, profile=False):
                         payload.pop('submission_key')
                     result = await call(endpoint, 'emh_submit_engineering_receipt', {'receipt': payload})
                     seconds = time.perf_counter() - started
-                    assert not result.isError, result
                     answer = result.structuredContent
-                    assert answer['ingestion_status'] == 'ACCEPTED', answer
-                    facts['fresh'].append({'seconds': seconds,
+                    valid = (not result.isError and isinstance(answer, dict)
+                             and answer.get('ingestion_status') == 'ACCEPTED'
+                             and answer.get('canonical_effect') == 'CANONICAL_COMMITTED'
+                             and answer.get('idempotent_replay') is False)
+                    facts['fresh'].append({'seconds': seconds, 'response_valid': valid,
                         'process_cpu_s': time.process_time()-started_cpu, 'result': answer})
+                    assert valid, answer
                     emit({'fresh': index, 'seconds': seconds})
             for index in range(count):
                 with anyio.fail_after(180):
+                    facts['attempted_n']['replay'] += 1
                     payload = source(index)
                     if legacy:
                         candidate = gateway.read_candidate_store().get(facts['fresh'][index]['result']['candidate_id'])
@@ -319,35 +436,41 @@ def measure(root, count, output, restore, legacy=False, profile=False):
                     result = await call(endpoint, 'emh_submit_engineering_receipt', {'receipt': payload})
                     seconds = time.perf_counter() - started
                     answer = result.structuredContent
-                    assert answer['idempotent_replay'] and answer['ingestion_status'] == 'ACCEPTED', answer
-                    assert answer['receipt_id'] == facts['fresh'][index]['result']['receipt_id']
-                    facts['replay'].append({'seconds': seconds,
+                    valid = (not result.isError and isinstance(answer, dict)
+                        and answer.get('idempotent_replay') is True
+                        and answer.get('ingestion_status') == 'ACCEPTED'
+                        and answer.get('canonical_effect') == 'EXISTING_CANONICAL'
+                        and all(answer.get(key) == facts['fresh'][index]['result'][key]
+                                for key in ('receipt_id', 'candidate_id', 'canonical_revision')))
+                    facts['replay'].append({'seconds': seconds, 'response_valid': valid,
                         'process_cpu_s': time.process_time()-started_cpu, 'result': answer})
+                    assert valid, answer
                     emit({'replay': index, 'seconds': seconds})
             for name, args in (
                 ('emh_actor_context', {}),
                 ('emh_inspect', {'kind': 'exact_lookup', 'identifier': 'TASK-LAB-0000', 'project_id': 'project:sandbox-alpha'}),
                 ('emh_recall', {'query': 'current status', 'intent': 'CURRENT_CONTEXT', 'project_id': 'project:sandbox-alpha'})):
-                samples = []
-                for index in range(count):
-                    with anyio.fail_after(180):
-                        started = time.perf_counter()
-                        result = await call(endpoint, name, args)
-                        assert not result.isError, result
-                        assert result.structuredContent['status'] == 'OK', result
-                        samples.append(time.perf_counter()-started)
-                facts['reads'][name] = {'samples_s': samples, **summarize(samples)}
-                emit({'read': name, **summarize(samples)})
+                series = facts['reads'][name] = new_read_series(count)
+                def validate(result):
+                    assert not result.isError and result.structuredContent['status'] == 'OK', result
+                await collect_read_series(series, lambda _i: call(endpoint, name, args), validate, timeout=180)
+                series.update(read_verdict(series))
+                emit({'read': name, **read_verdict(series)})
             if not legacy:
                 from ingestion.pipeline import IngestionPipeline
                 entered, release = threading.Event(), threading.Event()
+                timeline = HoldTimeline()
+                facts['hold_events'] = timeline.events
                 original = IngestionPipeline._open_write_engine
                 def hold(pipeline):
                     result = original(pipeline)
+                    timeline.mark('entered_ns')
                     entered.set()
-                    if not release.wait(150):
+                    if not release.wait(count * 3 * 10 + 30):
+                        timeline.mark('hold_timeout_ns')
                         result[0].close()
                         raise RuntimeError('OWNED_SCALE_HOLD_TIMEOUT')
+                    timeline.mark('writer_resumed_ns')
                     return result
                 IngestionPipeline._open_write_engine = hold
                 write = asyncio.create_task(call(endpoint, 'emh_submit_engineering_receipt', {'receipt': source(99999)}))
@@ -362,43 +485,36 @@ def measure(root, count, output, restore, legacy=False, profile=False):
                         ('emh_actor_context', {}),
                         ('emh_inspect', {'kind': 'exact_lookup', 'identifier': 'TASK-LAB-0000', 'project_id': 'project:sandbox-alpha'}),
                         ('emh_recall', {'query': 'current status', 'intent': 'CURRENT_CONTEXT', 'project_id': 'project:sandbox-alpha'})):
-                        samples = []
-                        for _ in range(count):
-                            started = time.perf_counter()
-                            with anyio.fail_after(10):
-                                result = await call(endpoint, name, args)
-                            elapsed = time.perf_counter() - started
+                        series = facts['held_reads'][name] = new_read_series(count)
+                        def validate(result):
                             answer = result.structuredContent
                             assert not result.isError and answer['status'] == 'OK', answer
-                            assert not write.done(), 'READ_DID_NOT_FINISH_BEFORE_RELEASE'
                             if name == 'emh_inspect':
                                 assert answer['result']['match_status'] == 'FOUND', answer
                                 assert answer['result']['target']['receipt_id'] == facts['fresh'][0]['result']['receipt_id']
                             if name != 'emh_actor_context':
                                 assert answer['canonical_revision'] == facts['fresh'][-1]['result']['canonical_revision']
-                            samples.append(elapsed)
-                            if elapsed > 2:
-                                # Preserve the failed sample; repair before spending
-                                # a whole bound on a known failing distribution.
-                                break
-                        facts['held_reads'][name] = {'samples_s': samples, **summarize(samples),
-                            'completed_before_release': True}
-                        emit({'held_read': name, **summarize(samples)})
+                        await collect_read_series(series, lambda _i: call(endpoint, name, args), validate,
+                            observe_hold=lambda: timeline.snapshot(release, write))
+                        emit({'held_read': name, **summarize(series['samples_s'])})
                 finally:
-                    release.set()
+                    timeline.signal_release(release)
                     IngestionPipeline._open_write_engine = original
                     answer = (await write).structuredContent
+                    timeline.mark('writer_completed_ns')
                     facts['held_writer_result'] = answer
                     assert answer['ingestion_status'] == 'ACCEPTED', answer
+            facts['stop_reason'] = 'FIXED_COUNT_COMPLETED'
         try:
             anyio.run(scenario)
+        except BaseException as exc:
+            facts['stop_reason'] = type(exc).__name__
+            raise
         finally:
             facts['process_cpu_s'] = time.process_time() - cpu_start
             facts['measured_wall_s'] = time.perf_counter() - measured_start
             facts['candidate_bytes_after'] = (root / 'run/candidates.jsonl').stat().st_size
-            for key in ('fresh', 'replay'):
-                if facts[key]:
-                    facts[key + '_summary'] = summarize([row['seconds'] for row in facts[key]])
+            facts['acceptance'] = measurement_verdict(facts)
             Path(output).write_text(json.dumps(facts, indent=2), encoding='utf-8')
     emit({key: value for key, value in facts.items() if key.endswith('_summary')})
 

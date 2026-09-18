@@ -1639,8 +1639,19 @@ def test_actual_asgi_wire_bounds_for_inspect_recall_and_write_contract(
         }
         return response_body(pack)
 
-    monkeypatch.setattr(gateway, "inspect", inspect)
-    monkeypatch.setattr(gateway, "recall", recall)
+    # Wire serialization fixtures must reach the actual consumer on each lane.
+    # Exact lookup/recall use distinct readonly gateways; history remains work.
+    def inspect_on_lane(instance, **kwargs):
+        if kwargs.get("kind") == "exact_lookup":
+            assert instance.read_only
+        return inspect(**kwargs)
+
+    def recall_on_lane(instance, **kwargs):
+        assert instance.read_only
+        return recall(**kwargs)
+
+    monkeypatch.setattr(type(gateway), "inspect", inspect_on_lane)
+    monkeypatch.setattr(type(gateway), "recall", recall_on_lane)
     app = mcp.streamable_http_app()
 
     async def run():

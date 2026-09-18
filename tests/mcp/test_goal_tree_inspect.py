@@ -180,11 +180,13 @@ def test_exact_lookup_is_deterministic_bounded_and_has_no_fuzzy_fallback(
     ]
     monkeypatch.setattr(
         gateway.goal_ledger, "receipt_inputs", lambda _project_id: records)
+    read_store = gateway.read_candidate_store()
+    monkeypatch.setattr(gateway, "read_candidate_store", lambda: read_store)
     monkeypatch.setattr(
-        gateway.write_loop.store, "get",
+        read_store, "get",
         lambda value: candidate if value == candidate_id else None)
     monkeypatch.setattr(
-        gateway.write_loop.store, "by_receipt_id",
+        read_store, "by_receipt_id",
         lambda value: [candidate] if value == receipt_id else [])
 
     receipt_found = gateway.inspect(
@@ -398,8 +400,10 @@ def test_exact_lookup_oversized_resulting_state_returns_valid_bounded_gap(
         gateway.goal_ledger, "receipt_inputs",
         lambda _project_id: [{
             "receipt": receipt, "candidate": candidate, "event": {}}])
+    read_store = gateway.read_candidate_store()
+    monkeypatch.setattr(gateway, "read_candidate_store", lambda: read_store)
     monkeypatch.setattr(
-        gateway.write_loop.store, "by_receipt_id",
+        read_store, "by_receipt_id",
         lambda value: [candidate] if value == receipt_id else [])
 
     body = gateway.inspect(

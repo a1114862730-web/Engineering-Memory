@@ -55,6 +55,88 @@ def declare(tmp_path):
         "cleanup_scope": str(tmp_path), "network": "OWNED_LOOPBACK_EPHEMERAL_PORT"}))
 
 
+@pytest.mark.parametrize('fault', ['before-lock', 'constructor', 'acquire-metadata', 'ledger-acquire-metadata', 'ledger-open', 'connection-close', 'normal'])
+def test_operation_lock_cleanup_preserves_exception_and_ownership(tmp_path, monkeypatch, fault):
+    from console_runtime import submission_identity as identity
+    declare(tmp_path)
+    marker = RuntimeError('owned fixture early failure')
+    locks = []
+    setup_locks = []
+    original_lock = identity.WriterLock
+
+    class ObservedLock(original_lock):
+        def __init__(self, *args, **kwargs):
+            if fault == 'constructor':
+                raise marker
+            super().__init__(*args, **kwargs)
+            self.releases = 0
+            if os.path.basename(self.data_dir) == 'initialize':
+                setup_locks.append(self)
+            else:
+                locks.append(self)
+
+        def _write_meta(self, value):
+            super()._write_meta(value)
+            if (fault == 'acquire-metadata' and os.path.basename(self.data_dir) != 'initialize'
+                    or fault == 'ledger-acquire-metadata' and os.path.basename(self.data_dir) == 'initialize'):
+                assert self.held
+                raise marker
+
+        def release(self):
+            assert self.held
+            self.releases += 1
+            super().release()
+
+    monkeypatch.setattr(identity, 'WriterLock', ObservedLock)
+    with gateway_server(tmp_path) as (_endpoint, gateway, _mcp, _root):
+        def fail(*_args, **_kwargs):
+            raise marker
+
+        if fault == 'before-lock':
+            monkeypatch.setattr(gateway.receipts, '_bind_policy_actor', fail)
+        if fault == 'ledger-open':
+            monkeypatch.setattr(identity.OperationLedger, 'open', fail)
+        if fault == 'connection-close':
+            open_ledger = identity.OperationLedger.open
+
+            class CloseFailure:
+                def __init__(self, connection):
+                    self.connection = connection
+
+                def execute(self, *args):
+                    return self.connection.execute(*args)
+
+                def close(self):
+                    self.connection.close()
+                    raise marker
+
+            monkeypatch.setattr(identity.OperationLedger, 'open',
+                                lambda ledger: CloseFailure(open_ledger(ledger)))
+        submit = gateway.submit_engineering_receipt
+
+        def submit_while_owned(*args, **kwargs):
+            assert locks[-1].held and locks[-1].releases == 0
+            return submit(*args, **kwargs)
+
+        monkeypatch.setattr(gateway, 'submit_engineering_receipt', submit_while_owned)
+
+        def invoke():
+            return identity.submit_keyed(gateway, source(), transport='MCP',
+                transport_actor='WEB_CHATGPT', compiler=ReceiptInputCompiler(gateway))
+
+        if fault == 'normal':
+            assert invoke()['ingestion_status'] == 'ACCEPTED'
+        else:
+            with pytest.raises(RuntimeError) as raised:
+                invoke()
+            assert raised.value is marker
+        if fault in ('before-lock', 'constructor'):
+            assert locks == []
+        else:
+            assert len(locks) == 1 and not locks[0].held and locks[0].releases == 1
+        assert all(not lock.held and lock.releases == 1 for lock in setup_locks)
+
+
 def test_commit_lost_response_replays_real_producer_without_compile(tmp_path, monkeypatch):
     declare(tmp_path)
     with gateway_server(tmp_path) as (endpoint, gateway, _mcp, root):

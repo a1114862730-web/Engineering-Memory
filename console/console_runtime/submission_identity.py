@@ -75,8 +75,8 @@ class OperationLedger:
     def open(self):
         self.root.mkdir(parents=True, exist_ok=True)
         setup = WriterLock(str(self.root / "producer-operation-locks" / "initialize"))
-        setup.acquire()
         try:
+            setup.acquire()
             existed = self.path.exists()
             if self.witness.exists() and (not existed or self.path.stat().st_size == 0):
                 raise SubmissionIdentityError("SUBMISSION_LEDGER_UNAVAILABLE")
@@ -102,7 +102,8 @@ class OperationLedger:
                 conn.close()
                 raise
         finally:
-            setup.release()
+            if setup.held:
+                setup.release()
 
 
 def _ingestion_id(candidate):
@@ -189,6 +190,7 @@ def _proof(gateway, receipt, candidate):
 
 def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
     """Recheck access before lookup; hold native ownership through durable ACK."""
+    lock = None
     try:
         key = normalize_submission_key(source["submission_key"])
         if transport != "MCP" or not transport_actor:
@@ -214,6 +216,12 @@ def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
         return _failure("SUBMISSION_IN_PROGRESS", unknown=True)
     except (SubmissionIdentityError, ReceiptValidationError, InstallationError) as exc:
         return _failure(exc.code)
+    except BaseException:
+        # acquire() can obtain the OS lock before diagnostic metadata fails.
+        # Validation/constructor failures have no resource to release.
+        if lock is not None and lock.held:
+            lock.release()
+        raise
     conn = None
     try:
         ledger = OperationLedger(root)
@@ -298,6 +306,9 @@ def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
             CandidateStoreCorruptError, ReceiptValidationError, json.JSONDecodeError, UnicodeDecodeError):
         return _failure('SUBMISSION_RECOVERY_EVIDENCE_INVALID', unknown=True)
     finally:
-        if conn is not None:
-            conn.close()
-        lock.release()
+        try:
+            if conn is not None:
+                conn.close()
+        finally:
+            if lock is not None and lock.held:
+                lock.release()
