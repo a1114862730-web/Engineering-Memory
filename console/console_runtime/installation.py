@@ -35,7 +35,10 @@ LAUNCH_INTENT = "launch-intent.json"
 ROLLOUT_STAGES = frozenset(("guard_prepared", "writers_suppressed", "cold_pending_reboot",
     "cold_recovered", "controller_task_migrated", "activation_pending", "waiting_g3",
     "first_write_admission_open", "first_write_attempt_bound", "first_write_resolved",
-    "containment", "rollback_pre_write", "rollback_post_write", "legacy_ready"))
+    "containment", "rollback_pre_write", "rollback_post_write", "rollback_prepared",
+    "legacy_ready"))
+# The only pre-V2 carrier whose public writer the rollback gate must reproduce.
+EXACT_LEGACY_COMMIT = "b9c7e7af4f897c4753c4594625639e8a400c33a7"
 _ATTEMPT = ContextVar("emh_gateway_first_write_attempt", default=None)
 
 
@@ -60,7 +63,12 @@ def gateway_request_boundary(function):
     return bounded
 
 
-def first_write_token(path):
+def store_token(path):
+    """Exact physical store token bound by durable permits and prepared bindings.
+
+    The first-write permit and the rollback prepared binding bind this same shape,
+    so both are checked by one closed validator (`_validate_store_token`).
+    """
     from .candidate_store_maintenance import observe_store
     from .candidate_store import CandidateStore
     import io
@@ -74,6 +82,37 @@ def first_write_token(path):
     return {"store_file_identity": observed["file_identity"], "sha256": observed["sha256"],
         "bytes": len(raw), "rows": len(raw.splitlines()), "physical_class": observed["physical_class"],
         "last_sequence": decoded[1], "last_record_digest": decoded[2]}
+
+
+first_write_token = store_token
+
+
+def _validate_store_token(value, code):
+    if (not isinstance(value, dict)
+            or set(value) != {"store_file_identity", "sha256", "bytes", "rows", "physical_class",
+                              "last_sequence", "last_record_digest"}
+            or not artifacts.valid_digest(value["sha256"])
+            or not isinstance(value["store_file_identity"], list) or len(value["store_file_identity"]) != 2
+            or any(type(value[key]) is not int or value[key] < 0
+                   for key in ("bytes", "rows", "last_sequence"))
+            or value["physical_class"] != "PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT"
+            or value["last_record_digest"] is not None and not artifacts.valid_digest(value["last_record_digest"])):
+        raise InstallationError(code)
+
+
+def validate_rollback_prepared(value, pending):
+    """Prepared-only rollback binding: the exact logical/legacy store the gate PASSed.
+
+    Presence of this binding is what separates "flatten verified, old binary NOT
+    started" from "apply bound, effect unknown". Activation revalidates it.
+    """
+    if (not isinstance(value, dict)
+            or set(value) != {"operation_id", "store_token", "flatten_source_sha256", "real_old_gate"}
+            or value["operation_id"] != pending["id"]
+            or value["real_old_gate"] != "PASS"
+            or not artifacts.valid_digest(value["flatten_source_sha256"])):
+        raise InstallationError("ROLLBACK_PREPARED_BINDING_INVALID")
+    _validate_store_token(value["store_token"], "ROLLBACK_PREPARED_TOKEN_INVALID")
 
 
 def first_write_request_gate(path):
@@ -104,7 +143,8 @@ def validate_rollout(pending):
     details = pending["retirement"]
     if not isinstance(details, dict) or set(details) - {
             "boot_before", "boot_after", "source_root", "task_before", "task_target",
-            "suppressed", "first_write", "legacy_runtime", "execution_card", "old_artifact"}:
+            "suppressed", "first_write", "legacy_runtime", "execution_card", "old_artifact",
+            "rollback_prepared"}:
         raise InstallationError("CONTROL_ROLLOUT_INVALID")
     permit = details.get("first_write")
     if permit is not None:
@@ -115,19 +155,17 @@ def validate_rollout(pending):
                 or not isinstance(permit["before_store_token"], dict)
                 or permit["bound_attempt_id"] is not None and not isinstance(permit["bound_attempt_id"], str)):
             raise InstallationError("FIRST_WRITE_PERMIT_INVALID")
-        before = permit["before_store_token"]
-        if (set(before) != {"store_file_identity", "sha256", "bytes", "rows", "physical_class",
-                            "last_sequence", "last_record_digest"}
-                or not artifacts.valid_digest(before["sha256"])
-                or not isinstance(before["store_file_identity"], list) or len(before["store_file_identity"]) != 2
-                or any(type(before[key]) is not int or before[key] < 0 for key in ("bytes", "rows", "last_sequence"))
-                or before["physical_class"] != "PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT"
-                or before["last_record_digest"] is not None and not artifacts.valid_digest(before["last_record_digest"])):
-            raise InstallationError("FIRST_WRITE_BEFORE_TOKEN_INVALID")
+        _validate_store_token(permit["before_store_token"], "FIRST_WRITE_BEFORE_TOKEN_INVALID")
     if pending["stage"].startswith("first_write_") and permit is None:
         raise InstallationError("FIRST_WRITE_PERMIT_REQUIRED")
     if pending["stage"] == "first_write_attempt_bound" and not permit["bound_attempt_id"]:
         raise InstallationError("FIRST_WRITE_ATTEMPT_REQUIRED")
+    prepared = details.get("rollback_prepared")
+    if prepared is not None:
+        validate_rollback_prepared(prepared, pending)
+    if pending["stage"] == "rollback_prepared" and prepared is None:
+        # The prepared stage never exists without the binding it advertises.
+        raise InstallationError("ROLLBACK_PREPARED_BINDING_REQUIRED")
 
 
 @contextmanager
@@ -695,7 +733,7 @@ class Installation:
             "cold_recovered": "migrate-controller-task", "controller_task_migrated": "activate",
             "waiting_g3": "admit-first-write", "first_write_admission_open": "contain",
             "first_write_attempt_bound": "contain", "containment": "rollback",
-            "rollback_post_write": "rollback"}.get(stage)
+            "rollback_prepared": "rollback", "rollback_post_write": "rollback"}.get(stage)
         gate = {"cold_pending_reboot": "G2", "waiting_g3": "G3"}.get(stage)
         effect = "WAITING_HUMAN_GATE" if gate else "BEFORE_MATCH"
         if stage == "cold_recovered":
@@ -824,7 +862,7 @@ class Installation:
         root = _roots(selection).install_root
         with windows.path_guard(root):
             manifest = artifacts.verify_directory(root, manifest_sha256=selection["artifact"]["manifest_sha256"])
-            if manifest.get("source", {}).get("commit") != "b9c7e7af4f897c4753c4594625639e8a400c33a7":
+            if manifest.get("source", {}).get("commit") != EXACT_LEGACY_COMMIT:
                 raise InstallationError("EXACT_B9C_ARTIFACT_REQUIRED")
             expected = root / "console" / "console_runtime" / "candidate_store.py"
             # A public create in b9c invokes its old full-save implementation.
@@ -868,6 +906,21 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     raise InstallationError("REAL_OLD_LOGICAL_ROUNDTRIP_FAILED")
         return {"status": "PASS", "input_sha256": artifacts.digest_bytes(payload), "full_saves": 1}
 
+    def _legacy_rollback_target(self, pending, guard):
+        """The exact pre-V2 carrier the old binary is restored from, or nothing.
+
+        Shared by rollback preparation and rollback activation so both bind the
+        same verified selection: verified artifact bytes plus the frozen commit.
+        """
+        old = copy.deepcopy(pending["before"])
+        old["task_identity"] = guard["controller"]["task_identity"]
+        self._verify(old)
+        old_manifest = artifacts.verify_directory(_roots(old).install_root,
+            manifest_sha256=old["artifact"]["manifest_sha256"])
+        if old_manifest.get("source", {}).get("commit") != EXACT_LEGACY_COMMIT:
+            raise InstallationError("EXACT_B9C_ARTIFACT_REQUIRED")
+        return old
+
     def _rollback_rollout(self, record):
         from . import candidate_store_maintenance as maintenance
         pending, guard = record["pending"], record["guard"]
@@ -875,25 +928,40 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 or self.observe_v2(record)["status"] != "INSTALLED_STOPPED"):
             raise InstallationError("ROLLBACK_REQUIRES_STOPPED_BLOCKED")
         self._assert_no_runtime_owner()
-        old = copy.deepcopy(pending["before"])
-        old["task_identity"] = guard["controller"]["task_identity"]
-        self._verify(old)
-        old_manifest = artifacts.verify_directory(_roots(old).install_root,
-            manifest_sha256=old["artifact"]["manifest_sha256"])
-        if old_manifest.get("source", {}).get("commit") != "b9c7e7af4f897c4753c4594625639e8a400c33a7":
-            raise InstallationError("EXACT_B9C_ARTIFACT_REQUIRED")
+        old = self._legacy_rollback_target(pending, guard)
         path = Path(guard["production"]["path"])
         try:
-            if guard["mode"] == "RECOVERY_REQUIRED":
+            if guard["mode"] == "RECOVERY_REQUIRED" and pending["stage"] != "rollback_prepared":
                 if not guard["operation"] or pending["stage"] != "rollback_post_write":
                     raise InstallationError("ROLLBACK_RECOVERY_BINDING_REQUIRED")
                 guard["mode"] = "WRITE_BLOCKED"
                 guard["revision"] += 1
                 self.save(record)
             with self.store_exclusive(record) as lock:
-                before = maintenance.observe_store(path)
+                prepared_window = pending["stage"] == "rollback_prepared"
+                try:
+                    before = maintenance.observe_store(path)
+                except (OSError, ValueError) as exc:
+                    if prepared_window:
+                        raise InstallationError("ROLLBACK_PREPARED_STORE_CHANGED") from exc
+                    raise
                 recovering = guard["operation"]
-                if recovering is not None:
+                if prepared_window:
+                    # Separate activation invocation: the store must still be the
+                    # exact bytes the preparation gate PASSed, and that gate runs
+                    # again in full before anything becomes LEGACY_ACTIVE.
+                    prepared = pending["retirement"].get("rollback_prepared")
+                    if prepared is None or recovering is not None:
+                        raise InstallationError("ROLLBACK_PREPARED_BINDING_REQUIRED")
+                    token = prepared["store_token"]
+                    if (before["physical_class"] != token["physical_class"]
+                            or before["sha256"] != token["sha256"]
+                            or before["size"] != token["bytes"] or not before["legacy_safe"]):
+                        raise InstallationError("ROLLBACK_PREPARED_STORE_CHANGED")
+                    self._real_old_gate(old, path.read_bytes())
+                    if maintenance.observe_store(path) != before:
+                        raise InstallationError("PRODUCTION_CHANGED_DURING_OLD_PROBE")
+                elif recovering is not None:
                     effect = maintenance.replacement_effect(recovering["before"], recovering["expected_after_sha256"], before)
                     if recovering["id"] != pending["id"] or effect == "UNKNOWN_EFFECT":
                         raise InstallationError("ROLLBACK_REPLACE_EFFECT_UNKNOWN")
@@ -940,6 +1008,118 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         self.scheduler.start(controller["task_name"], controller["task_identity"])
         return {"status": "LEGACY_START_PENDING", "operation_id": pending["id"], "stage": pending["stage"]}
 
+    def _prepare_rollback_rollout(self, record):
+        """Operator-triggerable rollback PREPARATION that never activates the old binary.
+
+        One invocation performs, under one retained Candidate Store admission lock:
+        block writes -> drain admitted writers -> observe -> flatten -> durable
+        operation binding -> replace -> observe -> exact real-old compatibility
+        gate -> durable prepared binding, then stops in `rollback_prepared`.
+
+        `LEGACY_ACTIVE`, scheduler enable and scheduler start are deliberately
+        outside this method. They belong to a separate operator invocation
+        (`--phase rollback`) that revalidates the prepared binding first.
+        """
+        from . import candidate_store_maintenance as maintenance
+        pending, guard = record["pending"], record["guard"]
+        if (guard["mode"] not in ("WRITE_BLOCKED", "RECOVERY_REQUIRED")
+                or self.observe_v2(record)["status"] != "INSTALLED_STOPPED"):
+            raise InstallationError("ROLLBACK_REQUIRES_STOPPED_BLOCKED")
+        self._assert_no_runtime_owner()
+        if guard["operation"] is not None:
+            # An in-flight flatten binding belongs to the existing rollback
+            # recovery path; preparation never overwrites it or flattens twice.
+            raise InstallationError("ROLLBACK_PREPARE_REQUIRES_UNBOUND_STORE")
+        old = self._legacy_rollback_target(pending, guard)
+        path = Path(guard["production"]["path"])
+        # block_writes, then KEEP the Candidate Store admission lock for the whole
+        # sequence: publication denies new admission, the retained lock proves the
+        # admitted writers drained (store_exclusive waits, then holds).
+        record = self._publish_writer_suppression()
+        pending, guard = record["pending"], record["guard"]
+        try:
+            with self.store_exclusive(record) as lock:
+                before = maintenance.observe_store(path)
+                if before["physical_class"] not in (maintenance.PURE_LEGACY, maintenance.VALID_CHAIN):
+                    raise InstallationError("ROLLBACK_INPUT_" + before["physical_class"])
+                raw = path.read_bytes()
+                payload = (raw if before["physical_class"] == maintenance.PURE_LEGACY
+                           else maintenance.flatten_bytes(raw))
+                expected = artifacts.digest_bytes(payload)
+                operation = {"id": pending["id"], "before": before,
+                    "expected_after_sha256": expected,
+                    "expected_physical_class": maintenance.PURE_LEGACY}
+                # reuse the existing crash-resumable stage: a failure below leaves
+                # rollback_post_write + the bound operation durable for recovery.
+                pending["stage"] = "rollback_post_write"
+                guard["operation"] = operation
+                guard["revision"] += 1
+                self.save(record)
+                if self.read()["guard"]["operation"] != operation:
+                    raise InstallationError("DURABLE_OPERATION_BINDING_REQUIRED")
+                if before["sha256"] != expected:
+                    maintenance.replace_flattened(path, before=before, payload=payload,
+                        operation=operation, retained_lock=lock)
+                flattened = maintenance.observe_store(path)
+                if (flattened["sha256"] != expected
+                        or flattened["physical_class"] != maintenance.PURE_LEGACY
+                        or not flattened["legacy_safe"]):
+                    raise InstallationError("ROLLBACK_FLATTENED_STORE_NOT_PROVEN")
+                self._real_old_gate(old, payload)
+                if maintenance.observe_store(path) != flattened or path.read_bytes() != payload:
+                    raise InstallationError("PRODUCTION_CHANGED_DURING_OLD_PROBE")
+                guard["operation"] = None
+                token = store_token(path)
+                if (token["sha256"] != expected
+                        or token["physical_class"] != maintenance.PURE_LEGACY):
+                    raise InstallationError("ROLLBACK_PREPARED_TOKEN_MISMATCH")
+                pending["retirement"]["rollback_prepared"] = {"operation_id": pending["id"],
+                    "store_token": token, "flatten_source_sha256": before["sha256"],
+                    "real_old_gate": "PASS"}
+                pending["stage"] = "rollback_prepared"
+                guard["mode"] = "WRITE_BLOCKED"
+                guard["revision"] += 1
+                self.save(record)
+                if self.read() != record:
+                    raise InstallationError("ROLLBACK_PREPARED_STATE_NOT_DURABLE")
+        except Exception:
+            # Fail closed. The binding stays durable and RECOVERY_REQUIRED keeps
+            # denying every later Candidate Store mutation.
+            guard["mode"] = "RECOVERY_REQUIRED"
+            guard["revision"] += 1
+            self.save(record)
+            raise
+        return self._rollback_prepared_report(record)
+
+    def _rollback_prepared_report(self, record):
+        """Report the DURABLE prepared binding, never a fresh unbound re-observation."""
+        pending, guard = record["pending"], record["guard"]
+        prepared = pending["retirement"]["rollback_prepared"]
+        token = prepared["store_token"]
+        return {"status": "ROLLBACK_PREPARED", "operation_id": pending["id"],
+            "rollout_kind": "rollout", "stage": pending["stage"],
+            "guard_mode": guard["mode"], "write_mode": guard["mode"],
+            "control_revision": guard["revision"],
+            "control_sha256": artifacts.digest_file(self.root / RECORD),
+            "allowed_next_action": "rollback",
+            "physical_store": {"sha256": token["sha256"], "size": token["bytes"],
+                "physical_class": token["physical_class"], "legacy_safe": True,
+                "file_identity": token["store_file_identity"]},
+            "store_legacy_safe": True,
+            "flatten_effect": ("ALREADY_LEGACY_SAFE" if prepared["flatten_source_sha256"] == token["sha256"]
+                               else "FLATTENED_REPLACED"),
+            "real_old_gate_passed": prepared["real_old_gate"] == "PASS",
+            "prepared_store_token": token,
+            "candidate_writes": "DENIED",
+            "old_binary_started": False,
+            "scheduler_enabled_for_old_binary": False,
+            "scheduler_started_old_binary": False,
+            "legacy_active_transition": False,
+            "durable_resume_binding_present": True,
+            "application_start": False, "task_mutation": False,
+            "forbidden_actions": ["automatic-restart", "automatic-activation",
+                                  "automatic-resubmit"]}
+
     def _cold_proof(self, record):
         details = record["pending"]["retirement"]
         boot = windows.boot_identity()
@@ -976,7 +1156,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
     def continue_v2_rollout(self, *, operation_id, phase, expected_revision,
                             expected_control_sha256, request_fingerprint=None):
         phases = {"suppress-writers", "recover-cold", "recover-control", "migrate-controller-task", "activate",
-                  "admit-first-write", "contain", "rollback"}
+                  "admit-first-write", "contain", "rollback", "rollback-prepare"}
         if phase not in phases:
             raise InstallationError("ROLLOUT_PHASE_INVALID")
         with self.locked():
@@ -990,10 +1170,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 "recover-cold": {"cold_pending_reboot"}, "migrate-controller-task": {"cold_recovered"},
                 "activate": {"controller_task_migrated"}, "admit-first-write": {"waiting_g3"},
                 "contain": {"waiting_g3", "first_write_admission_open", "first_write_attempt_bound", "activation_pending",
-                            "rollback_pre_write", "rollback_post_write", "legacy_ready"},
+                            "rollback_pre_write", "rollback_post_write", "rollback_prepared", "legacy_ready"},
                 "recover-control": {"containment", "activation_pending", "first_write_attempt_bound",
                                     "rollback_pre_write", "rollback_post_write"},
-                "rollback": {"containment", "controller_task_migrated", "rollback_post_write"}}
+                "rollback": {"containment", "controller_task_migrated", "rollback_post_write",
+                             "rollback_prepared"},
+                "rollback-prepare": {"containment", "controller_task_migrated", "rollback_pre_write",
+                                     "rollback_prepared"}}
             if stage not in allowed[phase]:
                 raise InstallationError("ROLLOUT_TRANSITION_REJECTED")
             if phase == "suppress-writers":
@@ -1109,6 +1292,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     raise InstallationError("TASK_OWNERSHIP_CONFLICT")
             elif phase == "rollback":
                 return self._rollback_rollout(record)
+            elif phase == "rollback-prepare":
+                return self._prepare_rollback_rollout(record)
         if phase == "activate":
             controller = record["guard"]["controller"]
             self.scheduler.enable(controller["task_name"], controller["task_identity"], True)
@@ -1289,14 +1474,19 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         finally:
             lock.release()
 
+    def _publish_writer_suppression(self):
+        """Publish the durable WRITE_BLOCKED refusal; caller owns the control lock."""
+        record = self.read()
+        if not record or record["version"] != VERSION_V2:
+            raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
+        record["guard"]["mode"] = "WRITE_BLOCKED"
+        record["guard"]["revision"] += 1
+        self.save(record)
+        return record
+
     def block_writes(self, *, lock_timeout=0):
         with self.locked(timeout=lock_timeout):
-            record = self.read()
-            if not record or record["version"] != VERSION_V2:
-                raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
-            record["guard"]["mode"] = "WRITE_BLOCKED"
-            record["guard"]["revision"] += 1
-            self.save(record)
+            record = self._publish_writer_suppression()
         # Publication alone does not prove drain; admission owns this same lock.
         #
         # RT-01 作用域修正（独立复核裁决）：`store_exclusive` 取的锁来自
@@ -2605,7 +2795,7 @@ def main(argv=None):
     parser.add_argument("--operation-id", help="Expected existing pending operation for resume")
     parser.add_argument("--execution-card", help="External identity binding JSON; never a self-approval flag")
     parser.add_argument("--phase", choices=("suppress-writers", "recover-cold", "recover-control", "migrate-controller-task",
-        "activate", "admit-first-write", "contain", "rollback"))
+        "activate", "admit-first-write", "contain", "rollback", "rollback-prepare"))
     parser.add_argument("--expected-revision", type=int)
     parser.add_argument("--expected-control-sha256")
     parser.add_argument("--request-fingerprint")
