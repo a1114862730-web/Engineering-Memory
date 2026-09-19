@@ -1546,7 +1546,8 @@ class RequestSizeLimitMiddleware:
                 message = messages[index]
                 index += 1
                 return message
-            return {"type": "http.disconnect"}
+            # Body EOF is not transport disconnect; preserve the live receive.
+            return await receive()
 
         return await self.app(scope, replay, send)
 

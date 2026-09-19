@@ -1,4 +1,5 @@
 import anyio
+import asyncio
 from contextlib import asynccontextmanager
 import httpx
 import json
@@ -839,6 +840,328 @@ def test_http_body_host_origin_and_loopback_boundaries(gateway_world):
             run_dir_path=str(gateway_world["run_dir"]),
             readmodel_dir_path=str(gateway_world["readmodel_dir"]),
             host="0.0.0.0", port=8790)
+
+
+@pytest.mark.parametrize("chunks", [[], [b"abc"], [b"ab", b"", b"cd"]],
+                         ids=["empty", "single", "multiple"])
+def test_receive_replay_waits_for_real_disconnect(chunks):
+    async def run():
+        messages = [
+            {"type": "http.request", "body": chunk,
+             "more_body": index < len(chunks) - 1}
+            for index, chunk in enumerate(chunks)
+        ] or [{"type": "http.request", "body": b"", "more_body": False}]
+        upstream = asyncio.Queue()
+        for message in messages:
+            upstream.put_nowait(message)
+        delegated, finished = asyncio.Event(), asyncio.Event()
+        calls, observed = [], []
+        disconnect = {"type": "http.disconnect"}
+
+        async def receive():
+            calls.append(True)
+            if len(calls) > len(messages):
+                delegated.set()
+            return await upstream.get()
+
+        async def app(scope, receive, send):
+            for expected in messages:
+                actual = await receive()
+                assert actual is expected
+                observed.append(actual)
+            observed.append(await receive())
+            finished.set()
+
+        async def send(message):
+            pytest.fail("receive-only app must not send a response")
+
+        task = asyncio.create_task(RequestSizeLimitMiddleware(app)(
+            {"type": "http", "headers": []}, receive, send))
+        pending = asyncio.create_task(delegated.wait())
+        try:
+            await asyncio.wait({task, pending}, timeout=2,
+                               return_when=asyncio.FIRST_COMPLETED)
+            assert not finished.is_set(), (
+                "upstream has no disconnect, but replay returned one")
+            assert delegated.is_set(), "cache exhaustion must await original receive"
+            assert not task.done()
+            assert len(calls) == len(messages) + 1
+            upstream.put_nowait(disconnect)
+            await asyncio.wait_for(task, 2)
+            assert observed == messages + [disconnect]
+            assert observed[-1] is disconnect
+        finally:
+            for child in (task, pending):
+                if not child.done():
+                    child.cancel()
+            await asyncio.gather(task, pending, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_receive_replay_preserves_cached_disconnect():
+    async def run():
+        disconnect = {"type": "http.disconnect"}
+        calls = []
+
+        async def receive():
+            calls.append(True)
+            assert len(calls) == 1
+            return disconnect
+
+        async def app(scope, replay, send):
+            assert await replay() is disconnect
+
+        await RequestSizeLimitMiddleware(app)(
+            {"type": "http", "headers": []}, receive, None)
+        assert len(calls) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("exception_type", [RuntimeError, asyncio.CancelledError])
+def test_receive_replay_propagates_original_failure(exception_type):
+    async def run():
+        failure = exception_type("synthetic receive failure")
+        calls = 0
+
+        async def receive():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            raise failure
+
+        async def app(scope, replay, send):
+            await replay()
+            await replay()
+
+        with pytest.raises(exception_type) as caught:
+            await RequestSizeLimitMiddleware(app)(
+                {"type": "http", "headers": []}, receive, None)
+        assert caught.value is failure
+        assert calls == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scope_type", ["lifespan", "websocket"])
+def test_receive_replay_non_http_passthrough(scope_type):
+    async def run():
+        scope, receive, send = {"type": scope_type}, object(), object()
+
+        async def app(actual_scope, actual_receive, actual_send):
+            assert (actual_scope, actual_receive, actual_send) == (scope, receive, send)
+            return "passthrough"
+
+        assert await RequestSizeLimitMiddleware(app)(scope, receive, send) == "passthrough"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("length,chunks,status", [
+    (b"5", [b"abcde"], 413), (b"invalid", [], 413),
+    (None, [b"abc", b"de"], 413), (None, [b"ab", b"cd"], 204),
+    (b"4", [b"abcd"], 204),
+], ids=["declared_over", "invalid_length", "chunked_over", "chunked_limit", "declared_limit"])
+def test_receive_replay_body_limits(length, chunks, status):
+    async def run():
+        messages = [{"type": "http.request", "body": chunk,
+                     "more_body": index < len(chunks) - 1}
+                    for index, chunk in enumerate(chunks)]
+        pending, sent, consumed = list(messages), [], []
+
+        async def receive():
+            return pending.pop(0)
+
+        async def send(message):
+            sent.append(message)
+
+        async def app(scope, replay, send):
+            for message in messages:
+                actual = await replay()
+                assert actual is message
+                consumed.append(actual)
+            await send({"type": "http.response.start", "status": 204})
+            await send({"type": "http.response.body", "body": b""})
+
+        headers = [] if length is None else [(b"content-length", length)]
+        await RequestSizeLimitMiddleware(app, max_bytes=4)(
+            {"type": "http", "headers": headers}, receive, send)
+        assert sent[0]["status"] == status
+        assert sent[-1]["type"] == "http.response.body"
+        assert not sent[-1].get("more_body", False)
+        assert consumed == (messages if status == 204 else [])
+        if status == 413:
+            assert json.loads(sent[-1]["body"]) == {"error": "REQUEST_TOO_LARGE"}
+        if length in (b"5", b"invalid"):
+            assert pending == messages  # Reject declared excess before reading.
+
+    asyncio.run(run())
+
+
+def test_receive_lifecycle_loopback_official_assembly(gateway_world, tmp_path, caplog):
+    """Real assembly and socket: request EOF stays open until transport closes."""
+    asyncio.run(_receive_lifecycle_loopback(gateway_world, tmp_path, finite=False))
+    assert "ASGI callable returned without completing response" not in caplog.text
+
+
+def test_receive_lifecycle_loopback_finite_sse(tmp_path, caplog):
+    """A connected finite stream must send completion and reach normal client EOF."""
+    asyncio.run(_receive_lifecycle_loopback(None, tmp_path, finite=True))
+    assert "ASGI callable returned without completing response" not in caplog.text
+
+
+async def _receive_lifecycle_loopback(world, tmp_path, *, finite):
+    from sse_starlette.sse import EventSourceResponse
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+
+    events, traces = [], []
+    release = asyncio.Event()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    sock.setblocking(False)
+    port = sock.getsockname()[1]
+    assert port not in (8787, 8790)
+    server = server_task = None
+
+    def record(kind, **fields):
+        events.append({"event": kind, **fields})
+
+    async def finite_endpoint(request):
+        async def source():
+            yield {"data": "synthetic-first"}
+            await release.wait()
+            yield {"data": "synthetic-last"}
+        return EventSourceResponse(source())
+
+    try:
+        if finite:
+            app = RequestSizeLimitMiddleware(Starlette(routes=[Route("/mcp", finite_endpoint)]))
+        else:
+            app, gateway, _mcp = mcp_server_module.build_mcp_application(
+                canonical_root_dir=str(world["canonical"]),
+                run_dir_path=str(world["run_dir"]),
+                readmodel_dir_path=str(world["readmodel_dir"]),
+                delegation_mode="CONFIRM_ON_HIGH_IMPACT", host="127.0.0.1", port=port)
+            gateway.actors.register("WEB_CHATGPT", credential=WEB_CREDENTIAL)
+            gateway.bind_actor_project("WEB_CHATGPT", "project:sandbox-alpha")
+
+        async def traced(scope, receive, send):
+            if scope["type"] != "http":
+                return await app(scope, receive, send)
+            state = {"pending": asyncio.Event(), "returned": asyncio.Event(),
+                     "disconnect": False, "complete": False, "calls": 0,
+                     "rid": len(traces)}
+            traces.append(state)
+
+            async def observed_receive():
+                state["calls"] += 1
+                if state["calls"] > 1:
+                    state["pending"].set()
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    state["disconnect"] = True
+                record("receive", rid=state["rid"], type=message["type"],
+                       more_body=message.get("more_body"))
+                return message
+
+            async def observed_send(message):
+                await send(message)
+                if message["type"] == "http.response.body" and not message.get("more_body", False):
+                    state["complete"] = True
+                record("send", rid=state["rid"], type=message["type"],
+                       status=message.get("status"), more_body=message.get("more_body"))
+
+            try:
+                await app(scope, observed_receive, observed_send)
+            finally:
+                record("app_returned", rid=state["rid"], complete=state["complete"],
+                       disconnect=state["disconnect"])
+                state["returned"].set()
+
+        server = uvicorn.Server(uvicorn.Config(
+            traced, host="127.0.0.1", port=port, http="h11", log_config=None,
+            access_log=False, timeout_graceful_shutdown=2))
+        server_task = asyncio.create_task(server.serve(sockets=[sock]))
+        with anyio.fail_after(5):
+            while not server.started:
+                if server_task.done():
+                    await server_task
+                    pytest.fail("owned server exited before startup")
+                await asyncio.sleep(0.01)
+        headers = {"accept": "application/json, text/event-stream",
+                   "MCP-Protocol-Version": "2025-06-18", **_auth_headers()}
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}",
+                                     trust_env=False, timeout=5, headers=headers) as client:
+            if not finite:
+                payloads = [
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                        "protocolVersion": "2025-06-18", "capabilities": {},
+                        "clientInfo": {"name": "synthetic-lifecycle", "version": "1"}}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                        "name": "emh_actor_context", "arguments": {}}},
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                        "name": "synthetic_missing_tool", "arguments": {}}},
+                ]
+                for payload in payloads:
+                    response = await client.post("/mcp", json=payload)
+                    assert response.status_code == 200
+                    body = response.json()
+                    assert body["id"] == payload["id"]
+                    assert "result" in body
+                    if payload["id"] == 2:
+                        assert body["result"]["structuredContent"]["actor"]["actor_id"] == "WEB_CHATGPT"
+                    if payload["id"] == 3:
+                        assert body["result"]["isError"] is True
+                    await asyncio.wait_for(traces[-1]["returned"].wait(), 2)
+                    assert traces[-1]["complete"]
+
+            async with client.stream("GET", "/mcp") as response:
+                assert response.status_code == 200
+                assert response.headers["content-type"].startswith("text/event-stream")
+                state = traces[-1]
+                waiters = [asyncio.create_task(state[key].wait()) for key in ("pending", "returned")]
+                try:
+                    await asyncio.wait(waiters, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+                    assert state["pending"].is_set(), "original receive must await the live connection"
+                    assert not state["returned"].is_set(), "request EOF prematurely ended SSE"
+                    assert not state["disconnect"]
+                finally:
+                    for waiter in waiters:
+                        waiter.cancel()
+                    await asyncio.gather(*waiters, return_exceptions=True)
+                if finite:
+                    data = []
+                    with anyio.fail_after(3):
+                        async for line in response.aiter_lines():
+                            if line.startswith("data: "):
+                                data.append(line)
+                                if len(data) == 1:
+                                    assert not state["returned"].is_set()
+                                    release.set()
+                    assert data == ["data: synthetic-first", "data: synthetic-last"]
+                    record("client_normal_eof")
+                else:
+                    record("client_close_requested")
+            await asyncio.wait_for(state["returned"].wait(), 3)
+            if finite:
+                assert state["complete"], "natural EOF requires terminal response body"
+            else:
+                assert state["disconnect"], "client close must reach original receive"
+    finally:
+        release.set()
+        if server is not None:
+            server.should_exit = True
+        if server_task is not None:
+            await asyncio.wait_for(server_task, 5)
+        sock.close()
+        (tmp_path / "receive-lifecycle-events.json").write_text(
+            json.dumps({"port": port, "finite": finite, "events": events,
+                        "server_stopped": server_task is not None and server_task.done()}, indent=2),
+            encoding="utf-8")
 
 
 def test_loopback_socket_fastmcp_client_lists_and_calls_all_tools(gateway_world):
