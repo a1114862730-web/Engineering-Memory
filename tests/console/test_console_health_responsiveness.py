@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -254,11 +255,28 @@ def test_actual_projection_damage_is_not_hidden_by_probe(world, tmp_path):
 
 
 def test_manifest_contains_all_product_implementation():
+    """The runtime manifest must be closed over every eligible product source.
+
+    The authoritative invariant is the official builder's own source-closure
+    contract (``scripts.phase2_build_private_runtime._validate_source_closure``):
+    every eligible application source at this commit is either declared in
+    ``runtime/private_runtime_manifest.json`` or explicitly deliberately
+    excluded, and every declared path exists in the commit. Checking a
+    hand-picked subset of paths cannot detect an omitted runtime module, so
+    this guard reuses the builder's predicate instead of restating source
+    eligibility here.
+    """
     root = Path(__file__).resolve().parents[2]
-    manifest = json.loads((root / "runtime/private_runtime_manifest.json").read_text())
-    names = {entry["path"] for entry in manifest["application_files"]}
-    assert {"console/console_runtime/api.py", "console/console_runtime/resident.py",
-            "console/console_runtime/windows_installation.py"} <= names
+    from scripts import phase2_build_private_runtime as builder
+    manifest = json.loads(
+        (root / builder.MANIFEST_PATH).read_text(encoding="utf-8"))
+    commit = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True).stdout.strip()
+    try:
+        builder._validate_source_closure(root, commit, manifest)
+    except builder.DistributionBuildError as exc:
+        pytest.fail("private runtime manifest is not source-closed: %s" % exc)
 
 
 def test_actual_canonical_damage_does_not_become_ready_health(world, tmp_path):
