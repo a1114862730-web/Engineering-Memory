@@ -12,6 +12,7 @@ import csv
 from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
+import importlib.util
 import io
 import json
 import os
@@ -24,6 +25,14 @@ import subprocess
 import sys
 import urllib.request
 import zipfile
+
+
+# Load the one packaged implementation from this checkout, including when this
+# builder is invoked as a script rather than with -m. Never use an installed copy.
+_APPLICATION_HELPER = Path(__file__).resolve().parents[1] / "console/console_runtime/artifact_verification.py"
+_application_spec = importlib.util.spec_from_file_location("emh_application_artifacts", _APPLICATION_HELPER)
+application_artifacts = importlib.util.module_from_spec(_application_spec)
+_application_spec.loader.exec_module(application_artifacts)
 
 
 MANIFEST_PATH = "runtime/private_runtime_manifest.json"
@@ -696,6 +705,25 @@ def _write_deterministic_zip(staging: Path, output: Path) -> None:
                              compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
 
+def _application_extension(source_root, commit, manifest, staging, files):
+    """Bind the committed membership and blobs to the actual staged members."""
+    paths = sorted(item["path"] for item in manifest["application_files"])
+    records = []
+    by_name = {item["path"]: item for item in files}
+    for name in paths:
+        raw = _git_file(source_root, commit, name)
+        row = {"path": name, "size": len(raw), "sha256": sha256_bytes(raw)}
+        if (name not in by_name or any(by_name[name].get(key) != value for key, value in row.items())
+                or (staging / name).read_bytes() != raw):
+            raise DistributionBuildError("application source/member mismatch: " + name)
+        records.append(row)
+    try:
+        identity = application_artifacts.application_identity(records)
+    except application_artifacts.ArtifactVerificationError as exc:
+        raise DistributionBuildError(exc.code) from exc
+    return {"application_paths": paths, "application_identity": identity}
+
+
 def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
                            input_dir, output_dir) -> dict:
     if platform.system() != "Windows" or platform.machine().lower() not in {
@@ -703,6 +731,10 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
         raise DistributionBuildError("wrong platform input")
     source_root = Path(source_root).resolve()
     source = _source_identity(source_root, expected_commit, expected_tree)
+    if (_APPLICATION_HELPER != source_root / "console/console_runtime/artifact_verification.py"
+            or _APPLICATION_HELPER.read_bytes() != _git_file(source_root, expected_commit,
+                "console/console_runtime/artifact_verification.py")):
+        raise DistributionBuildError("application identity helper source mismatch")
     manifest, manifest_raw = load_committed_manifest(source_root, expected_commit)
     _validate_source_closure(source_root, expected_commit, manifest)
     input_dir = Path(input_dir).resolve()
@@ -756,6 +788,8 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
             "installation_contract": manifest.get("installation_contract"),
             "limitations": manifest["limitations"],
         }
+        runtime_manifest.update(_application_extension(source_root, expected_commit,
+            manifest, staging, runtime_manifest["files"]))
         runtime_manifest_bytes = _json_bytes(runtime_manifest)
         (staging / RUNTIME_MANIFEST_NAME).write_bytes(runtime_manifest_bytes)
         _scan_staging(staging, manifest)
@@ -774,6 +808,7 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
             "logical_manifest_identity": "sha256:" + sha256_bytes(runtime_manifest_bytes),
             "limitations": manifest["limitations"],
             "generated_at": datetime.now(timezone.utc).isoformat(),
+            "application_identity": runtime_manifest["application_identity"],
         }
         descriptor_path = output_dir / DESCRIPTOR_NAME
         descriptor_path.write_bytes(_json_bytes(descriptor))

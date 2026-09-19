@@ -46,6 +46,96 @@ def member_name(name):
     return name
 
 
+APPLICATION_IDENTITY_VERSION = "EMH_APPLICATION_SUBTREE_IDENTITY_V1"
+
+
+def application_identity(records):
+    """Hash a logical application set, independent of host metadata/enumeration.
+
+    Domain-separated JSON: {identity_version, files:[{path,size,sha256}]}.
+    Exact path sort; ensure_ascii=True, sorted keys, compact separators, final
+    LF; UTF-8. Neither modes, absolute paths nor the identity itself are covered.
+    """
+    if not isinstance(records, list) or not records:
+        raise ArtifactVerificationError("APPLICATION_MEMBERS_REQUIRED")
+    seen = set()
+    for row in records:
+        if not isinstance(row, dict) or set(row) != {"path", "size", "sha256"}:
+            raise ArtifactVerificationError("APPLICATION_MEMBER_INVALID")
+        name = member_name(row["path"])
+        if (name != PurePosixPath(name).as_posix() or name == "runtime-manifest.json"
+                or any(ord(c) < 32 or c in '<>"|?*' for c in name)
+                or name.casefold() in seen
+                or type(row["size"]) is not int or row["size"] < 0
+                or not valid_digest(row["sha256"])):
+            raise ArtifactVerificationError("APPLICATION_MEMBER_INVALID")
+        seen.add(name.casefold())
+    document = {"identity_version": APPLICATION_IDENTITY_VERSION,
+                "files": sorted(records, key=lambda row: row["path"])}
+    raw = (json.dumps(document, ensure_ascii=True, sort_keys=True,
+                      separators=(",", ":")) + "\n").encode("utf-8")
+    return {"identity_version": APPLICATION_IDENTITY_VERSION,
+            "file_count": len(records), "subtree_sha256": digest_bytes(raw)}
+
+
+def validate_application_identity(value):
+    if (not isinstance(value, dict) or set(value) != {
+            "identity_version", "file_count", "subtree_sha256"}
+            or value["identity_version"] != APPLICATION_IDENTITY_VERSION
+            or type(value["file_count"]) is not int or value["file_count"] < 1
+            or not valid_digest(value["subtree_sha256"])):
+        raise ArtifactVerificationError("APPLICATION_IDENTITY_INVALID")
+
+
+def _application_declaration(manifest, *, required=False):
+    identity_present = "application_identity" in manifest
+    paths_present = "application_paths" in manifest
+    if not identity_present and not paths_present:
+        if required:
+            raise ArtifactVerificationError("APPLICATION_IDENTITY_REQUIRED")
+        return None  # Only wholly absent historical extensions are legacy.
+    if not identity_present or not paths_present:
+        raise ArtifactVerificationError("APPLICATION_IDENTITY_INCOMPLETE")
+    claim = manifest["application_identity"]
+    validate_application_identity(claim)
+    paths, files = manifest["application_paths"], manifest.get("files")
+    if not isinstance(paths, list) or not paths or not isinstance(files, list):
+        raise ArtifactVerificationError("APPLICATION_MEMBERS_REQUIRED")
+    by_name = {}
+    for item in files:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or item["path"] in by_name:
+            raise ArtifactVerificationError("APPLICATION_FILE_MAPPING_INVALID")
+        by_name[item["path"]] = item
+    records = []
+    for name in paths:
+        member_name(name)
+        if name not in by_name:
+            raise ArtifactVerificationError("APPLICATION_MEMBER_MISSING")
+        item = by_name[name]
+        records.append({"path": name, "size": item.get("size"), "sha256": item.get("sha256")})
+    if application_identity(records) != claim:
+        raise ArtifactVerificationError("APPLICATION_IDENTITY_MISMATCH")
+    return records
+
+
+def verify_application_identity(manifest, read_member, *, required=False):
+    """Recompute from bytes, never from agreement between two declarations."""
+    records = _application_declaration(manifest, required=required)
+    if records is None:
+        return {"status": "LEGACY_APPLICATION_IDENTITY_NOT_PRESENT"}
+    actual = []
+    for declared in records:
+        raw = read_member(declared["path"])
+        row = {"path": declared["path"], "size": len(raw), "sha256": digest_bytes(raw)}
+        if row != declared:
+            raise ArtifactVerificationError("APPLICATION_MEMBER_CHANGED")
+        actual.append(row)
+    computed = application_identity(actual)
+    if computed != manifest["application_identity"]:
+        raise ArtifactVerificationError("APPLICATION_IDENTITY_MISMATCH")
+    return {"status": "VERIFIED", **computed}
+
+
 def parse_manifest(raw, expected_digest):
     if not valid_digest(expected_digest) or digest_bytes(raw) != expected_digest:
         raise ArtifactVerificationError("EXTERNAL_MANIFEST_DIGEST_MISMATCH")
@@ -75,10 +165,11 @@ def parse_manifest(raw, expected_digest):
                      "console/console_runtime/gateway_lifecycle.py"):
         if required not in result:
             raise ArtifactVerificationError("ARTIFACT_CLOSURE_INCOMPLETE")
+    _application_declaration(manifest)
     return manifest, result
 
 
-def verify_directory(root, *, manifest_sha256):
+def verify_directory(root, *, manifest_sha256, require_application_identity=False):
     """Caller holds path_guard throughout verification and launch/selection."""
     from . import windows_installation as windows
     root = Path(root)
@@ -95,6 +186,8 @@ def verify_directory(root, *, manifest_sha256):
         path = root / name
         if path.stat().st_size != item["size"] or digest_file(path) != item["sha256"]:
             raise ArtifactVerificationError("ARTIFACT_MEMBER_CHANGED")
+    verify_application_identity(manifest, lambda name: (root / name).read_bytes(),
+                                required=require_application_identity)
     return manifest
 
 
@@ -110,7 +203,8 @@ def _member_bytes(archive, info, files, manifest_sha256):
 
 
 @contextmanager
-def verified_archive(archive_path, *, archive_sha256, manifest_sha256):
+def verified_archive(archive_path, *, archive_sha256, manifest_sha256,
+                     require_application_identity=False):
     """Read-only trust/closure verification; keep the verified input handle open.
 
     No target code, extraction, directory, lock, cache or descriptor write.
@@ -135,16 +229,20 @@ def verified_archive(archive_path, *, archive_sha256, manifest_sha256):
                 raise ArtifactVerificationError("ARTIFACT_CLOSURE_MISMATCH")
             for info in entries:
                 _member_bytes(archive, info, files, manifest_sha256)
+            verify_application_identity(manifest, archive.read, required=require_application_identity)
             yield archive, manifest, files
 
 
-def verify_archive(archive_path, *, archive_sha256, manifest_sha256):
+def verify_archive(archive_path, *, archive_sha256, manifest_sha256,
+                   require_application_identity=False):
     with verified_archive(archive_path, archive_sha256=archive_sha256,
-                          manifest_sha256=manifest_sha256) as (_, manifest, _files):
+                          manifest_sha256=manifest_sha256,
+                          require_application_identity=require_application_identity) as (_, manifest, _files):
         return manifest
 
 
-def materialize(archive_path, *, archive_sha256, manifest_sha256, destination_parent):
+def materialize(archive_path, *, archive_sha256, manifest_sha256, destination_parent,
+                require_application_identity=False):
     """A fresh protected directory is the only write target; never repair/overwrite.
 
     Failure retains a uniquely named unselected staging directory for diagnosis.
@@ -155,11 +253,13 @@ def materialize(archive_path, *, archive_sha256, manifest_sha256, destination_pa
         raise ArtifactVerificationError("EXTERNAL_DIGEST_ANCHOR_REQUIRED")
     parent = Path(destination_parent)
     with verified_archive(archive_path, archive_sha256=archive_sha256,
-                          manifest_sha256=manifest_sha256) as (archive, _manifest, files), windows.path_guard(parent):
+                          manifest_sha256=manifest_sha256,
+                          require_application_identity=require_application_identity) as (archive, _manifest, files), windows.path_guard(parent):
         target = parent / archive_sha256
         if target.exists():
             with windows.path_guard(target):
-                verify_directory(target, manifest_sha256=manifest_sha256)
+                verify_directory(target, manifest_sha256=manifest_sha256,
+                                 require_application_identity=require_application_identity)
             return target
         stage = parent / ("staging-" + uuid.uuid4().hex)
         windows.protect_new_directory(stage)
@@ -172,8 +272,10 @@ def materialize(archive_path, *, archive_sha256, manifest_sha256, destination_pa
                 handle.flush()
                 os.fsync(handle.fileno())
         with windows.path_guard(stage):
-            verify_directory(stage, manifest_sha256=manifest_sha256)
+            verify_directory(stage, manifest_sha256=manifest_sha256,
+                             require_application_identity=require_application_identity)
         os.rename(stage, target)
         with windows.path_guard(target):
-            verify_directory(target, manifest_sha256=manifest_sha256)
+            verify_directory(target, manifest_sha256=manifest_sha256,
+                             require_application_identity=require_application_identity)
         return target

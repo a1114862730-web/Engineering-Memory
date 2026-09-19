@@ -30,6 +30,7 @@ from scripts.phase2_build_private_runtime import (
     _validate_record_integrity,
     sha256_bytes,
     sha256_file,
+    application_artifacts,
 )
 
 
@@ -99,7 +100,7 @@ def _mode_class(info: zipfile.ZipInfo) -> str:
 
 
 def verify_artifact(*, artifact, descriptor, expected_commit,
-                    expected_tree) -> dict:
+                    expected_tree, allow_legacy_application_identity=False) -> dict:
     artifact, descriptor = Path(artifact).resolve(), Path(descriptor).resolve()
     body = _read_json(descriptor)
     if body.get("artifact_contract") != "EMH_PRIVATE_RUNTIME_ARTIFACT_V1":
@@ -183,8 +184,20 @@ def verify_artifact(*, artifact, descriptor, expected_commit,
                         "goal-ledger.jsonl", "write_token", "credentials",
                         "emh.pid", "writer.lock"]}):
                 raise ArtifactAcceptanceError("STATE_BOUNDARY", "FORBIDDEN_MEMBER")
+        try:
+            if ("application_identity" in body) != ("application_identity" in manifest):
+                raise application_artifacts.ArtifactVerificationError("APPLICATION_IDENTITY_INCOMPLETE")
+            application_check = application_artifacts.verify_application_identity(
+                manifest, archive.read, required=not allow_legacy_application_identity)
+            if "application_identity" in body:
+                application_artifacts.validate_application_identity(body["application_identity"])
+                if body["application_identity"] != manifest["application_identity"]:
+                    raise application_artifacts.ArtifactVerificationError("APPLICATION_IDENTITY_MISMATCH")
+        except application_artifacts.ArtifactVerificationError as exc:
+            raise ArtifactAcceptanceError("APPLICATION_IDENTITY", exc.code) from exc
     return {"descriptor": body, "runtime_manifest": manifest,
             "archive_sha256": actual_archive,
+            "application_identity_validation": application_check,
             "logical_manifest": body["logical_manifest_identity"]}
 
 
@@ -801,10 +814,10 @@ def _write_json_new(path: Path, body: dict) -> None:
 
 
 def accept_artifact(*, artifact, descriptor, scratch_root, evidence_output,
-                    expected_commit, expected_tree) -> dict:
+                    expected_commit, expected_tree, allow_legacy_application_identity=False) -> dict:
     verified = verify_artifact(
         artifact=artifact, descriptor=descriptor, expected_commit=expected_commit,
-        expected_tree=expected_tree)
+        expected_tree=expected_tree, allow_legacy_application_identity=allow_legacy_application_identity)
     scratch = Path(scratch_root).resolve()
     if scratch.exists():
         raise ArtifactAcceptanceError("ISOLATION", "SCRATCH_ROOT_EXISTS")
@@ -851,6 +864,7 @@ def accept_artifact(*, artifact, descriptor, scratch_root, evidence_output,
         "artifact": {"archive_sha256": verified["archive_sha256"],
                      "descriptor_sha256": sha256_file(descriptor),
                      "logical_manifest": verified["logical_manifest"]},
+        "application_identity_validation": verified["application_identity_validation"],
         "acceptance": {
             "receipt_id": writer["receipt_id"],
             "candidate_id": writer["candidate_id"],
@@ -900,6 +914,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--evidence-output", required=True)
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--expected-tree", required=True)
+    parser.add_argument("--allow-legacy-application-identity", action="store_true",
+                        help="Explicit historical verification; wholly absent extensions remain LEGACY, never VERIFIED")
     return parser
 
 
@@ -909,7 +925,8 @@ def main(argv=None) -> int:
         result = accept_artifact(
             artifact=args.artifact, descriptor=args.descriptor,
             scratch_root=args.scratch_root, evidence_output=args.evidence_output,
-            expected_commit=args.expected_commit, expected_tree=args.expected_tree)
+            expected_commit=args.expected_commit, expected_tree=args.expected_tree,
+            allow_legacy_application_identity=args.allow_legacy_application_identity)
     except (ArtifactAcceptanceError, DistributionBuildError) as exc:
         stage = getattr(exc, "stage", "ARTIFACT_INTEGRITY")
         error_class = getattr(exc, "error_class", type(exc).__name__)

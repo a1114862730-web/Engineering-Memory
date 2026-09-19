@@ -128,11 +128,10 @@ def _privacy_fixture(tmp_path, payload, *, member, bind_member=True,
     return artifact, artifact_root, runtime_manifest
 
 
-def _artifact_fixture(tmp_path, *, extra=None):
-    payload = {"python.exe": b"private-python"}
-    files = [{"path": "python.exe", "sha256": hashlib.sha256(
-        payload["python.exe"]).hexdigest(), "size": len(payload["python.exe"]),
-        "mode_class": "EXECUTABLE"}]
+def _artifact_fixture(tmp_path, *, extra=None, legacy=False, mutate=None, descriptor_mutate=None):
+    payload = {"python.exe": b"private-python", "console/application.py": b"application"}
+    files = [{"path": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw),
+        "mode_class": "EXECUTABLE" if name == "python.exe" else "DATA"} for name,raw in sorted(payload.items())]
     runtime_manifest = {
         "runtime_manifest_version": "EMH_PRIVATE_RUNTIME_MATERIALIZED_V1",
         "source": {"repository": "Engineering-Memory", "commit": COMMIT, "tree": TREE},
@@ -150,10 +149,15 @@ def _artifact_fixture(tmp_path, *, extra=None):
         },
         "files": files,
     }
+    if not legacy:
+        runtime_manifest.update(application_paths=["console/application.py"],
+            application_identity=builder.application_artifacts.application_identity([
+                {key:files[0][key] for key in ("path","size","sha256")}]))
+    if mutate:mutate(runtime_manifest,payload)
     runtime_bytes = builder._json_bytes(runtime_manifest)
     artifact = tmp_path / builder.ARTIFACT_NAME
     with zipfile.ZipFile(artifact, "w") as archive:
-        archive.writestr(_zip_info("python.exe", True), payload["python.exe"])
+        for name,raw in payload.items():archive.writestr(_zip_info(name,name == "python.exe"),raw)
         archive.writestr(_zip_info(builder.RUNTIME_MANIFEST_NAME), runtime_bytes)
         if extra:
             archive.writestr(_zip_info(extra), b"unexpected")
@@ -167,6 +171,9 @@ def _artifact_fixture(tmp_path, *, extra=None):
         "logical_manifest_identity": "sha256:" + hashlib.sha256(runtime_bytes).hexdigest(),
         "limitations": [],
     }
+    if "application_identity" in runtime_manifest:
+        descriptor_body["application_identity"] = copy.deepcopy(runtime_manifest["application_identity"])
+    if descriptor_mutate:descriptor_mutate(descriptor_body)
     descriptor = tmp_path / builder.DESCRIPTOR_NAME
     descriptor.write_bytes(builder._json_bytes(descriptor_body))
     return artifact, descriptor
@@ -672,6 +679,89 @@ def test_valid_descriptor_manifest_and_archive_verify(tmp_path):
     result = probe.verify_artifact(artifact=artifact, descriptor=descriptor,
                                    expected_commit=COMMIT, expected_tree=TREE)
     assert result["archive_sha256"] == builder.sha256_file(artifact)
+    assert result["application_identity_validation"]["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("attack", ["count", "bool", "float", "string", "bad-digest", "unknown-version", "half",
+    "missing-list", "extra-member", "same-count", "changed-content", "descriptor-only", "embedded-only", "descriptor-bool"])
+def test_application_acceptance_rejects_corruption_without_legacy_fallback(tmp_path,attack):
+    def mutate(manifest,payload):
+        claim=manifest['application_identity']
+        if attack in {'count','bool','float','string'}:claim['file_count']={'count':2,'bool':True,'float':1.0,'string':'1'}[attack]
+        elif attack=='bad-digest':claim['subtree_sha256']='INVALID'
+        elif attack=='unknown-version':claim['identity_version']='UNKNOWN'
+        elif attack=='half':del claim['file_count']
+        elif attack=='missing-list':del manifest['application_paths']
+        elif attack=='extra-member':manifest['application_paths'].append('python.exe')
+        elif attack=='same-count':manifest['application_paths']=['python.exe']
+        elif attack=='changed-content':
+            payload['console/application.py']=b'altered'
+            for row in manifest['files']:
+                if row['path']=='console/application.py':row.update(size=7,sha256=hashlib.sha256(b'altered').hexdigest())
+        elif attack=='descriptor-only':
+            del manifest['application_identity'];del manifest['application_paths']
+    def descriptor(body):
+        if attack=='descriptor-only':body['application_identity']={'identity_version':'EMH_APPLICATION_SUBTREE_IDENTITY_V1','file_count':1,'subtree_sha256':'a'*64}
+        if attack=='embedded-only':del body['application_identity']
+        if attack=='descriptor-bool':body['application_identity']['file_count']=True
+    archive,sidecar=_artifact_fixture(tmp_path,mutate=mutate,descriptor_mutate=descriptor)
+    for legacy in [False,True]:
+        with pytest.raises(probe.ArtifactAcceptanceError,match='APPLICATION_'):
+            probe.verify_artifact(artifact=archive,descriptor=sidecar,expected_commit=COMMIT,expected_tree=TREE,
+                allow_legacy_application_identity=legacy)
+
+
+def test_legacy_acceptance_requires_explicit_request_and_reports_absence(tmp_path):
+    archive,descriptor=_artifact_fixture(tmp_path,legacy=True)
+    with pytest.raises(probe.ArtifactAcceptanceError,match='APPLICATION_IDENTITY_REQUIRED'):
+        probe.verify_artifact(artifact=archive,descriptor=descriptor,expected_commit=COMMIT,expected_tree=TREE)
+    result=probe.verify_artifact(artifact=archive,descriptor=descriptor,expected_commit=COMMIT,expected_tree=TREE,
+        allow_legacy_application_identity=True)
+    assert result['application_identity_validation']=={'status':'LEGACY_APPLICATION_IDENTITY_NOT_PRESENT'}
+
+
+@pytest.mark.parametrize("attack", ["none", "changed-staging", "wrong-file-record", "duplicate", "case-collision"])
+def test_builder_identity_uses_committed_members_and_actual_bytes(tmp_path,monkeypatch,attack):
+    payload={'a.py':b'', 'b.py':b'x'}
+    for name,raw in payload.items():(tmp_path/name).write_bytes(raw)
+    manifest={'application_files':[{'path':'b.py'},{'path':'a.py'}]}
+    files=builder._file_manifest(tmp_path)
+    monkeypatch.setattr(builder,'_git_file',lambda root,commit,path:payload[path])
+    if attack=='changed-staging':(tmp_path/'a.py').write_bytes(b'changed')
+    if attack=='wrong-file-record':files[0]['sha256']='0'*64
+    if attack=='duplicate':manifest['application_files'].append({'path':'a.py'})
+    if attack=='case-collision':
+        payload['A.py']=payload['a.py'];manifest['application_files'].append({'path':'A.py'})
+        files.append({**files[0],'path':'A.py'})
+    if attack!='none':
+        with pytest.raises(builder.DistributionBuildError):builder._application_extension(REPOSITORY,COMMIT,manifest,tmp_path,files)
+    else:
+        extension=builder._application_extension(REPOSITORY,COMMIT,manifest,tmp_path,files)
+        assert extension['application_paths']==['a.py','b.py']
+        assert extension['application_identity']['subtree_sha256']=='fa13c8c51fe4554affcd5cdef654cf2acc6395f44c21093b684f50441483f46a'
+        os.utime(tmp_path/'a.py',(10,10))
+        assert builder._application_extension(REPOSITORY,COMMIT,manifest,tmp_path,files[::-1])==extension
+        other=tmp_path/'other';other.mkdir()
+        for name,raw in payload.items():(other/name).write_bytes(raw)
+        monkeypatch.chdir(other)
+        assert builder._application_extension(REPOSITORY,COMMIT,manifest,other,builder._file_manifest(other))==extension
+
+
+def test_coherent_application_rewrite_still_fails_original_archive_anchor(tmp_path):
+    archive,descriptor=_artifact_fixture(tmp_path)
+    original_descriptor=descriptor.read_bytes()
+    with zipfile.ZipFile(archive) as packed:payload={name:packed.read(name) for name in packed.namelist()}
+    manifest=json.loads(payload[builder.RUNTIME_MANIFEST_NAME]);payload['console/application.py']=b'forged'
+    for row in manifest['files']:
+        if row['path']=='console/application.py':row.update(size=6,sha256=hashlib.sha256(b'forged').hexdigest())
+    manifest['application_identity']=builder.application_artifacts.application_identity([
+        {key:row[key] for key in ('path','size','sha256')} for row in manifest['files'] if row['path'] in manifest['application_paths']])
+    payload[builder.RUNTIME_MANIFEST_NAME]=builder._json_bytes(manifest)
+    with zipfile.ZipFile(archive,'w') as packed:
+        for name,raw in payload.items():packed.writestr(_zip_info(name,name=='python.exe'),raw)
+    assert descriptor.read_bytes()==original_descriptor
+    with pytest.raises(probe.ArtifactAcceptanceError,match='ARCHIVE_TAMPERED'):
+        probe.verify_artifact(artifact=archive,descriptor=descriptor,expected_commit=COMMIT,expected_tree=TREE)
 
 
 def test_tampered_archive_fails_closed(tmp_path):
