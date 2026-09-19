@@ -21,6 +21,7 @@ import threading
 from runtime.writer_lock import WriterLock, WriterAlreadyActiveError
 from . import artifact_verification as artifacts
 from . import windows_installation as windows
+from . import writer_cohort as writers
 from .distribution import DistributionRoots, standard_discovery_locator_path
 
 
@@ -32,7 +33,7 @@ RUNTIME_RECORD = "incarnation.json"
 TASK = "EMH-MCP-Gateway"
 RUNTIME_RECORD_V2 = "controller-child.json"
 LAUNCH_INTENT = "launch-intent.json"
-ROLLOUT_STAGES = frozenset(("guard_prepared", "writers_suppressed", "cold_pending_reboot",
+ROLLOUT_STAGES = frozenset(("guard_prepared", "writers_suppressed", "writer_suppression_pending", "cold_pending_reboot",
     "cold_recovered", "controller_task_migrated", "activation_pending", "waiting_g3",
     "first_write_admission_open", "first_write_attempt_bound", "first_write_resolved",
     "containment", "rollback_pre_write", "rollback_post_write", "rollback_prepared",
@@ -144,8 +145,21 @@ def validate_rollout(pending):
     if not isinstance(details, dict) or set(details) - {
             "boot_before", "boot_after", "source_root", "task_before", "task_target",
             "suppressed", "first_write", "legacy_runtime", "execution_card", "old_artifact",
-            "rollback_prepared"}:
+            "rollback_prepared", "writer_cohort"}:
         raise InstallationError("CONTROL_ROLLOUT_INVALID")
+    if "writer_cohort" in details:
+        try:
+            state = details["writer_cohort"]
+            writers.validate_state(state, state.get("binding"))
+            if pending["stage"] in {"guard_prepared", "writer_suppression_pending", "cold_pending_reboot"}:
+                if state["binding"]["rollout"] != _writer_binding(pending):
+                    raise ValueError("WRITER_OPERATION_BINDING_CHANGED")
+            if state["binding"]["rollout"]["operation_id"] != pending["id"]:
+                raise ValueError("WRITER_OPERATION_BINDING_CHANGED")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise InstallationError(str(exc)) from exc
+    if pending["stage"] == "writer_suppression_pending" and "writer_cohort" not in details:
+        raise InstallationError("WRITER_INTENT_REQUIRED")
     permit = details.get("first_write")
     if permit is not None:
         if (not isinstance(permit, dict) or set(permit) != {"rollout_operation_id",
@@ -225,6 +239,11 @@ class InstallationError(RuntimeError):
     def __init__(self, code):
         self.code = code
         super().__init__(code)
+
+
+def _writer_binding(pending):
+    return {"operation_id": pending["id"], "before": pending["before"],
+            "target": pending["target"], "source_root": pending["retirement"]["source_root"]}
 
 
 def atomic_record(path, body):
@@ -729,7 +748,8 @@ class Installation:
         from .candidate_store_maintenance import observe_store
         pending, guard = record["pending"], record["guard"]
         stage = pending["stage"]
-        action = {"guard_prepared": "suppress-writers", "cold_pending_reboot": "recover-cold",
+        action = {"guard_prepared": "suppress-writers", "writer_suppression_pending": "suppress-writers",
+            "cold_pending_reboot": "recover-cold",
             "cold_recovered": "migrate-controller-task", "controller_task_migrated": "activate",
             "waiting_g3": "admit-first-write", "first_write_admission_open": "contain",
             "first_write_attempt_bound": "contain", "containment": "rollback",
@@ -1120,6 +1140,146 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             "forbidden_actions": ["automatic-restart", "automatic-activation",
                                   "automatic-resubmit"]}
 
+    def _writer_tasks(self, record):
+        return {name: self.scheduler.observe(name) for name in
+            ("EMH-Console-Watchdog", "EMH-Console-Autostart", record["pending"]["before"]["task_name"])}
+
+    def _writer_cohort(self, record, tasks=None):
+        details = record["pending"]["retirement"]
+        # _carrier is rechecked by every formal entry; never remove our PID from
+        # discovery. A writer Task/runtime association takes precedence here.
+        observations = dict(tasks if tasks is not None else self._writer_tasks(record))
+        # A bound tunnel is a forwarding carrier, not a writer restart source.
+        # Observe its lineage without disabling or stopping its Task.
+        observations["EMH-MCP-Tunnel"] = self.scheduler.observe("EMH-MCP-Tunnel")
+        with windows.ProcessHandle(os.getpid()) as carrier:
+            snapshot = windows.rollout_writer_snapshot(tasks=observations,
+                source_root=details["source_root"], before=record["pending"]["before"],
+                legacy=details["legacy_runtime"], carrier=carrier.identity())
+        try:
+            return writers.cohort(snapshot)
+        except ValueError as exc:
+            raise InstallationError(str(exc)) from exc
+
+    def _writer_checkpoint(self, record):
+        record["guard"]["revision"] += 1
+        validate_rollout(record["pending"])
+        self.save(record)
+
+    def _writer_exit_observed(self, declaration):
+        expected = declaration["identity"]
+        try:
+            with windows.ProcessHandle(expected["pid"]) as handle:
+                if not writers.same_identity(expected, handle.identity()):
+                    raise InstallationError("WRITER_INCARNATION_CHANGED")
+                return handle.exited()
+        except windows.ProcessNotRunning:
+            return True  # Fresh OS absence; no claim about who caused the exit.
+
+    def _suppress_writers(self, record):
+        pending, guard = record["pending"], record["guard"]
+        details = pending["retirement"]
+        if guard["mode"] != "WRITE_BLOCKED" or guard["operation"] is not None:
+            raise InstallationError("WRITER_GUARD_NOT_BLOCKED")
+        tasks = self._writer_tasks(record)
+        legacy = details["legacy_runtime"]
+        if ((legacy and legacy.get("process", {}).get("pid") == os.getpid())
+                or any(instance["engine_pid"] == os.getpid() for task in tasks.values() if task
+                       for instance in task["instances"])):
+            raise InstallationError("EXTERNAL_WRITER_CONTROLLER_REQUIRED")
+        initial = self._writer_cohort(record, tasks)
+        if any(member.role == "UNKNOWN" for member in initial):
+            raise InstallationError("WRITER_COHORT_UNEXPLAINED")
+        if any(member.stoppable and member.pid == os.getpid() for member in initial):
+            raise InstallationError("EXTERNAL_WRITER_CONTROLLER_REQUIRED")
+        state = details.get("writer_cohort")
+        if state is None:
+            declarations = [member.declaration() for member in initial if member.stoppable]
+            declarations.sort(key=lambda item: (item["role"] == "GATEWAY", item["identity"]["pid"]))
+            details["writer_cohort"] = state = {"binding": {"rollout": copy.deepcopy(_writer_binding(pending)),
+                "controller": copy.deepcopy(guard["controller"])},
+                "signature": writers.signature(declarations),
+                "members": [{"declaration": declaration, "outcome": "PLANNED"} for declaration in declarations]}
+            pending["stage"] = "writer_suppression_pending"
+            self._writer_checkpoint(record)
+        else:
+            writers.validate_state(state, {"rollout": _writer_binding(pending), "controller": guard["controller"]})
+
+        def scan():
+            fresh = self._writer_cohort(record)
+            expected = [item["declaration"] for item in state["members"]]
+            if any(member.role == "UNKNOWN" or member.stoppable and member.declaration() not in expected
+                   for member in fresh):
+                raise InstallationError("WRITER_COHORT_CHANGED_OR_UNKNOWN")
+            return fresh
+
+        scan()
+        for name, actual in tasks.items():
+            identity = actual and actual["identity"]
+            if name in details["suppressed"] and details["suppressed"][name] != identity:
+                raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+            if name not in details["suppressed"]:
+                details["suppressed"][name] = identity
+                self._writer_checkpoint(record)  # Durable disable intent.
+            if actual and actual["enabled"]:
+                self.scheduler.enable(name, identity, False)
+            fresh = self.scheduler.observe(name)
+            if (fresh and (fresh["identity"] != identity or fresh["enabled"])
+                    or bool(fresh) != bool(actual)):
+                raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+
+        for item in state["members"]:
+            declaration = item["declaration"]
+            fresh = scan()
+            if self._writer_exit_observed(declaration):
+                item["outcome"] = "EXIT_OBSERVED"
+                self._writer_checkpoint(record)
+                continue
+            # A prior intent is ambiguous across process failure. Reobserve, but
+            # do not silently repeat a Scheduler stop whose effect is unknown.
+            if item["outcome"] != "PLANNED":
+                raise InstallationError("WRITER_STOP_OUTCOME_PENDING")
+            if not any(member.stoppable and member.declaration() == declaration for member in fresh):
+                raise InstallationError("WRITER_PRESTOP_NOT_PROVEN")
+            with windows.ProcessHandle(declaration["identity"]["pid"]) as handle:
+                if not writers.same_identity(handle.identity(), declaration["identity"]):
+                    raise InstallationError("WRITER_INCARNATION_CHANGED")
+                item["outcome"] = "STOP_INTENT"
+                self._writer_checkpoint(record)
+                # Recheck after persistence, while retaining the exact OS handle.
+                if not any(member.stoppable and member.declaration() == declaration for member in scan()):
+                    raise InstallationError("WRITER_PRESTOP_NOT_PROVEN")
+                binding = declaration["binding"]
+                if declaration["role"] == "GATEWAY":
+                    atomic_record(_roots(pending["before"]).runtime_root / "gateway-stop.request", {
+                        "version": VERSION, "operation_id": pending["id"],
+                        "selection_id": pending["before"]["selection_id"],
+                        "incarnation": binding["incarnation"], "process": declaration["identity"],
+                        "request": "GRACEFUL_STOP"})
+                else:
+                    self.scheduler.stop_instance(binding["task"], binding["task_identity"], binding["instance"])
+                if not handle.exited(5000):
+                    raise InstallationError("WRITER_EXIT_NOT_CONFIRMED_NO_FORCE_FALLBACK")
+            item["outcome"] = "EXIT_OBSERVED"
+            self._writer_checkpoint(record)
+        # No saved outcome (even EXIT_OBSERVED) replaces these fresh checks.
+        if any(member.blocking for member in scan()):
+            raise InstallationError("WRITER_FINAL_RESIDUE")
+        for item in state["members"]:
+            if not self._writer_exit_observed(item["declaration"]):
+                raise InstallationError("WRITER_FINAL_EXIT_NOT_PROVEN")
+        for name, task in self._writer_tasks(record).items():
+            identity = details["suppressed"].get(name)
+            if ((task is None) != (identity is None) or task and
+                    (task["identity"] != identity or task["enabled"] or task["instances"] or task["state"] in (2, 4))):
+                raise InstallationError("WRITER_TASK_INSTANCE_RESIDUE")
+        pending["stage"] = "cold_pending_reboot"
+        self._writer_checkpoint(record)
+        return {"status": "WRITER_COHORT_EXIT_OBSERVED", "human_gate": "G2",
+            "old_writer_gone": True, "cold_boundary_complete": False, "reboot_executed": False,
+            "journal_quiescence_proven": False, "control_revision": guard["revision"],
+            "control_sha256": artifacts.digest_file(self.root / RECORD)}
+
     def _cold_proof(self, record):
         details = record["pending"]["retirement"]
         boot = windows.boot_identity()
@@ -1134,8 +1294,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 raise InstallationError("COLD_TASK_RESIDUE")
         if any(windows.cold_listener_pids(port) for port in {8787, 8790, record["current"]["port"]}):
             raise InstallationError("COLD_LISTENER_RESIDUE")
-        roots = [details["source_root"], record["pending"]["before"]["roots"]["install_root"]]
-        if windows.source_writer_processes(roots):
+        if any(member.blocking for member in self._writer_cohort(record)):
             raise InstallationError("COLD_SOURCE_WRITER_RESIDUE")
         legacy = read_record(self.root / RUNTIME_RECORD)
         if legacy is not None:
@@ -1166,7 +1325,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
             pending, guard = record["pending"], record["guard"]
             stage, details = pending["stage"], pending["retirement"]
-            allowed = {"suppress-writers": {"guard_prepared"},
+            allowed = {"suppress-writers": {"guard_prepared", "writer_suppression_pending"},
                 "recover-cold": {"cold_pending_reboot"}, "migrate-controller-task": {"cold_recovered"},
                 "activate": {"controller_task_migrated"}, "admit-first-write": {"waiting_g3"},
                 "contain": {"waiting_g3", "first_write_admission_open", "first_write_attempt_bound", "activation_pending",
@@ -1180,23 +1339,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if stage not in allowed[phase]:
                 raise InstallationError("ROLLOUT_TRANSITION_REJECTED")
             if phase == "suppress-writers":
-                for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart", record["current"]["task_name"]):
-                    actual = self.scheduler.observe(name)
-                    identity = actual and actual["identity"]
-                    if name in details["suppressed"] and details["suppressed"][name] != identity:
-                        raise InstallationError("TASK_OWNERSHIP_CONFLICT")
-                    details["suppressed"][name] = identity
-                    self.save(record)  # Capture once before each external effect.
-                    if actual:
-                        self.scheduler.enable(name, identity, False)
-                        fresh = self.scheduler.observe(name)
-                        if not fresh or fresh["identity"] != identity or fresh["enabled"]:
-                            raise InstallationError("TASK_OWNERSHIP_CONFLICT")
-                pending["stage"] = "cold_pending_reboot"
-                guard["revision"] += 1
-                self.save(record)
-                return {"status": "WRITER_RESTART_SOURCES_SUPPRESSED", "human_gate": "G2",
-                    "old_writer_gone": False, "cold_boundary_complete": False, "reboot_executed": False}
+                return self._suppress_writers(record)
             if phase == "recover-cold":
                 owner = WriterLock(str(self.root / "runtime-owner"))
                 try:
@@ -1252,7 +1395,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                             or task["instances"] or task["state"] in (2, 4)):
                         raise InstallationError("ACTIVATION_TASK_BINDING_CHANGED")
                 if (any(windows.cold_listener_pids(port) for port in {8787, 8790, record["current"]["port"]})
-                        or windows.source_writer_processes([details["source_root"], pending["before"]["roots"]["install_root"]])):
+                        or any(member.blocking for member in self._writer_cohort(record))):
                     raise InstallationError("ACTIVATION_WRITER_RESIDUE")
                 with self.store_exclusive(record):
                     self._verify(pending["target"])
@@ -1657,7 +1800,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                                 or observed["instances"] or observed["state"] in (2, 4))):
                             raise InstallationError("COLD_TASK_RESIDUE")
                     if (any(windows.cold_listener_pids(port) for port in (8787, 8790))
-                            or windows.source_writer_processes([details["source_root"], pending["before"]["roots"]["install_root"]])):
+                            or any(member.blocking for member in self._writer_cohort(record))):
                         raise InstallationError("UNKNOWN_RESIDUE")
                 runtime = read_record(self.root / RUNTIME_RECORD_V2)
                 legacy = read_record(self.root / RUNTIME_RECORD)

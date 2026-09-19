@@ -17,6 +17,191 @@ from console_runtime.gateway_lifecycle import _task_xml
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows platform backend")
 
 
+def g1_os_world(tmp_path, monkeypatch, *, source=None, before=None):
+    """Inject OS observations, retaining the production binder and classifier."""
+    from types import SimpleNamespace
+    source = Path(source or tmp_path / "source")
+    package = source / "console/console_runtime"
+    package.mkdir(parents=True, exist_ok=True)
+    for name in ("__init__.py", "server.py", "stdio_connector.py", "tunnel_resident.py", "resident.py"):
+        (package / name).write_text("# synthetic launch source\n")
+    runtime = tmp_path / "external-python"
+    runtime.mkdir(exist_ok=True)
+    executable = runtime / "pythonw.exe"
+    executable.write_bytes(b"synthetic physical executable")
+    (runtime / "python311._pth").write_text(str(source / "console") + "\n")
+    identity = {"pid": 90000011, "creation_time": 123456, "executable": windows.path_key(executable),
+                "owner_sid": "synthetic-owner"}
+    args = ["-m", "console_runtime.server", "--host", "127.0.0.1", "--port", "19192",
+        "--canonical-root", str(source / "canonical-main"), "--run-dir", str(source / "console/run"),
+        "--readmodel-dir", str(source / "readmodel/generated-v0.1")]
+    action = {"type": 0, "path": str(executable), "arguments": args, "cwd": str(source / "console")}
+    task = {"identity": "d" * 64, "principal": "synthetic-owner", "actions": [action],
+        "instances": [{"guid": "synthetic-instance", "engine_pid": identity["pid"], "state": 4}],
+        "enabled": True, "state": 4}
+    world = SimpleNamespace(source=source, executable=executable, identity=identity, task=task,
+        argv=[str(executable), *args], live=True, stop_calls=[], exit_on_stop=True, rows=None)
+    world.before = before or {"task_name": "GATEWAY", "port": 19191,
+        "roots": {"install_root": str(tmp_path / "artifact"), "data_root": str(tmp_path / "data")}}
+    original_handle = windows.ProcessHandle
+    class Handle:
+        def __new__(cls, pid, **kwargs):
+            if pid == os.getpid(): return original_handle(pid, **kwargs)
+            return super().__new__(cls)
+        def __init__(self, pid, **kwargs):
+            assert pid == world.identity["pid"]
+            if not world.live: raise windows.ProcessNotRunning()
+        def identity(self): return dict(world.identity)
+        def exited(self, wait_ms=0): return not world.live
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+    def rows():
+        if world.rows is not None: return world.rows
+        return [{"pid": world.identity["pid"], "name": "pythonw.exe",
+            "command": subprocess.list2cmdline(world.argv), "executable": str(executable)}] if world.live else []
+    def stop(name, identity, instance):
+        assert name == "EMH-Console-Autostart" and identity == task["identity"]
+        assert instance == task["instances"][0]["guid"]
+        world.stop_calls.append((name,identity,instance))
+        if world.exit_on_stop:
+            world.live=False; task.update(instances=[], state=3)
+    monkeypatch.setattr(windows, "ProcessHandle", Handle)
+    monkeypatch.setattr(windows, "writer_process_rows", rows)
+    monkeypatch.setattr(windows, "process_details", lambda pid: {"parent_pid": 0, "argv": world.argv})
+    monkeypatch.setattr(windows, "cold_listener_pids", lambda port: [identity["pid"]] if port == 19192 and world.live else [])
+    monkeypatch.setattr(windows, "current_sid", lambda: "synthetic-owner")
+    monkeypatch.setattr(windows, "assert_acl", lambda *args, **kwargs: None)  # Inject trusted filesystem observation.
+    world.stop = stop
+    return world
+
+
+def _g1_members(world):
+    from console_runtime.writer_cohort import cohort
+    return cohort(windows.rollout_writer_snapshot(tasks={"EMH-Console-Autostart":world.task},
+        source_root=world.source, before=world.before, legacy=None, carrier=None))
+
+
+@pytest.mark.parametrize("attack", ["none", "no-task", "instance", "owner", "store", "cwd",
+    "exe", "missing-pth", "site-hook", "shadow-package", "argv", "unreadable"])
+def test_g1_task_bound_console_source_and_identity(tmp_path, monkeypatch, attack):
+    world = g1_os_world(tmp_path, monkeypatch)
+    if attack == "no-task": world.task["instances"] = []
+    if attack == "instance": world.task["instances"][0]["engine_pid"] += 1
+    if attack == "owner": world.identity["owner_sid"] = "another-owner"
+    if attack == "store": world.argv[-1] = str(tmp_path / "wrong-store")
+    if attack == "cwd": world.task["actions"][0]["cwd"] = str(tmp_path)
+    if attack == "exe": world.task["actions"][0]["path"] = str(tmp_path / "other-python.exe")
+    if attack == "missing-pth": (world.executable.parent / "python311._pth").unlink()
+    if attack == "site-hook": (world.executable.parent / "python311._pth").write_text(str(world.source / "console") + "\nimport site\n")
+    if attack == "shadow-package":
+        shadow = tmp_path / "shadow"; (shadow / "console_runtime").mkdir(parents=True)
+        (world.executable.parent / "python311._pth").write_text(str(shadow) + "\n" + str(world.source / "console") + "\n")
+    if attack == "argv": world.argv.append("--unbound")
+    if attack == "unreadable": world.rows = [{"pid":90000011,"name":"pythonw.exe","command":None,"executable":None}]
+    if attack == "instance":
+        with pytest.raises(windows.WindowsInstallationError, match="INCOMPLETE"): _g1_members(world)
+    else:
+        member, = _g1_members(world)
+        assert member.stoppable is (attack == "none")
+        assert member.role == ("CONSOLE" if attack == "none" else "UNKNOWN")
+
+
+@pytest.mark.parametrize("authority", [None, False, 1, "true", {}, True])
+def test_g1_authority_is_explicit_boolean(tmp_path, monkeypatch, authority):
+    from console_runtime import writer_cohort as writers
+    world = g1_os_world(tmp_path, monkeypatch)
+    snapshot = windows.rollout_writer_snapshot(tasks={"EMH-Console-Autostart":world.task},
+        source_root=world.source,before=world.before,legacy=None,carrier=None)
+    observation = snapshot["observations"][0]
+    if authority is None: observation.pop("authoritative")
+    else: observation["authoritative"] = authority
+    assert writers.classify(observation).stoppable is (authority is True)
+    for proof in writers.PROOFS:
+        bad = {**observation,"authoritative":True,"proof":{**observation["proof"],proof:"true"}}
+        assert writers.classify(bad).role == "UNKNOWN"
+
+
+@pytest.mark.parametrize("module", ["stdio_connector", "tunnel_resident"])
+def test_g1_bound_stdio_is_forwarder_not_basename_exemption(tmp_path, monkeypatch, module):
+    world = g1_os_world(tmp_path, monkeypatch)
+    args = ["-m", "console_runtime." + module, "--profile-id", "synthetic"]
+    world.argv = [str(world.executable), *args]
+    world.task["actions"][0]["arguments"] = args
+    monkeypatch.setattr(windows,"cold_listener_pids",lambda port: [])
+    member, = _g1_members(world)
+    assert member.role == "FORWARDER" and not member.stoppable and not member.blocking
+    world.task["instances"] = []
+    assert _g1_members(world)[0].role == "UNKNOWN"
+
+
+@pytest.mark.parametrize("attack", ["none", "store", "unbound", "wrong-root"])
+def test_g1_console_source_absent_from_argv_with_external_interpreter(tmp_path,monkeypatch,attack):
+    world=g1_os_world(tmp_path,monkeypatch)
+    data=tmp_path/'selected-data';run=data/'console/run'
+    world.before['roots'].update(data_root=str(data),runtime_root=str(run))
+    args=['-m','console_runtime.server','--host','127.0.0.1','--port','19192',
+        '--canonical-root',str(data/'canonical-main'),'--run-dir',str(run),
+        '--readmodel-dir',str(data/'readmodel/generated-v0.1')]
+    if attack=='store':args[args.index('--run-dir')+1]=str(tmp_path/'unapproved')
+    world.argv=[str(world.executable),*args];world.task['actions'][0]['arguments']=args
+    assert not world.executable.is_relative_to(world.source)
+    assert all(str(world.source).casefold() not in arg.casefold() for arg in world.argv)
+    if attack=='unbound':world.task['instances']=[]
+    if attack=='wrong-root':world.source=tmp_path/'different-source'
+    member,=_g1_members(world)
+    assert member.stoppable is (attack=='none')
+    if attack=='none':assert member.binding['store']==windows.path_key(run/'candidates.jsonl')
+    else:assert member.role=='UNKNOWN'
+
+
+@pytest.mark.parametrize("complete", [None,False,0,"true"])
+def test_g1_incomplete_scan_never_means_empty(complete):
+    from console_runtime.writer_cohort import cohort
+    with pytest.raises(ValueError,match='INCOMPLETE'):
+        cohort({'complete':complete,'observations':[]})
+
+
+@pytest.mark.parametrize("entry", ["external-cli", "gateway", "console", "script", "task-writer"])
+def test_g1_carrier_identity_does_not_exempt_same_process_writer(tmp_path, monkeypatch, entry):
+    from console_runtime.writer_cohort import cohort
+    world = g1_os_world(tmp_path, monkeypatch)
+    monkeypatch.setattr(windows, "cold_listener_pids", lambda port: [])
+    world.task["instances"] = []
+    args = ["-I", "-B", "-m", "console_runtime.installation", "continue-v2-rollout"]
+    if entry == "gateway": args = ["-m", "console_runtime.installation", "run"]
+    if entry == "console": args = ["-m", "console_runtime.server"]
+    if entry == "script": args = ["unbound.py", "continue-v2-rollout"]
+    if entry == "task-writer":
+        world.task["instances"] = [{"guid":"writer-instance", "engine_pid":world.identity["pid"], "state":4}]
+    world.argv = [str(world.executable), *args]
+    member, = cohort(windows.rollout_writer_snapshot(tasks={"EMH-Console-Autostart":world.task},
+        source_root=world.source, before=world.before, legacy=None, carrier=world.identity))
+    assert member.role == ("NON_WRITER" if entry == "external-cli" else "UNKNOWN")
+    assert not member.stoppable
+    assert member.blocking is (entry != "external-cli")
+
+
+def test_g1_real_owned_handle_exit_and_incarnation(tmp_path):
+    from console_runtime.writer_cohort import same_identity
+    signal = tmp_path / "exit.signal"
+    program = "import pathlib,sys,time; p=pathlib.Path(sys.argv[1]);\nwhile not p.exists(): time.sleep(.02)\n"
+    (tmp_path / "owned-writer.py").write_text(program)
+    child = subprocess.Popen([sys.executable,"-I","-B",str(tmp_path / "owned-writer.py"),str(signal)],cwd=tmp_path)
+    try:
+        with windows.ProcessHandle(child.pid) as handle:
+            identity = handle.identity()
+            assert not handle.exited(10)
+            assert not same_identity(identity,{**identity,"creation_time":identity["creation_time"]+1})
+            signal.write_text("normal owned exit")
+            assert handle.exited(5000)
+            (tmp_path / "exit-evidence.json").write_text(json.dumps({"process":identity,
+                "handle_exit":True,"controller_survived":os.getpid(),"signal":str(signal)}))
+        assert child.wait(timeout=5) == 0
+    finally:
+        signal.touch(exist_ok=True)
+        child.wait(timeout=5)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_m7_structured_task_enabled(enabled):
     import xml.etree.ElementTree as ET

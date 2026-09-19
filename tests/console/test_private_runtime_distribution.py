@@ -179,7 +179,7 @@ def test_manifest_is_exact_windows_cp311_binary_input_contract():
     assert manifest["python"]["version"] == "3.11.9"
     assert manifest["python"]["sha256"] == (
         "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b")
-    assert len(manifest["application_files"]) == 89
+    assert len(manifest["application_files"]) == 90
     assert {"console/console_runtime/installation.py",
             "console/console_runtime/candidate_store_maintenance.py",
             "console/console_runtime/windows_installation.py",
@@ -209,8 +209,8 @@ import sys
 from pathlib import Path
 root = Path(sys.argv[1])
 sys.path[:0] = [str(root / "console"), str(root)]
-from console_runtime import candidate_store_maintenance, installation, mcp_server
-for module in (candidate_store_maintenance, installation, mcp_server):
+from console_runtime import candidate_store_maintenance, installation, mcp_server, windows_installation, writer_cohort
+for module in (candidate_store_maintenance, installation, mcp_server, windows_installation, writer_cohort):
     assert Path(module.__file__).resolve().is_relative_to(root)
 assert candidate_store_maintenance.scan_bytes(b"")["legacy_safe"]
 print("PRIVATE_APPLICATION_IMPORTS_PASS")
@@ -218,6 +218,13 @@ print("PRIVATE_APPLICATION_IMPORTS_PASS")
     result = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(staging)],
         cwd=tmp_path, capture_output=True, text=True, check=True)
     assert result.stdout.strip() == "PRIVATE_APPLICATION_IMPORTS_PASS"
+    import shutil
+    negative = tmp_path / "missing-writer-cohort"
+    shutil.copytree(staging, negative)
+    (negative / "console/console_runtime/writer_cohort.py").unlink()
+    absent = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(negative)],
+        cwd=tmp_path, capture_output=True, text=True)
+    assert absent.returncode != 0 and "writer_cohort" in absent.stderr
     missing = staging / "console/console_runtime/candidate_store_maintenance.py"
     missing.unlink()
     rejected = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(staging)],

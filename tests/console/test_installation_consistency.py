@@ -23,9 +23,9 @@ def m7_control(tmp_path, monkeypatch):
     return _m7_rollout_control(tmp_path, monkeypatch)
 
 
-def _m7_rollout_control(root_parent, monkeypatch):
+def _m7_rollout_control(root_parent, monkeypatch, seed=None):
     from test_candidate_store_write_fence import make_control
-    manager, path, original = make_control(root_parent, monkeypatch)
+    manager, path, original = seed if seed is not None else make_control(root_parent, monkeypatch)
     path.write_bytes(b"")
     calls = []
     tasks = {name: {"identity": original["current"]["task_identity"], "enabled": True,
@@ -52,6 +52,7 @@ def _m7_rollout_control(root_parent, monkeypatch):
     monkeypatch.setattr(install.windows, "listener_pids", lambda port: [])
     monkeypatch.setattr(install.windows, "cold_listener_pids", lambda port: install.windows.listener_pids(port))
     monkeypatch.setattr(install.windows, "source_writer_processes", lambda roots: [])
+    monkeypatch.setattr(install.windows, "writer_process_rows", lambda: [])
     proposal = dict(operation_id="e" * 32, expected_v1_sha256=install.artifacts.digest_file(manager.root / install.RECORD),
         expected_selection_id=original["current"]["selection_id"], old_artifact=original["current"]["artifact"],
         controller_artifact={"archive_sha256": "f" * 64, "manifest_sha256": "0" * 64},
@@ -66,6 +67,381 @@ def m7_phase(manager, phase, **kwargs):
     return manager.continue_v2_rollout(operation_id=record["pending"]["id"], phase=phase,
         expected_revision=record["guard"]["revision"],
         expected_control_sha256=install.artifacts.digest_file(manager.root / install.RECORD), **kwargs)
+
+
+def _g1_live_control(control, tmp_path, monkeypatch):
+    from test_windows_installation import g1_os_world
+    manager,path,original,proposal,tasks,calls = control
+    world = g1_os_world(tmp_path,monkeypatch,source=proposal["source_root"],before=original["current"])
+    tasks["EMH-Console-Autostart"] = world.task
+    manager.scheduler.stop_instance = world.stop
+    manager.prepare_v2_rollout(**proposal)
+    return manager,world,path
+
+
+def test_g1_supported_console_stops_and_synthetic_store_unchanged(m7_control,tmp_path,monkeypatch):
+    manager,world,path = _g1_live_control(m7_control,tmp_path,monkeypatch)
+    raw = path.read_bytes()
+    result = m7_phase(manager,"suppress-writers")
+    assert result["old_writer_gone"] and result["human_gate"] == "G2"
+    assert not result["journal_quiescence_proven"]
+    assert len(world.stop_calls) == 1 and not world.live
+    assert path.read_bytes() == raw
+    state = manager.read()["pending"]["retirement"]["writer_cohort"]
+    assert state["members"][0]["outcome"] == "EXIT_OBSERVED"
+
+
+@pytest.mark.parametrize("cut", range(1,8))
+def test_g1_every_persistence_cut_resumes_without_blind_stop(m7_control,tmp_path,monkeypatch,cut):
+    manager,world,path = _g1_live_control(m7_control,tmp_path,monkeypatch)
+    save=manager.save; calls=[]
+    def interrupted(record):
+        save(record); calls.append(record["guard"]["revision"])
+        if len(calls)==cut: raise SystemExit("owned control crash")
+    monkeypatch.setattr(manager,"save",interrupted)
+    with pytest.raises(SystemExit): m7_phase(manager,"suppress-writers")
+    monkeypatch.setattr(manager,"save",save)
+    record=manager.read()
+    if record["pending"]["stage"] == "cold_pending_reboot":
+        assert cut == 7 and not world.live
+        return
+    if record["pending"]["retirement"]["writer_cohort"]["members"][0]["outcome"] == "STOP_INTENT" and world.live:
+        with pytest.raises(install.InstallationError,match="OUTCOME_PENDING"):
+            m7_phase(manager,"suppress-writers")
+        assert world.stop_calls == []
+        world.live=False;world.task.update(instances=[],state=3)  # Independent exit observed on next invocation.
+    assert m7_phase(manager,"suppress-writers")["old_writer_gone"]
+    assert len(world.stop_calls) <= 1
+
+
+@pytest.mark.parametrize("attack", ["unbound", "timeout", "reuse", "respawn", "incomplete", "same-process",
+    "forged-finalized", "digest", "controller-drift", "target-drift"])
+def test_g1_lifecycle_fail_closed(m7_control,tmp_path,monkeypatch,attack):
+    manager,world,path = _g1_live_control(m7_control,tmp_path,monkeypatch)
+    raw=path.read_bytes()
+    if attack == "unbound": world.task["instances"]=[]
+    if attack == "timeout": world.exit_on_stop=False
+    if attack == "same-process": world.task["instances"][0]["engine_pid"]=os.getpid()
+    if attack == "incomplete":
+        monkeypatch.setattr(install.windows,"writer_process_rows",lambda: (_ for _ in ()).throw(RuntimeError("scan failed")))
+    if attack in {"reuse","respawn","controller-drift","target-drift","forged-finalized"}:
+        save=manager.save
+        def capture(record):
+            save(record)
+            if record["pending"]["stage"] == "writer_suppression_pending": raise SystemExit()
+        monkeypatch.setattr(manager,"save",capture)
+        with pytest.raises(SystemExit): m7_phase(manager,"suppress-writers")
+        monkeypatch.setattr(manager,"save",save)
+        record=manager.read()
+        if attack == "reuse": world.identity["creation_time"] += 1
+        if attack == "respawn": world.task["instances"][0]["guid"]="replacement-instance"
+        if attack == "controller-drift": record["guard"]["controller"]["selection_id"]="7"*32
+        if attack == "target-drift": record["pending"]["target"]["selection_id"]="7"*32
+        if attack == "forged-finalized": record["pending"]["retirement"]["writer_cohort"]["finalized"]=True
+        save(record)
+    if attack == "digest":
+        record=manager.read()
+        with pytest.raises(install.InstallationError,match="DIGEST"):
+            manager.continue_v2_rollout(operation_id=record["pending"]["id"],phase="suppress-writers",
+                expected_revision=record["guard"]["revision"],expected_control_sha256="0"*64)
+    else:
+        with pytest.raises((install.InstallationError,install.windows.WindowsInstallationError,ValueError,RuntimeError)):
+            m7_phase(manager,"suppress-writers")
+    assert path.read_bytes()==raw
+    assert len(world.stop_calls) == (1 if attack == "timeout" else 0)
+
+
+def test_g1_action_effect_before_accounting_resumes_from_fresh_absence(m7_control,tmp_path,monkeypatch):
+    manager,world,path = _g1_live_control(m7_control,tmp_path,monkeypatch)
+    stop=world.stop
+    def interrupted(*args): stop(*args);raise SystemExit()
+    manager.scheduler.stop_instance=interrupted
+    with pytest.raises(SystemExit):m7_phase(manager,"suppress-writers")
+    assert manager.read()["pending"]["retirement"]["writer_cohort"]["members"][0]["outcome"]=="STOP_INTENT"
+    assert not world.live
+    assert m7_phase(manager,"suppress-writers")["old_writer_gone"]
+    assert len(world.stop_calls)==1
+
+
+def test_g1_multi_member_partial_exit_resumes_exact_remaining_member(m7_control,tmp_path,monkeypatch):
+    import subprocess
+    manager,world,path=_g1_live_control(m7_control,tmp_path,monkeypatch)
+    tasks=m7_control[4];first=world.identity['pid'];second=first+1
+    identities={first:dict(world.identity),second:{**world.identity,'pid':second,'creation_time':123457}}
+    argv={first:world.argv,second:[str(world.executable),'-m','console_runtime.resident']}
+    tasks['EMH-Console-Watchdog']=copy.deepcopy(world.task)
+    tasks['EMH-Console-Watchdog']['instances']=[{'guid':'second','engine_pid':second,'state':4}]
+    tasks['EMH-Console-Watchdog']['actions'][0]['arguments']=argv[second][1:]
+    live={first,second};stops=[]
+    original_handle=install.windows.ProcessHandle
+    class Handle:
+        def __new__(cls,pid):
+            if pid==os.getpid():return original_handle(pid)
+            return super().__new__(cls)
+        def __init__(self,pid):
+            self.pid=pid
+            if pid not in live:raise install.windows.ProcessNotRunning()
+        def identity(self):return identities[self.pid]
+        def exited(self,wait_ms=0):return self.pid not in live
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+    monkeypatch.setattr(install.windows,'ProcessHandle',Handle)
+    monkeypatch.setattr(install.windows,'writer_process_rows',lambda:[{'pid':pid,'name':'pythonw.exe',
+        'command':subprocess.list2cmdline(argv[pid]),'executable':str(world.executable)} for pid in sorted(live)])
+    monkeypatch.setattr(install.windows,'process_details',lambda pid:{'argv':argv[pid],'parent_pid':0})
+    monkeypatch.setattr(install.windows,'cold_listener_pids',lambda port:[first] if port==19192 and first in live else [])
+    def stop(name,identity,instance):
+        task=tasks[name];assert task['identity']==identity and task['instances'][0]['guid']==instance
+        pid=task['instances'][0]['engine_pid'];live.remove(pid);stops.append(pid)
+        task.update(instances=[],state=3)
+    manager.scheduler.stop_instance=stop
+    save=manager.save
+    def cut(record):
+        save(record)
+        members=record['pending']['retirement']['writer_cohort']['members']
+        if [m['outcome'] for m in members]==['EXIT_OBSERVED','PLANNED']:raise SystemExit()
+    monkeypatch.setattr(manager,'save',cut)
+    with pytest.raises(SystemExit):m7_phase(manager,'suppress-writers')
+    assert live=={second} and stops==[first]
+    monkeypatch.setattr(manager,'save',save)
+    assert m7_phase(manager,'suppress-writers')['old_writer_gone']
+    assert stops==[first,second] and not live and path.read_bytes()==b''
+
+
+def test_g1_consumers_use_one_classifier_and_keep_bound_tunnel(m7_control,tmp_path,monkeypatch):
+    manager,world,path=_g1_live_control(m7_control,tmp_path,monkeypatch)
+    tasks=m7_control[4]
+    tasks['EMH-MCP-Tunnel']=tasks.pop('EMH-Console-Autostart')
+    args=['-m','console_runtime.tunnel_resident','--profile','synthetic']
+    world.argv=[str(world.executable),*args];world.task['actions'][0]['arguments']=args
+    monkeypatch.setattr(install.windows,'cold_listener_pids',lambda port:[])
+    monkeypatch.setattr(install.windows,'source_writer_processes',lambda roots:(_ for _ in ()).throw(AssertionError('old predicate used')))
+    seen=[];classify=install.writers.cohort
+    def observe(snapshot):
+        result=classify(snapshot);seen.append([(m.pid,m.role,m.authoritative) for m in result]);return result
+    monkeypatch.setattr(install.writers,'cohort',observe)
+    assert m7_phase(manager,'suppress-writers')['old_writer_gone']
+    assert world.live and world.stop_calls==[] and tasks['EMH-MCP-Tunnel']['enabled']
+    monkeypatch.setattr(install.windows,'boot_identity',lambda:'boot-after')
+    m7_phase(manager,'recover-cold')
+    m7_phase(manager,'migrate-controller-task')
+    # Activation may proceed past residue classification; stop before launching
+    # any application. This is an injected downstream boundary, not a verdict.
+    monkeypatch.setattr(manager,'_verify_stores',lambda selected:(_ for _ in ()).throw(RuntimeError('after-residue')))
+    with pytest.raises(RuntimeError,match='after-residue'):m7_phase(manager,'activate')
+    assert len(seen)>=5 and all(row==seen[0] for row in seen)
+    assert seen[0]==[(world.identity['pid'],'FORWARDER',True)]
+
+
+def _g1_protected_control(monkeypatch):
+    """Only this owned-process fixture uses the explicit, qualified run root.
+
+    pytest still owns its ordinary tmp_path; no protected object descends from
+    it. The parameter is a locator, never an exemption from the real guards.
+    """
+    import uuid
+    root = Path(os.environ["EMH_G1_TEST_ROOT"])
+    try:
+        with install.windows.path_guard(root): pass
+        world = root / "ctl" / ("c" + uuid.uuid4().hex[:8])
+        install.windows.protect_new_directory(world)
+        for relative in ("control", "control/artifacts", "control/artifacts/" + "a" * 64,
+                         "data", "data/console", "data/console/run", "profile", "tmp", "source"):
+            install.windows.protect_new_directory(world / relative)
+        control = world / "control"; run = world / "data/console/run"
+        artifact = control / "artifacts" / ("a" * 64)
+        selected = {"selection_id": "b" * 32, "artifact": {"archive_sha256": "a" * 64,
+            "manifest_sha256": "c" * 64}, "layout": "legacy",
+            "roots": {"install_root": str(artifact), "resource_root": str(artifact),
+                "data_root": str(world / "data"), "runtime_root": str(run), "config_root": str(run)},
+            "task_name": "ISOLATED-TASK", "task_identity": "d" * 64, "port": 19191,
+            "delegation_mode": "MANUAL", "projection_restore": False, "release_order": 1,
+            "locator_path": str(world / "locator.json")}
+        original = {"version": install.VERSION, "owner_sid": install.windows.current_sid(),
+            "current": selected, "pending": None, "release_floor": 1}
+        install.atomic_record(control / install.RECORD, original)
+        manager = install.Installation(control, scheduler=object())
+        for key, value in {"USERPROFILE": world / "profile", "HOME": world / "profile",
+                "LOCALAPPDATA": world / "profile", "TEMP": world / "tmp", "TMP": world / "tmp",
+                "EMH_CONTROL_ROOT": control, "EMH_DATA_ROOT": world / "data",
+                "EMH_RUN_DIR": run, "EMH_RUNTIME_ROOT": run, "EMH_CONFIG_ROOT": run,
+                "EMH_CANONICAL_ROOT": world / "data/canonical-main",
+                "EMH_READMODEL_DIR": world / "data/readmodel"}.items():
+            monkeypatch.setenv(key, str(value))
+        return world, _m7_rollout_control(world, monkeypatch, (manager, run / "candidates.jsonl", original))
+    except Exception as exc:
+        pytest.exit("G1_FIXTURE_QUALIFICATION_FAILED: " + str(exc), returncode=2)
+
+
+def _g1_fixture_admission(world, manager, runtime, script):
+    import hashlib, win32security
+    observations=[]
+    try:
+        for path in (world, manager.root, runtime, world / "profile", world / "tmp", world / "data/console/run"):
+            with install.windows.path_guard(path) as chain:
+                rows=[]
+                for name, device, inode in chain:
+                    sd=win32security.GetNamedSecurityInfo(name,win32security.SE_FILE_OBJECT,
+                        win32security.OWNER_SECURITY_INFORMATION|win32security.DACL_SECURITY_INFORMATION)
+                    rows.append({"path":name,"device":device,"inode":inode,
+                        "sddl":win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(sd,1,5)})
+                observations.append({"path":str(path),"result":"PASS","chain":rows})
+        for path in (runtime / "pythonw.exe", script, manager.root / install.RECORD):
+            with install.windows.path_guard(path):pass
+        assert Path(os.environ["EMH_CONTROL_ROOT"]) == manager.root
+        assert runtime == manager.root / "artifacts" / manager.read()["current"]["artifact"]["archive_sha256"]
+        body={"paths":observations,"subject":install.windows.current_sid(),
+            "token_profile":str(install.windows.current_profile_directory()),
+            "environment":{key:os.environ[key] for key in ("USERPROFILE","TEMP","TMP","EMH_CONTROL_ROOT","EMH_DATA_ROOT","EMH_RUN_DIR")},
+            "script":str(script),"interpreter":str(runtime / "pythonw.exe"),
+            "actual_import":install.__file__,"import_sha256":hashlib.sha256(Path(install.__file__).read_bytes()).hexdigest()}
+        (world / "fixture-admission.json").write_text(json.dumps(body,indent=2))
+    except Exception as exc:
+        (world / "fixture-admission-failed.json").write_text(json.dumps({"error":str(exc),"paths":observations}))
+        pytest.exit("G1_FIXTURE_QUALIFICATION_FAILED: " + str(exc), returncode=2)
+
+
+@pytest.mark.parametrize("cut", ["resolved", "stop-intent", "effect-before-accounting", "exit-accounted"])
+def test_g1_real_external_controllers_resume_owned_gateway(monkeypatch,cut):
+    """Real handles, file persistence and process death; only Task/WMI row input
+    and artifact verification are adapters here. Materialized _carrier is a
+    separate artifact gate, not claimed by this synthetic Selection fixture.
+    """
+    import hashlib,subprocess,time,zipfile
+    tmp_path, control = _g1_protected_control(monkeypatch)
+    manager,path,original,proposal,tasks,calls=control
+    import win32api, win32security
+    token=win32security.OpenProcessToken(win32api.GetCurrentProcess(),8)
+    try: real_sid=win32security.ConvertSidToStringSid(win32security.GetTokenInformation(token,1)[0])
+    finally: token.Close()
+    monkeypatch.setattr(install.windows,"current_sid",lambda:real_sid)
+    inputs=Path('D:/EMH-Evidence/timeout-replay-runtime-3ba062c/inputs')
+    manifest=json.loads((ROOT/'runtime/private_runtime_manifest.json').read_text())
+    archive=inputs/manifest['python']['archive_filename']
+    assert hashlib.sha256(archive.read_bytes()).hexdigest()==manifest['python']['sha256']
+    runtime=Path(original['current']['roots']['install_root'])
+    with zipfile.ZipFile(archive) as packed:packed.extractall(runtime)
+    program='''import json,pathlib,socket,sys,time,os
+root=pathlib.Path(sys.argv[1]);sock=socket.socket();sock.bind(('127.0.0.1',0));sock.listen()
+(root/'ready.json').write_text(json.dumps({'pid':os.getpid(),'port':sock.getsockname()[1]}))
+while not (root/'gateway-stop.request').exists() and not (root/'owned-exit').exists():time.sleep(.01)
+sock.close()
+'''
+    gateway_script=tmp_path/'synthetic_gateway.py';gateway_script.write_text(program)
+    run=Path(original['current']['roots']['runtime_root'])
+    argv=[str(runtime/'pythonw.exe'),'-I','-B',str(gateway_script),str(run)]
+    _g1_fixture_admission(tmp_path, manager, runtime, gateway_script)
+    child=subprocess.Popen(argv,cwd=tmp_path)
+    try:
+        deadline=time.monotonic()+5
+        while not (run/'ready.json').exists() and time.monotonic()<deadline:time.sleep(.01)
+        ready=json.loads((run/'ready.json').read_text())
+        with install.windows.ProcessHandle(child.pid) as handle:identity=handle.identity()
+        original['owner_sid']=real_sid
+        selected=original['current']
+        selected['roots'].update(install_root=str(runtime),resource_root=str(runtime))
+        selected['port']=ready['port']
+        manager.save(original)
+        task=tasks['ISOLATED-TASK']
+        task.update(principal=real_sid,actions=[{'type':0,'path':argv[0],'arguments':argv[1:],'cwd':str(tmp_path)}],
+            instances=[{'guid':'owned-gateway-instance','engine_pid':child.pid,'state':4}],state=4)
+        legacy={'version':install.VERSION,'selection_id':selected['selection_id'],
+            'incarnation':'1'*32,'process':identity}
+        install.atomic_record(manager.root/install.RUNTIME_RECORD,legacy)
+        proposal['expected_v1_sha256']=install.artifacts.digest_file(manager.root/install.RECORD)
+        manager.prepare_v2_rollout(**proposal)
+        (tmp_path/'tasks.json').write_text(json.dumps(tasks))
+        config={'repo':str(ROOT),'control':str(manager.root),'tasks':str(tmp_path/'tasks.json'),
+            'run':str(run),'identity':identity,'argv':argv,'events':str(tmp_path/'events.jsonl')}
+        (tmp_path/'config.json').write_text(json.dumps(config))
+        controller_program=r'''
+import json,os,pathlib,sys,time
+config=json.loads(pathlib.Path(sys.argv[1]).read_text());cut=sys.argv[2]
+repo=pathlib.Path(config['repo']);sys.path[:0]=[str(repo/'console'),str(repo)]
+from console_runtime import installation as install
+from console_runtime import windows_installation as windows
+with windows.ProcessHandle(os.getpid()) as self_handle:controller_identity=self_handle.identity()
+def event(kind,**facts):
+    with open(config['events'],'a') as output:output.write(json.dumps(dict(kind=kind,controller_pid=os.getpid(),controller_identity=controller_identity,**facts))+'\n')
+def alive():
+    try:
+        with windows.ProcessHandle(config['identity']['pid']) as handle:
+            assert handle.identity()==config['identity'];return not handle.exited()
+    except windows.ProcessNotRunning:return False
+class Tasks:
+    def observe(self,name):
+        task=json.loads(pathlib.Path(config['tasks']).read_text()).get(name)
+        if task and task['instances'] and not alive():task.update(instances=[],state=3)
+        return task
+    def enable(self,name,identity,enabled):
+        tasks=json.loads(pathlib.Path(config['tasks']).read_text())
+        assert tasks[name]['identity']==identity
+        tasks[name]['enabled']=enabled
+        install.atomic_record(config['tasks'],tasks);event('task-disabled',task=name)
+    def stop_instance(self,*args):raise AssertionError('Gateway must use graceful request')
+def rows():
+    if not alive():return []
+    return [{'pid':config['identity']['pid'],'name':'pythonw.exe',
+        'executable':config['argv'][0],'command':__import__('subprocess').list2cmdline(config['argv'])}]
+windows.writer_process_rows=rows  # Explicit owned population; no host scan.
+manager=install.Installation(config['control'],scheduler=Tasks())
+manager._carrier=lambda selection:None  # Synthetic artifact adapter only, NOT protected-carrier evidence.
+original_save=manager.save
+def save(record):
+    original_save(record)
+    state=record['pending']['retirement'].get('writer_cohort')
+    outcome=state and state['members'][0]['outcome']
+    event('persist',stage=record['pending']['stage'],outcome=outcome,revision=record['guard']['revision'])
+    if ((cut=='resolved' and state and outcome=='PLANNED')
+        or (cut=='stop-intent' and outcome=='STOP_INTENT')
+        or (cut=='exit-accounted' and outcome=='EXIT_OBSERVED')):os._exit(23)
+manager.save=save
+original_atomic=install.atomic_record
+def atomic(path,body):
+    original_atomic(path,body)
+    if pathlib.Path(path).name=='gateway-stop.request':
+        event('graceful-request',identity=body['process'])
+        if cut=='effect-before-accounting':
+            with windows.ProcessHandle(body['process']['pid']) as handle:
+                assert handle.exited(5000)
+            os._exit(23)
+install.atomic_record=atomic
+record=manager.read();event('reload',operation=record['pending']['id'],live=alive())
+try:
+    result=manager.continue_v2_rollout(operation_id=record['pending']['id'],phase='suppress-writers',
+        expected_revision=record['guard']['revision'],expected_control_sha256=install.artifacts.digest_file(manager.root/install.RECORD))
+    event('completed',result=result,live=alive());print(json.dumps(result))
+except install.InstallationError as exc:
+    event('blocked',code=exc.code);print(exc.code);sys.exit(28)
+'''
+        script=tmp_path/'controller.py';script.write_text(controller_program)
+        def invoke(label,where):
+            command=[sys.executable,'-I','-B',str(script),str(tmp_path/'config.json'),where]
+            _g1_fixture_admission(tmp_path, manager, runtime, script)
+            result=subprocess.run(command,cwd=tmp_path,capture_output=True,text=True,timeout=15)
+            (tmp_path/(label+'.json')).write_text(json.dumps({'command':command,'exit_code':result.returncode,
+                'stdout':result.stdout,'stderr':result.stderr}))
+            return result
+        first=invoke('controller-1',cut)
+        assert first.returncode==23,first.stderr
+        second=invoke('controller-2','resume')
+        if cut=='stop-intent':
+            assert second.returncode==28 and 'OUTCOME_PENDING' in second.stdout,second.stderr
+            assert not (run/'gateway-stop.request').exists()
+            (run/'owned-exit').write_text('independent owned exit, no stop replay')
+            assert child.wait(timeout=5)==0
+            second=invoke('controller-3','resume')
+        assert second.returncode==0,second.stderr
+        assert child.wait(timeout=5)==0
+        events=[json.loads(line) for line in (tmp_path/'events.jsonl').read_text().splitlines()]
+        assert len({item['controller_pid'] for item in events})>=2
+        assert events[-1]['kind']=='completed' and events[-1]['live'] is False
+        assert sum(item['kind']=='graceful-request' for item in events)==(0 if cut=='stop-intent' else 1)
+        assert path.read_bytes()==b''
+        assert manager.read()['pending']['stage']=='cold_pending_reboot'
+    finally:
+        (run/'owned-exit').touch(exist_ok=True)
+        child.wait(timeout=5)
 
 
 LEGACY_COMMIT = "b9c7e7af4f897c4753c4594625639e8a400c33a7"
@@ -177,7 +553,8 @@ def test_m7_suppression_cold_migration_and_phase_skips(m7_control, monkeypatch):
             m7_phase(manager, phase)
     result = m7_phase(manager, "suppress-writers")
     assert [call[1] for call in calls] == ["EMH-Console-Watchdog", "EMH-Console-Autostart", "ISOLATED-TASK"]
-    assert not result["old_writer_gone"] and not result["reboot_executed"]
+    assert result["old_writer_gone"] and not result["reboot_executed"]
+    assert result["journal_quiescence_proven"] is False
     with pytest.raises(install.InstallationError, match="NEW_BOOT"):
         m7_phase(manager, "recover-cold")
     monkeypatch.setattr(install.windows, "boot_identity", lambda: "boot-after")
@@ -214,9 +591,14 @@ def test_m7_cold_residue_blocks(m7_control, monkeypatch, attack):
     manager.prepare_v2_rollout(**{**proposal, "expected_v1_sha256": install.artifacts.digest_file(manager.root / install.RECORD)})
     m7_phase(manager, "suppress-writers")
     monkeypatch.setattr(install.windows, "boot_identity", lambda: "boot-after")
-    def absent(pid): raise install.windows.ProcessNotRunning()
+    real_handle = install.windows.ProcessHandle
+    def absent(pid):
+        if pid == os.getpid(): return real_handle(pid)
+        raise install.windows.ProcessNotRunning()
     monkeypatch.setattr(install.windows, "ProcessHandle", absent)
-    if attack == "source": monkeypatch.setattr(install.windows, "source_writer_processes", lambda roots: [6004])
+    if attack == "source":
+        monkeypatch.setattr(install.windows, "writer_process_rows", lambda: [
+            {"pid": 90000001, "name": "python.exe", "command": None, "executable": None}])
     if attack in ("8790", "8787"): monkeypatch.setattr(install.windows, "listener_pids", lambda port: [44] if port == int(attack) else [])
     if attack == "task": tasks["EMH-Console-Watchdog"]["enabled"] = True
     if attack == "legacy-live":
@@ -224,7 +606,7 @@ def test_m7_cold_residue_blocks(m7_control, monkeypatch, attack):
             def __enter__(self): return self
             def __exit__(self, *args): pass
             def exited(self): return False
-        monkeypatch.setattr(install.windows, "ProcessHandle", lambda pid: Live())
+        monkeypatch.setattr(install.windows, "ProcessHandle", lambda pid: real_handle(pid) if pid == os.getpid() else Live())
     owner = install.WriterLock(str(manager.root / "runtime-owner"))
     if attack == "owner": owner.acquire()
     try:

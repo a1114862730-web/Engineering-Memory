@@ -442,6 +442,194 @@ def source_writer_processes(roots):
     return sorted(matches)
 
 
+def writer_process_rows():
+    """OS facts only; callers must not equate a successful query with authority."""
+    import win32com.client
+    return [{"pid": int(row.ProcessId), "name": str(row.Name or ""),
+             "executable": row.ExecutablePath, "command": row.CommandLine}
+        for row in win32com.client.GetObject("winmgmts:").ExecQuery(
+            "SELECT ProcessId,Name,ExecutablePath,CommandLine FROM Win32_Process")]
+
+
+def bound_module_origin(executable, module, source_root):
+    """Recognize an existing isolated Python launch, not package existence alone.
+
+    An explicit _pth disables registry/environment/user-site resolution. No site
+    hooks are accepted for source Console authority. The first resolving package
+    must be the controlled source package. Ordinary unbound -m remains UNKNOWN.
+    This reads launch inputs, never imports code from a running process.
+    """
+    root = Path(source_root).resolve()
+    exe = Path(executable)
+    assert_regular(exe)
+    for parent in path_chain(exe):
+        assert_acl(parent, ancestor=parent != exe)
+    paths = list(exe.parent.glob("python*._pth"))
+    if len(paths) != 1:
+        return False
+    assert_regular(paths[0])
+    for parent in path_chain(paths[0]):
+        assert_acl(parent, ancestor=parent != paths[0])
+    lines = [line.strip() for line in paths[0].read_text("utf-8").splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    if not lines or any(line.startswith("import ") for line in lines):
+        return False
+    package = module.split(".")[0]
+    for line in lines:
+        search = (exe.parent / line).resolve()
+        # Archive/import hooks with a same-named package cannot be ruled out by
+        # looking at a directory. Only the standard Python library zip is allowed.
+        if search.suffix.lower() == ".zip":
+            import zipfile
+            with zipfile.ZipFile(search) as archive:
+                if any(name == package + ".py" or name.startswith(package + "/")
+                       for name in archive.namelist()):
+                    return False
+        elif (search / package).exists() or (search / (package + ".py")).exists():
+            if same_file_identity(search, root / "console") is not True:
+                return False
+            for target in (search / package / "__init__.py",
+                           search.joinpath(*module.split(".")).with_suffix(".py")):
+                assert_regular(target)
+                for parent in path_chain(target):
+                    assert_acl(parent, ancestor=parent != target)
+            return True
+    return False
+
+
+def rollout_writer_snapshot(*, tasks, source_root, before, legacy, carrier):
+    """One complete input model for suppression, wait, final, cold and activate.
+
+    Task facts come from Scheduler.observe (including its descriptor checks).
+    Even the current PID is observed; only the exact protected external control
+    carrier can be classified as NON_WRITER, after checking writer lineage.
+    """
+    from .writer_cohort import PROOFS, same_identity
+    observations = []
+    source = Path(source_root)
+    roots = [path_key(source), path_key(before["roots"]["install_root"])]
+    ports = {before["port"]}
+    for task in tasks.values():
+        for action in (task or {}).get("actions", []):
+            args = action["arguments"]
+            if "--port" in args:
+                try:
+                    ports.add(int(args[args.index("--port") + 1]))
+                except (ValueError, IndexError):
+                    raise WindowsInstallationError("WRITER_PORT_BINDING_INVALID")
+    listeners = {port: cold_listener_pids(port) for port in ports}
+    task_pids = {instance["engine_pid"] for task in tasks.values() if task
+                 for instance in task["instances"]}
+    seen = set()
+    for row in writer_process_rows():
+        pid = row["pid"]
+        if pid in seen:
+            raise WindowsInstallationError("WRITER_SCAN_DUPLICATE_PID")
+        seen.add(pid)
+        command = row["command"]
+        potential = (row["name"].lower().startswith(("python", "emh"))
+                     or pid in task_pids or any(pid in owners for owners in listeners.values())
+                     or any(root in str(command).casefold() for root in roots))
+        if not potential:
+            continue
+        observed = {"pid": pid, "role": "UNKNOWN", "authoritative": False}
+        observations.append(observed)
+        if command is None or row["executable"] is None:
+            continue
+        try:
+            with ProcessHandle(pid) as handle:
+                identity = handle.identity()
+                observed["identity"] = identity
+                argv = split_command(command)
+                fresh = process_details(pid)
+                if (not argv or argv != fresh["argv"] or handle.exited()
+                        or same_file_identity(row["executable"], identity["executable"]) is not True):
+                    continue
+                matches = [(name, task, instance) for name, task in tasks.items() if task
+                    for instance in task["instances"] if instance["engine_pid"] == pid]
+                cli_args = argv[1:]
+                while cli_args and cli_args[0] in ("-I", "-B"):
+                    cli_args = cli_args[1:]
+                external_cli = (len(cli_args) >= 3
+                    and cli_args[:2] == ["-m", "console_runtime.installation"]
+                    and cli_args[2] == "continue-v2-rollout")
+                if not matches and same_identity(identity, carrier) and external_cli:
+                    observed.update(role="NON_WRITER", authoritative=True,
+                        proof={key: True for key in PROOFS}, binding={"carrier": identity})
+                    continue
+                if len(matches) != 1:
+                    continue
+                name, task, instance = matches[0]
+                actions = task.get("actions", [])
+                if (len(actions) != 1 or task.get("principal") != identity["owner_sid"]
+                        or identity["owner_sid"] != current_sid()
+                        or not instance["guid"] or len(task["instances"]) != 1):
+                    continue
+                action = actions[0]
+                if (action["type"] != 0 or argv[1:] != action["arguments"]
+                        or same_file_identity(action["path"], identity["executable"]) is not True):
+                    continue
+                binding = {"task": name, "task_identity": task["identity"],
+                    "instance": instance["guid"], "action": action,
+                    "source_root": str(source), "store": None}
+                role = "UNKNOWN"
+                if name == before["task_name"]:
+                    if (legacy and same_identity(legacy.get("process"), identity)
+                            and legacy.get("selection_id") == before["selection_id"]
+                            and task["identity"] == before["task_identity"]
+                            and same_file_identity(identity["executable"],
+                                Path(before["roots"]["install_root"]) / "pythonw.exe") is True
+                            and listeners[before["port"]] == [pid]):
+                        binding.update(incarnation=legacy["incarnation"],
+                            store=before["roots"]["data_root"])
+                        role = "GATEWAY"
+                else:
+                    args = action["arguments"]
+                    if len(args) >= 2 and args[:2] == ["-m", "console_runtime.server"]:
+                        # Explicit CLI overrides win over inherited EMH routing.
+                        options = args[2:]
+                        required = {"--host", "--port", "--canonical-root", "--run-dir", "--readmodel-dir"}
+                        if (len(options) == 2 * len(required)
+                                and set(options[::2]) == required):
+                            flags = dict(zip(options[::2], options[1::2]))
+                            port = int(flags["--port"])
+                            # The approved source and its store need not share a
+                            # tree. Explicit CLI routing may bind either source
+                            # layout or the selected installation's exact roots.
+                            routes = [(source / "console/run", source)]
+                            if "runtime_root" in before["roots"]:
+                                routes.append((Path(before["roots"]["runtime_root"]),
+                                               Path(before["roots"]["data_root"])))
+                            routed = any(path_key(flags["--run-dir"]) == path_key(run)
+                                and path_key(flags["--canonical-root"]) == path_key(data / "canonical-main")
+                                and path_key(flags["--readmodel-dir"]) == path_key(data / "readmodel/generated-v0.1")
+                                for run, data in routes)
+                            if (routed and flags["--host"] == "127.0.0.1"
+                                    and same_file_identity(action["cwd"], source / "console") is True
+                                    and listeners[port] == [pid]
+                                    and bound_module_origin(identity["executable"], "console_runtime.server", source)):
+                                role = "CONSOLE"
+                                binding["store"] = path_key(Path(flags["--run-dir"]) / "candidates.jsonl")
+                    else:
+                        for module, candidate_role in (("stdio_connector", "FORWARDER"),
+                                ("tunnel_resident", "FORWARDER"), ("resident", "RESTART_SOURCE")):
+                            entry = source / "console/console_runtime" / (module + ".py")
+                            entry_bound = (args[:2] == ["-m", "console_runtime." + module]
+                                or bool(args) and same_file_identity(args[0], entry) is True)
+                            if entry_bound and bound_module_origin(identity["executable"], "console_runtime." + module, source):
+                                role = candidate_role
+                                break
+                if role != "UNKNOWN":
+                    observed.update(role=role, authoritative=True,
+                        proof={key: True for key in PROOFS}, binding=binding)
+        except ProcessNotRunning:
+            # Query-to-handle race is incomplete evidence, not a zero-writer scan.
+            continue
+    if task_pids - seen or any(set(owners) - seen for owners in listeners.values()):
+        raise WindowsInstallationError("WRITER_SCAN_INCOMPLETE")
+    return {"complete": True, "observations": observations}
+
+
 def task_migration_effect(actual, before_identity, target_identity):
     if actual and actual["identity"] == target_identity and not actual["enabled"]:
         return "TARGET_MATCH"
