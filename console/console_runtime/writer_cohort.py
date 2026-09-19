@@ -1,7 +1,8 @@
 """Finite rollout cohort. Observations are evidence, never stop capabilities.
 
 The OS adapter establishes launch provenance; this module requires every part
-of that proof explicitly. Unknown Python/EMH processes remain in the cohort.
+of that proof explicitly. Unknown candidates inside the bounded writer universe
+remain blocking; unrelated processes and ingress are not writer observations.
 """
 from dataclasses import dataclass
 import hashlib
@@ -9,10 +10,16 @@ import json
 
 
 IDENTITY_KEYS = frozenset(("pid", "creation_time", "executable", "owner_sid"))
-WRITERS = frozenset(("CONSOLE", "GATEWAY", "RESTART_SOURCE"))
-ROLES = WRITERS | {"FORWARDER", "NON_WRITER", "UNKNOWN"}
+LEGACY_CONSOLE = "LEGACY_TASK_BOUND_CONSOLE_WRITER"
+WRITERS = frozenset(("CONSOLE", "GATEWAY", "RESTART_SOURCE", LEGACY_CONSOLE))
+ROLES = WRITERS | {"UNKNOWN"}
 PROOFS = ("task_bound", "instance_bound", "executable_bound", "source_bound",
           "store_bound", "listener_bound", "owner_bound")
+LEGACY_PROOFS = ("task_bound", "instance_bound", "executable_bound", "listener_bound",
+                 "owner_bound", "definition_security_valid", "declaration_bound",
+                 "handle_bound", "carrier_shape_bound")
+RETIREMENT_ONLY = {"trusted_source_carrier": False, "activation_eligible": False,
+                  "future_launch_authority": False, "store_specific_identity_claim": False}
 
 
 def identity_valid(value):
@@ -57,9 +64,16 @@ def classify(observation):
     pid = observation.get("pid", 0)
     role = observation.get("role", "UNKNOWN")
     proof = observation.get("proof", {})
-    authorized = (observation.get("authoritative") is True
+    required = LEGACY_PROOFS if role == LEGACY_CONSOLE else PROOFS
+    binding = observation.get("binding")
+    legacy_bound = (role != LEGACY_CONSOLE or isinstance(binding, dict)
+        and binding.get("task") == "EMH-Console-Autostart"
+        and binding.get("authority") == RETIREMENT_ONLY and binding.get("store") is None
+        and all(isinstance(binding.get(key), str) and len(binding[key]) == 64
+                for key in ("task_identity", "definition_identity")))
+    authorized = (observation.get("authoritative") is True and legacy_bound
                   and identity_valid(identity) and identity["pid"] == pid
-                  and isinstance(proof, dict) and all(proof.get(k) is True for k in PROOFS)
+                  and isinstance(proof, dict) and all(proof.get(k) is True for k in required)
                   and isinstance(observation.get("binding"), dict))
     if role not in ROLES or role == "UNKNOWN" or not authorized:
         return Member(pid, "UNKNOWN", identity, None, False, "PROVENANCE_NOT_PROVEN")

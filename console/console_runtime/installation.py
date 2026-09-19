@@ -1146,16 +1146,15 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
 
     def _writer_cohort(self, record, tasks=None):
         details = record["pending"]["retirement"]
-        # _carrier is rechecked by every formal entry; never remove our PID from
-        # discovery. A writer Task/runtime association takes precedence here.
+        # Formal entry checks the protected external carrier. Its identity is
+        # not a writer candidate source and cannot exempt a writer-bound PID.
         observations = dict(tasks if tasks is not None else self._writer_tasks(record))
-        # A bound tunnel is a forwarding carrier, not a writer restart source.
-        # Observe its lineage without disabling or stopping its Task.
-        observations["EMH-MCP-Tunnel"] = self.scheduler.observe("EMH-MCP-Tunnel")
-        with windows.ProcessHandle(os.getpid()) as carrier:
-            snapshot = windows.rollout_writer_snapshot(tasks=observations,
-                source_root=details["source_root"], before=record["pending"]["before"],
-                legacy=details["legacy_runtime"], carrier=carrier.identity())
+        validate_rollout(record["pending"])
+        bound_members = [item["declaration"]["identity"] for item in
+            details.get("writer_cohort", {}).get("members", [])]
+        snapshot = windows.rollout_writer_snapshot(tasks=observations,
+            source_root=details["source_root"], before=record["pending"]["before"],
+            legacy=details["legacy_runtime"], carrier=None, bound_members=bound_members)
         try:
             return writers.cohort(snapshot)
         except ValueError as exc:
@@ -1276,6 +1275,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         pending["stage"] = "cold_pending_reboot"
         self._writer_checkpoint(record)
         return {"status": "WRITER_COHORT_EXIT_OBSERVED", "human_gate": "G2",
+            "ingress": windows.rollout_ingress_observation(self.scheduler),
             "old_writer_gone": True, "cold_boundary_complete": False, "reboot_executed": False,
             "journal_quiescence_proven": False, "control_revision": guard["revision"],
             "control_sha256": artifacts.digest_file(self.root / RECORD)}

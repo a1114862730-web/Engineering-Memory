@@ -36,7 +36,7 @@ def g1_os_world(tmp_path, monkeypatch, *, source=None, before=None):
         "--canonical-root", str(source / "canonical-main"), "--run-dir", str(source / "console/run"),
         "--readmodel-dir", str(source / "readmodel/generated-v0.1")]
     action = {"type": 0, "path": str(executable), "arguments": args, "cwd": str(source / "console")}
-    task = {"identity": "d" * 64, "principal": "synthetic-owner", "actions": [action],
+    task = {"identity": "d" * 64, "definition_security_valid": True, "principal": "synthetic-owner", "actions": [action],
         "instances": [{"guid": "synthetic-instance", "engine_pid": identity["pid"], "state": 4}],
         "enabled": True, "state": 4}
     world = SimpleNamespace(source=source, executable=executable, identity=identity, task=task,
@@ -55,10 +55,10 @@ def g1_os_world(tmp_path, monkeypatch, *, source=None, before=None):
         def exited(self, wait_ms=0): return not world.live
         def __enter__(self): return self
         def __exit__(self, *_): pass
-    def rows():
-        if world.rows is not None: return world.rows
+    def rows(candidate_pids):
+        if world.rows is not None: return [row for row in world.rows if row["pid"] in candidate_pids]
         return [{"pid": world.identity["pid"], "name": "pythonw.exe",
-            "command": subprocess.list2cmdline(world.argv), "executable": str(executable)}] if world.live else []
+            "executable": str(executable)}] if world.live and world.identity["pid"] in candidate_pids else []
     def stop(name, identity, instance):
         assert name == "EMH-Console-Autostart" and identity == task["identity"]
         assert instance == task["instances"][0]["guid"]
@@ -67,7 +67,11 @@ def g1_os_world(tmp_path, monkeypatch, *, source=None, before=None):
             world.live=False; task.update(instances=[], state=3)
     monkeypatch.setattr(windows, "ProcessHandle", Handle)
     monkeypatch.setattr(windows, "writer_process_rows", rows)
-    monkeypatch.setattr(windows, "process_details", lambda pid: {"parent_pid": 0, "argv": world.argv})
+    def details(pid, *, project=None):
+        if world.rows is not None and world.rows[0].get("executable") is None:
+            raise windows.WindowsInstallationError("PROCESS_COMMAND_UNAVAILABLE")
+        return project(world.argv) if project else {"parent_pid": 0, "argv": world.argv}
+    monkeypatch.setattr(windows, "process_details", details)
     monkeypatch.setattr(windows, "cold_listener_pids", lambda port: [identity["pid"]] if port == 19192 and world.live else [])
     monkeypatch.setattr(windows, "current_sid", lambda: "synthetic-owner")
     monkeypatch.setattr(windows, "assert_acl", lambda *args, **kwargs: None)  # Inject trusted filesystem observation.
@@ -79,6 +83,236 @@ def _g1_members(world):
     from console_runtime.writer_cohort import cohort
     return cohort(windows.rollout_writer_snapshot(tasks={"EMH-Console-Autostart":world.task},
         source_root=world.source, before=world.before, legacy=None, carrier=None))
+
+
+def g1_legacy_shape(world, monkeypatch):
+    site = world.source / ".venv/Lib/site-packages"
+    site.mkdir(parents=True)
+    args = ["-m", "console_runtime.server", "--runtime-site-packages", str(site),
+            "--host", "127.0.0.1", "--port", "8787"]
+    world.argv = [str(world.executable), *args]
+    world.task["actions"][0]["arguments"] = args
+    world.task.update(definition_security_valid=True, definition_identity="a" * 64)
+    world.listeners = [world.identity["pid"]]
+    monkeypatch.setattr(windows, "cold_listener_pids", lambda port:
+        list(world.listeners) if port == 8787 and world.live else [])
+    return world
+
+
+@pytest.mark.parametrize("attack", ["none", "wrong-task", "security", "definition", "instance",
+    "owner", "executable", "module", "site-args", "host", "port", "listener", "two-instances", "unbound"])
+def test_g1_legacy_production_shape_authority(tmp_path, monkeypatch, attack):
+    from console_runtime.writer_cohort import cohort, LEGACY_CONSOLE, RETIREMENT_ONLY
+    world = g1_legacy_shape(g1_os_world(tmp_path, monkeypatch), monkeypatch)
+    tasks = {"EMH-Console-Autostart": world.task}
+    if attack == "wrong-task": tasks = {"OTHER": world.task}
+    if attack == "security": world.task["definition_security_valid"] = False
+    if attack == "definition": world.task.pop("definition_identity")
+    if attack == "instance": world.task["instances"][0]["engine_pid"] += 1
+    if attack == "owner": world.identity["owner_sid"] = "other-owner"
+    if attack == "executable": world.task["actions"][0]["path"] = str(tmp_path / "other.exe")
+    if attack == "module": world.argv[2] = "console_runtime.other"
+    if attack == "site-args": world.argv[4] = str(tmp_path / "other-site")
+    if attack == "host": world.argv[6] = "0.0.0.0"
+    if attack == "port": world.argv[8] = "8788"
+    if attack in ("module", "host", "port"):
+        world.task["actions"][0]["arguments"] = world.argv[1:]
+    if attack == "listener": world.listeners = []
+    if attack == "two-instances": world.task["instances"].append(dict(world.task["instances"][0]))
+    if attack == "unbound": world.task["instances"] = []
+    def snapshot():
+        return windows.rollout_writer_snapshot(tasks=tasks, source_root=world.source,
+            before=world.before, legacy=None, carrier=None)
+    if attack == "instance":
+        with pytest.raises(windows.WindowsInstallationError, match="INCOMPLETE"): snapshot()
+        return
+    member, = cohort(snapshot())
+    assert member.blocking
+    assert member.stoppable is (attack == "none")
+    assert world.stop_calls == []
+    if attack == "none":
+        assert member.role == LEGACY_CONSOLE
+        assert member.binding["authority"] == RETIREMENT_ONLY
+        assert member.binding["store"] is None
+        assert member.binding["argv_facts"]["runtime_site_packages_present"]
+        assert member.binding["source_path_trust"] == "UNVERIFIED_OR_REJECTED"
+    else:
+        assert member.role == "UNKNOWN"
+
+
+def test_g1_legacy_proof_and_activation_separation(tmp_path, monkeypatch):
+    from console_runtime import writer_cohort as writers
+    world = g1_legacy_shape(g1_os_world(tmp_path, monkeypatch), monkeypatch)
+    row = windows.rollout_writer_snapshot(tasks={"EMH-Console-Autostart": world.task},
+        source_root=world.source, before=world.before, legacy=None, carrier=None)["observations"][0]
+    for key in writers.LEGACY_PROOFS:
+        for invalid in (None, False, "true", 1):
+            assert not writers.classify({**row, "proof": {**row["proof"], key: invalid}}).stoppable
+    for key in writers.RETIREMENT_ONLY:
+        assert not writers.classify({**row, "binding": {**row["binding"],
+            "authority": {**writers.RETIREMENT_ONLY, key: True}}}).stoppable
+    for role in ("CONSOLE", "GATEWAY", "NON_WRITER", "TRUSTED_RUNTIME", "ACTIVATION_ELIGIBLE"):
+        assert writers.classify({**row, "role": role}).role == "UNKNOWN"
+
+
+def test_g1_retirement_reparse_identity_does_not_grant_source_trust(tmp_path, monkeypatch):
+    world = g1_legacy_shape(g1_os_world(tmp_path, monkeypatch), monkeypatch)
+    alias = tmp_path / "task-pythonw.exe"
+    alias.symlink_to(world.executable)
+    world.task["actions"][0]["path"] = str(alias)
+    assert windows.retirement_file_identity(alias) == windows.retirement_file_identity(world.executable)
+    assert _g1_members(world)[0].stoppable
+    with pytest.raises(windows.WindowsInstallationError, match="REPARSE"):
+        windows.assert_regular(alias)
+    def reject(*args, **kwargs):
+        raise windows.WindowsInstallationError("CROSS_USER_WRITABLE_PATH")
+    monkeypatch.setattr(windows, "assert_acl", reject)
+    with pytest.raises(windows.WindowsInstallationError, match="CROSS_USER_WRITABLE_PATH"):
+        windows.bound_module_origin(world.executable, "console_runtime.server", world.source)
+    assert _g1_members(world)[0].stoppable  # Retirement does not use source trust.
+
+
+def test_g1_discovery_never_reads_unrelated_secret_argv(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    import win32com.client
+    from console_runtime.writer_cohort import cohort
+    world = g1_legacy_shape(g1_os_world(tmp_path, monkeypatch), monkeypatch)
+    sentinel = "SECRET_SENTINEL"
+    accessed = []
+    class Unrelated:
+        ProcessId = 90000033
+        Name = "python.exe"
+        ExecutablePath = "C:/unrelated/python.exe"
+        @property
+        def CommandLine(self):
+            accessed.append(sentinel)
+            return "python.exe -c sleep --token " + sentinel
+    queries = []
+    unrelated = [Unrelated() for _ in range(100)]
+    def query(sql):
+        queries.append(sql)
+        assert sql.endswith("WHERE ProcessId=%d" % world.identity["pid"])
+        if "CommandLine" in sql:
+            return [SimpleNamespace(CommandLine=subprocess.list2cmdline(world.argv), ParentProcessId=0)]
+        assert "CommandLine" not in sql
+        return [SimpleNamespace(ProcessId=world.identity["pid"],
+                    ExecutablePath=str(world.executable))]
+    monkeypatch.setattr(win32com.client, "GetObject", lambda _: SimpleNamespace(ExecQuery=query))
+    # Restore the real observation entry points after the synthetic OS fixture.
+    monkeypatch.setattr(windows, "writer_process_rows", REAL_WRITER_ROWS)
+    monkeypatch.setattr(windows, "process_details", REAL_PROCESS_DETAILS)
+    snapshot = windows.rollout_writer_snapshot(tasks={"EMH-Console-Autostart": world.task},
+        source_root=world.source, before=world.before, legacy=None, carrier=None)
+    assert cohort(snapshot)[0].stoppable
+    assert not accessed
+    result = json.dumps({"snapshot": snapshot, "declarations": [m.declaration() for m in cohort(snapshot)]})
+    assert sentinel not in result and "CommandLine" not in result and "arguments" not in result
+    assert len([sql for sql in queries if "CommandLine" in sql]) == 1
+    world.task["instances"] = []
+    queries.clear()
+    assert cohort(windows.rollout_writer_snapshot(tasks={}, source_root=world.source,
+        before=world.before, legacy=None, carrier=None))[0].role == "UNKNOWN"
+    assert not any("CommandLine" in sql for sql in queries)
+    world.listeners = []
+    assert cohort(windows.rollout_writer_snapshot(tasks={}, source_root=world.source,
+        before=world.before, legacy=None, carrier=None)) == ()
+    assert len(unrelated)==100 and not accessed
+    assert sentinel not in json.dumps(REAL_WRITER_ROWS([]))
+    assert sentinel not in capsys.readouterr().out
+
+
+REAL_WRITER_ROWS = windows.writer_process_rows
+REAL_PROCESS_DETAILS = windows.process_details
+
+
+@pytest.mark.parametrize("source", ["8787", "8790", "bound", "bound-wmi-omission", "bound-pid-reuse",
+    "task-identity", "task-security", "task-instance", "task-action", "tunnel-on-writer-port"])
+def test_g1_bounded_candidates_never_bypass_unknown(tmp_path, monkeypatch, source):
+    from console_runtime.writer_cohort import cohort
+    world = g1_os_world(tmp_path, monkeypatch)
+    pid = world.identity["pid"]
+    tasks = {}; bound = []
+    monkeypatch.setattr(windows, "cold_listener_pids", lambda port: [pid] if str(port)==source else [])
+    if source.startswith("bound"):
+        bound = [dict(world.identity)]
+        if source == "bound-wmi-omission": world.rows = []
+        if source == "bound-pid-reuse": world.identity["creation_time"] += 1
+    if source.startswith("task-"):
+        tasks["EMH-Console-Autostart"] = world.task
+        if source == "task-identity": world.task["identity"] = None
+        if source == "task-security": world.task["definition_security_valid"] = False
+        if source == "task-instance": world.task["instances"][0]["guid"] = None
+        if source == "task-action": world.task["actions"] = []
+    if source == "tunnel-on-writer-port":
+        tasks["EMH-MCP-Tunnel"] = world.task
+        monkeypatch.setattr(windows, "cold_listener_pids", lambda port: [pid] if port==8787 else [])
+    def no_argv(*args, **kwargs): raise AssertionError("unknown candidate must not require argv")
+    monkeypatch.setattr(windows, "process_details", no_argv)
+    member, = cohort(windows.rollout_writer_snapshot(tasks=tasks, source_root=world.source,
+        before=world.before, legacy=None, carrier=world.identity, bound_members=bound))
+    assert member.pid == pid and member.role == "UNKNOWN"
+    assert member.blocking and not member.stoppable and world.stop_calls == []
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_g1_real_unrelated_python_sleep_is_not_candidate(tmp_path, monkeypatch, count):
+    from console_runtime.writer_cohort import cohort
+    # Natural bounded exit; no process stop primitive is used for this probe.
+    children = [subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(2)",
+        "--token", "SECRET_SENTINEL"],
+        creationflags=subprocess.CREATE_NO_WINDOW) for _ in range(count)]
+    try:
+        monkeypatch.setattr(windows, "cold_listener_pids", lambda port: [])
+        monkeypatch.setattr(windows, "process_details", lambda *a, **k:
+            (_ for _ in ()).throw(AssertionError("unrelated raw argv accessed")))
+        assert all(child.poll() is None for child in children)
+        snapshot = windows.rollout_writer_snapshot(tasks={}, source_root=tmp_path,
+            before={"task_name":"SYNTHETIC-GATEWAY", "port":8790, "roots":{}}, legacy=None, carrier=None)
+        assert cohort(snapshot) == ()
+        assert all(child.poll() is None for child in children)
+    finally:
+        assert all(child.wait(timeout=10)==0 for child in children)
+
+
+@pytest.mark.parametrize("attack", ["none", "replaced", "task-unknown", "security-unknown", "listener-changed"])
+def test_g1_gateway_binding_survives_bounded_universe(tmp_path, monkeypatch, attack):
+    from console_runtime.writer_cohort import cohort
+    world=g1_os_world(tmp_path,monkeypatch)
+    before={**world.before,"selection_id":"b"*32,"task_identity":world.task["identity"],
+        "roots":{**world.before["roots"],"install_root":str(world.executable.parent)}}
+    legacy={"process":dict(world.identity),"selection_id":before["selection_id"],"incarnation":"e"*32}
+    if attack=="replaced":world.identity["creation_time"]+=1
+    if attack=="task-unknown":world.task["identity"]=None
+    if attack=="security-unknown":world.task["definition_security_valid"]=False
+    monkeypatch.setattr(windows,"cold_listener_pids",lambda port:
+        [world.identity["pid"]] if port==before["port"] and attack!="listener-changed" else [])
+    member,=cohort(windows.rollout_writer_snapshot(tasks={before["task_name"]:world.task},
+        source_root=world.source,before=before,legacy=legacy,carrier=None))
+    assert member.blocking
+    assert member.role==("GATEWAY" if attack=="none" else "UNKNOWN")
+    assert member.stoppable is (attack=="none") and world.stop_calls==[]
+
+
+def test_g1_tunnel_acl_rejection_is_unknown_ingress_never_forwarder(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from console_runtime.writer_cohort import cohort
+    world = g1_os_world(tmp_path, monkeypatch)
+    args = ["-m", "console_runtime.tunnel_resident", "--profile-id", "synthetic"]
+    world.argv = [str(world.executable), *args]
+    world.task["actions"][0]["arguments"] = args
+    def reject(*args, **kwargs):
+        raise windows.WindowsInstallationError("CROSS_USER_WRITABLE_PATH")
+    monkeypatch.setattr(windows, "assert_acl", reject)
+    monkeypatch.setattr(windows, "cold_listener_pids", lambda port: [])
+    snapshot = windows.rollout_writer_snapshot(tasks={"EMH-MCP-Tunnel": world.task},
+        source_root=world.source, before=world.before, legacy=None, carrier=None)
+    assert cohort(snapshot) == ()
+    ingress = windows.rollout_ingress_observation(SimpleNamespace(observe=lambda name: world.task))
+    assert ingress["role"] == "UNKNOWN_INGRESS" and ingress["provenance_status"] == "UNKNOWN"
+    assert not ingress["blocks_writer_quiescence"] and not ingress["stoppable"]
+    assert ingress["instances"] == world.task["instances"]
+    with pytest.raises(windows.WindowsInstallationError, match="CROSS_USER_WRITABLE_PATH"):
+        windows.bound_module_origin(world.executable, "console_runtime.tunnel_resident", world.source)
 
 
 @pytest.mark.parametrize("attack", ["none", "no-task", "instance", "owner", "store", "cwd",
@@ -122,16 +356,16 @@ def test_g1_authority_is_explicit_boolean(tmp_path, monkeypatch, authority):
 
 
 @pytest.mark.parametrize("module", ["stdio_connector", "tunnel_resident"])
-def test_g1_bound_stdio_is_forwarder_not_basename_exemption(tmp_path, monkeypatch, module):
+def test_g1_writer_task_forwarder_entry_does_not_exempt_candidate(tmp_path, monkeypatch, module):
     world = g1_os_world(tmp_path, monkeypatch)
     args = ["-m", "console_runtime." + module, "--profile-id", "synthetic"]
     world.argv = [str(world.executable), *args]
     world.task["actions"][0]["arguments"] = args
     monkeypatch.setattr(windows,"cold_listener_pids",lambda port: [])
     member, = _g1_members(world)
-    assert member.role == "FORWARDER" and not member.stoppable and not member.blocking
+    assert member.role == "UNKNOWN" and not member.stoppable and member.blocking
     world.task["instances"] = []
-    assert _g1_members(world)[0].role == "UNKNOWN"
+    assert _g1_members(world) == ()
 
 
 @pytest.mark.parametrize("attack", ["none", "store", "unbound", "wrong-root"])
@@ -174,11 +408,13 @@ def test_g1_carrier_identity_does_not_exempt_same_process_writer(tmp_path, monke
     if entry == "task-writer":
         world.task["instances"] = [{"guid":"writer-instance", "engine_pid":world.identity["pid"], "state":4}]
     world.argv = [str(world.executable), *args]
-    member, = cohort(windows.rollout_writer_snapshot(tasks={"EMH-Console-Autostart":world.task},
+    members = cohort(windows.rollout_writer_snapshot(tasks={"EMH-Console-Autostart":world.task},
         source_root=world.source, before=world.before, legacy=None, carrier=world.identity))
-    assert member.role == ("NON_WRITER" if entry == "external-cli" else "UNKNOWN")
-    assert not member.stoppable
-    assert member.blocking is (entry != "external-cli")
+    if entry == "task-writer":
+        member, = members
+        assert member.role == "UNKNOWN" and member.blocking and not member.stoppable
+    else:
+        assert members == ()
 
 
 def test_g1_real_owned_handle_exit_and_incarnation(tmp_path):
@@ -229,18 +465,14 @@ def test_m7_ipv6_cold_listener_proof_uses_disposable_port():
         assert os.getpid() in windows.cold_listener_pids(port)
 
 
-def test_m7_boot_and_source_root_observation(monkeypatch):
+def test_m7_boot_observation(monkeypatch):
     from types import SimpleNamespace
     import win32com.client
-    rows = [SimpleNamespace(ProcessId=os.getpid() + 100000, Name="python.exe",
-        ExecutablePath="C:\\old-source\\.venv\\python.exe", CommandLine='python.exe -m console_runtime')]
-    monkeypatch.setattr(win32com.client, "GetObject", lambda _: SimpleNamespace(ExecQuery=lambda query:
-        [SimpleNamespace(LastBootUpTime="new-boot")] if "OperatingSystem" in query else rows))
+    def query(sql):
+        assert sql == "SELECT LastBootUpTime FROM Win32_OperatingSystem"
+        return [SimpleNamespace(LastBootUpTime="new-boot")]
+    monkeypatch.setattr(win32com.client, "GetObject", lambda _: SimpleNamespace(ExecQuery=query))
     assert windows.boot_identity() == "new-boot"
-    assert windows.source_writer_processes(["C:/old-source"]) == [os.getpid() + 100000]
-    rows[0].CommandLine = None
-    with pytest.raises(windows.WindowsInstallationError, match="OBSERVATION_UNAVAILABLE"):
-        windows.source_writer_processes(["C:/old-source"])
 
 
 @pytest.mark.parametrize("failure", ["create", "set", "assign", "none"])

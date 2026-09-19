@@ -400,15 +400,17 @@ class ProcessHandle:
         self.close()
 
 
-def process_details(pid):
+def process_details(pid, *, project=None):
     import win32com.client
     wmi = win32com.client.GetObject("winmgmts:")
     rows = list(wmi.ExecQuery(
         "SELECT ProcessId,ParentProcessId,CommandLine FROM Win32_Process WHERE ProcessId=%d" % int(pid)))
     if len(rows) != 1 or rows[0].CommandLine is None:
         raise WindowsInstallationError("PROCESS_COMMAND_UNAVAILABLE")
-    return {"parent_pid": int(rows[0].ParentProcessId),
-            "argv": split_command(rows[0].CommandLine)}
+    argv = split_command(rows[0].CommandLine)
+    if project is not None:
+        return project(argv)  # G1 returns only classifier fields, never raw argv.
+    return {"parent_pid": int(rows[0].ParentProcessId), "argv": argv}
 
 
 def boot_identity():
@@ -420,35 +422,91 @@ def boot_identity():
     return str(rows[0].LastBootUpTime)
 
 
-def source_writer_processes(roots):
-    """Fail closed on unreadable Python command lines; never infer from tasks."""
+def writer_process_rows(candidate_pids):
+    """Query only bounded candidate PIDs, without command lines or basenames."""
+    if any(type(pid) is not int or pid <= 0 for pid in candidate_pids):
+        raise WindowsInstallationError("WRITER_CANDIDATE_PID_INVALID")
+    if not candidate_pids:
+        return []
     import win32com.client
-    rows = win32com.client.GetObject("winmgmts:").ExecQuery(
-        "SELECT ProcessId,Name,ExecutablePath,CommandLine FROM Win32_Process")
-    matches = []
-    root_keys = [path_key(root).rstrip("\\/") for root in roots]
-    for row in rows:
-        name = str(row.Name or "").lower()
-        if not (name.startswith("python") or name in ("emh.exe", "emh-console.exe")):
-            continue
-        if int(row.ProcessId) == os.getpid():
-            continue  # Exact recovery carrier; it holds runtime-owner itself.
-        if row.CommandLine is None or row.ExecutablePath is None:
-            raise WindowsInstallationError("WRITER_PROCESS_OBSERVATION_UNAVAILABLE")
-        values = [str(row.ExecutablePath), *split_command(str(row.CommandLine))]
-        if any(key + "\\" in value.replace("/", "\\").casefold() or value.replace("/", "\\").casefold() == key
-               for value in values for key in root_keys):
-            matches.append(int(row.ProcessId))
-    return sorted(matches)
-
-
-def writer_process_rows():
-    """OS facts only; callers must not equate a successful query with authority."""
-    import win32com.client
-    return [{"pid": int(row.ProcessId), "name": str(row.Name or ""),
-             "executable": row.ExecutablePath, "command": row.CommandLine}
+    where = " OR ".join("ProcessId=%d" % pid for pid in sorted(set(candidate_pids)))
+    return [{"pid": int(row.ProcessId),
+             "executable": row.ExecutablePath}
         for row in win32com.client.GetObject("winmgmts:").ExecQuery(
-            "SELECT ProcessId,Name,ExecutablePath,CommandLine FROM Win32_Process")]
+            "SELECT ProcessId,ExecutablePath FROM Win32_Process WHERE " + where)]
+
+
+def rollout_ingress_observation(scheduler):
+    """Separate, non-authoritative ingress diagnostics; never a writer gate.
+
+    A Task observation does not prove forwarder code provenance. Keep it UNKNOWN
+    without inspecting ingress argv, importing code, or granting stop authority.
+    """
+    result = {"task": "EMH-MCP-Tunnel", "state": None, "instances": [],
+        "provenance_status": "UNKNOWN", "role": "UNKNOWN_INGRESS",
+        "stoppable": False, "in_writer_cohort": False, "blocks_writer_quiescence": False}
+    try:
+        task = scheduler.observe(result["task"])
+        result.update(state=task["state"] if task else "ABSENT",
+            instances=[{k: row[k] for k in ("guid", "engine_pid", "state")}
+                       for row in task["instances"]] if task else [])
+    except Exception:
+        # An unavailable diagnostic is not evidence of absence or trusted ingress.
+        result["observation_error"] = "INGRESS_OBSERVATION_UNAVAILABLE"
+    return result
+
+
+def retirement_file_identity(path, *, directory=False):
+    """Resolve by handle for retirement equality, never protected-source trust.
+
+    Reparse-backed Task actions are allowed here only. Record the resolved file
+    identity in the declaration so every pre-stop scan detects target changes.
+    Do not execute, import, change ACLs, or weaken path_guard/assert_regular.
+    """
+    import win32file
+    try:
+        handle = win32file.CreateFile(str(path), 0, 7, None, 3, 0x02000000, None)
+        try:
+            info = win32file.GetFileInformationByHandle(handle)
+            if bool(info[0] & 0x10) != directory:
+                raise WindowsInstallationError("RETIREMENT_FILE_TYPE_MISMATCH")
+            final = win32file.GetFinalPathNameByHandle(handle, 0)
+            if not final.startswith("\\\\?\\") or final.startswith("\\\\?\\UNC\\"):
+                raise WindowsInstallationError("RETIREMENT_LOCAL_FILE_REQUIRED")
+            return {"volume": info[4], "file_index": (info[8] << 32) | info[9],
+                    "resolved_path": final.casefold()}
+        finally:
+            handle.Close()
+    except WindowsInstallationError:
+        raise
+    except Exception as exc:
+        raise WindowsInstallationError("RETIREMENT_FILE_IDENTITY_UNAVAILABLE") from exc
+
+
+def writer_argv_facts(argv, declared=None):
+    """Closed projection; unrecognized values must never leave this function."""
+    args = argv[1:]
+    cli = list(args)
+    while cli and cli[0] in ("-I", "-B"):
+        cli = cli[1:]
+    facts = {"declared_args_match": declared is not None and args == declared,
+             "external_cli": cli[:3] == ["-m", "console_runtime.installation", "continue-v2-rollout"],
+             "module_console_runtime_server": args[:2] == ["-m", "console_runtime.server"],
+             "runtime_site_packages_present": False, "runtime_site_packages_identity": None,
+             "host_loopback": False, "port": None, "legacy_shape": False}
+    required = {"--runtime-site-packages", "--host", "--port"}
+    options = args[2:]
+    if (facts["declared_args_match"] and facts["module_console_runtime_server"]
+            and len(options) == 6 and set(options[::2]) == required):
+        flags = dict(zip(options[::2], options[1::2]))
+        facts.update(runtime_site_packages_present=True,
+            host_loopback=flags["--host"] == "127.0.0.1",
+            port=8787 if flags["--port"] == "8787" else None)
+        if facts["host_loopback"] and facts["port"] == 8787:
+            facts["runtime_site_packages_identity"] = retirement_file_identity(
+                flags["--runtime-site-packages"], directory=True)
+            facts["legacy_shape"] = True
+    return facts
 
 
 def bound_module_origin(executable, module, source_root):
@@ -497,18 +555,23 @@ def bound_module_origin(executable, module, source_root):
     return False
 
 
-def rollout_writer_snapshot(*, tasks, source_root, before, legacy, carrier):
+def rollout_writer_snapshot(*, tasks, source_root, before, legacy, carrier, bound_members=()):
     """One complete input model for suppression, wait, final, cold and activate.
 
     Task facts come from Scheduler.observe (including its descriptor checks).
-    Even the current PID is observed; only the exact protected external control
-    carrier can be classified as NON_WRITER, after checking writer lineage.
+    Only managed writer Tasks, writer listeners and operation-bound identities
+    admit a PID. Carrier identity alone neither admits nor exempts a candidate.
     """
-    from .writer_cohort import PROOFS, same_identity
+    from .writer_cohort import PROOFS, LEGACY_PROOFS, LEGACY_CONSOLE, RETIREMENT_ONLY, same_identity, identity_valid
     observations = []
     source = Path(source_root)
-    roots = [path_key(source), path_key(before["roots"]["install_root"])]
-    ports = {before["port"]}
+    tasks = {name: tasks.get(name) for name in
+        ("EMH-Console-Watchdog", "EMH-Console-Autostart", before["task_name"])}
+    if (any(not identity_valid(identity) for identity in bound_members)
+            or len({identity["pid"] for identity in bound_members}) != len(bound_members)):
+        raise WindowsInstallationError("WRITER_BOUND_MEMBERS_INVALID")
+    bound = {identity["pid"]: identity for identity in bound_members}
+    ports = {8787, 8790, before["port"]}
     for task in tasks.values():
         for action in (task or {}).get("actions", []):
             args = action["arguments"]
@@ -520,59 +583,65 @@ def rollout_writer_snapshot(*, tasks, source_root, before, legacy, carrier):
     listeners = {port: cold_listener_pids(port) for port in ports}
     task_pids = {instance["engine_pid"] for task in tasks.values() if task
                  for instance in task["instances"]}
+    candidates = task_pids | set(bound) | {pid for owners in listeners.values() for pid in owners}
     seen = set()
-    for row in writer_process_rows():
+    for row in writer_process_rows(candidates):
         pid = row["pid"]
+        if pid not in candidates:
+            raise WindowsInstallationError("WRITER_SCAN_OUTSIDE_UNIVERSE")
         if pid in seen:
             raise WindowsInstallationError("WRITER_SCAN_DUPLICATE_PID")
         seen.add(pid)
-        command = row["command"]
-        potential = (row["name"].lower().startswith(("python", "emh"))
-                     or pid in task_pids or any(pid in owners for owners in listeners.values())
-                     or any(root in str(command).casefold() for root in roots))
-        if not potential:
-            continue
         observed = {"pid": pid, "role": "UNKNOWN", "authoritative": False}
         observations.append(observed)
-        if command is None or row["executable"] is None:
+        if row["executable"] is None:
             continue
         try:
             with ProcessHandle(pid) as handle:
                 identity = handle.identity()
                 observed["identity"] = identity
-                argv = split_command(command)
-                fresh = process_details(pid)
-                if (not argv or argv != fresh["argv"] or handle.exited()
+                if (pid in bound and not same_identity(identity, bound[pid]) or handle.exited()
                         or same_file_identity(row["executable"], identity["executable"]) is not True):
                     continue
                 matches = [(name, task, instance) for name, task in tasks.items() if task
                     for instance in task["instances"] if instance["engine_pid"] == pid]
-                cli_args = argv[1:]
-                while cli_args and cli_args[0] in ("-I", "-B"):
-                    cli_args = cli_args[1:]
-                external_cli = (len(cli_args) >= 3
-                    and cli_args[:2] == ["-m", "console_runtime.installation"]
-                    and cli_args[2] == "continue-v2-rollout")
-                if not matches and same_identity(identity, carrier) and external_cli:
-                    observed.update(role="NON_WRITER", authoritative=True,
-                        proof={key: True for key in PROOFS}, binding={"carrier": identity})
-                    continue
                 if len(matches) != 1:
                     continue
                 name, task, instance = matches[0]
                 actions = task.get("actions", [])
-                if (len(actions) != 1 or task.get("principal") != identity["owner_sid"]
+                if (task.get("definition_security_valid") is not True
+                        or not isinstance(task.get("identity"), str) or len(task["identity"]) != 64
+                        or len(actions) != 1 or task.get("principal") != identity["owner_sid"]
                         or identity["owner_sid"] != current_sid()
-                        or not instance["guid"] or len(task["instances"]) != 1):
+                        or not instance.get("guid") or len(task["instances"]) != 1):
                     continue
                 action = actions[0]
-                if (action["type"] != 0 or argv[1:] != action["arguments"]
+                if (action["type"] != 0
                         or same_file_identity(action["path"], identity["executable"]) is not True):
                     continue
+                facts = process_details(pid, project=lambda argv: writer_argv_facts(argv, action["arguments"]))
+                if not facts["declared_args_match"] or handle.exited():
+                    continue
                 binding = {"task": name, "task_identity": task["identity"],
-                    "instance": instance["guid"], "action": action,
+                    "instance": instance["guid"],
                     "source_root": str(source), "store": None}
                 role = "UNKNOWN"
+                if (name == "EMH-Console-Autostart" and facts["legacy_shape"]
+                        and task.get("definition_security_valid") is True
+                        and isinstance(task.get("definition_identity"), str)
+                        and len(task["definition_identity"]) == 64
+                        and instance.get("state") == 4 and listeners[8787] == [pid]):
+                    target = retirement_file_identity(action["path"])
+                    if (target != retirement_file_identity(identity["executable"])
+                            or handle.exited() or cold_listener_pids(8787) != [pid]):
+                        continue
+                    binding.update(definition_identity=task["definition_identity"],
+                        executable_identity=target, argv_facts=facts,
+                        authority=dict(RETIREMENT_ONLY),
+                        source_path_trust="UNVERIFIED_OR_REJECTED")
+                    observed.update(role=LEGACY_CONSOLE, authoritative=True,
+                        proof={key: True for key in LEGACY_PROOFS}, binding=binding)
+                    continue
                 if name == before["task_name"]:
                     if (legacy and same_identity(legacy.get("process"), identity)
                             and legacy.get("selection_id") == before["selection_id"]
@@ -611,13 +680,14 @@ def rollout_writer_snapshot(*, tasks, source_root, before, legacy, carrier):
                                 role = "CONSOLE"
                                 binding["store"] = path_key(Path(flags["--run-dir"]) / "candidates.jsonl")
                     else:
-                        for module, candidate_role in (("stdio_connector", "FORWARDER"),
-                                ("tunnel_resident", "FORWARDER"), ("resident", "RESTART_SOURCE")):
+                        for module, candidate_role in (("resident", "RESTART_SOURCE"),):
                             entry = source / "console/console_runtime" / (module + ".py")
                             entry_bound = (args[:2] == ["-m", "console_runtime." + module]
                                 or bool(args) and same_file_identity(args[0], entry) is True)
-                            if entry_bound and bound_module_origin(identity["executable"], "console_runtime." + module, source):
-                                role = candidate_role
+                            if entry_bound:
+                                origin = bound_module_origin(identity["executable"], "console_runtime." + module, source)
+                                if origin:
+                                    role = candidate_role
                                 break
                 if role != "UNKNOWN":
                     observed.update(role=role, authoritative=True,
@@ -627,6 +697,15 @@ def rollout_writer_snapshot(*, tasks, source_root, before, legacy, carrier):
             continue
     if task_pids - seen or any(set(owners) - seen for owners in listeners.values()):
         raise WindowsInstallationError("WRITER_SCAN_INCOMPLETE")
+    for pid in set(bound) - seen:
+        # A WMI omission alone cannot retire a durable operation member.
+        try:
+            with ProcessHandle(pid) as handle:
+                if not handle.exited():
+                    observations.append({"pid": pid, "identity": handle.identity(),
+                        "role": "UNKNOWN", "authoritative": False})
+        except ProcessNotRunning:
+            pass
     return {"complete": True, "observations": observations}
 
 
@@ -797,6 +876,7 @@ class Scheduler:
         # A projection for recognizing an interrupted registration, NEVER an
         # accepted security identity. Activation still requires full identity.
         observation["definition_identity"] = self.describe(definition)["identity"]
+        observation["definition_security_valid"] = True
         instances = []
         for instance in self.instances(name):
             try:
