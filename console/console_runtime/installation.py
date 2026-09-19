@@ -880,7 +880,7 @@ def save():
     saves.append(True)
     return original()
 store._save = save
-result = store.create(candidate_type='RUNTIME_OBSERVATION', project_id='project:m7-isolated', room_id='room:m7-isolated', claim='isolated old writer compatibility probe', claim_domain='INTERPRETATION', evidence={'source':'isolated'})
+result = store.create(candidate_type='RUNTIME_OBSERVATION', project_id='project:m7-synthetic', room_id='room:m7-isolated', claim='isolated old writer compatibility probe', claim_domain='INTERPRETATION', evidence={'source':'isolated'})
 assert len(saves) == 1
 assert len(store.all()) == len(before) + 1
 print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candidate_id':result['candidate_id'],'full_saves':len(saves)}))
