@@ -39,14 +39,25 @@ def _artifact_contract(source="a"):
                               "file_count": 4, "subtree_sha256": "c" * 64})
 
 
+BUNDLED_RELEASE_COMMIT = "8679787525edc8575b2948a7c4a50b6292c6d426"
+_BUNDLED = {
+    "name": "cloudflared",
+    "bundling": "BUNDLED_IN_TUNNEL_CLIENT",
+    "version": "2026.7.2",
+    "module": "github.com/cloudflare/cloudflared@"
+              "v0.0.0-20260715110107-8679787525ed",
+    "release_commit": BUNDLED_RELEASE_COMMIT,
+    "inspection_source": "tunnel-client cloudflared version",
+    "provenance": "CLOUDFLARE_BUNDLED_RELEASE:2026.7.2",
+}
+
+
 def _host_contract(tmp_path, artifact=None):
+    """Only tunnel-client is executed; Cloudflared is bundled inside it."""
     dependency_root = tmp_path / "external-dependencies"
     client = dependency_root / "tunnel-client" / "tunnel-client.exe"
-    cloudflared = dependency_root / "cloudflared" / "cloudflared.exe"
     client.parent.mkdir(parents=True, exist_ok=True)
-    cloudflared.parent.mkdir(parents=True, exist_ok=True)
     client.write_bytes(b"isolated tunnel client")
-    cloudflared.write_bytes(b"isolated cloudflared")
     selected_artifact = artifact or _artifact_contract()
     tasks = {
         "gateway": {"name": "EMH-MCP-Gateway", "identity": "1" * 64},
@@ -58,9 +69,6 @@ def _host_contract(tmp_path, artifact=None):
          "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
          "version": "test", "provenance":
              "OPENAI_TUNNEL_CLIENT_RELEASE:test"},
-        {"name": "cloudflared", "locator": str(cloudflared),
-         "sha256": hashlib.sha256(cloudflared.read_bytes()).hexdigest(),
-         "version": "test", "provenance": "CLOUDFLARE_RELEASE:test"},
     ]
     restart = {
         "interpreter": "pythonw.exe",
@@ -75,6 +83,7 @@ def _host_contract(tmp_path, artifact=None):
         "task_identity": tasks["tunnel"]["identity"],
         "task_name": tasks["tunnel"]["name"],
         "tunnel_dependencies": dependencies,
+        "bundled_cloudflared": dict(_BUNDLED),
     }
     return generations.build_host_contract(
         artifact_contract=selected_artifact,
@@ -83,6 +92,7 @@ def _host_contract(tmp_path, artifact=None):
                              "manifest_sha256": "f" * 64},
         tasks=tasks, tunnel_dependencies=dependencies,
         tunnel_dependency_root=str(dependency_root),
+        bundled_cloudflared=dict(_BUNDLED),
         tunnel_restart=restart,
         legacy_tasks={"EMH-Console-Watchdog": None,
                       "EMH-Console-Autostart": None,

@@ -62,25 +62,29 @@ def _m7_rollout_control(root_parent, monkeypatch, seed=None):
     monkeypatch.setattr(install.windows, "writer_process_rows", lambda candidate_pids: [])
     dependency_root = manager.external_dependency_root
     tunnel_client = dependency_root / "tunnel-client" / "tunnel-client.exe"
-    cloudflared = dependency_root / "cloudflared" / "cloudflared.exe"
     tunnel_client.parent.mkdir(parents=True, exist_ok=True)
-    cloudflared.parent.mkdir(parents=True, exist_ok=True)
     tunnel_client.write_bytes(b"generation-bound-tunnel-client")
-    cloudflared.write_bytes(b"generation-bound-cloudflared")
+    bundled_cloudflared = {
+        "name": "cloudflared",
+        "bundling": "BUNDLED_IN_TUNNEL_CLIENT",
+        "version": "2026.7.2",
+        "module": "github.com/cloudflare/cloudflared@"
+                  "v0.0.0-20260715110107-8679787525ed",
+        "release_commit": "8679787525edc8575b2948a7c4a50b6292c6d426",
+        "inspection_source": "tunnel-client cloudflared version",
+        "provenance": "CLOUDFLARE_BUNDLED_RELEASE:2026.7.2",
+    }
     tunnel = {"profile": "production", "runtime_key_file": str(
         Path(str(root_parent)) / "runtime.key"),
         "actor_credential_target": "EMH/WEB_CHATGPT",
         "run_dir": original["current"]["roots"]["runtime_root"],
         "external_dependency_root": str(dependency_root),
+        "bundled_cloudflared": bundled_cloudflared,
         "external_dependencies": [
             {"name": "tunnel-client", "locator": str(tunnel_client),
              "sha256": hashlib.sha256(tunnel_client.read_bytes()).hexdigest(),
              "version": "fixture", "provenance":
-                 "OPENAI_TUNNEL_CLIENT_RELEASE:fixture"},
-            {"name": "cloudflared", "locator": str(cloudflared),
-             "sha256": hashlib.sha256(cloudflared.read_bytes()).hexdigest(),
-             "version": "fixture", "provenance":
-                 "CLOUDFLARE_RELEASE:fixture"}]}
+                 "OPENAI_TUNNEL_CLIENT_RELEASE:fixture"}]}
     source = {"repository": "Engineering-Memory", "commit": "1" * 40,
               "tree": "2" * 40}
     files = [{"path": path, "sha256": str(index + 3) * 64, "size": 1}
@@ -114,6 +118,7 @@ def _m7_rollout_control(root_parent, monkeypatch, seed=None):
             "task_identity": tasks["tunnel"]["identity"],
             "task_name": tasks["tunnel"]["name"],
             "tunnel_dependencies": dependencies,
+            "bundled_cloudflared": tunnel["bundled_cloudflared"],
         }
         return install.generations.build_host_contract(
             artifact_contract=artifact_contract,
@@ -121,6 +126,7 @@ def _m7_rollout_control(root_parent, monkeypatch, seed=None):
             controller_artifact=controller_artifact,
             tasks=tasks, tunnel_dependencies=dependencies,
             tunnel_dependency_root=tunnel["external_dependency_root"],
+            bundled_cloudflared=tunnel["bundled_cloudflared"],
             tunnel_restart=restart, legacy_tasks=legacy_tasks)
     monkeypatch.setattr(manager, "_generation_contract", generation_contract)
     proposal = dict(operation_id="e" * 32, expected_v1_sha256=install.artifacts.digest_file(manager.root / install.RECORD),

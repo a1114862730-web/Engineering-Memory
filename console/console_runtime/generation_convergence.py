@@ -46,15 +46,22 @@ ATTESTATION_HEADERS = (
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _GIT_OID = re.compile(r"[0-9a-f]{40}\Z")
-_DEPENDENCY_NAMES = frozenset(("tunnel-client", "cloudflared"))
+# The only externally executed Tunnel dependency.  Cloudflared is a component
+# bundled INSIDE tunnel-client (mechanically reported by
+# `tunnel-client cloudflared version`), so a standalone cloudflared.exe is not
+# an execution dependency and carries no production execution authority.
+_DEPENDENCY_NAMES = frozenset(("tunnel-client",))
 _DEPENDENCY_FILES = {
     "tunnel-client": "tunnel-client.exe",
-    "cloudflared": "cloudflared.exe",
 }
 _PROVENANCE_PREFIX = {
     "tunnel-client": "OPENAI_TUNNEL_CLIENT_RELEASE:",
-    "cloudflared": "CLOUDFLARE_RELEASE:",
 }
+BUNDLED_CLOUDFLARED_MODULE = "github.com/cloudflare/cloudflared"
+BUNDLED_CLOUDFLARED_RELEASE_PREFIX = "CLOUDFLARE_BUNDLED_RELEASE:"
+BUNDLED_CLOUDFLARED_INSPECTION_SOURCE = "tunnel-client cloudflared version"
+_BUNDLED_FIELD = re.compile(r"^([^:]+): (.+)\Z")
+_BUNDLED_VERSION = re.compile(r"^bundled cloudflared (\S+)\Z")
 _ROLE_PATHS = {
     "gateway": ("console/console_runtime/installation.py",),
     "console": (
@@ -438,11 +445,99 @@ def _observe_dependency_version(item):
         return None
     if result.returncode != 0:
         return None
-    first = output.splitlines()[0].strip() if output else ""
-    if item["name"] == "tunnel-client":
-        return first
-    match = re.fullmatch(r"cloudflared version ([^ ]+) \(built .+\)", first)
-    return match.group(1) if match else None
+    return output.splitlines()[0].strip() if output else None
+
+
+def parse_bundled_cloudflared(output):
+    """Parse `tunnel-client cloudflared version` into a stable identity.
+
+    Only mechanically reported fields are accepted; a missing or malformed
+    field yields None so no caller can fall back to a weaker claim.
+    """
+    if isinstance(output, bytes):
+        try:
+            output = output.decode("utf-8", "strict")
+        except UnicodeError:
+            return None
+    if not isinstance(output, str):
+        return None
+    fields = {}
+    version = None
+    for line in output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        version_line = _BUNDLED_VERSION.match(line)
+        if version_line:
+            version = version_line.group(1)
+            continue
+        match = _BUNDLED_FIELD.match(line)
+        if match:
+            fields[match.group(1)] = match.group(2).strip()
+    module = fields.get("module")
+    release_commit = fields.get("release commit")
+    if (not version or "@" not in (module or "")
+            or not _valid_git_oid(release_commit)):
+        return None
+    if module.rsplit("@", 1)[0] != BUNDLED_CLOUDFLARED_MODULE:
+        return None
+    if fields.get("security patch owner") != "tunnel-client maintainers":
+        return None
+    return {
+        "name": "cloudflared",
+        "bundling": "BUNDLED_IN_TUNNEL_CLIENT",
+        "version": version,
+        "module": module,
+        "release_commit": release_commit,
+        "inspection_source": BUNDLED_CLOUDFLARED_INSPECTION_SOURCE,
+        "provenance": BUNDLED_CLOUDFLARED_RELEASE_PREFIX + version,
+    }
+
+
+def observe_bundled_cloudflared(executable):
+    """Mechanically observe the Cloudflared bundled inside tunnel-client."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        result = subprocess.run(
+            [str(executable), "cloudflared", "version"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, creationflags=flags, timeout=15,
+            check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return parse_bundled_cloudflared(result.stdout)
+
+
+def validate_bundled_cloudflared(value):
+    required = {"name", "bundling", "version", "module", "release_commit",
+                "inspection_source", "provenance"}
+    if (not isinstance(value, dict) or set(value) != required
+            or value["name"] != "cloudflared"
+            or value["bundling"] != "BUNDLED_IN_TUNNEL_CLIENT"
+            or not isinstance(value["version"], str) or not value["version"]
+            or not isinstance(value["module"], str)
+            or not value["module"].startswith(BUNDLED_CLOUDFLARED_MODULE + "@")
+            or not _valid_git_oid(value["release_commit"])
+            or value["inspection_source"] != BUNDLED_CLOUDFLARED_INSPECTION_SOURCE
+            or value["provenance"] !=
+                BUNDLED_CLOUDFLARED_RELEASE_PREFIX + value["version"]):
+        raise GenerationConvergenceError("TUNNEL_BUNDLED_CLOUDFLARED_INVALID")
+    return dict(value)
+
+
+def require_bundled_cloudflared(executable, expected):
+    """The executed binary must report exactly the reviewed bundled identity."""
+    contract = validate_bundled_cloudflared(expected)
+    observed = observe_bundled_cloudflared(executable)
+    if observed is None:
+        raise GenerationConvergenceError(
+            "TUNNEL_BUNDLED_CLOUDFLARED_UNOBSERVED")
+    if observed != contract:
+        raise GenerationConvergenceError(
+            "TUNNEL_BUNDLED_CLOUDFLARED_IDENTITY_MISMATCH")
+    return observed
 
 
 def observe_external_dependencies(value, *, dependency_root):
@@ -501,11 +596,13 @@ def require_external_dependencies(value, *, dependency_root):
 
 
 def _validate_tunnel_restart(value, *, generation_id, tasks,
-                             tunnel_dependencies, dependency_root):
+                             tunnel_dependencies, dependency_root,
+                             bundled_cloudflared):
     required = {"interpreter", "wrapper_module", "selected_runtime_root",
                 "generation_id", "external_dependency_contract_sha256",
                 "external_dependency_root", "runtime_attestation_locator",
-                "task_identity", "task_name", "tunnel_dependencies"}
+                "task_identity", "task_name", "tunnel_dependencies",
+                "bundled_cloudflared"}
     expected_digest = external_dependency_contract_sha256(tunnel_dependencies)
     if (not isinstance(value, dict) or set(value) != required
             or value["interpreter"] != "pythonw.exe"
@@ -517,6 +614,8 @@ def _validate_tunnel_restart(value, *, generation_id, tasks,
             or value["external_dependency_root"] != dependency_root
             or (validate_external_dependencies(value["tunnel_dependencies"])
                 != tunnel_dependencies)
+            or (validate_bundled_cloudflared(value["bundled_cloudflared"])
+                != bundled_cloudflared)
             or not isinstance(value["runtime_attestation_locator"], str)
             or not Path(value["runtime_attestation_locator"]).is_absolute()
             or value["task_identity"] != tasks["tunnel"]["identity"]
@@ -527,7 +626,8 @@ def _validate_tunnel_restart(value, *, generation_id, tasks,
 
 def build_host_contract(*, artifact_contract, selected_manifest_sha256,
                         controller_artifact, tasks, tunnel_dependencies,
-                        tunnel_dependency_root, tunnel_restart, legacy_tasks):
+                        tunnel_dependency_root, tunnel_restart, legacy_tasks,
+                        bundled_cloudflared=None):
     contract = validate_artifact_contract(artifact_contract)
     if (not _valid_digest(selected_manifest_sha256)
             or not isinstance(controller_artifact, dict)
@@ -551,12 +651,13 @@ def build_host_contract(*, artifact_contract, selected_manifest_sha256,
                    for identity in legacy_tasks.values())):
         raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID")
     dependencies = validate_external_dependencies(tunnel_dependencies)
+    bundled = validate_bundled_cloudflared(bundled_cloudflared)
     dependency_root = validate_external_dependency_root(
         tunnel_dependency_root)
     restart = _validate_tunnel_restart(
         tunnel_restart, generation_id=contract["generation_id"],
         tasks=normalized_tasks, tunnel_dependencies=dependencies,
-        dependency_root=dependency_root)
+        dependency_root=dependency_root, bundled_cloudflared=bundled)
     return {
         "contract_version": HOST_CONTRACT_VERSION,
         "generation_id": contract["generation_id"],
@@ -567,6 +668,9 @@ def build_host_contract(*, artifact_contract, selected_manifest_sha256,
         "legacy_tasks": dict(legacy_tasks),
         "tunnel_dependencies": dependencies,
         "tunnel_dependency_root": dependency_root,
+        # Cloudflared is not an executed external dependency: this is the
+        # identity of the component bundled inside the executed tunnel-client.
+        "bundled_cloudflared": bundled,
         "tunnel_restart": restart,
         "external_ingress": {
             "protocol": INGRESS_PROTOCOL,
@@ -585,7 +689,7 @@ def build_host_contract(*, artifact_contract, selected_manifest_sha256,
 def validate_host_contract(value):
     required = {"contract_version", "generation_id", "selected_manifest_sha256",
                 "artifact_contract", "controller_artifact", "tasks", "legacy_tasks", "tunnel_dependencies",
-                "tunnel_dependency_root", "tunnel_restart",
+                "tunnel_dependency_root", "bundled_cloudflared", "tunnel_restart",
                 "external_ingress", "local_cli", "rollback_policy"}
     if (not isinstance(value, dict) or set(value) != required
             or value["contract_version"] != HOST_CONTRACT_VERSION
@@ -598,6 +702,7 @@ def validate_host_contract(value):
         tasks=value["tasks"], tunnel_dependencies=value["tunnel_dependencies"],
         tunnel_dependency_root=value["tunnel_dependency_root"],
         tunnel_restart=value["tunnel_restart"],
+        bundled_cloudflared=value["bundled_cloudflared"],
         legacy_tasks=value["legacy_tasks"])
     if rebuilt != value or value["generation_id"] != rebuilt["generation_id"]:
         raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID")

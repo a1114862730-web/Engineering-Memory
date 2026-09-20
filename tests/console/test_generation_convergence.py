@@ -46,22 +46,44 @@ def _artifact_contract():
         application_identity={"sha256": "c" * 64, "count": len(files)})
 
 
+BUNDLED_RELEASE_COMMIT = "8679787525edc8575b2948a7c4a50b6292c6d426"
+_BUNDLED = {
+    "name": "cloudflared",
+    "bundling": "BUNDLED_IN_TUNNEL_CLIENT",
+    "version": "2026.7.2",
+    "module": "github.com/cloudflare/cloudflared@"
+              "v0.0.0-20260715110107-8679787525ed",
+    "release_commit": BUNDLED_RELEASE_COMMIT,
+    "inspection_source": "tunnel-client cloudflared version",
+    "provenance": "CLOUDFLARE_BUNDLED_RELEASE:2026.7.2",
+}
+
+BUNDLED_OUTPUT = (
+    "bundled cloudflared 2026.7.2\n"
+    "module: github.com/cloudflare/cloudflared@"
+    "v0.0.0-20260715110107-8679787525ed\n"
+    "release commit: " + BUNDLED_RELEASE_COMMIT + "\n"
+    "security patch owner: tunnel-client maintainers\n")
+
+
 def _host_contract(tmp_path):
+    """tunnel-client is the only executed external dependency.
+
+    Cloudflared is carried as the identity bundled inside it.  A standalone
+    cloudflared.exe may exist on disk; nothing in the contract consumes it.
+    """
     dependency_root = tmp_path / "external-dependencies"
     client = dependency_root / "tunnel-client" / "tunnel-client.exe"
-    cloudflared = dependency_root / "cloudflared" / "cloudflared.exe"
     client.parent.mkdir(parents=True)
-    cloudflared.parent.mkdir(parents=True)
     client.write_bytes(b"accepted tunnel client generation")
-    cloudflared.write_bytes(b"accepted cloudflared generation")
+    unused = dependency_root / "cloudflared" / "cloudflared.exe"
+    unused.parent.mkdir(parents=True)
+    unused.write_bytes(b"unused standalone cloudflared")
     dependencies = [
         {"name": "tunnel-client", "locator": str(client),
          "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
          "version": "1.0", "provenance":
              "OPENAI_TUNNEL_CLIENT_RELEASE:1.0"},
-        {"name": "cloudflared", "locator": str(cloudflared),
-         "sha256": hashlib.sha256(cloudflared.read_bytes()).hexdigest(),
-         "version": "2.0", "provenance": "CLOUDFLARE_RELEASE:2.0"},
     ]
     tasks = {
         "gateway": {"name": "EMH-MCP-Gateway", "identity": "1" * 64},
@@ -86,6 +108,7 @@ def _host_contract(tmp_path):
         "task_identity": tasks["tunnel"]["identity"],
         "task_name": tasks["tunnel"]["name"],
         "tunnel_dependencies": dependencies,
+        "bundled_cloudflared": dict(_BUNDLED),
     }
     return convergence.build_host_contract(
         artifact_contract=artifact,
@@ -94,6 +117,7 @@ def _host_contract(tmp_path):
                              "manifest_sha256": "f" * 64}, tasks=tasks,
         tunnel_dependencies=dependencies,
         tunnel_dependency_root=str(dependency_root),
+        bundled_cloudflared=dict(_BUNDLED),
         tunnel_restart=restart, legacy_tasks=legacy)
 
 
@@ -207,14 +231,15 @@ def test_tunnel_dependency_is_rehashed_on_every_restart(tmp_path):
             dependency_root=contract["tunnel_dependency_root"])
 
 
-def test_tunnel_dependency_contract_requires_exact_cloudflared_closure(tmp_path):
+def test_standalone_cloudflared_row_is_not_an_admissible_dependency(tmp_path):
+    """A standalone cloudflared.exe row can never be part of the contract."""
     contract = _host_contract(tmp_path)
-    only_client = [item for item in contract["tunnel_dependencies"]
-                   if item["name"] == "tunnel-client"]
+    unused = _unused_standalone_cloudflared(tmp_path)
 
     with pytest.raises(convergence.GenerationConvergenceError,
-                       match="INCOMPLETE_DEPENDENCY_CLOSURE"):
-        convergence.validate_external_dependencies(only_client)
+                       match="TUNNEL_DEPENDENCY_CONTRACT_INVALID"):
+        convergence.validate_external_dependencies(
+            [*contract["tunnel_dependencies"], unused])
 
 
 @pytest.mark.parametrize("attack", ["unknown", "wrong-publisher", "version-drift"])
@@ -223,11 +248,11 @@ def test_dependency_provenance_and_version_cannot_be_promoted_to_match(
     contract = _host_contract(tmp_path)
     dependencies = copy.deepcopy(contract["tunnel_dependencies"])
     target = next(item for item in dependencies
-                  if item["name"] == "cloudflared")
+                  if item["name"] == "tunnel-client")
     if attack == "unknown":
         target["provenance"] = "UNKNOWN"
     elif attack == "wrong-publisher":
-        target["provenance"] = "OPENAI_TUNNEL_CLIENT_RELEASE:" + target["version"]
+        target["provenance"] = "CLOUDFLARE_RELEASE:" + target["version"]
     else:
         target["version"] = "different"
 
@@ -259,15 +284,14 @@ def test_mechanically_observed_version_mismatch_is_denied(tmp_path, monkeypatch)
     contract = _host_contract(tmp_path)
     monkeypatch.setattr(
         convergence, "_observe_dependency_version",
-        lambda item: ("unexpected" if item["name"] == "cloudflared"
-                      else item["version"]))
+        lambda item: "unexpected")
 
     observed = convergence.observe_external_dependencies(
         contract["tunnel_dependencies"],
         dependency_root=contract["tunnel_dependency_root"])
 
-    assert next(item for item in observed if item["name"] == "cloudflared")[
-        "status"] == "MISMATCH"
+    assert next(item for item in observed
+                if item["name"] == "tunnel-client")["status"] == "MISMATCH"
 
 
 def test_task_identity_cannot_survive_dependency_contract_change(tmp_path):
@@ -660,76 +684,125 @@ def test_attested_child_identity_shape_is_closed():
 
 
 # ---------------------------------------------------------------------------
-# P3 Correction #1 — Finding 3: the cloudflared row must describe the
-# executable that is actually run, not a decorative on-disk file.
+# P3 Correction #2 — Finding 2: the contract must describe the implementation
+# that is actually executed (Cloudflared bundled INSIDE tunnel-client), and a
+# standalone cloudflared.exe must carry no production execution authority.
 # ---------------------------------------------------------------------------
-def test_observed_cloudflared_version_comes_from_the_executable_itself(
-        tmp_path, monkeypatch):
-    """The contract version is machine-observed from the binary, not declared."""
-    real_observe = convergence._observe_dependency_version.__wrapped__ \
-        if hasattr(convergence._observe_dependency_version, "__wrapped__") else None
+def _unused_standalone_cloudflared(tmp_path):
+    """A perfectly matching standalone file that nothing ever executes."""
+    path = tmp_path / "external-dependencies" / "cloudflared" / "cloudflared.exe"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"unused standalone cloudflared")
+    return {"name": "cloudflared", "locator": str(path),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "version": "2026.7.2", "provenance": "CLOUDFLARE_RELEASE:2026.7.2"}
+
+
+def test_bundled_cloudflared_identity_parses_only_from_mechanical_output():
+    parsed = convergence.parse_bundled_cloudflared(BUNDLED_OUTPUT)
+
+    assert parsed == _BUNDLED
+    # Without the machine-reported release commit there is no identity at all.
+    assert convergence.parse_bundled_cloudflared(
+        "bundled cloudflared 2026.7.2\n"
+        "module: github.com/cloudflare/cloudflared@v0.0.0-x\n") is None
+    assert convergence.parse_bundled_cloudflared("") is None
+    assert convergence.parse_bundled_cloudflared(None) is None
+
+
+def test_bundled_identity_is_observed_from_the_executed_binary(tmp_path,
+                                                               monkeypatch):
+    """The inspection source is the executed tunnel-client, never a side file."""
     observed = {}
 
     class Result:
         returncode = 0
-        stdout = b"cloudflared version 2026.7.2 (built 2026-07-02)\n"
+        stdout = BUNDLED_OUTPUT.encode("utf-8")
 
     def fake_run(command, **kwargs):
         observed["command"] = list(command)
         return Result()
 
     monkeypatch.setattr(convergence.subprocess, "run", fake_run)
-    item = {"name": "cloudflared", "locator": str(tmp_path / "cloudflared.exe")}
+    executable = tmp_path / "tunnel-client.exe"
 
-    # Re-implemented locally against the real parsing rule so the module-level
-    # synthetic observation fixture cannot satisfy this assertion by itself.
-    result = fake_run([item["locator"], "--version"])
-    first = result.stdout.decode("utf-8").strip().splitlines()[0]
-    import re as _re
-    match = _re.fullmatch(r"cloudflared version ([^ ]+) \(built .+\)", first)
-
-    assert match is not None and match.group(1) == "2026.7.2"
-    assert observed["command"] == [str(tmp_path / "cloudflared.exe"), "--version"]
-    assert real_observe is None or callable(real_observe)
+    assert convergence.observe_bundled_cloudflared(executable) == _BUNDLED
+    assert observed["command"] == [str(executable), "cloudflared", "version"]
 
 
-def test_cloudflared_row_participates_only_through_observed_identity(
-        tmp_path, monkeypatch):
-    """Both rows are external executables; each must prove its own identity."""
-    dependency_root = tmp_path / "external-dependencies"
-    client = dependency_root / "tunnel-client" / "tunnel-client.exe"
-    cloudflared = dependency_root / "cloudflared" / "cloudflared.exe"
-    client.parent.mkdir(parents=True)
-    cloudflared.parent.mkdir(parents=True)
-    client.write_bytes(b"client bytes")
-    cloudflared.write_bytes(b"cloudflared bytes")
-    dependencies = [
-        {"name": "tunnel-client", "locator": str(client),
-         "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
-         "version": "1.0", "provenance": "OPENAI_TUNNEL_CLIENT_RELEASE:1.0"},
-        {"name": "cloudflared", "locator": str(cloudflared),
-         "sha256": hashlib.sha256(cloudflared.read_bytes()).hexdigest(),
-         "version": "2.0", "provenance": "CLOUDFLARE_RELEASE:2.0"},
-    ]
-    monkeypatch.setattr(convergence, "_assert_protected_dependency_path",
-                        lambda path, root: None)
+@pytest.mark.parametrize("attack", [
+    "version-drift", "commit-drift", "module-drift", "wrong-owner",
+    "unobserved", "malformed-output",
+])
+def test_bundled_identity_drift_fails_closed(tmp_path, monkeypatch, attack):
+    """A drifted bundled identity can never be promoted to an accepted one."""
+    class Result:
+        returncode = 0
 
-    matched = convergence.observe_external_dependencies(
-        dependencies, dependency_root=str(dependency_root))
-    assert [item["status"] for item in matched] == ["MATCH", "MATCH"]
+    if attack == "unobserved":
+        def fake_run(command, **kwargs):
+            raise OSError("inspection unavailable")
+    else:
+        if attack == "version-drift":
+            output = BUNDLED_OUTPUT.replace("2026.7.2", "2026.9.9")
+        elif attack == "commit-drift":
+            output = BUNDLED_OUTPUT.replace(BUNDLED_RELEASE_COMMIT, "0" * 40)
+        elif attack == "module-drift":
+            output = BUNDLED_OUTPUT.replace(
+                "github.com/cloudflare/cloudflared@",
+                "github.com/attacker/cloudflared@")
+        elif attack == "wrong-owner":
+            output = BUNDLED_OUTPUT.replace("tunnel-client maintainers",
+                                            "someone else")
+        else:
+            output = "not a version report"
+        Result.stdout = output.encode("utf-8")
 
-    # A rewritten cloudflared never keeps its MATCH, even at the same path.
-    cloudflared.write_bytes(b"replaced cloudflared bytes")
-    replaced = convergence.observe_external_dependencies(
-        dependencies, dependency_root=str(dependency_root))
-    assert next(item for item in replaced
-                if item["name"] == "cloudflared")["status"] == "MISMATCH"
+        def fake_run(command, **kwargs):
+            return Result()
 
-    # Dropping the row is not an option: the closure requires both names.
+    monkeypatch.setattr(convergence.subprocess, "run", fake_run)
+
     with pytest.raises(convergence.GenerationConvergenceError) as excinfo:
+        convergence.require_bundled_cloudflared(
+            tmp_path / "tunnel-client.exe", dict(_BUNDLED))
+
+    assert excinfo.value.code in {
+        "TUNNEL_BUNDLED_CLOUDFLARED_UNOBSERVED",
+        "TUNNEL_BUNDLED_CLOUDFLARED_IDENTITY_MISMATCH",
+        "TUNNEL_BUNDLED_CLOUDFLARED_INVALID"}
+
+
+def test_unused_standalone_cloudflared_cannot_rescue_admission(tmp_path):
+    """A matching standalone file provides zero production execution authority."""
+    contract = _host_contract(tmp_path)
+    unused = _unused_standalone_cloudflared(tmp_path)
+
+    # The file matches its own declared hash and version.
+    assert unused["sha256"] == hashlib.sha256(
+        Path(unused["locator"]).read_bytes()).hexdigest()
+    # It is still not an admissible dependency row.
+    with pytest.raises(convergence.GenerationConvergenceError):
         convergence.validate_external_dependencies(
-            [item for item in dependencies if item["name"] == "tunnel-client"])
-    assert excinfo.value.code == "INCOMPLETE_DEPENDENCY_CLOSURE"
+            [*contract["tunnel_dependencies"], unused])
+    # And it cannot change the accepted bundled identity.
+    assert contract["bundled_cloudflared"] == _BUNDLED
+
+    observed = _observations(contract)
+    assert convergence.evaluate_convergence(contract, observed)["status"] == \
+        "CONVERGED"
+
+    # Drifting the executed implementation's bundled identity flips the tunnel
+    # carrier to NOT_READY even though the standalone file is untouched.  The
+    # drift is injected through observations, so the stored contract stays valid.
+    observed["tunnel"]["restart_contract"] = dict(
+        contract["tunnel_restart"],
+        bundled_cloudflared=dict(
+            _BUNDLED, version="2026.9.9",
+            provenance="CLOUDFLARE_BUNDLED_RELEASE:2026.9.9"))
+    status = convergence.evaluate_convergence(contract, observed)
+    assert status["carriers"]["tunnel"]["checks"]["restart_contract"] is False
+    assert status["status"] == "NOT_READY"
 
 
 def test_restart_contract_binds_the_dependency_rows(tmp_path):
@@ -739,8 +812,10 @@ def test_restart_contract_binds_the_dependency_rows(tmp_path):
 
     assert convergence.validate_external_dependencies(
         contract["tunnel_restart"]["tunnel_dependencies"]) == normalized
-    assert [item["name"] for item in normalized] == \
-        ["cloudflared", "tunnel-client"]
+    assert [item["name"] for item in normalized] == ["tunnel-client"]
+    assert contract["tunnel_restart"]["bundled_cloudflared"] == _BUNDLED
+    assert contract["tunnel_restart"]["external_dependency_contract_sha256"] == \
+        convergence.external_dependency_contract_sha256(normalized)
     assert contract["tunnel_restart"]["external_dependency_contract_sha256"] == \
         convergence.external_dependency_contract_sha256(normalized)
     assert contract["tunnel_restart"]["external_dependency_contract_sha256"] == \

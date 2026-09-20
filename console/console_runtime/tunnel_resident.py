@@ -13,8 +13,8 @@ from pathlib import Path
 from .generation_convergence import (
     GenerationConvergenceError, attestation_headers,
     external_dependency_contract_sha256, guarded_external_dependencies,
-    require_runtime_carrier_members, runtime_manifest_attestation,
-    validate_external_dependencies,
+    require_bundled_cloudflared, require_runtime_carrier_members,
+    runtime_manifest_attestation, validate_external_dependencies,
 )
 
 
@@ -32,8 +32,6 @@ _LOG_FIELDS = frozenset(("profile", "returncode", "error_code"))
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _CHILD_TERMINATION_TIMEOUT_SECONDS = 5
-_CHILD_OBSERVATION_TIMEOUT_SECONDS = 20.0
-_CHILD_OBSERVATION_POLL_SECONDS = 0.05
 _MAX_ANCESTRY_DEPTH = 8
 _PROCESS_LIFETIME_JOB_HANDLE = None
 
@@ -244,13 +242,13 @@ def _observe_child_identity(pid, *, expected_executable, expected_parent_pid):
     return identity
 
 
-def _observe_spawned_children(pid, *, dependencies):
-    """Bind the spawned tunnel-client and the cloudflared it actually executes.
+def _observe_spawned_child(pid, *, dependencies):
+    """Bind the spawned tunnel-client child incarnation from the OS.
 
-    The child must report this wrapper as its parent, and cloudflared must be a
-    live descendant of that child with the accepted executable image.  Its own
-    parent is recorded exactly as the OS reports it, because the client starts
-    cloudflared through its own helper process.
+    The child must report this wrapper as its parent and must run exactly the
+    accepted tunnel-client executable.  Cloudflared is not observed here: it is
+    a component bundled inside this binary, proven separately through the
+    binary's own mechanical inspection surface.
     """
     client_identity = _observe_child_identity(
         pid,
@@ -260,29 +258,7 @@ def _observe_spawned_children(pid, *, dependencies):
         expected_parent_pid=os.getpid())
     if client_identity is None:
         raise RuntimeError("TUNNEL_CHILD_IDENTITY_UNAVAILABLE")
-    cloudflared_executable = Path(next(
-        item["locator"] for item in dependencies if item["name"] == "cloudflared"))
-    deadline = time.monotonic() + _CHILD_OBSERVATION_TIMEOUT_SECONDS
-    cloudflared_identity = None
-    while cloudflared_identity is None:
-        for candidate in _descendant_pids(int(pid)):
-            identity = _child_process_identity(candidate)
-            if identity is None:
-                continue
-            if _path_key(identity.get("executable")) != _path_key(
-                    cloudflared_executable):
-                continue
-            parent = identity.get("parent_pid")
-            if not isinstance(parent, int) or parent <= 0:
-                continue
-            cloudflared_identity = identity
-            break
-        if cloudflared_identity is not None:
-            break
-        if time.monotonic() >= deadline:
-            raise RuntimeError("TUNNEL_CLOUDFLARED_EXECUTION_UNOBSERVED")
-        time.sleep(_CHILD_OBSERVATION_POLL_SECONDS)
-    return client_identity, cloudflared_identity
+    return client_identity
 
 
 def _descendant_pids(root_pid):
@@ -313,7 +289,7 @@ def _descendant_pids(root_pid):
 
 def _write_runtime_attestation(run_dir, *, generation_id, dependencies,
                                dependency_root, client_identity,
-                               cloudflared_identity):
+                               bundled_cloudflared):
     from . import windows_installation as windows
     wrapper_pid = os.getpid()
     handle = windows.ProcessHandle(wrapper_pid)
@@ -324,19 +300,20 @@ def _write_runtime_attestation(run_dir, *, generation_id, dependencies,
     if int(client_identity["pid"]) == wrapper_pid:
         raise RuntimeError("TUNNEL_CHILD_IDENTITY_IS_WRAPPER")
     row = {
-        "version": "EMH_TUNNEL_RUNTIME_ATTESTATION_V2",
+        "version": "EMH_TUNNEL_RUNTIME_ATTESTATION_V3",
         "wrapper_pid": wrapper_pid,
         "wrapper_creation_time": wrapper_creation_time,
         "child_pid": int(client_identity["pid"]),
         "child_identity": dict(client_identity),
-        "cloudflared_identity": dict(cloudflared_identity),
+        # The Cloudflared actually in use: a component bundled inside the
+        # executed tunnel-client, observed from that binary, never a standalone
+        # file elsewhere on disk.
+        "bundled_cloudflared": dict(bundled_cloudflared),
         # Write-time containment witness, kept for audit only: the walked chain
         # contains short-lived intermediates (cmd.exe/conhost.exe) that need not
         # survive, so it is deliberately not an acceptance criterion.
         "child_ancestry": ([int(client_identity["parent_pid"])]
                            if client_identity.get("parent_pid") else []),
-        "cloudflared_ancestry": ([int(cloudflared_identity["parent_pid"])]
-                                 if cloudflared_identity.get("parent_pid") else []),
         "generation_id": generation_id,
         "external_dependency_contract_sha256":
             external_dependency_contract_sha256(dependencies),
@@ -384,7 +361,8 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                actor_credential_target=DEFAULT_ACTOR_CREDENTIAL_TARGET,
                external_dependencies=None, external_dependency_root=None,
                expected_generation=None, selected_runtime_root=None,
-               carrier_manifest_sha256=None, doctor=False):
+               carrier_manifest_sha256=None, bundled_cloudflared=None,
+               doctor=False):
     if not PROFILE_PATTERN.fullmatch(profile or ""):
         raise RuntimeError("tunnel profile is invalid")
     if not CREDENTIAL_TARGET_PATTERN.fullmatch(actor_credential_target or ""):
@@ -407,6 +385,10 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
         if _path_key(executable) != _path_key(tunnel["locator"]):
             raise GenerationConvergenceError(
                 "TUNNEL_CLIENT_LOCATOR_MISMATCH")
+        # The Cloudflared in use is the component bundled inside this executed
+        # binary; an unrelated standalone cloudflared.exe is never consulted.
+        observed_bundled = require_bundled_cloudflared(
+            executable, bundled_cloudflared)
     except GenerationConvergenceError as exc:
         raise RuntimeError(exc.code) from exc
     runtime_key = Path(runtime_key_file).resolve()
@@ -465,19 +447,17 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                         env=environment, stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         creationflags=flags, close_fds=True)
-                    # Observe the accepted executable and the cloudflared that it
-                    # actually executes from the OS; neither pid nor path is ever
-                    # trusted from the caller.  Publication happens only after a
-                    # complete identity is observed.
-                    client_identity, cloudflared_identity = \
-                        _observe_spawned_children(
-                            process.pid, dependencies=dependencies)
+                    # Observe the accepted child incarnation from the OS; neither
+                    # pid nor path is ever trusted from the caller.  Publication
+                    # happens only after a complete identity is observed.
+                    client_identity = _observe_spawned_child(
+                        process.pid, dependencies=dependencies)
                     runtime_attestation = _write_runtime_attestation(
                         run_dir, generation_id=expected_generation,
                         dependencies=dependencies,
                         dependency_root=external_dependency_root,
                         client_identity=client_identity,
-                        cloudflared_identity=cloudflared_identity)
+                        bundled_cloudflared=observed_bundled)
                     try:
                         returncode = process.wait()
                     except BaseException:
@@ -508,12 +488,16 @@ def main(argv=None):
     parser.add_argument("--selected-runtime-root", required=True)
     parser.add_argument("--expected-generation", required=True)
     parser.add_argument("--carrier-manifest-sha256", required=True)
+    parser.add_argument("--bundled-cloudflared", required=True,
+                        help="reviewed identity of the Cloudflared bundled "
+                             "inside tunnel-client, as JSON")
     parser.add_argument("--external-dependency-root", required=True)
     parser.add_argument("--external-dependency", action="append", required=True)
     parser.add_argument("--doctor", action="store_true")
     args = parser.parse_args(argv)
     try:
         dependencies = [json.loads(item) for item in args.external_dependency]
+        bundled_cloudflared = json.loads(args.bundled_cloudflared)
         code = run_tunnel(args.tunnel_client, args.profile,
                           args.runtime_key_file, args.run_dir,
                           actor_credential_target=args.actor_credential_target,
@@ -522,6 +506,7 @@ def main(argv=None):
                           expected_generation=args.expected_generation,
                           selected_runtime_root=args.selected_runtime_root,
                           carrier_manifest_sha256=args.carrier_manifest_sha256,
+                          bundled_cloudflared=bundled_cloudflared,
                           doctor=args.doctor)
     except Exception as exc:
         _log(args.run_dir, "FAILED", error_code=type(exc).__name__)

@@ -49,34 +49,60 @@ def _generation_attestation(monkeypatch):
     # carrier-byte proof has its own focused regression.
     monkeypatch.setattr(tunnel_resident, "_require_carrier_members",
                         lambda *args, **kwargs: {"carriers": {}})
-    monkeypatch.setattr(tunnel_resident, "_observe_spawned_children",
-                        _fake_observe_spawned_children)
+    monkeypatch.setattr(tunnel_resident, "_observe_spawned_child",
+                        _fake_observe_spawned_child)
+    # The bundled Cloudflared identity is observed from the executed binary; the
+    # synthetic fixtures here cannot report it, so the seam is pinned.
+    from console_runtime import generation_convergence as _convergence
+    monkeypatch.setattr(_convergence, "observe_bundled_cloudflared",
+                        lambda executable: dict(_BUNDLED))
+
+
+BUNDLED_RELEASE_COMMIT = "8679787525edc8575b2948a7c4a50b6292c6d426"
+_BUNDLED = {
+    "name": "cloudflared",
+    "bundling": "BUNDLED_IN_TUNNEL_CLIENT",
+    "version": "2026.7.2",
+    "module": "github.com/cloudflare/cloudflared@"
+              "v0.0.0-20260715110107-8679787525ed",
+    "release_commit": BUNDLED_RELEASE_COMMIT,
+    "inspection_source": "tunnel-client cloudflared version",
+    "provenance": "CLOUDFLARE_BUNDLED_RELEASE:2026.7.2",
+}
 
 
 def _fake_client(tmp_path):
+    """The only externally executed dependency is tunnel-client.
+
+    A standalone cloudflared.exe may still sit on disk; it carries no
+    production execution authority and must never be required as proof.
+    """
     root = tmp_path / "external-dependencies"
     path = root / "tunnel-client" / "tunnel-client.exe"
-    cloudflared = root / "cloudflared" / "cloudflared.exe"
     path.parent.mkdir(parents=True, exist_ok=True)
-    cloudflared.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"not executed")
-    cloudflared.write_bytes(b"not executed cloudflared")
     return path
 
 
 def _dependencies(client):
     import hashlib
-    cloudflared = client.parents[1] / "cloudflared" / "cloudflared.exe"
     return [
         {"name": "tunnel-client", "locator": str(client.resolve()),
          "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
          "version": "fixture", "provenance":
              "OPENAI_TUNNEL_CLIENT_RELEASE:fixture"},
-        {"name": "cloudflared", "locator": str(cloudflared.resolve()),
-         "sha256": hashlib.sha256(cloudflared.read_bytes()).hexdigest(),
-         "version": "fixture", "provenance":
-             "CLOUDFLARE_RELEASE:fixture"},
     ]
+
+
+def _unused_standalone_cloudflared(tmp_path):
+    """A perfectly matching standalone file that nothing ever executes."""
+    import hashlib
+    path = tmp_path / "external-dependencies" / "cloudflared" / "cloudflared.exe"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"unused standalone cloudflared")
+    return {"name": "cloudflared", "locator": str(path),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "version": "2026.7.2", "provenance": "CLOUDFLARE_RELEASE:2026.7.2"}
 
 
 def _dependency_cli(client):
@@ -85,23 +111,22 @@ def _dependency_cli(client):
             for item in _dependencies(client)]
 
 
+def _bundled_cli():
+    return json.dumps(_BUNDLED, ensure_ascii=True, sort_keys=True,
+                      separators=(",", ":"))
+
+
 def _fake_child_identity(pid, *, executable, parent_pid):
     return {"pid": int(pid), "creation_time": 133000000000000000 + int(pid),
             "executable": str(executable), "parent_pid": int(parent_pid),
             "owner_sid": "S-1-5-21-0-0-0-500"}
 
 
-def _fake_observe_spawned_children(pid, *, dependencies):
+def _fake_observe_spawned_child(pid, *, dependencies):
     """Synthetic-but-shaped child observation; the real observer has its own test."""
     client = Path(next(item["locator"] for item in dependencies
                        if item["name"] == "tunnel-client"))
-    cloudflared = Path(next(item["locator"] for item in dependencies
-                            if item["name"] == "cloudflared"))
-    client_identity = _fake_child_identity(
-        pid, executable=client, parent_pid=os.getpid())
-    cloudflared_identity = _fake_child_identity(
-        int(pid) + 1, executable=cloudflared, parent_pid=int(pid) + 2)
-    return client_identity, cloudflared_identity
+    return _fake_child_identity(pid, executable=client, parent_pid=os.getpid())
 
 
 def _generation_args(client):
@@ -111,6 +136,7 @@ def _generation_args(client):
         "expected_generation": "1" * 64,
         "selected_runtime_root": str(WORKSPACE),
         "carrier_manifest_sha256": "2" * 64,
+        "bundled_cloudflared": dict(_BUNDLED),
     }
 
 
@@ -119,6 +145,7 @@ def _main_generation_args(client):
         "--selected-runtime-root", str(WORKSPACE),
         "--expected-generation", "1" * 64,
         "--carrier-manifest-sha256", "2" * 64,
+        "--bundled-cloudflared", _bundled_cli(),
         "--external-dependency-root", str(client.parents[1]),
     ]
     for item in _dependency_cli(client):
@@ -239,27 +266,17 @@ def test_runtime_attestation_round_trip_binds_real_child_incarnations(
         tmp_path, monkeypatch):
     """Writer observes the OS; reader re-observes it. Neither trusts the file."""
     from console_runtime import installation
-    (client, cloudflared, client_process, cloudflared_process,
-     client_identity) = _live_dependency_pair(tmp_path)
+    client, _cloudflared, client_process, cloudflared_process, client_identity = \
+        _live_dependency_pair(tmp_path)
     try:
-        import time as _time
-        cloudflared_identity = None
-        deadline = _time.monotonic() + 30
-        while cloudflared_identity is None and _time.monotonic() < deadline:
-            cloudflared_identity = tunnel_resident._observe_child_identity(
-                cloudflared_process.pid, expected_executable=cloudflared,
-                expected_parent_pid=os.getpid())
-            if cloudflared_identity is None:
-                _time.sleep(0.05)
-        assert cloudflared_identity is not None, "cloudflared unobserved"
+        # Only tunnel-client is an executed dependency; Cloudflared is bundled
+        # inside it and is carried as the reviewed identity.
         dependencies = [
             {"name": "tunnel-client", "locator": str(client),
              "sha256": "a" * 64, "version": "1", "provenance":
                  "OPENAI_TUNNEL_CLIENT_RELEASE:1"},
-            {"name": "cloudflared", "locator": str(cloudflared),
-             "sha256": "b" * 64, "version": "1", "provenance":
-                 "CLOUDFLARE_RELEASE:1"},
         ]
+        bundled = dict(_BUNDLED)
         run_dir = tmp_path / "run"
         restart = {
             "generation_id": "1" * 64,
@@ -269,27 +286,50 @@ def test_runtime_attestation_round_trip_binds_real_child_incarnations(
             "runtime_attestation_locator": str(
                 run_dir / installation.TUNNEL_RUNTIME_ATTESTATION),
             "tunnel_dependencies": dependencies,
+            "bundled_cloudflared": bundled,
         }
-        # The writer observes the real wrapper identity through the same seam
-        # the resident uses; the client process is the accepted child.
         row = tunnel_resident._write_runtime_attestation(
             run_dir, generation_id="1" * 64, dependencies=dependencies,
             dependency_root=str(client.parents[1]),
             client_identity=client_identity,
-            cloudflared_identity=cloudflared_identity)
-        assert row["version"] == "EMH_TUNNEL_RUNTIME_ATTESTATION_V2"
+            bundled_cloudflared=bundled)
+        assert row["version"] == "EMH_TUNNEL_RUNTIME_ATTESTATION_V3"
         assert row["child_pid"] == client_process.pid
+        assert row["bundled_cloudflared"] == bundled
 
         # The reader must observe the wrapper in the task instance list.
         assert installation.tunnel_runtime_attestation_matches(
             restart, [{"engine_pid": os.getpid()}],
             manifest_sha256=None, runtime_root=None) is True
 
-        # A tampered cloudflared identity can never become a live observation.
-        tampered = json.loads(json.dumps(row))
-        tampered["cloudflared_identity"]["creation_time"] += 1
+        # A drifted bundled Cloudflared identity is never accepted.
+        tampered_bundled = json.loads(json.dumps(row))
+        tampered_bundled["bundled_cloudflared"]["version"] = "2026.9.9"
+        tampered_bundled["bundled_cloudflared"]["provenance"] = \
+            "CLOUDFLARE_BUNDLED_RELEASE:2026.9.9"
         (run_dir / installation.TUNNEL_RUNTIME_ATTESTATION).write_text(
-            json.dumps(tampered), encoding="utf-8")
+            json.dumps(tampered_bundled), encoding="utf-8")
+        assert installation.tunnel_runtime_attestation_matches(
+            restart, [{"engine_pid": os.getpid()}],
+            manifest_sha256=None, runtime_root=None) is False
+
+        # A contract whose bundled identity differs from the attestation is not
+        # admitted either, even when both are individually well-formed.
+        other_contract = dict(restart, bundled_cloudflared=dict(
+            bundled,
+            version="2026.9.9",
+            provenance="CLOUDFLARE_BUNDLED_RELEASE:2026.9.9"))
+        (run_dir / installation.TUNNEL_RUNTIME_ATTESTATION).write_text(
+            json.dumps(row), encoding="utf-8")
+        assert installation.tunnel_runtime_attestation_matches(
+            other_contract, [{"engine_pid": os.getpid()}],
+            manifest_sha256=None, runtime_root=None) is False
+
+        # A stale child incarnation cannot be re-observed.
+        stale = json.loads(json.dumps(row))
+        stale["child_identity"]["creation_time"] += 1
+        (run_dir / installation.TUNNEL_RUNTIME_ATTESTATION).write_text(
+            json.dumps(stale), encoding="utf-8")
         assert installation.tunnel_runtime_attestation_matches(
             restart, [{"engine_pid": os.getpid()}],
             manifest_sha256=None, runtime_root=None) is False
@@ -346,6 +386,60 @@ def test_carrier_byte_divergence_denies_before_any_spawn(
     assert captured["events"] == []          # no bind, no spawn, no wait
     assert not (run_dir / tunnel_resident.RUNTIME_ATTESTATION_FILE).exists()
     assert not (run_dir / tunnel_resident.LOG_FILE).exists()
+
+
+@pytest.mark.parametrize("attack", ["bundled-identity-drift",
+                                    "bundled-identity-unobserved"])
+def test_bundled_cloudflared_drift_denies_before_any_spawn(
+        tmp_path, monkeypatch, attack):
+    """The executed implementation must report the reviewed bundled identity."""
+    from console_runtime import generation_convergence as convergence
+    client = _fake_client(tmp_path)
+    # A perfectly matching standalone cloudflared.exe is present and is never
+    # consulted: it must not be able to rescue admission.
+    unused = _unused_standalone_cloudflared(tmp_path)
+    assert Path(unused["locator"]).is_file()
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
+    run_dir = tmp_path / "run"
+    captured = _capture_run(monkeypatch)
+
+    if attack == "bundled-identity-drift":
+        monkeypatch.setattr(
+            convergence, "observe_bundled_cloudflared",
+            lambda executable: dict(_BUNDLED, version="2026.9.9",
+                                    provenance="CLOUDFLARE_BUNDLED_RELEASE:2026.9.9"))
+        expected = "TUNNEL_BUNDLED_CLOUDFLARED_IDENTITY_MISMATCH"
+    else:
+        monkeypatch.setattr(convergence, "observe_bundled_cloudflared",
+                            lambda executable: None)
+        expected = "TUNNEL_BUNDLED_CLOUDFLARED_UNOBSERVED"
+
+    with pytest.raises(RuntimeError, match=expected):
+        tunnel_resident.run_tunnel(
+            client, "local-http", runtime_key, run_dir,
+            **_generation_args(client))
+
+    assert captured["events"] == []          # no bind, no spawn, no wait
+    assert not (run_dir / tunnel_resident.RUNTIME_ATTESTATION_FILE).exists()
+    assert not (run_dir / tunnel_resident.LOG_FILE).exists()
+
+
+def test_standalone_cloudflared_row_is_refused_by_the_wrapper(tmp_path,
+                                                              monkeypatch):
+    """An executed-dependency list that still claims a cloudflared row is denied."""
+    client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
+    captured = _capture_run(monkeypatch)
+    arguments = _generation_args(client)
+    arguments["external_dependencies"] = [
+        *arguments["external_dependencies"],
+        _unused_standalone_cloudflared(tmp_path)]
+
+    with pytest.raises(RuntimeError, match="TUNNEL_DEPENDENCY_CONTRACT_INVALID"):
+        tunnel_resident.run_tunnel(
+            client, "local-http", runtime_key, tmp_path / "run", **arguments)
+
+    assert captured["events"] == []
 
 
 def _here_string(script, variable):

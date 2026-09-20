@@ -169,7 +169,7 @@ def validate_rollout(pending):
         if (not isinstance(tunnel, dict) or set(tunnel) != {
                 "profile", "runtime_key_file", "actor_credential_target",
                 "run_dir", "external_dependency_root", "expected_generation",
-                "external_dependencies"}
+                "external_dependencies", "bundled_cloudflared"}
                 or any(not isinstance(tunnel[key], str) or not tunnel[key]
                         for key in ("profile", "runtime_key_file",
                                     "actor_credential_target", "run_dir",
@@ -182,6 +182,8 @@ def validate_rollout(pending):
         try:
             generations.validate_external_dependencies(
                 tunnel["external_dependencies"])
+            generations.validate_bundled_cloudflared(
+                tunnel["bundled_cloudflared"])
         except generations.GenerationConvergenceError as exc:
             raise InstallationError(exc.code) from exc
     permit = details.get("first_write")
@@ -369,15 +371,16 @@ def _live_child_identity(pid, *, expected_executable, expected_parent_pid=None):
 
 def tunnel_runtime_attestation_matches(restart, instances, *,
                                        manifest_sha256=None, runtime_root=None):
-    """Bind the running wrapper, its child and the executed cloudflared.
+    """Bind the running wrapper, its child incarnation and the bundled Cloudflared.
 
-    The attestation file is never trusted on its own: the wrapper, the
-    tunnel-client child and the cloudflared it actually executes are all
-    re-observed live, and a matching pid alone is never sufficient.
+    The attestation file is never trusted on its own: the wrapper and the
+    tunnel-client child are re-observed live, and a matching pid alone is never
+    sufficient.  Cloudflared is not a separate process to find: it is the
+    component bundled inside the executed tunnel-client, so the recorded
+    identity must be the reviewed one.
     """
     required = {"version", "wrapper_pid", "wrapper_creation_time", "child_pid",
-                "child_identity", "cloudflared_identity",
-                "child_ancestry", "cloudflared_ancestry",
+                "child_identity", "child_ancestry", "bundled_cloudflared",
                 "generation_id", "external_dependency_contract_sha256",
                 "external_dependency_root"}
     try:
@@ -387,7 +390,7 @@ def tunnel_runtime_attestation_matches(restart, instances, *,
             return False
         value = json.loads(raw.decode("utf-8"))
         if (not isinstance(value, dict) or set(value) != required
-                or value["version"] != "EMH_TUNNEL_RUNTIME_ATTESTATION_V2"
+                or value["version"] != "EMH_TUNNEL_RUNTIME_ATTESTATION_V3"
                 or value["generation_id"] != restart["generation_id"]
                 or value["external_dependency_contract_sha256"] !=
                     restart["external_dependency_contract_sha256"]
@@ -399,41 +402,36 @@ def tunnel_runtime_attestation_matches(restart, instances, *,
                 or value["wrapper_pid"] not in {
                     item.get("engine_pid") for item in instances}):
             return False
-        child_identity = _attested_child_identity(value["child_identity"])
-        cloudflared_identity = _attested_child_identity(
-            value["cloudflared_identity"])
-        if (_attested_ancestry(value["child_ancestry"]) is None
-                or _attested_ancestry(value["cloudflared_ancestry"]) is None):
+        try:
+            attested_bundled = generations.validate_bundled_cloudflared(
+                value["bundled_cloudflared"])
+            expected_bundled = generations.validate_bundled_cloudflared(
+                restart["bundled_cloudflared"])
+        except generations.GenerationConvergenceError:
             return False
-        if (child_identity is None or cloudflared_identity is None
+        if attested_bundled != expected_bundled:
+            return False
+        child_identity = _attested_child_identity(value["child_identity"])
+        if _attested_ancestry(value["child_ancestry"]) is None:
+            return False
+        if (child_identity is None
                 or child_identity["pid"] != value["child_pid"]
                 or child_identity["pid"] == value["wrapper_pid"]
-                or child_identity["parent_pid"] != value["wrapper_pid"]
-                or cloudflared_identity["pid"] in (
-                    value["wrapper_pid"], child_identity["pid"])):
+                or child_identity["parent_pid"] != value["wrapper_pid"]):
             return False
         with windows.ProcessHandle(value["wrapper_pid"]) as wrapper:
             if (wrapper.identity().get("creation_time") !=
                     value["wrapper_creation_time"] or wrapper.exited(0)):
                 return False
-        dependencies = restart_dependency_locators(restart)
-        if dependencies is None:
+        client_locator = restart_client_locator(restart)
+        if client_locator is None:
             return False
-        client_locator, cloudflared_locator = dependencies
         # The tunnel-client child is spawned by this wrapper: its OS-reported
         # parent must be the wrapper, and its incarnation must be unchanged.
         live_child = _live_child_identity(
             child_identity["pid"], expected_executable=client_locator,
             expected_parent_pid=value["wrapper_pid"])
         if live_child is None or live_child != child_identity:
-            return False
-        # cloudflared is started by tunnel-client through its own helper, so the
-        # accepted binding is the recorded incarnation plus the recorded parent,
-        # both re-observed; the pid alone is never sufficient.
-        live_cloudflared = _live_child_identity(
-            cloudflared_identity["pid"], expected_executable=cloudflared_locator,
-            expected_parent_pid=cloudflared_identity["parent_pid"])
-        if live_cloudflared is None or live_cloudflared != cloudflared_identity:
             return False
         if manifest_sha256 is not None and runtime_root is not None:
             generations.require_runtime_carrier_members(
@@ -445,17 +443,18 @@ def tunnel_runtime_attestation_matches(restart, instances, *,
         return False
 
 
-def restart_dependency_locators(restart):
-    """Accepted external dependency executables for one restart contract."""
+def restart_client_locator(restart):
+    """The exact executed external dependency for one restart contract."""
     try:
         dependencies = generations.validate_external_dependencies(
             restart["tunnel_dependencies"])
     except (KeyError, generations.GenerationConvergenceError):
         return None
-    by_name = {item["name"]: item["locator"] for item in dependencies}
-    if set(by_name) != {"tunnel-client", "cloudflared"}:
+    names = {item["name"] for item in dependencies}
+    if names != {"tunnel-client"}:
         return None
-    return by_name["tunnel-client"], by_name["cloudflared"]
+    return next(item["locator"] for item in dependencies
+                if item["name"] == "tunnel-client")
 
 
 def default_control_root():
@@ -2367,11 +2366,18 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError(exc.code) from exc
         required = {"profile", "runtime_key_file", "actor_credential_target",
                     "run_dir", "external_dependency_root",
-                    "expected_generation", "external_dependencies"}
+                    "expected_generation", "external_dependencies",
+                    "bundled_cloudflared"}
         if (set(tunnel) != required
                 or any(not isinstance(tunnel[key], str) or not tunnel[key]
-                       for key in required - {"external_dependencies"})):
+                       for key in required - {"external_dependencies",
+                                              "bundled_cloudflared"})):
             raise InstallationError("TUNNEL_GENERATION_CONTRACT_INVALID")
+        try:
+            generations.validate_bundled_cloudflared(
+                tunnel["bundled_cloudflared"])
+        except generations.GenerationConvergenceError as exc:
+            raise InstallationError(exc.code) from exc
         roots = _roots(selection)
         if (windows.path_key(dependency_root) !=
                 windows.path_key(self.external_dependency_root)
@@ -2397,6 +2403,11 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             # contract, not a runtime guess.
             "--carrier-manifest-sha256",
             selection["artifact"]["manifest_sha256"],
+            # Cloudflared is bundled inside the executed tunnel-client; the
+            # wrapper re-observes that bundled identity before it spawns.
+            "--bundled-cloudflared", json.dumps(
+                tunnel["bundled_cloudflared"], ensure_ascii=True, sort_keys=True,
+                separators=(",", ":")),
             "--external-dependency-root", dependency_root]
         for dependency in dependencies:
             arguments.extend(["--external-dependency", json.dumps(
@@ -2437,6 +2448,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             "task_identity": tasks["tunnel"]["identity"],
             "task_name": tasks["tunnel"]["name"],
             "tunnel_dependencies": dependencies,
+            "bundled_cloudflared": tunnel.get("bundled_cloudflared"),
         }
         return generations.build_host_contract(
             artifact_contract=manifest.get("production_generation_contract"),
@@ -2445,6 +2457,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             tasks=tasks,
             tunnel_dependencies=dependencies,
             tunnel_dependency_root=dependency_root,
+            bundled_cloudflared=tunnel.get("bundled_cloudflared"),
             tunnel_restart=restart,
             legacy_tasks=legacy_tasks)
 
