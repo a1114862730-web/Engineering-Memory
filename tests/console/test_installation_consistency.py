@@ -1,5 +1,6 @@
 """Cross-boundary construction and interruption probes, using synthetic stores."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,27 +38,63 @@ def _m7_rollout_control(root_parent, monkeypatch, seed=None):
         tasks[name]["enabled"] = value
     def register(name, xml, expected_identity=None):
         import xml.etree.ElementTree as ET
-        assert tasks[name]["identity"] == expected_identity
+        before = tasks.get(name)
+        assert (before or {}).get("identity") == expected_identity
         assert ET.fromstring(xml).find("{*}Settings/{*}Enabled").text == "false"
         calls.append(("register", name, False))
-        tasks[name].update(identity="9" * 64, enabled=False)
+        tasks[name] = {"identity": "9" * 64, "enabled": False,
+                       "instances": [], "state": 3}
     manager.scheduler = SimpleNamespace(observe=observe, enable=enable, register=register,
         plan=lambda xml: {"identity": "9" * 64}, start=lambda *args: calls.append(("start", *args)))
     monkeypatch.setattr(manager, "_verify", lambda selection: None)
     monkeypatch.setattr(manager, "_verify_stores", lambda selection: None)
     monkeypatch.setattr(manager, "_carrier", lambda selection: None)
     monkeypatch.setattr(manager, "_rollout_health", lambda record: {"status": "OK"})
+    monkeypatch.setattr(manager, "production_generation_status", lambda record=None: {
+        "status": "CONVERGED", "reason_code": None,
+        "selected_generation": {}, "carriers": {}})
+    monkeypatch.setattr(manager, "_require_rollback_generation_closure",
+                        lambda old: None)
     monkeypatch.setattr(install, "application_write_mode", lambda selection: "V2_WRITABLE")
     monkeypatch.setattr(install.windows, "boot_identity", lambda: "boot-before")
     monkeypatch.setattr(install.windows, "listener_pids", lambda port: [])
     monkeypatch.setattr(install.windows, "cold_listener_pids", lambda port: install.windows.listener_pids(port))
     monkeypatch.setattr(install.windows, "writer_process_rows", lambda candidate_pids: [])
+    tunnel_client = Path(str(root_parent)) / "tunnel-client.exe"
+    tunnel_client.write_bytes(b"generation-bound-tunnel-client")
+    tunnel = {"profile": "production", "runtime_key_file": str(
+        Path(str(root_parent)) / "runtime.key"),
+        "actor_credential_target": "EMH/WEB_CHATGPT",
+        "run_dir": str(Path(str(root_parent)) / "tunnel-run"),
+        "external_dependencies": [{"name": "tunnel-client",
+            "locator": str(tunnel_client),
+            "sha256": hashlib.sha256(tunnel_client.read_bytes()).hexdigest(),
+            "version": "fixture", "provenance": "TEST_FIXTURE"}]}
+    source = {"repository": "Engineering-Memory", "commit": "1" * 40,
+              "tree": "2" * 40}
+    files = [{"path": path, "sha256": str(index + 3) * 64, "size": 1}
+             for index, path in enumerate((
+                 "console/console_runtime/installation.py",
+                 "console/console_runtime/server.py",
+                 "console/console_runtime/resident.py",
+                 "console/console_runtime/tunnel_resident.py"))]
+    artifact_contract = install.generations.build_artifact_contract(
+        source=source, files=files, application_identity={"fixture": True})
+    monkeypatch.setattr(manager, "_generation_contract",
+        lambda selection, *, controller_artifact, tasks, tunnel, legacy_tasks:
+            install.generations.build_host_contract(
+                artifact_contract=artifact_contract,
+                selected_manifest_sha256=selection["artifact"]["manifest_sha256"],
+                controller_artifact=controller_artifact,
+                tasks=tasks, tunnel_dependencies=tunnel["external_dependencies"],
+                legacy_tasks=legacy_tasks))
     proposal = dict(operation_id="e" * 32, expected_v1_sha256=install.artifacts.digest_file(manager.root / install.RECORD),
         expected_selection_id=original["current"]["selection_id"], old_artifact=original["current"]["artifact"],
         controller_artifact={"archive_sha256": "f" * 64, "manifest_sha256": "0" * 64},
         application_artifact={"archive_sha256": "f" * 64, "manifest_sha256": "0" * 64},
         production={"role": "production", **install.production_binding(original["current"])},
-        source_root=str(Path(str(root_parent)) / "source"), execution_card="external:M7-isolated-card")
+        source_root=str(Path(str(root_parent)) / "source"), execution_card="external:M7-isolated-card",
+        tunnel=tunnel)
     return manager, path, original, proposal, tasks, calls
 
 
@@ -275,7 +312,7 @@ def test_g1_multi_member_partial_exit_resumes_exact_remaining_member(m7_control,
     assert stops==[first,second] and not live and path.read_bytes()==b''
 
 
-def test_g1_consumers_use_one_classifier_and_keep_bound_tunnel(m7_control,tmp_path,monkeypatch):
+def test_g1_consumers_quiesce_bound_tunnel_before_generation_migration(m7_control,tmp_path,monkeypatch):
     manager,world,path=_g1_live_control(m7_control,tmp_path,monkeypatch)
     tasks=m7_control[4]
     tasks['EMH-MCP-Tunnel']=tasks.pop('EMH-Console-Autostart')
@@ -286,10 +323,18 @@ def test_g1_consumers_use_one_classifier_and_keep_bound_tunnel(m7_control,tmp_pa
     def observe(snapshot):
         result=classify(snapshot);seen.append([(m.pid,m.role,m.authoritative) for m in result]);return result
     monkeypatch.setattr(install.writers,'cohort',observe)
+    def stop_tunnel(name, identity, instance):
+        assert name == "EMH-MCP-Tunnel"
+        assert identity == world.task["identity"]
+        assert instance == "synthetic-instance"
+        world.live = False
+        world.task.update(instances=[], state=3)
+        world.stop_calls.append((name, identity, instance))
+    manager.scheduler.stop_instance = stop_tunnel
     result = m7_phase(manager,'suppress-writers')
     assert result['old_writer_gone'] and result['ingress']['role']=='UNKNOWN_INGRESS'
     assert not result['ingress']['blocks_writer_quiescence']
-    assert world.live and world.stop_calls==[] and tasks['EMH-MCP-Tunnel']['enabled']
+    assert not world.live and len(world.stop_calls)==1 and not tasks['EMH-MCP-Tunnel']['enabled']
     monkeypatch.setattr(install.windows,'boot_identity',lambda:'boot-after')
     m7_phase(manager,'recover-cold')
     m7_phase(manager,'migrate-controller-task')
@@ -302,7 +347,7 @@ def test_g1_consumers_use_one_classifier_and_keep_bound_tunnel(m7_control,tmp_pa
 
 
 @pytest.mark.parametrize("ingress_error", [False, True])
-def test_g1_tunnel_unknown_does_not_block_verified_writer_stop(m7_control, tmp_path, monkeypatch, ingress_error):
+def test_g1_tunnel_unknown_fails_closed_after_writer_stop(m7_control, tmp_path, monkeypatch, ingress_error):
     from test_windows_installation import g1_legacy_shape
     from test_candidate_store_write_fence import create
     from console_runtime.candidate_store import CandidateStore
@@ -321,20 +366,12 @@ def test_g1_tunnel_unknown_does_not_block_verified_writer_stop(m7_control, tmp_p
     manager.scheduler.observe=task_observation
     def rejected(*args,**kwargs): raise install.windows.WindowsInstallationError("CROSS_USER_WRITABLE_PATH")
     monkeypatch.setattr(install.windows,"bound_module_origin",rejected)
-    stop=manager.scheduler.stop_instance; denied=[]
-    def attempt_ingress_before_stop(*args):
-        assert manager.read()['guard']['mode']=='WRITE_BLOCKED'
-        with pytest.raises(install.InstallationError,match='PRODUCTION_WRITE_BLOCKED'):
-            create(CandidateStore(path))
-        denied.append(True)
-        stop(*args)
-    manager.scheduler.stop_instance=attempt_ingress_before_stop
-    result=m7_phase(manager,"suppress-writers")
-    assert result["old_writer_gone"] and result["ingress"]["role"]=="UNKNOWN_INGRESS"
-    assert result["ingress"]["provenance_status"]=="UNKNOWN"
-    assert result["ingress"]["stoppable"] is False and result["ingress"]["blocks_writer_quiescence"] is False
-    assert queried.count("EMH-MCP-Tunnel")==1  # Diagnostic after accounting only.
-    assert len(world.stop_calls)==1 and tasks["EMH-MCP-Tunnel"]["enabled"] and denied==[True]
+    code = ("TUNNEL_OBSERVATION_UNAVAILABLE" if ingress_error
+            else "TUNNEL_TASK_IDENTITY_UNKNOWN")
+    with pytest.raises(install.InstallationError, match=code):
+        m7_phase(manager,"suppress-writers")
+    assert queried.count("EMH-MCP-Tunnel")==1
+    assert not tasks["EMH-MCP-Tunnel"].get("identity")
     assert path.read_bytes()==original
 
 
@@ -710,7 +747,11 @@ def test_m7_suppression_cold_migration_and_phase_skips(m7_control, monkeypatch):
     assert m7_phase(manager, "recover-cold")["application_start"] is False
     assert manager.plan()["effect_classification"] == "BEFORE_MATCH"
     assert m7_phase(manager, "migrate-controller-task")["enabled"] is False
-    assert calls[-1] == ("register", "ISOLATED-TASK", False)
+    assert calls[-3:] == [
+        ("register", "ISOLATED-TASK", False),
+        ("register", install.CONSOLE_TASK, False),
+        ("register", install.TUNNEL_TASK, False),
+    ]
     assert manager.read()["pending"]["id"] == proposal["operation_id"]
     assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
 

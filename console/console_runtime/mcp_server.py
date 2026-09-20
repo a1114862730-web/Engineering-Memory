@@ -78,6 +78,7 @@ from .transport_auth import (
     VerifiedPrincipalAccessToken, normalize_external_issuer,
     normalize_resource, validate_auth_mode,
 )
+from . import generation_convergence as generations
 from .transport_principal_bindings import (
     TransportPrincipalBindingError, TransportPrincipalBindings,
 )
@@ -1687,7 +1688,56 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
 
     def authenticated_call(tool_name, ctx, invoke, *, project_id=None,
                            require_membership=False, allow_sole_binding=False,
-                           invoke_with_project=False, observation=False, read=False):
+                           invoke_with_project=False, observation=False, read=False,
+                           production_write=False):
+        if production_write:
+            original = invoke
+
+            def invoke(*args):
+                active = generations.runtime_contract()
+                if active is not None:
+                    from .installation import Installation, VERSION_V2
+                    manager = Installation()
+                    record = manager.read()
+                    if (not record or record.get("version") != VERSION_V2
+                            or not isinstance(record.get("guard"), dict)
+                            or record["guard"].get("generation") is None):
+                        raise GatewayError(
+                            "PRODUCTION_GENERATION_NOT_CONVERGED",
+                            "production carrier generation contract is unavailable")
+                    selected_manifest = record["current"]["artifact"][
+                        "manifest_sha256"]
+                    host_contract = record["guard"]["generation"]
+                    if (record["guard"].get("mode") != "V2_WRITABLE"
+                            or active["runtime_manifest_sha256"] != selected_manifest
+                            or host_contract.get("artifact_contract")
+                            != active["artifact_contract"]):
+                        raise GatewayError(
+                            "PRODUCTION_GENERATION_NOT_CONVERGED",
+                            "resident Gateway is not the selected generation")
+                    status = manager.production_generation_status(record)
+                    if status.get("status") != "CONVERGED":
+                        raise GatewayError(
+                            "PRODUCTION_GENERATION_NOT_CONVERGED",
+                            "production carriers are not converged",
+                            details={"generation_status": status.get("status"),
+                                     "generation_reason": status.get("reason_code")})
+                    try:
+                        headers = ctx.request_context.request.headers
+                    except (AttributeError, ValueError):
+                        headers = {}
+                    attestation = generations.attestation_from_headers(headers)
+                    admission = generations.classify_external_ingress(
+                        artifact_contract=active["artifact_contract"],
+                        selected_manifest_sha256=selected_manifest,
+                        attestation=attestation)
+                    if not admission["production_write_ingress_allowed"]:
+                        raise GatewayError(
+                            "PRODUCTION_INGRESS_GENERATION_REJECTED",
+                            "external carrier generation is not admitted",
+                            details={"compatible": admission["compatible"],
+                                     "reason_code": admission["reason_code"]})
+                return original(*args)
         return _authenticated_call(
             tool_name, observation_gateway if observation else read_gateway if read else gateway,
             ctx, invoke, project_id=project_id,
@@ -1853,7 +1903,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             lambda actor: gateway.memory_work(
                 action=action, request=request, transport_actor=actor),
             project_id=_candidate_project_id(gateway, request),
-            require_membership=True)
+            require_membership=True,
+            production_write=action not in ("list", "inspect"))
 
     @mcp.tool(
         name="emh_submit_engineering_receipt", structured_output=True,
@@ -1874,7 +1925,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         return authenticated_call(
             "emh_submit_engineering_receipt", ctx,
             lambda actor: submit_receipt_input(
-                gateway, receipt, transport="MCP", transport_actor=actor))
+                gateway, receipt, transport="MCP", transport_actor=actor),
+            production_write=True)
 
     @mcp.tool(
         name="emh_relation_work", structured_output=True,
@@ -1892,7 +1944,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             lambda actor: gateway.relation_work(
                 action=action, request=request, transport_actor=actor),
             project_id=_relation_project_id(gateway, request),
-            require_membership=True)
+            require_membership=True, production_write=action != "inspect")
 
     @mcp.tool(
         name="emh_inspect", structured_output=True,

@@ -20,6 +20,7 @@ import threading
 
 from runtime.writer_lock import WriterLock, WriterAlreadyActiveError
 from . import artifact_verification as artifacts
+from . import generation_convergence as generations
 from . import windows_installation as windows
 from . import writer_cohort as writers
 from .distribution import DistributionRoots, standard_discovery_locator_path
@@ -31,6 +32,8 @@ WRITE_MODES = frozenset(("V2_WRITABLE", "WRITE_BLOCKED", "LEGACY_ACTIVE", "RECOV
 RECORD = "selection.json"
 RUNTIME_RECORD = "incarnation.json"
 TASK = "EMH-MCP-Gateway"
+CONSOLE_TASK = "EMH-Console-Selected"
+TUNNEL_TASK = "EMH-MCP-Tunnel-Selected"
 RUNTIME_RECORD_V2 = "controller-child.json"
 LAUNCH_INTENT = "launch-intent.json"
 ROLLOUT_STAGES = frozenset(("guard_prepared", "writers_suppressed", "writer_suppression_pending", "cold_pending_reboot",
@@ -145,7 +148,7 @@ def validate_rollout(pending):
     if not isinstance(details, dict) or set(details) - {
             "boot_before", "boot_after", "source_root", "task_before", "task_target",
             "suppressed", "first_write", "legacy_runtime", "execution_card", "old_artifact",
-            "rollback_prepared", "writer_cohort"}:
+            "rollback_prepared", "writer_cohort", "tunnel"}:
         raise InstallationError("CONTROL_ROLLOUT_INVALID")
     if "writer_cohort" in details:
         try:
@@ -160,6 +163,22 @@ def validate_rollout(pending):
             raise InstallationError(str(exc)) from exc
     if pending["stage"] == "writer_suppression_pending" and "writer_cohort" not in details:
         raise InstallationError("WRITER_INTENT_REQUIRED")
+    if "tunnel" in details:
+        tunnel = details["tunnel"]
+        if (not isinstance(tunnel, dict) or set(tunnel) != {
+                "profile", "runtime_key_file", "actor_credential_target",
+                "run_dir", "external_dependencies"}
+                or any(not isinstance(tunnel[key], str) or not tunnel[key]
+                       for key in ("profile", "runtime_key_file",
+                                   "actor_credential_target", "run_dir"))
+                or any(not Path(tunnel[key]).is_absolute()
+                       for key in ("runtime_key_file", "run_dir"))):
+            raise InstallationError("TUNNEL_GENERATION_CONTRACT_INVALID")
+        try:
+            generations.validate_external_dependencies(
+                tunnel["external_dependencies"])
+        except generations.GenerationConvergenceError as exc:
+            raise InstallationError(exc.code) from exc
     permit = details.get("first_write")
     if permit is not None:
         if (not isinstance(permit, dict) or set(permit) != {"rollout_operation_id",
@@ -397,11 +416,32 @@ def candidate_mutation_context(path):
 
 def validate_guard(record):
     guard = record["guard"]
-    if (not isinstance(guard, dict) or set(guard) != {
-            "controller", "production", "mode", "revision", "operation"}
+    if (not isinstance(guard, dict) or set(guard) not in ({
+            "controller", "production", "mode", "revision", "operation"}, {
+            "controller", "production", "mode", "revision", "operation", "generation"})
             or guard["mode"] not in WRITE_MODES or type(guard["revision"]) is not int
             or guard["revision"] < 1 or record["current"] is None):
         raise InstallationError("CONTROL_GUARD_INVALID")
+    if "generation" in guard:
+        try:
+            generations.validate_host_contract(guard["generation"])
+        except generations.GenerationConvergenceError as exc:
+            raise InstallationError(exc.code) from exc
+        pending = record.get("pending")
+        bound = (pending["target"] if isinstance(pending, dict)
+                 and pending.get("kind") == "rollout" else record["current"])
+        gateway_identity = (pending["retirement"].get("task_target")
+            if isinstance(pending, dict) and pending.get("kind") == "rollout"
+            else guard["controller"]["task_identity"])
+        if guard["mode"] != "LEGACY_ACTIVE" and (
+                guard["generation"]["selected_manifest_sha256"]
+                != bound["artifact"]["manifest_sha256"]
+                or guard["generation"]["controller_artifact"]
+                != guard["controller"]["artifact"]
+                or guard["generation"]["tasks"]["gateway"] != {
+                    "name": guard["controller"]["task_name"],
+                    "identity": gateway_identity}):
+            raise InstallationError("PRODUCTION_GENERATION_BINDING_CONFLICT")
     validate_selection(guard["controller"])
     if guard["production"] != production_binding(record["current"]):
         raise InstallationError("PRODUCTION_BINDING_CONFLICT")
@@ -687,7 +727,7 @@ class Installation:
 
     def prepare_v2_rollout(self, *, operation_id, expected_v1_sha256, expected_selection_id,
                            old_artifact, controller_artifact, application_artifact,
-                           production, source_root, execution_card):
+                           production, source_root, execution_card, tunnel):
         if not _identifier(operation_id):
             raise InstallationError("ROLLOUT_OPERATION_IDENTITY_REQUIRED")
         with self.locked():  # Deliberately no runtime-owner: old V1 may still own it.
@@ -717,15 +757,35 @@ class Installation:
                 raise InstallationError("V2_APPLICATION_REQUIRED")
             xml = self._xml(controller)
             target_identity = self.scheduler.plan(xml)["identity"]
+            console_identity = self.scheduler.plan(self._console_xml(application))["identity"]
+            tunnel_identity = self.scheduler.plan(
+                self._tunnel_xml(application, tunnel))["identity"]
+            legacy_tasks = {name: (self.scheduler.observe(name) or {}).get("identity")
+                for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart",
+                             "EMH-MCP-Tunnel")}
+            try:
+                generation = self._generation_contract(application,
+                    controller_artifact=controller["artifact"], tasks={
+                        "gateway": {"name": application["task_name"],
+                                    "identity": target_identity},
+                        "console": {"name": CONSOLE_TASK,
+                                    "identity": console_identity},
+                        "tunnel": {"name": TUNNEL_TASK,
+                                   "identity": tunnel_identity},
+                    }, tunnel=tunnel, legacy_tasks=legacy_tasks)
+            except generations.GenerationConvergenceError as exc:
+                raise InstallationError(exc.code) from exc
             record["version"] = VERSION_V2
             record["guard"] = {"controller": controller, "production": production_binding(before),
-                "mode": "WRITE_BLOCKED", "revision": 1, "operation": None}
+                "mode": "WRITE_BLOCKED", "revision": 1, "operation": None,
+                "generation": generation}
             record["pending"] = {"id": operation_id, "kind": "rollout", "stage": "guard_prepared",
                 "before": before, "target": application, "retirement": {
                     "boot_before": windows.boot_identity(), "source_root": source_root,
                     "task_before": before["task_identity"], "task_target": target_identity,
                     "suppressed": {}, "legacy_runtime": read_record(self.root / RUNTIME_RECORD),
-                    "execution_card": execution_card, "old_artifact": old_artifact}}
+                    "execution_card": execution_card, "old_artifact": old_artifact,
+                    "tunnel": copy.deepcopy(tunnel)}}
             validate_rollout(record["pending"])
             validate_guard(record)
             self.save(record)
@@ -780,10 +840,12 @@ class Installation:
             if physical in ("PARTIAL_TAIL", "CORRUPT", "LEGACY_NONCANONICAL_FINAL_ROW"):
                 effect, action = "BLOCKED_BY_PHYSICAL_STORE", None
         runtime, health = None, None
+        convergence = self.production_generation_status(record)
         ready_g3 = False
         if stage == "waiting_g3":
             runtime = self.observe_v2(record)
-            if runtime["status"] == "RUNNING" and guard["mode"] == "V2_WRITABLE":
+            if (runtime["status"] == "RUNNING" and guard["mode"] == "V2_WRITABLE"
+                    and convergence["status"] == "CONVERGED"):
                 try:
                     health = self._rollout_health(record)
                     ready_g3 = action == "admit-first-write" and self.read() == record
@@ -799,6 +861,7 @@ class Installation:
             "effect_classification": effect, "allowed_next_action": action,
             "physical_store": observe_store(guard["production"]["path"]),
             "runtime": runtime, "health": health,
+            "production_generation": convergence,
             "candidate_writes": "REQUEST_BOUND_ONLY" if stage == "first_write_attempt_bound"
                 and guard["mode"] == "V2_WRITABLE" else "DENIED",
             "task_definition": {"before": pending["retirement"].get("task_before"),
@@ -941,6 +1004,21 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("EXACT_B9C_ARTIFACT_REQUIRED")
         return old
 
+    def _require_rollback_generation_closure(self, old):
+        """OLD_B stays addressable, but Gateway-only rollback is not success."""
+        manifest = artifacts.verify_directory(_roots(old).install_root,
+            manifest_sha256=old["artifact"]["manifest_sha256"])
+        try:
+            generations.validate_artifact_contract(
+                manifest.get("production_generation_contract"))
+        except generations.GenerationConvergenceError as exc:
+            raise InstallationError(
+                "ROLLBACK_CROSS_CARRIER_CLOSURE_NOT_PROVEN") from exc
+        # A first-party artifact contract alone does not prove restored Console,
+        # Tunnel, resident, restart or external-ingress identities.  A future
+        # rollback operation must supply and prove its complete host contract.
+        raise InstallationError("ROLLBACK_CROSS_CARRIER_CLOSURE_NOT_PROVEN")
+
     def _rollback_rollout(self, record):
         from . import candidate_store_maintenance as maintenance
         pending, guard = record["pending"], record["guard"]
@@ -949,6 +1027,12 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("ROLLBACK_REQUIRES_STOPPED_BLOCKED")
         self._assert_no_runtime_owner()
         old = self._legacy_rollback_target(pending, guard)
+        self._require_rollback_generation_closure(old)
+        # A proven rollback must publish its own cross-carrier contract.  The
+        # selected target contract can never be retained as a false legacy
+        # claim.  Current OLD_B has no such proof, so the production path raises
+        # above and never reaches this compatibility cleanup.
+        guard.pop("generation", None)
         path = Path(guard["production"]["path"])
         try:
             if guard["mode"] == "RECOVERY_REQUIRED" and pending["stage"] != "rollback_prepared":
@@ -1227,6 +1311,37 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     or bool(fresh) != bool(actual)):
                 raise InstallationError("TASK_OWNERSHIP_CONFLICT")
 
+        # Tunnel is an ingress carrier rather than a Candidate writer.  It is
+        # nevertheless part of the generation boundary and must be quiesced
+        # under an exact Task identity before a successor can be admitted.
+        name = "EMH-MCP-Tunnel"
+        try:
+            tunnel_task = self.scheduler.observe(name)
+        except Exception as exc:
+            raise InstallationError("TUNNEL_OBSERVATION_UNAVAILABLE") from exc
+        tunnel_identity = tunnel_task and tunnel_task.get("identity")
+        if tunnel_task and not artifacts.valid_digest(tunnel_identity):
+            raise InstallationError("TUNNEL_TASK_IDENTITY_UNKNOWN")
+        if (name in details["suppressed"]
+                and details["suppressed"][name] != tunnel_identity):
+            raise InstallationError("TUNNEL_TASK_OWNERSHIP_CONFLICT")
+        if name not in details["suppressed"]:
+            details["suppressed"][name] = tunnel_identity
+            self._writer_checkpoint(record)
+        if tunnel_task and tunnel_task["enabled"]:
+            self.scheduler.enable(name, tunnel_identity, False)
+        for instance in (tunnel_task or {}).get("instances", []):
+            self.scheduler.stop_instance(name, tunnel_identity, instance["guid"])
+        if not _wait(lambda: not (self.scheduler.observe(name) or {}).get(
+                "instances"), 5):
+            raise InstallationError("TUNNEL_EXIT_NOT_CONFIRMED_NO_FORCE_FALLBACK")
+        tunnel_after = self.scheduler.observe(name)
+        if (tunnel_after and (tunnel_after["identity"] != tunnel_identity
+                or tunnel_after["enabled"] or tunnel_after["instances"]
+                or tunnel_after["state"] in (2, 4))
+                or bool(tunnel_after) != bool(tunnel_task)):
+            raise InstallationError("TUNNEL_TASK_OWNERSHIP_CONFLICT")
+
         for item in state["members"]:
             declaration = item["declaration"]
             fresh = scan()
@@ -1285,7 +1400,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         boot = windows.boot_identity()
         if boot == details["boot_before"]:
             raise InstallationError("NEW_BOOT_REQUIRED")
-        for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart", record["current"]["task_name"]):
+        for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart",
+                     "EMH-MCP-Tunnel", record["current"]["task_name"]):
             actual = self.scheduler.observe(name)
             captured = details["suppressed"].get(name)
             if captured is None and actual is not None or captured is not None and (
@@ -1376,6 +1492,29 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 after = self.scheduler.observe(record["current"]["task_name"])
                 if windows.task_migration_effect(after, details["task_before"], details["task_target"]) != "TARGET_MATCH":
                     raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+                successor_xml = {
+                    CONSOLE_TASK: self._console_xml(pending["target"]),
+                    TUNNEL_TASK: self._tunnel_xml(
+                        pending["target"], details["tunnel"]),
+                }
+                successor_roles = {CONSOLE_TASK: "console", TUNNEL_TASK: "tunnel"}
+                for name, target_xml in successor_xml.items():
+                    expected = guard["generation"]["tasks"][
+                        successor_roles[name]]["identity"]
+                    if self.scheduler.plan(target_xml)["identity"] != expected:
+                        raise InstallationError("GENERATION_TASK_TARGET_CHANGED")
+                    existing = self.scheduler.observe(name)
+                    if existing is None:
+                        self.scheduler.register(name, target_xml,
+                                                expected_identity=None)
+                    elif (existing["identity"] != expected or existing["enabled"]
+                          or existing["instances"] or existing["state"] in (2, 4)):
+                        raise InstallationError("GENERATION_TASK_OWNERSHIP_CONFLICT")
+                    installed = self.scheduler.observe(name)
+                    if (not installed or installed["identity"] != expected
+                            or installed["enabled"] or installed["instances"]
+                            or installed["state"] in (2, 4)):
+                        raise InstallationError("GENERATION_TASK_OWNERSHIP_CONFLICT")
                 for selection in (guard["controller"], record["current"], pending["target"]):
                     selection["task_identity"] = details["task_target"]
                 pending["stage"] = "controller_task_migrated"
@@ -1386,14 +1525,22 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 self._assert_no_runtime_owner()
                 if windows.boot_identity() != details.get("boot_after"):
                     raise InstallationError("COLD_BOOT_BINDING_CHANGED")
-                for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart", record["current"]["task_name"]):
+                for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart",
+                             "EMH-MCP-Tunnel", record["current"]["task_name"]):
                     task = self.scheduler.observe(name)
                     identity = (details["task_target"] if name == record["current"]["task_name"]
                                 else details["suppressed"].get(name))
                     if identity is None and task is not None or identity is not None and (
                             not task or task["identity"] != identity or task["enabled"]
-                            or task["instances"] or task["state"] in (2, 4)):
+                             or task["instances"] or task["state"] in (2, 4)):
                         raise InstallationError("ACTIVATION_TASK_BINDING_CHANGED")
+                for role in ("console", "tunnel"):
+                    expected = guard["generation"]["tasks"][role]
+                    task = self.scheduler.observe(expected["name"])
+                    if (not task or task["identity"] != expected["identity"]
+                            or task["enabled"] or task["instances"]
+                            or task["state"] in (2, 4)):
+                        raise InstallationError("ACTIVATION_SUCCESSOR_NOT_READY")
                 if (any(windows.cold_listener_pids(port) for port in {8787, 8790, record["current"]["port"]})
                         or any(member.blocking for member in self._writer_cohort(record))):
                     raise InstallationError("ACTIVATION_WRITER_RESIDUE")
@@ -1409,7 +1556,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     self.save(record)
             elif phase == "admit-first-write":
                 if (not artifacts.valid_digest(request_fingerprint)
-                        or self.observe_v2(record)["status"] != "RUNNING"):
+                        or self.observe_v2(record)["status"] != "RUNNING"
+                        or self.production_generation_status(record)["status"]
+                        != "CONVERGED"):
                     raise InstallationError("FIRST_WRITE_READINESS_REQUIRED")
                 self._rollout_health(record)
                 with self.store_exclusive(record, first_write=True):
@@ -1428,6 +1577,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 pending["stage"] = "containment"
                 guard["revision"] += 1
                 self.save(record)
+                self._quiesce_successor_carriers(record)
                 controller = guard["controller"]
                 self.scheduler.enable(controller["task_name"], controller["task_identity"], False)
                 observed = self.scheduler.observe(controller["task_name"])
@@ -1441,8 +1591,15 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             controller = record["guard"]["controller"]
             self.scheduler.enable(controller["task_name"], controller["task_identity"], True)
             self.scheduler.start(controller["task_name"], controller["task_identity"])
+            for role in ("console", "tunnel"):
+                task = record["guard"]["generation"]["tasks"][role]
+                self.scheduler.enable(task["name"], task["identity"], True)
+                self.scheduler.start(task["name"], task["identity"])
             if not _wait(lambda: self._rollout(operation_id)["pending"]["stage"] == "waiting_g3", 30):
                 raise InstallationError("G3_READINESS_NOT_PROVEN")
+            if not _wait(lambda: self.production_generation_status(
+                    self._rollout(operation_id))["status"] == "CONVERGED", 30):
+                raise InstallationError("PRODUCTION_GENERATION_NOT_CONVERGED")
             return self.rollout_report(self._rollout(operation_id))
         if phase == "contain":
             with self.store_exclusive(record):
@@ -1766,6 +1923,102 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             self._retained_owner(self._runtime_owner, self._controller_identity)
         return observe_controller_child(self, record, launch_readiness=launch_readiness)
 
+    def production_generation_status(self, record=None):
+        """Fresh resident and restart-target proof for every production carrier."""
+        record = self.read() if record is None else record
+        guard = record and record.get("guard")
+        contract = guard and guard.get("generation")
+        if contract is None:
+            return {"status": "NOT_READY",
+                    "reason_code": "PRODUCTION_GENERATION_CONTRACT_MISSING",
+                    "selected_generation": None, "carriers": {}}
+        try:
+            generations.validate_host_contract(contract)
+        except generations.GenerationConvergenceError as exc:
+            return {"status": "NOT_READY", "reason_code": exc.code,
+                    "selected_generation": None, "carriers": {}}
+        generation = contract["generation_id"]
+        application_on_disk = controller_on_disk = False
+        try:
+            application = record["current"]
+            controller = guard["controller"]
+            self._verify(application)
+            self._verify(controller)
+            application_on_disk = (
+                application["artifact"]["manifest_sha256"]
+                == contract["selected_manifest_sha256"])
+            controller_on_disk = (
+                controller["artifact"] == contract["controller_artifact"])
+        except (InstallationError, KeyError, OSError, ValueError, TypeError):
+            pass
+        observations = {}
+        for role in ("gateway", "console", "tunnel"):
+            expected = contract["tasks"][role]
+            try:
+                task = self.scheduler.observe(expected["name"])
+            except Exception:
+                task = None
+            exact = bool(task and task.get("identity") == expected["identity"])
+            disk_exact = (application_on_disk and
+                          (role != "gateway" or controller_on_disk))
+            running = bool(exact and task.get("enabled") is True
+                           and task.get("state") == 4 and task.get("instances")
+                           and disk_exact)
+            observations[role] = {
+                "successor_present": task is not None,
+                "task_name": expected["name"] if exact else None,
+                "task_identity": task.get("identity") if task else None,
+                "restart_generation": generation if exact and disk_exact else None,
+                "resident_generation": generation if running else None,
+                "enabled": bool(task and task.get("enabled")),
+                "running": running,
+            }
+        try:
+            gateway_running = self.observe_v2(record)["status"] == "RUNNING"
+        except Exception:
+            gateway_running = False
+        if not gateway_running:
+            observations["gateway"].update(
+                resident_generation=None, running=False)
+        observations["tunnel"]["external_dependencies"] = \
+            generations.observe_external_dependencies(
+                contract["tunnel_dependencies"])
+        legacy_disabled = True
+        for name, identity in contract["legacy_tasks"].items():
+            try:
+                task = self.scheduler.observe(name)
+            except Exception:
+                legacy_disabled = False
+                continue
+            if ((identity is None and task is not None) or identity is not None and (
+                    not task or task.get("identity") != identity
+                    or task.get("enabled") or task.get("instances")
+                    or task.get("state") in (2, 4))):
+                legacy_disabled = False
+        observations["legacy_lifecycle_disabled"] = legacy_disabled
+        return generations.evaluate_convergence(contract, observations)
+
+    def _quiesce_successor_carriers(self, record):
+        contract = record["guard"].get("generation")
+        if contract is None:
+            return
+        for role in ("console", "tunnel"):
+            expected = contract["tasks"][role]
+            task = self.scheduler.observe(expected["name"])
+            if task is None:
+                continue
+            if task.get("identity") != expected["identity"]:
+                raise InstallationError("GENERATION_TASK_OWNERSHIP_CONFLICT")
+            if task.get("enabled"):
+                self.scheduler.enable(expected["name"], expected["identity"], False)
+            for instance in task.get("instances", []):
+                self.scheduler.stop_instance(
+                    expected["name"], expected["identity"], instance["guid"])
+            if not _wait(lambda name=expected["name"]: not (
+                    self.scheduler.observe(name) or {}).get("instances"), 5):
+                raise InstallationError(
+                    "GENERATION_CARRIER_EXIT_NOT_CONFIRMED_NO_FORCE_FALLBACK")
+
     def recover_control(self, *, expected_operation_id, expected_revision=None, expected_control_sha256=None):
         """Control-only recovery cannot borrow another controller's ownership."""
         with self.locked():
@@ -1792,7 +2045,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     raise InstallationError("UNKNOWN_RESIDUE")
                 if pending["kind"] == "rollout":
                     details = pending["retirement"]
-                    for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart"):
+                    for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart",
+                                 "EMH-MCP-Tunnel"):
                         observed = self.scheduler.observe(name)
                         expected = details["suppressed"].get(name)
                         if ((expected is None and observed is not None) or expected is not None and (
@@ -1859,6 +2113,52 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                        "--control-root", str(self.root),
                        "--selection-id", selection["selection_id"]])
 
+    def _console_xml(self, selection):
+        from .gateway_lifecycle import _task_xml
+        roots = _roots(selection)
+        return _task_xml(user=windows.current_sid(),
+            pythonw=roots.install_root / "pythonw.exe",
+            working_directory=roots.install_root, enabled=False,
+            arguments=["-I", "-B", "-m", "console_runtime.server",
+                "--host", "127.0.0.1", "--port", "8787",
+                "--canonical-root", str(roots.data_root / "canonical-main"),
+                "--run-dir", str(roots.runtime_root),
+                "--readmodel-dir", str(
+                    roots.data_root / "readmodel" / "generated-v0.1"),
+                "--no-static"])
+
+    def _tunnel_xml(self, selection, tunnel):
+        from .gateway_lifecycle import _task_xml
+        if not isinstance(tunnel, dict):
+            raise InstallationError("TUNNEL_GENERATION_CONTRACT_INVALID")
+        try:
+            dependencies = generations.validate_external_dependencies(
+                tunnel.get("external_dependencies"))
+        except generations.GenerationConvergenceError as exc:
+            raise InstallationError(exc.code) from exc
+        required = {"profile", "runtime_key_file", "actor_credential_target",
+                    "run_dir", "external_dependencies"}
+        if (set(tunnel) != required
+                or any(not isinstance(tunnel[key], str) or not tunnel[key]
+                       for key in required - {"external_dependencies"})):
+            raise InstallationError("TUNNEL_GENERATION_CONTRACT_INVALID")
+        roots = _roots(selection)
+        client = next(item for item in dependencies
+                      if item["name"] == "tunnel-client")
+        arguments = ["-I", "-B", "-m", "console_runtime.tunnel_resident",
+            "--tunnel-client", client["locator"], "--profile", tunnel["profile"],
+            "--runtime-key-file", tunnel["runtime_key_file"],
+            "--actor-credential-target", tunnel["actor_credential_target"],
+            "--run-dir", tunnel["run_dir"]]
+        for dependency in dependencies:
+            arguments.extend(["--external-dependency", json.dumps(
+                dependency, ensure_ascii=True, sort_keys=True,
+                separators=(",", ":"))])
+        return _task_xml(user=windows.current_sid(),
+            pythonw=roots.install_root / "pythonw.exe",
+            working_directory=roots.install_root, enabled=False,
+            arguments=arguments)
+
     def _verify(self, selection):
         roots = _roots(selection)
         with windows.path_guard(roots.install_root):
@@ -1867,6 +2167,19 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             self._verify_protocol(manifest)
         if roots.resource_root != roots.install_root:
             raise InstallationError("UNVERIFIED_RESOURCE_ROOT")
+
+    def _generation_contract(self, selection, *, controller_artifact, tasks,
+                             tunnel, legacy_tasks):
+        manifest = artifacts.verify_directory(
+            _roots(selection).install_root,
+            manifest_sha256=selection["artifact"]["manifest_sha256"])
+        return generations.build_host_contract(
+            artifact_contract=manifest.get("production_generation_contract"),
+            selected_manifest_sha256=selection["artifact"]["manifest_sha256"],
+            controller_artifact=controller_artifact,
+            tasks=tasks,
+            tunnel_dependencies=tunnel.get("external_dependencies"),
+            legacy_tasks=legacy_tasks)
 
     @staticmethod
     def _verify_protocol(manifest):

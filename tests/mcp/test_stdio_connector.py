@@ -129,6 +129,13 @@ def test_real_http_leg_forwards_exact_twelve_tool_surface_and_protected_call():
         streamable_http_path="/mcp", json_response=True, stateless_http=True)
     names = ["emh_actor_context", "synthetic_protected"] + [
         "dynamic_%02d" % index for index in range(10)]
+    attestation = {"status": "ATTESTED",
+        "protocol": "EMH_EXTERNAL_INGRESS_ATTESTATION_V1",
+        "carrier_generation": "1" * 64,
+        "runtime_manifest_sha256": "2" * 64,
+        "source_commit": "3" * 64, "source_tree": "4" * 64,
+        "application_identity_sha256": "5" * 64}
+    received_attestations = []
 
     def register(name):
         async def handler(
@@ -137,6 +144,11 @@ def test_real_http_leg_forwards_exact_twelve_tool_surface_and_protected_call():
                 client: str | None = None) -> dict[str, object]:
             authorization = ctx.request_context.request.headers.get(
                 "authorization")
+            received_attestations.append({name: ctx.request_context.request.headers.get(name)
+                for name in (
+                    "x-emh-carrier-generation", "x-emh-ingress-contract",
+                    "x-emh-runtime-manifest-sha256", "x-emh-source-commit",
+                    "x-emh-source-tree", "x-emh-application-identity-sha256")})
             if authorization != "Bearer SYNTHETIC_OPAQUE_VALUE":
                 return {"status": "ACTOR_CREDENTIAL_INVALID", "result": {}}
             if name == "emh_actor_context":
@@ -185,7 +197,8 @@ def test_real_http_leg_forwards_exact_twelve_tool_surface_and_protected_call():
     async def scenario():
         proxy = GatewayProxy(
             endpoint="http://127.0.0.1:%d/mcp" % port,
-            credential="SYNTHETIC_OPAQUE_VALUE", profile=PROFILE)
+            credential="SYNTHETIC_OPAQUE_VALUE", profile=PROFILE,
+            carrier_attestation=attestation)
         identity = await proxy.validate_identity()
         listed = await proxy.list_tools()
         called = await proxy.call_tool("synthetic_protected", {
@@ -205,6 +218,10 @@ def test_real_http_leg_forwards_exact_twelve_tool_surface_and_protected_call():
         "status": "READY", "actor_id": "SYNTHETIC_ACTOR",
         "project_id": "project:synthetic"}
     assert len(listed.tools) == 12
+    assert received_attestations
+    assert all(row["x-emh-runtime-manifest-sha256"] == "2" * 64
+               and row["x-emh-carrier-generation"] == "1" * 64
+               for row in received_attestations)
     assert {item.name for item in listed.tools} == set(names)
     assert called.isError is False
     assert called.structuredContent["authenticated_actor"] == (

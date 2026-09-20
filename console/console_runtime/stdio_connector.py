@@ -23,6 +23,9 @@ from .local_connector_profiles import (
     LocalConnectorProfileError, LocalConnectorProfileStore,
     credential_target,
 )
+from .generation_convergence import (
+    attestation_headers, runtime_manifest_attestation,
+)
 from .mcp_server import read_discovery_locator
 from .windows_credentials import (
     WindowsCredentialError, WindowsCredentialManager,
@@ -92,18 +95,23 @@ class GatewayProxy:
     """One fixed credential and locator-bound Gateway; no caller target input."""
 
     def __init__(self, *, endpoint, credential, profile,
-                 http_client_factory=_no_redirect_client):
+                 http_client_factory=_no_redirect_client,
+                 carrier_attestation=None):
         self.endpoint = endpoint
         self.credential = credential
         self.profile = profile
         self.http_client_factory = http_client_factory
+        self.carrier_attestation = (runtime_manifest_attestation()
+                                    if carrier_attestation is None
+                                    else carrier_attestation)
 
     @asynccontextmanager
     async def _session(self):
         try:
             async with streamablehttp_client(
                     self.endpoint,
-                    headers={"Authorization": "Bearer " + self.credential},
+                    headers={"Authorization": "Bearer " + self.credential,
+                             **attestation_headers(self.carrier_attestation)},
                     timeout=30, sse_read_timeout=30,
                     httpx_client_factory=self.http_client_factory) as streams:
                 async with ClientSession(

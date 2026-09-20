@@ -22,6 +22,7 @@
     {"path": "console/console_runtime/distribution.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/gateway_contracts.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/gateway_lifecycle.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/generation_convergence.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/goal_ledger.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/goal_projection.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/handoff_snapshot.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
@@ -49,6 +50,7 @@
     {"path": "console/console_runtime/setup.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/stdio_connector.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/submission_identity.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/tunnel_resident.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/transport_auth.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/transport_principal_bindings.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/write_frontdoor_contract.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
@@ -179,7 +181,7 @@
   "capabilities": [
     "LOCAL_CONSOLE_CORE_WITHOUT_UI_ASSETS", "RECEIPT_PRODUCER", "RECEIPT_GATEWAY",
     "CANONICAL_JOURNAL", "SQLITE_PROJECTION", "FTS5_RECALL", "MCP_GATEWAY", "GATEWAY_LIFECYCLE",
-    "STDIO_CONNECTOR"
+    "STDIO_CONNECTOR", "PRODUCTION_GENERATION_CONVERGENCE", "ARTIFACT_BOUND_TUNNEL_WRAPPER"
   ],
   "limitations": [
     "Private Windows x64 reference-platform candidate only.",

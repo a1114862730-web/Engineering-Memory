@@ -10,6 +10,12 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
+from .generation_convergence import (
+    GenerationConvergenceError, attestation_headers,
+    require_external_dependencies, runtime_manifest_attestation,
+    validate_external_dependencies,
+)
+
 
 DEFAULT_RUNTIME_KEY_FILE = (
     Path.home() / "AppData" / "Roaming" / "tunnel-client" /
@@ -178,14 +184,22 @@ def _terminate_spawned_child(process):
 
 def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                actor_credential_target=DEFAULT_ACTOR_CREDENTIAL_TARGET,
-               doctor=False):
+               external_dependencies=None, doctor=False):
     if not PROFILE_PATTERN.fullmatch(profile or ""):
         raise RuntimeError("tunnel profile is invalid")
     if not CREDENTIAL_TARGET_PATTERN.fullmatch(actor_credential_target or ""):
         raise RuntimeError("actor credential target is invalid")
     executable = Path(tunnel_client).resolve()
-    if not executable.is_file():
-        raise RuntimeError("tunnel-client executable is unavailable")
+    try:
+        dependencies = validate_external_dependencies(external_dependencies)
+        tunnel = next(item for item in dependencies
+                      if item["name"] == "tunnel-client")
+        if executable != Path(tunnel["locator"]).resolve():
+            raise GenerationConvergenceError(
+                "TUNNEL_CLIENT_LOCATOR_MISMATCH")
+        require_external_dependencies(dependencies)
+    except GenerationConvergenceError as exc:
+        raise RuntimeError(exc.code) from exc
     runtime_key = Path(runtime_key_file).resolve()
     expected_runtime_key = DEFAULT_RUNTIME_KEY_FILE.resolve()
     if runtime_key != expected_runtime_key or not runtime_key.is_file():
@@ -210,6 +224,13 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
             "--mcp.discovery-extra-headers",
             "Authorization: env:" + ACTOR_BEARER_ENV,
         ])
+        carrier_headers = attestation_headers(runtime_manifest_attestation())
+        if not carrier_headers:
+            raise RuntimeError("TUNNEL_CARRIER_ATTESTATION_UNAVAILABLE")
+        for name, value in sorted(carrier_headers.items()):
+            command.extend(["--mcp.extra-headers", "%s: %s" % (name, value),
+                            "--mcp.discovery-extra-headers",
+                            "%s: %s" % (name, value)])
         if doctor:
             result = subprocess.run(
                 command,
@@ -248,12 +269,15 @@ def main(argv=None):
     parser.add_argument("--actor-credential-target",
                         default=DEFAULT_ACTOR_CREDENTIAL_TARGET)
     parser.add_argument("--run-dir", required=True)
+    parser.add_argument("--external-dependency", action="append", required=True)
     parser.add_argument("--doctor", action="store_true")
     args = parser.parse_args(argv)
     try:
+        dependencies = [json.loads(item) for item in args.external_dependency]
         code = run_tunnel(args.tunnel_client, args.profile,
                           args.runtime_key_file, args.run_dir,
                           actor_credential_target=args.actor_credential_target,
+                          external_dependencies=dependencies,
                           doctor=args.doctor)
     except Exception as exc:
         _log(args.run_dir, "FAILED", error_code=type(exc).__name__)

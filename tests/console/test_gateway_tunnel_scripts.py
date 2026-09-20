@@ -33,10 +33,31 @@ SECRET = "RUNTIME_KEY_SENTINEL_NOT_A_REAL_CREDENTIAL"
 ACTOR_SECRET = "ACTOR_KEY_SENTINEL_NOT_A_REAL_CREDENTIAL"
 
 
+@pytest.fixture(autouse=True)
+def _generation_attestation(monkeypatch):
+    monkeypatch.setattr(tunnel_resident, "runtime_manifest_attestation", lambda: {
+        "status": "ATTESTED", "protocol": "EMH_EXTERNAL_INGRESS_ATTESTATION_V1",
+        "carrier_generation": "1" * 64, "runtime_manifest_sha256": "2" * 64,
+        "source_commit": "3" * 64, "source_tree": "4" * 64,
+        "application_identity_sha256": "5" * 64})
+
+
 def _fake_client(tmp_path):
     path = tmp_path / "tunnel-client.exe"
     path.write_bytes(b"not executed")
     return path
+
+
+def _dependencies(client):
+    import hashlib
+    return [{"name": "tunnel-client", "locator": str(client.resolve()),
+             "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
+             "version": "fixture", "provenance": "TEST_FIXTURE"}]
+
+
+def _dependency_cli(client):
+    return json.dumps(_dependencies(client)[0], ensure_ascii=True,
+                      sort_keys=True, separators=(",", ":"))
 
 
 def _runtime_key_file(tmp_path, monkeypatch):
@@ -132,11 +153,12 @@ def test_profile_run_injects_credential_only_into_child_environment(
     captured = _capture_run(monkeypatch)
 
     code = tunnel_resident.run_tunnel(
-        client, "local-http", runtime_key, run_dir)
+        client, "local-http", runtime_key, run_dir,
+        external_dependencies=_dependencies(client))
 
     assert code == 0
     assert calls == ["EMH/WEB_CHATGPT"]
-    assert captured["command"] == [
+    assert captured["command"][:10] == [
         str(client.resolve()), "run", "--profile", "local-http",
         "--control-plane.api-key", "file:" + str(runtime_key.resolve()),
         "--mcp.extra-headers",
@@ -144,6 +166,8 @@ def test_profile_run_injects_credential_only_into_child_environment(
         "--mcp.discovery-extra-headers",
         "Authorization: env:EMH_WEB_CHATGPT_BEARER",
     ]
+    assert len(captured["command"][10:]) == 24
+    assert "x-emh-runtime-manifest-sha256: " + "2" * 64 in captured["command"]
     assert SECRET not in repr(captured["command"])
     assert ACTOR_SECRET not in repr(captured["command"])
     assert "CONTROL_PLANE_API_KEY" not in captured["child_env"]
@@ -182,10 +206,11 @@ def test_doctor_uses_official_profile_command_and_silent_process(
     captured = _capture_run(monkeypatch, returncode=7)
 
     code = tunnel_resident.run_tunnel(
-        client, "local-http", runtime_key, tmp_path / "run", doctor=True)
+        client, "local-http", runtime_key, tmp_path / "run",
+        external_dependencies=_dependencies(client), doctor=True)
 
     assert code == 7
-    assert captured["command"] == [
+    assert captured["command"][:11] == [
         str(client.resolve()), "doctor", "--profile", "local-http",
         "--explain", "--control-plane.api-key",
         "file:" + str(runtime_key.resolve()), "--mcp.extra-headers",
@@ -193,6 +218,7 @@ def test_doctor_uses_official_profile_command_and_silent_process(
         "--mcp.discovery-extra-headers",
         "Authorization: env:EMH_WEB_CHATGPT_BEARER",
     ]
+    assert len(captured["command"][11:]) == 24
     assert captured["kwargs"]["stdout"] is subprocess.DEVNULL
     assert captured["kwargs"]["stderr"] is subprocess.DEVNULL
     assert captured["events"] == ["run"]
@@ -288,6 +314,7 @@ def test_resident_job_bind_failure_closes_handle_and_spawns_nothing(
             "--profile", "local-http",
             "--runtime-key-file", str(runtime_key),
             "--run-dir", str(run_dir),
+            "--external-dependency", _dependency_cli(client),
         ])
 
     assert stopped.value.code == 2
@@ -338,7 +365,8 @@ def test_wrapper_shutdown_terminates_and_reaps_spawned_child(
 
     with pytest.raises(KeyboardInterrupt):
         tunnel_resident.run_tunnel(
-            client, "local-http", runtime_key, tmp_path / "run")
+            client, "local-http", runtime_key, tmp_path / "run",
+            external_dependencies=_dependencies(client))
 
     assert events == [
         ("bind",), ("spawn",), ("wait", None), ("terminate",),
@@ -384,7 +412,8 @@ def test_child_hang_escalates_to_bounded_kill(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError, match="wrapper wait failed"):
         tunnel_resident.run_tunnel(
-            client, "local-http", runtime_key, tmp_path / "run")
+            client, "local-http", runtime_key, tmp_path / "run",
+            external_dependencies=_dependencies(client))
 
     timeout = tunnel_resident._CHILD_TERMINATION_TIMEOUT_SECONDS
     assert events == [
@@ -421,7 +450,8 @@ def test_child_cleanup_failure_is_surfaced(tmp_path, monkeypatch):
 
     with pytest.raises(OSError, match="cleanup failed"):
         tunnel_resident.run_tunnel(
-            client, "local-http", runtime_key, tmp_path / "run")
+            client, "local-http", runtime_key, tmp_path / "run",
+            external_dependencies=_dependencies(client))
 
 
 @pytest.mark.parametrize("profile,use_expected_file,actor_target", [
@@ -463,6 +493,7 @@ def test_failure_log_records_error_code_not_secret_message(tmp_path, monkeypatch
             "--runtime-key-file", str(runtime_key),
             "--actor-credential-target", "EMH/WEB_CHATGPT",
             "--run-dir", str(tmp_path / "run"),
+            "--external-dependency", _dependency_cli(client),
         ])
     assert stopped.value.code == 2
     log_text = (tmp_path / "run" / tunnel_resident.LOG_FILE).read_text(

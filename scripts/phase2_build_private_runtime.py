@@ -33,6 +33,10 @@ _APPLICATION_HELPER = Path(__file__).resolve().parents[1] / "console/console_run
 _application_spec = importlib.util.spec_from_file_location("emh_application_artifacts", _APPLICATION_HELPER)
 application_artifacts = importlib.util.module_from_spec(_application_spec)
 _application_spec.loader.exec_module(application_artifacts)
+_GENERATION_HELPER = Path(__file__).resolve().parents[1] / "console/console_runtime/generation_convergence.py"
+_generation_spec = importlib.util.spec_from_file_location("emh_generation_convergence", _GENERATION_HELPER)
+generation_convergence = importlib.util.module_from_spec(_generation_spec)
+_generation_spec.loader.exec_module(generation_convergence)
 
 
 MANIFEST_PATH = "runtime/private_runtime_manifest.json"
@@ -189,7 +193,6 @@ def _validate_source_closure(source_root: Path, commit: str,
     }
     deliberately_excluded = {
         "console/console_runtime/heal_candidate.py",
-        "console/console_runtime/tunnel_resident.py",
     }
     unexpected = sorted(eligible - listed - deliberately_excluded)
     missing = sorted(listed - tracked)
@@ -735,6 +738,10 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
             or _APPLICATION_HELPER.read_bytes() != _git_file(source_root, expected_commit,
                 "console/console_runtime/artifact_verification.py")):
         raise DistributionBuildError("application identity helper source mismatch")
+    if (_GENERATION_HELPER != source_root / "console/console_runtime/generation_convergence.py"
+            or _GENERATION_HELPER.read_bytes() != _git_file(source_root, expected_commit,
+                "console/console_runtime/generation_convergence.py")):
+        raise DistributionBuildError("generation contract helper source mismatch")
     manifest, manifest_raw = load_committed_manifest(source_root, expected_commit)
     _validate_source_closure(source_root, expected_commit, manifest)
     input_dir = Path(input_dir).resolve()
@@ -790,6 +797,13 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
         }
         runtime_manifest.update(_application_extension(source_root, expected_commit,
             manifest, staging, runtime_manifest["files"]))
+        try:
+            runtime_manifest["production_generation_contract"] = \
+                generation_convergence.build_artifact_contract(
+                    source=source, files=runtime_manifest["files"],
+                    application_identity=runtime_manifest["application_identity"])
+        except generation_convergence.GenerationConvergenceError as exc:
+            raise DistributionBuildError(exc.code) from exc
         runtime_manifest_bytes = _json_bytes(runtime_manifest)
         (staging / RUNTIME_MANIFEST_NAME).write_bytes(runtime_manifest_bytes)
         _scan_staging(staging, manifest)
