@@ -65,6 +65,12 @@ def _observations(contract):
     result["tunnel"]["external_dependencies"] = [
         {**item, "status": "MATCH"}
         for item in contract["tunnel_dependencies"]]
+    result["local_cli"] = {
+        "selected_generation": generation,
+        "entrypoint": contract["local_cli"]["entrypoint"],
+        "interpreter": contract["local_cli"]["interpreter"],
+        "write_policy": contract["local_cli"]["write_policy"],
+    }
     result["legacy_lifecycle_disabled"] = True
     return result
 
@@ -92,6 +98,18 @@ def test_gateway_only_counterexample_and_absent_successor_are_not_ready(tmp_path
     assert "CONSOLE_GENERATION_NOT_READY" in status["blockers"]
     assert "TUNNEL_GENERATION_NOT_READY" in status["blockers"]
     assert status["carriers"]["gateway"]["status"] == "MATCH"
+
+
+def test_converged_cannot_omit_request_bound_local_cli_surface(tmp_path):
+    contract = _host_contract(tmp_path)
+    observed = _observations(contract)
+    observed.pop("local_cli")
+
+    status = convergence.evaluate_convergence(contract, observed)
+
+    assert status["status"] == "NOT_READY"
+    assert status["carriers"]["local_cli"]["status"] == "NOT_READY"
+    assert "LOCAL_CLI_GENERATION_NOT_READY" in status["blockers"]
 
 
 @pytest.mark.parametrize("attack", ["old-resident", "old-restart"])
@@ -244,6 +262,10 @@ def test_legacy_disabled_is_independent_from_successor_presence(tmp_path):
 def test_live_installation_status_requires_exact_tasks_residents_and_dependencies(
         tmp_path, monkeypatch):
     contract = _host_contract(tmp_path)
+    selected = tmp_path / "selected"
+    (selected / "console").mkdir(parents=True)
+    (selected / "console" / "emh.py").write_bytes(b"selected cli")
+    (selected / "python.exe").write_bytes(b"selected interpreter")
     tasks = {}
     for role, task in contract["tasks"].items():
         tasks[task["name"]] = {"identity": task["identity"], "enabled": True,
@@ -256,8 +278,13 @@ def test_live_installation_status_requires_exact_tasks_residents_and_dependencie
             observe=lambda name: copy.deepcopy(tasks.get(name))))
     monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "RUNNING"})
     monkeypatch.setattr(manager, "_verify", lambda selection: None)
-    record = {"current": {"artifact": {
-                  "manifest_sha256": contract["selected_manifest_sha256"]}},
+    record = {"current": {"layout": "split_setup", "artifact": {
+                  "manifest_sha256": contract["selected_manifest_sha256"]},
+                  "roots": {"install_root": str(selected),
+                            "resource_root": str(selected),
+                            "data_root": str(tmp_path / "data"),
+                            "runtime_root": str(tmp_path / "run"),
+                            "config_root": str(tmp_path / "config")}},
               "guard": {"controller": {
                   "artifact": contract["controller_artifact"]},
                   "generation": contract}}
@@ -290,5 +317,6 @@ def test_live_status_rejects_selected_artifact_disk_drift(tmp_path, monkeypatch)
     status = manager.production_generation_status(record)
 
     assert status["status"] == "NOT_READY"
-    assert all(carrier["checks"]["restart_generation"] is False
-               for carrier in status["carriers"].values())
+    assert all(status["carriers"][role]["checks"]["restart_generation"] is False
+               for role in ("gateway", "console", "tunnel"))
+    assert status["carriers"]["local_cli"]["status"] == "NOT_READY"

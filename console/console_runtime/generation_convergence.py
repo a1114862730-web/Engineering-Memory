@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
@@ -17,6 +18,16 @@ ARTIFACT_CONTRACT_VERSION = "EMH_PRODUCTION_GENERATION_CONVERGENCE_V1"
 HOST_CONTRACT_VERSION = "EMH_PRODUCTION_CARRIER_HOST_CONTRACT_V1"
 INGRESS_PROTOCOL = "EMH_EXTERNAL_INGRESS_ATTESTATION_V1"
 WRITE_POLICY = "EXACT_SELECTED_RUNTIME_MANIFEST"
+LOCAL_CLI_WRITE_POLICY = "EXACT_SELECTED_RUNTIME_REQUEST_BOUND"
+LOCAL_CLI_ENTRYPOINT = "console/emh.py"
+LOCAL_CLI_INTERPRETER = "python.exe"
+LOCAL_CLI_MODULES = (
+    "console/console_runtime/generation_convergence.py",
+    "console/console_runtime/installation.py",
+    "console/console_runtime/orchestrator.py",
+    "console/console_runtime/receipt_gateway.py",
+    "console/console_runtime/receipt_producer.py",
+)
 
 HEADER_GENERATION = "x-emh-carrier-generation"
 HEADER_PROTOCOL = "x-emh-ingress-contract"
@@ -363,6 +374,11 @@ def build_host_contract(*, artifact_contract, selected_manifest_sha256,
             "write_policy": WRITE_POLICY,
             "accepted_runtime_manifest_sha256": selected_manifest_sha256,
         },
+        "local_cli": {
+            "entrypoint": LOCAL_CLI_ENTRYPOINT,
+            "interpreter": LOCAL_CLI_INTERPRETER,
+            "write_policy": LOCAL_CLI_WRITE_POLICY,
+        },
         "rollback_policy": "FULL_CROSS_CARRIER_CLOSURE_REQUIRED",
     }
 
@@ -370,7 +386,7 @@ def build_host_contract(*, artifact_contract, selected_manifest_sha256,
 def validate_host_contract(value):
     required = {"contract_version", "generation_id", "selected_manifest_sha256",
                 "artifact_contract", "controller_artifact", "tasks", "legacy_tasks", "tunnel_dependencies",
-                "external_ingress", "rollback_policy"}
+                "external_ingress", "local_cli", "rollback_policy"}
     if (not isinstance(value, dict) or set(value) != required
             or value["contract_version"] != HOST_CONTRACT_VERSION
             or value["rollback_policy"] != "FULL_CROSS_CARRIER_CLOSURE_REQUIRED"):
@@ -384,6 +400,87 @@ def validate_host_contract(value):
     if rebuilt != value or value["generation_id"] != rebuilt["generation_id"]:
         raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID")
     return value
+
+
+def _path_key(path):
+    try:
+        return os.path.normcase(os.path.abspath(os.fspath(path)))
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def classify_local_cli_ingress(*, host_contract, selected_manifest_sha256,
+                               convergence_status, selected_install_root,
+                               runtime_contract_value, carrier_root, executable,
+                               launcher, module_origins,
+                               require_cli_launcher=True):
+    """Bind a first-party local CLI request to the exact selected runtime.
+
+    This is deliberately not the external six-header attestation.  The local
+    process must execute the selected private interpreter, selected entrypoint,
+    and selected module origins while the host contract is freshly converged.
+    """
+    try:
+        contract = validate_host_contract(host_contract)
+    except GenerationConvergenceError as exc:
+        return {"production_write_ingress_allowed": False,
+                "reason_code": exc.code,
+                "generation_status": "NOT_READY"}
+    if (not _valid_digest(selected_manifest_sha256)
+            or selected_manifest_sha256 != contract["selected_manifest_sha256"]):
+        return {"production_write_ingress_allowed": False,
+                "reason_code": "CLI_SELECTED_MANIFEST_MISMATCH",
+                "generation_status": "NOT_READY"}
+    status = convergence_status if isinstance(convergence_status, dict) else {}
+    if status.get("status") != "CONVERGED":
+        return {"production_write_ingress_allowed": False,
+                "reason_code": status.get("reason_code") or
+                    "CLI_PRODUCTION_GENERATION_NOT_CONVERGED",
+                "generation_status": status.get("status") or "NOT_READY"}
+    active = runtime_contract_value if isinstance(runtime_contract_value, dict) else {}
+    if (active.get("artifact_contract") != contract["artifact_contract"]
+            or active.get("runtime_manifest_sha256") != selected_manifest_sha256):
+        return {"production_write_ingress_allowed": False,
+                "reason_code": "CLI_RUNTIME_GENERATION_MISMATCH",
+                "generation_status": "NOT_READY"}
+    install_key = _path_key(selected_install_root)
+    carrier_key = _path_key(carrier_root)
+    if install_key is None or carrier_key != install_key:
+        return {"production_write_ingress_allowed": False,
+                "reason_code": "CLI_RUNTIME_ROOT_MISMATCH",
+                "generation_status": "NOT_READY"}
+    expected_executable = _path_key(
+        Path(selected_install_root) / contract["local_cli"]["interpreter"])
+    if _path_key(executable) != expected_executable:
+        return {"production_write_ingress_allowed": False,
+                "reason_code": "CLI_EXECUTABLE_IDENTITY_MISMATCH",
+                "generation_status": "NOT_READY"}
+    expected_launcher = _path_key(
+        Path(selected_install_root) / contract["local_cli"]["entrypoint"])
+    if require_cli_launcher and _path_key(launcher) != expected_launcher:
+        return {"production_write_ingress_allowed": False,
+                "reason_code": "CLI_LAUNCHER_IDENTITY_MISMATCH",
+                "generation_status": "NOT_READY"}
+    if (not isinstance(module_origins, dict)
+            or set(module_origins) != set(LOCAL_CLI_MODULES)):
+        return {"production_write_ingress_allowed": False,
+                "reason_code": "CLI_MODULE_ORIGIN_UNKNOWN",
+                "generation_status": "NOT_READY"}
+    mismatched = sorted(path for path in LOCAL_CLI_MODULES
+                        if _path_key(module_origins[path]) != _path_key(
+                            Path(selected_install_root) / path))
+    if mismatched:
+        return {"production_write_ingress_allowed": False,
+                "reason_code": "CLI_MODULE_ORIGIN_MISMATCH",
+                "generation_status": "NOT_READY",
+                "mismatched_modules": mismatched}
+    return {
+        "production_write_ingress_allowed": True,
+        "reason_code": None,
+        "generation_status": "CONVERGED",
+        "selected_generation": contract["generation_id"],
+        "write_policy": contract["local_cli"]["write_policy"],
+    }
 
 
 def evaluate_convergence(host_contract, observations):
@@ -420,6 +517,22 @@ def evaluate_convergence(host_contract, observations):
         carriers[role] = {"status": status, "checks": checks}
         if status != "MATCH":
             blockers.append(role.upper() + "_GENERATION_NOT_READY")
+    actual_cli = observations.get("local_cli") if isinstance(
+        observations.get("local_cli"), dict) else {}
+    cli_contract = expected["local_cli"]
+    cli_checks = {
+        "selected_generation":
+            actual_cli.get("selected_generation") == generation,
+        "entrypoint": actual_cli.get("entrypoint") == cli_contract["entrypoint"],
+        "interpreter":
+            actual_cli.get("interpreter") == cli_contract["interpreter"],
+        "request_bound_write_policy":
+            actual_cli.get("write_policy") == cli_contract["write_policy"],
+    }
+    cli_status = "MATCH" if all(cli_checks.values()) else "NOT_READY"
+    carriers["local_cli"] = {"status": cli_status, "checks": cli_checks}
+    if cli_status != "MATCH":
+        blockers.append("LOCAL_CLI_GENERATION_NOT_READY")
     legacy_disabled = observations.get("legacy_lifecycle_disabled") is True
     if not legacy_disabled:
         blockers.append("LEGACY_LIFECYCLE_RESIDUE")
@@ -427,6 +540,7 @@ def evaluate_convergence(host_contract, observations):
         "gateway": generation,
         "console": generation,
         "tunnel": generation,
+        "local_cli": generation,
         "external_ingress_contracts": [expected["external_ingress"]],
     }
     return {

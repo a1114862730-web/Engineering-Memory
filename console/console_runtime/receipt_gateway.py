@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +30,8 @@ from .projects import validate_project_worktree
 from .receipt_schema import ReceiptValidationError, normalize_receipt
 from .write_loop import WriteLoopError
 from .installation import (gateway_request_boundary, gateway_attempt_scope,
-                           first_write_request_gate, InstallationError)
+                           first_write_request_gate, InstallationError,
+                           require_local_cli_write_generation)
 
 
 GATEWAY_VERSION = "EMH_RECEIPT_GATEWAY_V1"
@@ -188,6 +190,8 @@ class ReceiptGateway:
         self.run_dir = Path(run_dir)
         self.config_root = Path(config_root or self.run_dir)
         self.readmodel_dir = str(Path(readmodel_dir).resolve())
+        self.candidate_store_path = Path(
+            candidate_store_path or self.run_dir / "candidates.jsonl")
         self.write_loop = write_loop
         self.policy = policy
         self.audit = audit
@@ -261,6 +265,42 @@ class ReceiptGateway:
                 submission_scope=SUBMISSION_SCOPE_PROJECT,
                 transport_actor=None, working_dir=None,
                 _replay_counters=None, _telemetry=None):
+        from . import generation_convergence as generations
+        from . import installation
+        from . import orchestrator
+        from . import receipt_producer
+        try:
+            require_local_cli_write_generation(
+                self.candidate_store_path,
+                carrier_root=Path(__file__).resolve().parents[2],
+                executable=sys.executable,
+                launcher=sys.argv[0],
+                module_origins={
+                    "console/console_runtime/generation_convergence.py":
+                        generations.__file__,
+                    "console/console_runtime/installation.py":
+                        installation.__file__,
+                    "console/console_runtime/orchestrator.py":
+                        orchestrator.__file__,
+                    "console/console_runtime/receipt_gateway.py": __file__,
+                    "console/console_runtime/receipt_producer.py":
+                        receipt_producer.__file__,
+                },
+                require_cli_launcher=str(transport).upper() == "CLI")
+        except InstallationError as exc:
+            body = self._base(
+                transport_status=TRANSPORT_OK,
+                ingestion_status=INGESTION_REJECTED,
+                reason_code=exc.code,
+                receipt=raw_receipt if isinstance(raw_receipt, dict) else None,
+                canonical_effect="NONE",
+                message="production process generation is not admitted")
+            body.update({
+                "candidate_created": False,
+                "generation_status": "NOT_READY",
+                "generation_reason": exc.code,
+            })
+            return body
         submit_started = time.perf_counter()
         telemetry = (_telemetry if _telemetry is not None else {
             "schema_version": "EMH_LOCAL_RECEIPT_TELEMETRY_V1",

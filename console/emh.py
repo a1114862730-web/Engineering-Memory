@@ -82,6 +82,38 @@ def _gateway(**kwargs):
     return OrchestratorGateway(**kwargs)
 
 
+def _requires_cli_generation_admission(args):
+    if args.command in ("remember", "material-batch"):
+        return True
+    if args.command == "candidate":
+        return args.candidate_action in ("prepare", "approve", "reject")
+    if args.command == "relation":
+        return args.relation_action == "confirm-local"
+    return False
+
+
+def _require_cli_generation_admission():
+    from console_runtime import generation_convergence as generations
+    from console_runtime import installation
+    from console_runtime import orchestrator
+    from console_runtime import receipt_gateway
+    from console_runtime import receipt_producer
+    gateway = _gateway()
+    return installation.require_local_cli_write_generation(
+        gateway.candidate_store_path,
+        carrier_root=Path(__file__).resolve().parents[1],
+        executable=sys.executable,
+        launcher=sys.argv[0],
+        module_origins={
+            "console/console_runtime/generation_convergence.py":
+                generations.__file__,
+            "console/console_runtime/installation.py": installation.__file__,
+            "console/console_runtime/orchestrator.py": orchestrator.__file__,
+            "console/console_runtime/receipt_gateway.py": receipt_gateway.__file__,
+            "console/console_runtime/receipt_producer.py": receipt_producer.__file__,
+        })
+
+
 def _transport_bindings():
     from console_runtime.transport_principal_bindings import \
         TransportPrincipalBindings
@@ -1278,6 +1310,19 @@ def main(argv=None):
                 _SELECTED_ROOT_ROUTES = selected_cli_routes(Path(__file__).resolve().parents[1])
             except InstallationError as exc:
                 print(json.dumps({"status": "BLOCKED", "reason_code": exc.code}))
+                return 2
+        if _requires_cli_generation_admission(args):
+            from console_runtime.installation import InstallationError
+            try:
+                _require_cli_generation_admission()
+            except InstallationError as exc:
+                print(json.dumps({
+                    "status": "BLOCKED",
+                    "reason_code": exc.code,
+                    "generation_status": "NOT_READY",
+                    "candidate_created": False,
+                    "canonical_effect": "NONE",
+                }, ensure_ascii=False))
                 return 2
         return args.fn(args)
     finally:

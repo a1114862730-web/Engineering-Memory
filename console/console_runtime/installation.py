@@ -598,6 +598,49 @@ def selected_cli_routes(carrier_root, *, control_root=None):
             data_root=roots.data_root, run_root=roots.runtime_root, config_root=roots.config_root)
 
 
+def require_local_cli_write_generation(path, *, carrier_root, executable,
+                                       launcher, module_origins,
+                                       require_cli_launcher=True):
+    """Require exact selected-generation binding for a production CLI write.
+
+    Isolated TEMP stores remain outside the production Selection contract.  A
+    real production Candidate path must first pass the existing writable guard,
+    then the same live convergence contract used by resident production writes.
+    """
+    context = candidate_mutation_context(path)
+    if context is None:
+        return {"production_write_ingress_allowed": True,
+                "scope": "NON_PRODUCTION_STORE", "reason_code": None}
+    manager = Installation(context["control_root"])
+    with windows.path_guard(manager.root):
+        record = manager.read()
+        if (not record or record.get("version") != VERSION_V2
+                or not isinstance(record.get("guard"), dict)
+                or record["guard"].get("generation") is None
+                or not isinstance(record.get("current"), dict)):
+            raise InstallationError("CLI_GENERATION_CONTRACT_UNAVAILABLE")
+        selected = record["current"]
+        selected_manifest = selected["artifact"]["manifest_sha256"]
+        status = manager.production_generation_status(record)
+        active = generations.runtime_contract(carrier_root)
+        admission = generations.classify_local_cli_ingress(
+            host_contract=record["guard"]["generation"],
+            selected_manifest_sha256=selected_manifest,
+            convergence_status=status,
+            selected_install_root=_roots(selected).install_root,
+            runtime_contract_value=active,
+            carrier_root=carrier_root,
+            executable=executable,
+            launcher=launcher,
+            module_origins=module_origins,
+            require_cli_launcher=require_cli_launcher)
+    if not admission["production_write_ingress_allowed"]:
+        raise InstallationError(admission["reason_code"])
+    return {**admission, "scope": "SELECTED_PRODUCTION_STORE",
+            "selection_id": context["selection_id"],
+            "control_revision": context["revision"]}
+
+
 def _roots(selection):
     values = selection["roots"]
     if not isinstance(values, dict) or set(values) != {"install_root", "resource_root", "data_root", "runtime_root", "config_root"}:
@@ -1939,11 +1982,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     "selected_generation": None, "carriers": {}}
         generation = contract["generation_id"]
         application_on_disk = controller_on_disk = False
+        application_root = None
         try:
             application = record["current"]
             controller = guard["controller"]
             self._verify(application)
             self._verify(controller)
+            application_root = _roots(application).install_root
             application_on_disk = (
                 application["artifact"]["manifest_sha256"]
                 == contract["selected_manifest_sha256"])
@@ -1983,6 +2028,18 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         observations["tunnel"]["external_dependencies"] = \
             generations.observe_external_dependencies(
                 contract["tunnel_dependencies"])
+        local_cli = contract["local_cli"]
+        observations["local_cli"] = {
+            "selected_generation": generation if application_on_disk else None,
+            "entrypoint": (local_cli["entrypoint"] if application_root is not None
+                           and (application_root / local_cli["entrypoint"]).is_file()
+                           else None),
+            "interpreter": (local_cli["interpreter"] if application_root is not None
+                            and (application_root / local_cli["interpreter"]).is_file()
+                            else None),
+            "write_policy": (local_cli["write_policy"]
+                             if application_on_disk else None),
+        }
         legacy_disabled = True
         for name, identity in contract["legacy_tasks"].items():
             try:
