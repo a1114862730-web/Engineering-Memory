@@ -1,0 +1,275 @@
+"""Real MCP production-write generation admission regressions.
+
+Every store and runtime manifest in this module is isolated under pytest's
+temporary root.  The tests exercise build_mcp_server, real tool registration,
+the production-write wrapper, and the real Receipt Gateway.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import anyio
+import httpx
+import pytest
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from console_runtime import generation_convergence as generations
+from console_runtime import installation
+from console_runtime.mcp_server import build_mcp_server
+from tools.sqlite_restore_lab import freeze_seed, receipt_for
+
+
+PROJECT = "project:sandbox-alpha"
+CREDENTIAL = "generation-admission-test-credential-0001"
+REAL_RUNTIME_CONTRACT = generations.runtime_contract
+REAL_ATTESTATION_FROM_HEADERS = generations.attestation_from_headers
+ROLE_PATHS = (
+    "console/console_runtime/installation.py",
+    "console/console_runtime/server.py",
+    "console/console_runtime/resident.py",
+    "console/console_runtime/tunnel_resident.py",
+)
+
+
+def _application_identity():
+    return {
+        "identity_version": "EMH_APPLICATION_SUBTREE_IDENTITY_V1",
+        "file_count": 4,
+        "subtree_sha256": "c" * 64,
+    }
+
+
+def _artifact_contract():
+    files = [
+        {"path": path, "sha256": "%064x" % (index + 1), "size": 10}
+        for index, path in enumerate(ROLE_PATHS)
+    ]
+    return generations.build_artifact_contract(
+        source={
+            "repository": "Engineering-Memory",
+            "commit": "a" * 40,
+            "tree": "b" * 40,
+        },
+        files=files,
+        application_identity=_application_identity(),
+    )
+
+
+def _write_runtime_manifest(root: Path, contract, *, source=None):
+    root.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "source": source if source is not None else contract["source"],
+        "application_identity": _application_identity(),
+        "production_generation_contract": contract,
+    }
+    (root / "runtime-manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True), encoding="utf-8")
+
+
+def _receipt(task):
+    value = receipt_for(task)
+    value["extensions"] = {
+        "observation": {
+            "observed_at": "2026-09-21T00:00:00Z",
+            "target": "generation-admission-fixture",
+            "target_revision": None,
+        }
+    }
+    value["facts"] = [{"fact": "generation admission regression " + task}]
+    return value
+
+
+def _server(root: Path):
+    freeze_seed(root)
+    mcp, gateway = build_mcp_server(
+        canonical_root_dir=str(root / "canonical"),
+        run_dir_path=str(root / "run"),
+        readmodel_dir_path=str(root / "readmodel"),
+        projection_restore_enabled=True,
+    )
+    gateway.actors.register("GENERATION_TEST", credential=CREDENTIAL)
+    gateway.bind_actor_project("GENERATION_TEST", PROJECT)
+    return mcp, gateway
+
+
+def _canonical_snapshot(root: Path):
+    canonical = root / "canonical"
+    return {
+        name: (canonical / name).read_bytes()
+        for name in ("events.jsonl", "journal_head.json", "checkpoint_head.json")
+    }
+
+
+def _call_tool(mcp, name, arguments, *, extra_headers=None):
+    app = mcp.streamable_http_app()
+
+    async def run():
+        async with app.router.lifespan_context(app):
+            headers = {"Authorization": "Bearer " + CREDENTIAL}
+            headers.update(extra_headers or {})
+            async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://127.0.0.1:8790",
+                    headers=headers) as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp",
+                        http_client=http) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        return await session.call_tool(name, arguments)
+
+    return anyio.run(run)
+
+
+def _use_runtime_root(monkeypatch, root):
+    monkeypatch.setattr(
+        generations, "runtime_contract", lambda: REAL_RUNTIME_CONTRACT(root))
+    monkeypatch.setattr(
+        generations, "attestation_from_headers", REAL_ATTESTATION_FROM_HEADERS)
+
+
+def _install_converged_selection(monkeypatch, active):
+    original_installation = installation.Installation
+    artifact_contract = active["artifact_contract"]
+    selected_manifest = active["runtime_manifest_sha256"]
+
+    class ConvergedInstallation:
+        def __new__(cls, *args, **kwargs):
+            if kwargs.get("scheduler") is not None:
+                return original_installation(*args, **kwargs)
+            return object.__new__(cls)
+
+        def read(self):
+            return {
+                "version": installation.VERSION_V2,
+                "current": {
+                    "artifact": {
+                        "archive_sha256": "e" * 64,
+                        "manifest_sha256": selected_manifest,
+                    }
+                },
+                "guard": {
+                    "mode": "V2_WRITABLE",
+                    "generation": {"artifact_contract": artifact_contract},
+                },
+            }
+
+        def production_generation_status(self, record=None):
+            return {"status": "CONVERGED", "reason_code": None}
+
+    monkeypatch.setattr(installation, "Installation", ConvergedInstallation)
+
+
+@pytest.mark.parametrize(
+    "runtime_failure",
+    ["contract_absent", "corrupt_manifest", "identity_drift", "manifest_absent"],
+)
+def test_production_write_fails_closed_without_valid_runtime_contract(
+        tmp_path, monkeypatch, runtime_failure):
+    runtime_root = tmp_path / "runtime"
+    contract = _artifact_contract()
+    if runtime_failure == "contract_absent":
+        runtime_root.mkdir()
+        (runtime_root / "runtime-manifest.json").write_text(
+            json.dumps({
+                "source": contract["source"],
+                "application_identity": _application_identity(),
+            }),
+            encoding="utf-8",
+        )
+    elif runtime_failure == "corrupt_manifest":
+        runtime_root.mkdir()
+        (runtime_root / "runtime-manifest.json").write_bytes(b"{not-json")
+    elif runtime_failure == "identity_drift":
+        _write_runtime_manifest(
+            runtime_root,
+            contract,
+            source={**contract["source"], "commit": "d" * 40},
+        )
+    else:
+        runtime_root.mkdir()
+
+    assert REAL_RUNTIME_CONTRACT(runtime_root) is None
+    _use_runtime_root(monkeypatch, runtime_root)
+    world_root = tmp_path / "world"
+    mcp, gateway = _server(world_root)
+    before = _canonical_snapshot(world_root)
+
+    call = _call_tool(
+        mcp,
+        "emh_submit_engineering_receipt",
+        {"receipt": _receipt("DENY-" + runtime_failure.upper())},
+    )
+    body = call.structuredContent
+
+    assert body["status"] == "PRODUCTION_GENERATION_NOT_CONVERGED"
+    assert body["result"]["generation_status"] == "NOT_READY"
+    assert body["result"]["generation_reason"] == \
+        "RUNTIME_GENERATION_CONTRACT_UNAVAILABLE"
+    assert _canonical_snapshot(world_root) == before
+    assert gateway.write_loop.store.all() == []
+
+
+@pytest.mark.parametrize(
+    ("attestation", "expected_status"),
+    [
+        ("missing", "PRODUCTION_INGRESS_GENERATION_REJECTED"),
+        ("mismatch", "PRODUCTION_INGRESS_GENERATION_REJECTED"),
+        ("exact", "ACCEPTED"),
+    ],
+)
+def test_valid_runtime_contract_enforces_exact_ingress_attestation(
+        tmp_path, monkeypatch, attestation, expected_status):
+    runtime_root = tmp_path / "runtime"
+    _write_runtime_manifest(runtime_root, _artifact_contract())
+    active = REAL_RUNTIME_CONTRACT(runtime_root)
+    assert active is not None
+    exact_headers = generations.attestation_headers(
+        generations.runtime_manifest_attestation(runtime_root))
+    _use_runtime_root(monkeypatch, runtime_root)
+    _install_converged_selection(monkeypatch, active)
+
+    world_root = tmp_path / "world"
+    mcp, gateway = _server(world_root)
+    before = _canonical_snapshot(world_root)
+    headers = {}
+    if attestation == "mismatch":
+        headers = {**exact_headers, generations.HEADER_GENERATION: "f" * 64}
+    elif attestation == "exact":
+        headers = exact_headers
+
+    call = _call_tool(
+        mcp,
+        "emh_submit_engineering_receipt",
+        {"receipt": _receipt("ATTESTATION-" + attestation.upper())},
+        extra_headers=headers,
+    )
+    body = call.structuredContent
+
+    if expected_status == "ACCEPTED":
+        assert body["ingestion_status"] == "ACCEPTED"
+        assert body["canonical_effect"] == "CANONICAL_COMMITTED"
+        assert _canonical_snapshot(world_root) != before
+        assert len(gateway.write_loop.store.all()) == 1
+    else:
+        assert body["status"] == expected_status
+        assert body["result"]["reason_code"] in {
+            "CARRIER_ATTESTATION_MISSING", "CARRIER_GENERATION_MISMATCH"}
+        assert _canonical_snapshot(world_root) == before
+        assert gateway.write_loop.store.all() == []
+
+
+def test_read_only_mcp_call_does_not_require_runtime_generation_contract(
+        tmp_path, monkeypatch):
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    assert REAL_RUNTIME_CONTRACT(runtime_root) is None
+    _use_runtime_root(monkeypatch, runtime_root)
+    mcp, _gateway = _server(tmp_path / "world")
+
+    call = _call_tool(
+        mcp, "emh_health", {"project_id": PROJECT})
+
+    assert call.structuredContent["status"] == "OK"

@@ -12,6 +12,19 @@ for entry in (WORKSPACE, WORKSPACE / "console", WORKSPACE / "tests" / "runtime")
 
 from readmodel_fixture_world import build_world  # noqa: E402
 from runtime.fts5_discovery import Fts5DiscoveryIndex  # noqa: E402
+from generation_admission_fixture import (  # noqa: E402
+    install_converged_generation_admission,
+)
+
+
+@pytest.fixture(autouse=True)
+def converged_generation_admission(monkeypatch):
+    """Keep downstream MCP tests behind a healthy, exactly attested gate.
+
+    The dedicated production-generation admission regression restores the real
+    runtime-manifest and request-header parsers to attack the gate itself.
+    """
+    install_converged_generation_admission(monkeypatch)
 
 
 @pytest.fixture
@@ -53,4 +66,3 @@ def journal_snapshot(root):
         "head": (root / "journal_head.json").read_bytes(),
         "checkpoint": (root / "checkpoint_head.json").read_bytes(),
     }
-

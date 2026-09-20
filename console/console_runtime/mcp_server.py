@@ -1695,7 +1695,16 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
 
             def invoke(*args):
                 active = generations.runtime_contract()
-                if active is not None:
+                if active is None:
+                    raise GatewayError(
+                        "PRODUCTION_GENERATION_NOT_CONVERGED",
+                        "resident Gateway generation contract is unavailable",
+                        details={
+                            "generation_status": "NOT_READY",
+                            "generation_reason":
+                                "RUNTIME_GENERATION_CONTRACT_UNAVAILABLE",
+                        })
+                else:
                     from .installation import Installation, VERSION_V2
                     manager = Installation()
                     record = manager.read()

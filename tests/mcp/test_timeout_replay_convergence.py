@@ -6,6 +6,7 @@ The server fixture binds port 0 on 127.0.0.1, joins only its own server thread.
 import asyncio
 import json
 import os
+from pathlib import Path
 import sqlite3
 import threading
 import time
@@ -56,6 +57,32 @@ def declare(tmp_path):
     print(json.dumps({"fixture_root": str(tmp_path), "owner_pid": os.getpid(),
         "max_concurrent_requests": 2, "trial_timeout_seconds": 45,
         "cleanup_scope": str(tmp_path), "network": "OWNED_LOOPBACK_EPHEMERAL_PORT"}))
+
+
+def generation_admission_subprocess_env(tmp_path):
+    """Install the same synthetic gate fixture in the owned worker process."""
+    source_root = Path(__file__).resolve().parents[2]
+    shim_root = tmp_path / "generation-admission-subprocess"
+    shim_root.mkdir()
+    (shim_root / "sitecustomize.py").write_text(
+        """import os
+import sys
+from pathlib import Path
+
+source_root = Path(os.environ["EMH_TEST_SOURCE_ROOT"])
+for entry in (source_root, source_root / "console", source_root / "tests/mcp"):
+    sys.path.insert(0, str(entry))
+from generation_admission_fixture import install_converged_generation_admission
+install_converged_generation_admission()
+""",
+        encoding="utf-8",
+    )
+    environment = os.environ.copy()
+    environment["EMH_TEST_SOURCE_ROOT"] = str(source_root)
+    inherited = environment.get("PYTHONPATH")
+    environment["PYTHONPATH"] = str(shim_root) + (
+        os.pathsep + inherited if inherited else "")
+    return environment
 
 
 @pytest.mark.parametrize('fault', ['before-lock', 'constructor', 'acquire-metadata', 'ledger-acquire-metadata', 'ledger-open', 'connection-close', 'normal'])
@@ -278,6 +305,7 @@ def test_owned_process_lifetime_fences_and_recovers(tmp_path, fault):
             process = subprocess.Popen([sys.executable, '-B', str(script), 'worker',
                 '--root', str(root), '--fault', fault, '--info', str(info)],
                 stdout=output, stderr=subprocess.STDOUT,
+                env=generation_admission_subprocess_env(tmp_path),
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             async def scenario():
                 with anyio.fail_after(60):
