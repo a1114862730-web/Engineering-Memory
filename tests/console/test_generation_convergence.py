@@ -1,5 +1,6 @@
 """Adversarial coverage for the production carrier generation boundary."""
 import copy
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +15,19 @@ sys.path.insert(0, str(ROOT / "console"))
 
 from console_runtime import generation_convergence as convergence  # noqa: E402
 from console_runtime import installation  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_dependency_observation(monkeypatch):
+    monkeypatch.setattr(
+        convergence, "_assert_protected_dependency_path",
+        lambda path, root: None)
+    monkeypatch.setattr(
+        convergence, "_observe_dependency_version",
+        lambda item: item["version"])
+    monkeypatch.setattr(
+        installation.windows, "dependency_file_guard",
+        lambda path: nullcontext())
 
 
 def _artifact_contract():
@@ -32,11 +46,22 @@ def _artifact_contract():
 
 
 def _host_contract(tmp_path):
-    client = tmp_path / "tunnel-client.exe"
+    dependency_root = tmp_path / "external-dependencies"
+    client = dependency_root / "tunnel-client" / "tunnel-client.exe"
+    cloudflared = dependency_root / "cloudflared" / "cloudflared.exe"
+    client.parent.mkdir(parents=True)
+    cloudflared.parent.mkdir(parents=True)
     client.write_bytes(b"accepted tunnel client generation")
-    dependency = {"name": "tunnel-client", "locator": str(client),
-                  "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
-                  "version": "1.0", "provenance": "REVIEWED_RELEASE"}
+    cloudflared.write_bytes(b"accepted cloudflared generation")
+    dependencies = [
+        {"name": "tunnel-client", "locator": str(client),
+         "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
+         "version": "1.0", "provenance":
+             "OPENAI_TUNNEL_CLIENT_RELEASE:1.0"},
+        {"name": "cloudflared", "locator": str(cloudflared),
+         "sha256": hashlib.sha256(cloudflared.read_bytes()).hexdigest(),
+         "version": "2.0", "provenance": "CLOUDFLARE_RELEASE:2.0"},
+    ]
     tasks = {
         "gateway": {"name": "EMH-MCP-Gateway", "identity": "1" * 64},
         "console": {"name": installation.CONSOLE_TASK, "identity": "2" * 64},
@@ -45,12 +70,29 @@ def _host_contract(tmp_path):
     legacy = {"EMH-Console-Watchdog": "4" * 64,
               "EMH-Console-Autostart": "5" * 64,
               "EMH-MCP-Tunnel": "6" * 64}
+    artifact = _artifact_contract()
+    selected_root = tmp_path / "selected"
+    restart = {
+        "interpreter": "pythonw.exe",
+        "wrapper_module": "console_runtime.tunnel_resident",
+        "selected_runtime_root": str(selected_root),
+        "generation_id": artifact["generation_id"],
+        "external_dependency_contract_sha256":
+            convergence.external_dependency_contract_sha256(dependencies),
+        "external_dependency_root": str(dependency_root),
+        "runtime_attestation_locator": str(
+            tmp_path / "run" / installation.TUNNEL_RUNTIME_ATTESTATION),
+        "task_identity": tasks["tunnel"]["identity"],
+        "task_name": tasks["tunnel"]["name"],
+    }
     return convergence.build_host_contract(
-        artifact_contract=_artifact_contract(),
+        artifact_contract=artifact,
         selected_manifest_sha256="d" * 64,
         controller_artifact={"archive_sha256": "e" * 64,
                              "manifest_sha256": "f" * 64}, tasks=tasks,
-        tunnel_dependencies=[dependency], legacy_tasks=legacy)
+        tunnel_dependencies=dependencies,
+        tunnel_dependency_root=str(dependency_root),
+        tunnel_restart=restart, legacy_tasks=legacy)
 
 
 def _observations(contract):
@@ -65,6 +107,7 @@ def _observations(contract):
     result["tunnel"]["external_dependencies"] = [
         {**item, "status": "MATCH"}
         for item in contract["tunnel_dependencies"]]
+    result["tunnel"]["restart_contract"] = contract["tunnel_restart"]
     result["local_cli"] = {
         "selected_generation": generation,
         "entrypoint": contract["local_cli"]["entrypoint"],
@@ -150,11 +193,92 @@ def test_tunnel_wrapper_dependency_and_restart_attacks_fail_closed(tmp_path, att
 def test_tunnel_dependency_is_rehashed_on_every_restart(tmp_path):
     contract = _host_contract(tmp_path)
     assert convergence.require_external_dependencies(
-        contract["tunnel_dependencies"])[0]["status"] == "MATCH"
-    Path(contract["tunnel_dependencies"][0]["locator"]).write_bytes(b"stale")
+        contract["tunnel_dependencies"],
+        dependency_root=contract["tunnel_dependency_root"])[0]["status"] == "MATCH"
+    client = next(item for item in contract["tunnel_dependencies"]
+                  if item["name"] == "tunnel-client")
+    Path(client["locator"]).write_bytes(b"stale")
     with pytest.raises(convergence.GenerationConvergenceError,
                        match="TUNNEL_DEPENDENCY_IDENTITY_MISMATCH"):
-        convergence.require_external_dependencies(contract["tunnel_dependencies"])
+        convergence.require_external_dependencies(
+            contract["tunnel_dependencies"],
+            dependency_root=contract["tunnel_dependency_root"])
+
+
+def test_tunnel_dependency_contract_requires_exact_cloudflared_closure(tmp_path):
+    contract = _host_contract(tmp_path)
+    only_client = [item for item in contract["tunnel_dependencies"]
+                   if item["name"] == "tunnel-client"]
+
+    with pytest.raises(convergence.GenerationConvergenceError,
+                       match="INCOMPLETE_DEPENDENCY_CLOSURE"):
+        convergence.validate_external_dependencies(only_client)
+
+
+@pytest.mark.parametrize("attack", ["unknown", "wrong-publisher", "version-drift"])
+def test_dependency_provenance_and_version_cannot_be_promoted_to_match(
+        tmp_path, attack):
+    contract = _host_contract(tmp_path)
+    dependencies = copy.deepcopy(contract["tunnel_dependencies"])
+    target = next(item for item in dependencies
+                  if item["name"] == "cloudflared")
+    if attack == "unknown":
+        target["provenance"] = "UNKNOWN"
+    elif attack == "wrong-publisher":
+        target["provenance"] = "OPENAI_TUNNEL_CLIENT_RELEASE:" + target["version"]
+    else:
+        target["version"] = "different"
+
+    with pytest.raises(convergence.GenerationConvergenceError,
+                       match="TUNNEL_DEPENDENCY_CONTRACT_INVALID"):
+        convergence.validate_external_dependencies(dependencies)
+
+
+def test_acl_or_reparse_unknown_is_not_production_match(tmp_path, monkeypatch):
+    contract = _host_contract(tmp_path)
+    monkeypatch.setattr(
+        convergence, "_assert_protected_dependency_path",
+        lambda path, root: (_ for _ in ()).throw(
+            convergence.GenerationConvergenceError(
+                "TUNNEL_DEPENDENCY_PATH_NOT_PROTECTED")))
+
+    observed = convergence.observe_external_dependencies(
+        contract["tunnel_dependencies"],
+        dependency_root=contract["tunnel_dependency_root"])
+
+    assert {item["status"] for item in observed} == {"UNKNOWN"}
+    status = _observations(contract)
+    status["tunnel"]["external_dependencies"] = observed
+    assert convergence.evaluate_convergence(
+        contract, status)["status"] == "NOT_READY"
+
+
+def test_mechanically_observed_version_mismatch_is_denied(tmp_path, monkeypatch):
+    contract = _host_contract(tmp_path)
+    monkeypatch.setattr(
+        convergence, "_observe_dependency_version",
+        lambda item: ("unexpected" if item["name"] == "cloudflared"
+                      else item["version"]))
+
+    observed = convergence.observe_external_dependencies(
+        contract["tunnel_dependencies"],
+        dependency_root=contract["tunnel_dependency_root"])
+
+    assert next(item for item in observed if item["name"] == "cloudflared")[
+        "status"] == "MISMATCH"
+
+
+def test_task_identity_cannot_survive_dependency_contract_change(tmp_path):
+    contract = _host_contract(tmp_path)
+    observed = _observations(contract)
+    changed = copy.deepcopy(contract["tunnel_restart"])
+    changed["external_dependency_contract_sha256"] = "0" * 64
+    observed["tunnel"]["restart_contract"] = changed
+
+    result = convergence.evaluate_convergence(contract, observed)
+
+    assert result["status"] == "NOT_READY"
+    assert result["carriers"]["tunnel"]["checks"]["restart_contract"] is False
 
 
 @pytest.mark.parametrize("attack,expected", [
@@ -278,6 +402,8 @@ def test_live_installation_status_requires_exact_tasks_residents_and_dependencie
             observe=lambda name: copy.deepcopy(tasks.get(name))))
     monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "RUNNING"})
     monkeypatch.setattr(manager, "_verify", lambda selection: None)
+    monkeypatch.setattr(installation, "tunnel_runtime_attestation_matches",
+                        lambda restart, instances: True)
     record = {"current": {"layout": "split_setup", "artifact": {
                   "manifest_sha256": contract["selected_manifest_sha256"]},
                   "roots": {"install_root": str(selected),

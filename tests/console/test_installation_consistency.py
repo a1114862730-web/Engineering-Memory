@@ -60,16 +60,27 @@ def _m7_rollout_control(root_parent, monkeypatch, seed=None):
     monkeypatch.setattr(install.windows, "listener_pids", lambda port: [])
     monkeypatch.setattr(install.windows, "cold_listener_pids", lambda port: install.windows.listener_pids(port))
     monkeypatch.setattr(install.windows, "writer_process_rows", lambda candidate_pids: [])
-    tunnel_client = Path(str(root_parent)) / "tunnel-client.exe"
+    dependency_root = manager.external_dependency_root
+    tunnel_client = dependency_root / "tunnel-client" / "tunnel-client.exe"
+    cloudflared = dependency_root / "cloudflared" / "cloudflared.exe"
+    tunnel_client.parent.mkdir(parents=True, exist_ok=True)
+    cloudflared.parent.mkdir(parents=True, exist_ok=True)
     tunnel_client.write_bytes(b"generation-bound-tunnel-client")
+    cloudflared.write_bytes(b"generation-bound-cloudflared")
     tunnel = {"profile": "production", "runtime_key_file": str(
         Path(str(root_parent)) / "runtime.key"),
         "actor_credential_target": "EMH/WEB_CHATGPT",
-        "run_dir": str(Path(str(root_parent)) / "tunnel-run"),
-        "external_dependencies": [{"name": "tunnel-client",
-            "locator": str(tunnel_client),
-            "sha256": hashlib.sha256(tunnel_client.read_bytes()).hexdigest(),
-            "version": "fixture", "provenance": "TEST_FIXTURE"}]}
+        "run_dir": original["current"]["roots"]["runtime_root"],
+        "external_dependency_root": str(dependency_root),
+        "external_dependencies": [
+            {"name": "tunnel-client", "locator": str(tunnel_client),
+             "sha256": hashlib.sha256(tunnel_client.read_bytes()).hexdigest(),
+             "version": "fixture", "provenance":
+                 "OPENAI_TUNNEL_CLIENT_RELEASE:fixture"},
+            {"name": "cloudflared", "locator": str(cloudflared),
+             "sha256": hashlib.sha256(cloudflared.read_bytes()).hexdigest(),
+             "version": "fixture", "provenance":
+                 "CLOUDFLARE_RELEASE:fixture"}]}
     source = {"repository": "Engineering-Memory", "commit": "1" * 40,
               "tree": "2" * 40}
     files = [{"path": path, "sha256": str(index + 3) * 64, "size": 1}
@@ -80,14 +91,37 @@ def _m7_rollout_control(root_parent, monkeypatch, seed=None):
                  "console/console_runtime/tunnel_resident.py"))]
     artifact_contract = install.generations.build_artifact_contract(
         source=source, files=files, application_identity={"fixture": True})
-    monkeypatch.setattr(manager, "_generation_contract",
-        lambda selection, *, controller_artifact, tasks, tunnel, legacy_tasks:
-            install.generations.build_host_contract(
-                artifact_contract=artifact_contract,
-                selected_manifest_sha256=selection["artifact"]["manifest_sha256"],
-                controller_artifact=controller_artifact,
-                tasks=tasks, tunnel_dependencies=tunnel["external_dependencies"],
-                legacy_tasks=legacy_tasks))
+    tunnel["expected_generation"] = artifact_contract["generation_id"]
+    monkeypatch.setattr(
+        install.generations, "require_external_dependencies",
+        lambda dependencies, *, dependency_root: [
+            {**item, "status": "MATCH"} for item in dependencies])
+    def generation_contract(selection, *, controller_artifact, tasks, tunnel,
+                            legacy_tasks):
+        roots = install._roots(selection)
+        dependencies = tunnel["external_dependencies"]
+        restart = {
+            "interpreter": "pythonw.exe",
+            "wrapper_module": "console_runtime.tunnel_resident",
+            "selected_runtime_root": str(roots.install_root),
+            "generation_id": tunnel["expected_generation"],
+            "external_dependency_contract_sha256":
+                install.generations.external_dependency_contract_sha256(
+                    dependencies),
+            "external_dependency_root": tunnel["external_dependency_root"],
+            "runtime_attestation_locator": str(
+                roots.runtime_root / install.TUNNEL_RUNTIME_ATTESTATION),
+            "task_identity": tasks["tunnel"]["identity"],
+            "task_name": tasks["tunnel"]["name"],
+        }
+        return install.generations.build_host_contract(
+            artifact_contract=artifact_contract,
+            selected_manifest_sha256=selection["artifact"]["manifest_sha256"],
+            controller_artifact=controller_artifact,
+            tasks=tasks, tunnel_dependencies=dependencies,
+            tunnel_dependency_root=tunnel["external_dependency_root"],
+            tunnel_restart=restart, legacy_tasks=legacy_tasks)
+    monkeypatch.setattr(manager, "_generation_contract", generation_contract)
     proposal = dict(operation_id="e" * 32, expected_v1_sha256=install.artifacts.digest_file(manager.root / install.RECORD),
         expected_selection_id=original["current"]["selection_id"], old_artifact=original["current"]["artifact"],
         controller_artifact={"archive_sha256": "f" * 64, "manifest_sha256": "0" * 64},

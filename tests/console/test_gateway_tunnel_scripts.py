@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from xml.etree import ElementTree
@@ -35,29 +36,68 @@ ACTOR_SECRET = "ACTOR_KEY_SENTINEL_NOT_A_REAL_CREDENTIAL"
 
 @pytest.fixture(autouse=True)
 def _generation_attestation(monkeypatch):
-    monkeypatch.setattr(tunnel_resident, "runtime_manifest_attestation", lambda: {
+    monkeypatch.setattr(tunnel_resident, "runtime_manifest_attestation", lambda *args: {
         "status": "ATTESTED", "protocol": "EMH_EXTERNAL_INGRESS_ATTESTATION_V1",
         "carrier_generation": "1" * 64, "runtime_manifest_sha256": "2" * 64,
         "source_commit": "3" * 64, "source_tree": "4" * 64,
         "application_identity_sha256": "5" * 64})
+    @contextmanager
+    def guarded(dependencies, *, dependency_root):
+        yield [{**item, "status": "MATCH"} for item in dependencies]
+    monkeypatch.setattr(
+        tunnel_resident, "guarded_external_dependencies", guarded)
 
 
 def _fake_client(tmp_path):
-    path = tmp_path / "tunnel-client.exe"
+    root = tmp_path / "external-dependencies"
+    path = root / "tunnel-client" / "tunnel-client.exe"
+    cloudflared = root / "cloudflared" / "cloudflared.exe"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cloudflared.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"not executed")
+    cloudflared.write_bytes(b"not executed cloudflared")
     return path
 
 
 def _dependencies(client):
     import hashlib
-    return [{"name": "tunnel-client", "locator": str(client.resolve()),
-             "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
-             "version": "fixture", "provenance": "TEST_FIXTURE"}]
+    cloudflared = client.parents[1] / "cloudflared" / "cloudflared.exe"
+    return [
+        {"name": "tunnel-client", "locator": str(client.resolve()),
+         "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
+         "version": "fixture", "provenance":
+             "OPENAI_TUNNEL_CLIENT_RELEASE:fixture"},
+        {"name": "cloudflared", "locator": str(cloudflared.resolve()),
+         "sha256": hashlib.sha256(cloudflared.read_bytes()).hexdigest(),
+         "version": "fixture", "provenance":
+             "CLOUDFLARE_RELEASE:fixture"},
+    ]
 
 
 def _dependency_cli(client):
-    return json.dumps(_dependencies(client)[0], ensure_ascii=True,
-                      sort_keys=True, separators=(",", ":"))
+    return [json.dumps(item, ensure_ascii=True, sort_keys=True,
+                       separators=(",", ":"))
+            for item in _dependencies(client)]
+
+
+def _generation_args(client):
+    return {
+        "external_dependencies": _dependencies(client),
+        "external_dependency_root": str(client.parents[1]),
+        "expected_generation": "1" * 64,
+        "selected_runtime_root": str(WORKSPACE),
+    }
+
+
+def _main_generation_args(client):
+    result = [
+        "--selected-runtime-root", str(WORKSPACE),
+        "--expected-generation", "1" * 64,
+        "--external-dependency-root", str(client.parents[1]),
+    ]
+    for item in _dependency_cli(client):
+        result.extend(["--external-dependency", item])
+    return result
 
 
 def _runtime_key_file(tmp_path, monkeypatch):
@@ -154,7 +194,7 @@ def test_profile_run_injects_credential_only_into_child_environment(
 
     code = tunnel_resident.run_tunnel(
         client, "local-http", runtime_key, run_dir,
-        external_dependencies=_dependencies(client))
+        **_generation_args(client))
 
     assert code == 0
     assert calls == ["EMH/WEB_CHATGPT"]
@@ -197,6 +237,57 @@ def test_profile_run_injects_credential_only_into_child_environment(
     assert rows[-1]["returncode"] == 0
 
 
+def test_dependency_guard_remains_held_through_actual_spawn_and_wait(
+        tmp_path, monkeypatch):
+    client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(tunnel_resident, "read_generic_credential",
+                        lambda target: ACTOR_SECRET)
+    captured = _capture_run(monkeypatch)
+
+    @contextmanager
+    def guarded(dependencies, *, dependency_root):
+        captured["events"].append("dependency-lock-enter")
+        try:
+            yield [{**item, "status": "MATCH"} for item in dependencies]
+        finally:
+            captured["events"].append("dependency-lock-exit")
+
+    monkeypatch.setattr(
+        tunnel_resident, "guarded_external_dependencies", guarded)
+
+    assert tunnel_resident.run_tunnel(
+        client, "local-http", runtime_key, tmp_path / "run",
+        **_generation_args(client)) == 0
+    assert captured["events"] == [
+        "dependency-lock-enter", "bind", "spawn", "dependency-lock-exit"]
+
+
+def test_dependency_revalidation_failure_denies_before_main_spawn(
+        tmp_path, monkeypatch):
+    client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
+    spawned = []
+
+    @contextmanager
+    def denied(dependencies, *, dependency_root):
+        raise tunnel_resident.GenerationConvergenceError(
+            "TUNNEL_DEPENDENCY_IDENTITY_MISMATCH")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(
+        tunnel_resident, "guarded_external_dependencies", denied)
+    monkeypatch.setattr(
+        tunnel_resident.subprocess, "Popen",
+        lambda *args, **kwargs: spawned.append((args, kwargs)))
+
+    with pytest.raises(RuntimeError, match="TUNNEL_DEPENDENCY_IDENTITY_MISMATCH"):
+        tunnel_resident.run_tunnel(
+            client, "local-http", runtime_key, tmp_path / "run",
+            **_generation_args(client))
+    assert spawned == []
+
+
 def test_doctor_uses_official_profile_command_and_silent_process(
         tmp_path, monkeypatch):
     client = _fake_client(tmp_path)
@@ -207,7 +298,7 @@ def test_doctor_uses_official_profile_command_and_silent_process(
 
     code = tunnel_resident.run_tunnel(
         client, "local-http", runtime_key, tmp_path / "run",
-        external_dependencies=_dependencies(client), doctor=True)
+        **_generation_args(client), doctor=True)
 
     assert code == 7
     assert captured["command"][:11] == [
@@ -314,7 +405,7 @@ def test_resident_job_bind_failure_closes_handle_and_spawns_nothing(
             "--profile", "local-http",
             "--runtime-key-file", str(runtime_key),
             "--run-dir", str(run_dir),
-            "--external-dependency", _dependency_cli(client),
+            *_main_generation_args(client),
         ])
 
     assert stopped.value.code == 2
@@ -366,7 +457,7 @@ def test_wrapper_shutdown_terminates_and_reaps_spawned_child(
     with pytest.raises(KeyboardInterrupt):
         tunnel_resident.run_tunnel(
             client, "local-http", runtime_key, tmp_path / "run",
-            external_dependencies=_dependencies(client))
+            **_generation_args(client))
 
     assert events == [
         ("bind",), ("spawn",), ("wait", None), ("terminate",),
@@ -413,7 +504,7 @@ def test_child_hang_escalates_to_bounded_kill(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="wrapper wait failed"):
         tunnel_resident.run_tunnel(
             client, "local-http", runtime_key, tmp_path / "run",
-            external_dependencies=_dependencies(client))
+            **_generation_args(client))
 
     timeout = tunnel_resident._CHILD_TERMINATION_TIMEOUT_SECONDS
     assert events == [
@@ -451,7 +542,7 @@ def test_child_cleanup_failure_is_surfaced(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="cleanup failed"):
         tunnel_resident.run_tunnel(
             client, "local-http", runtime_key, tmp_path / "run",
-            external_dependencies=_dependencies(client))
+            **_generation_args(client))
 
 
 @pytest.mark.parametrize("profile,use_expected_file,actor_target", [
@@ -493,7 +584,7 @@ def test_failure_log_records_error_code_not_secret_message(tmp_path, monkeypatch
             "--runtime-key-file", str(runtime_key),
             "--actor-credential-target", "EMH/WEB_CHATGPT",
             "--run-dir", str(tmp_path / "run"),
-            "--external-dependency", _dependency_cli(client),
+            *_main_generation_args(client),
         ])
     assert stopped.value.code == 2
     log_text = (tmp_path / "run" / tunnel_resident.LOG_FILE).read_text(

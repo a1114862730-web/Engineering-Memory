@@ -1,6 +1,7 @@
 """Pure/observational backend checks; disposable OS tests require explicit opt-in."""
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +16,37 @@ from console_runtime.gateway_lifecycle import _task_xml
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows platform backend")
+
+
+def test_dependency_file_guard_denies_write_and_delete_sharing(
+        tmp_path, monkeypatch):
+    import win32file
+    path = tmp_path / "dependency.exe"
+    path.write_bytes(b"reviewed dependency")
+    captured = {}
+
+    class Handle:
+        def Close(self):
+            captured["closed"] = True
+
+    def create_file(name, access, share, security, disposition, flags, template):
+        captured.update(name=name, access=access, share=share,
+                        disposition=disposition, flags=flags)
+        return Handle()
+
+    monkeypatch.setattr(windows, "path_guard", lambda value: nullcontext())
+    monkeypatch.setattr(windows, "assert_regular", lambda value: None)
+    monkeypatch.setattr(windows, "assert_acl", lambda *args, **kwargs: None)
+    monkeypatch.setattr(win32file, "CreateFile", create_file)
+
+    with windows.dependency_file_guard(path):
+        assert captured["share"] == 0x1
+
+    assert captured == {
+        "name": str(path), "access": 0x80000000, "share": 0x1,
+        "disposition": 3, "flags": 0x80 | 0x00200000,
+        "closed": True,
+    }
 
 
 def g1_os_world(tmp_path, monkeypatch, *, source=None, before=None):

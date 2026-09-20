@@ -328,6 +328,37 @@ def path_guard(path):
             handle.Close()
 
 
+@contextmanager
+def dependency_file_guard(path):
+    """Pin a protected executable against rewrite/replacement while it is used.
+
+    The parent chain is held without delete sharing and the executable itself is
+    opened read-only with read sharing only.  A pre-existing writer therefore
+    makes admission fail, while a successful guard prevents in-place writes,
+    rename and deletion until the caller releases the handle.
+    """
+    import win32file
+    path = Path(path)
+    handle = None
+    with path_guard(path.parent):
+        try:
+            handle = win32file.CreateFile(
+                str(path), 0x80000000, 0x1, None, 3,
+                0x80 | 0x00200000, None)
+            assert_regular(path)
+            for item in path_chain(path):
+                assert_acl(item, ancestor=item != path)
+            yield handle
+        except WindowsInstallationError:
+            raise
+        except Exception as exc:
+            raise WindowsInstallationError(
+                "DEPENDENCY_FILE_GUARD_UNAVAILABLE") from exc
+        finally:
+            if handle is not None:
+                handle.Close()
+
+
 class ProcessHandle:
     def __init__(self, pid, *, allow_maintenance=False):
         import win32api

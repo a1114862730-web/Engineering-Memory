@@ -34,6 +34,7 @@ RUNTIME_RECORD = "incarnation.json"
 TASK = "EMH-MCP-Gateway"
 CONSOLE_TASK = "EMH-Console-Selected"
 TUNNEL_TASK = "EMH-MCP-Tunnel-Selected"
+TUNNEL_RUNTIME_ATTESTATION = "tunnel-generation.json"
 RUNTIME_RECORD_V2 = "controller-child.json"
 LAUNCH_INTENT = "launch-intent.json"
 ROLLOUT_STAGES = frozenset(("guard_prepared", "writers_suppressed", "writer_suppression_pending", "cold_pending_reboot",
@@ -167,12 +168,16 @@ def validate_rollout(pending):
         tunnel = details["tunnel"]
         if (not isinstance(tunnel, dict) or set(tunnel) != {
                 "profile", "runtime_key_file", "actor_credential_target",
-                "run_dir", "external_dependencies"}
+                "run_dir", "external_dependency_root", "expected_generation",
+                "external_dependencies"}
                 or any(not isinstance(tunnel[key], str) or not tunnel[key]
-                       for key in ("profile", "runtime_key_file",
-                                   "actor_credential_target", "run_dir"))
+                        for key in ("profile", "runtime_key_file",
+                                    "actor_credential_target", "run_dir",
+                                    "external_dependency_root",
+                                    "expected_generation"))
                 or any(not Path(tunnel[key]).is_absolute()
-                       for key in ("runtime_key_file", "run_dir"))):
+                        for key in ("runtime_key_file", "run_dir",
+                                    "external_dependency_root"))):
             raise InstallationError("TUNNEL_GENERATION_CONTRACT_INVALID")
         try:
             generations.validate_external_dependencies(
@@ -308,6 +313,43 @@ def read_record(path):
     if not isinstance(value, dict):
         raise InstallationError("CONTROL_RECORD_CORRUPT")
     return value
+
+
+def tunnel_runtime_attestation_matches(restart, instances):
+    """Bind the running wrapper to the same restart/dependency contract."""
+    required = {"version", "wrapper_pid", "wrapper_creation_time", "child_pid",
+                "generation_id", "external_dependency_contract_sha256",
+                "external_dependency_root"}
+    try:
+        path = Path(restart["runtime_attestation_locator"])
+        raw = path.read_bytes()
+        if len(raw) > 4096:
+            return False
+        value = json.loads(raw.decode("utf-8"))
+        if (not isinstance(value, dict) or set(value) != required
+                or value["version"] != "EMH_TUNNEL_RUNTIME_ATTESTATION_V1"
+                or value["generation_id"] != restart["generation_id"]
+                or value["external_dependency_contract_sha256"] !=
+                    restart["external_dependency_contract_sha256"]
+                or windows.path_key(value["external_dependency_root"]) !=
+                    windows.path_key(restart["external_dependency_root"])
+                or type(value["wrapper_pid"]) is not int
+                or type(value["wrapper_creation_time"]) is not int
+                or type(value["child_pid"]) is not int
+                or value["wrapper_pid"] not in {
+                    item.get("engine_pid") for item in instances}):
+            return False
+        with windows.ProcessHandle(value["wrapper_pid"]) as wrapper:
+            if (wrapper.identity().get("creation_time") !=
+                    value["wrapper_creation_time"] or wrapper.exited(0)):
+                return False
+        with windows.ProcessHandle(value["child_pid"]) as child:
+            if child.exited(0):
+                return False
+        return True
+    except (FileNotFoundError, OSError, UnicodeError, ValueError, TypeError,
+            KeyError, windows.ProcessNotRunning, windows.WindowsInstallationError):
+        return False
 
 
 def default_control_root():
@@ -718,6 +760,11 @@ class Installation:
         if not self.root.is_absolute():
             raise InstallationError("ABSOLUTE_CONTROL_ROOT_REQUIRED")
         self.scheduler = scheduler if scheduler is not None else windows.Scheduler()
+
+    @property
+    def external_dependency_root(self):
+        """Externally provisioned payload root; product code never populates it."""
+        return self.root / "external-dependencies"
 
     def _rollout(self, operation_id, expected_revision=None):
         record = self.read()
@@ -2014,9 +2061,14 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 "task_name": expected["name"] if exact else None,
                 "task_identity": task.get("identity") if task else None,
                 "restart_generation": generation if exact and disk_exact else None,
-                "resident_generation": generation if running else None,
+                "restart_contract": (contract["tunnel_restart"]
+                                     if role == "tunnel" and exact and disk_exact
+                                     else None),
+                "resident_generation": (generation if running and role != "tunnel"
+                                        else None),
                 "enabled": bool(task and task.get("enabled")),
                 "running": running,
+                "instances": copy.deepcopy((task or {}).get("instances", [])),
             }
         try:
             gateway_running = self.observe_v2(record)["status"] == "RUNNING"
@@ -2027,7 +2079,17 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 resident_generation=None, running=False)
         observations["tunnel"]["external_dependencies"] = \
             generations.observe_external_dependencies(
-                contract["tunnel_dependencies"])
+                contract["tunnel_dependencies"],
+                dependency_root=contract["tunnel_dependency_root"])
+        tunnel_running = observations["tunnel"]["running"] and \
+            tunnel_runtime_attestation_matches(
+                contract["tunnel_restart"],
+                observations["tunnel"].pop("instances"))
+        observations["tunnel"].update(
+            running=tunnel_running,
+            resident_generation=generation if tunnel_running else None)
+        for role in ("gateway", "console"):
+            observations[role].pop("instances", None)
         local_cli = contract["local_cli"]
         observations["local_cli"] = {
             "selected_generation": generation if application_on_disk else None,
@@ -2191,22 +2253,38 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         try:
             dependencies = generations.validate_external_dependencies(
                 tunnel.get("external_dependencies"))
+            dependency_root = generations.validate_external_dependency_root(
+                tunnel.get("external_dependency_root"))
         except generations.GenerationConvergenceError as exc:
             raise InstallationError(exc.code) from exc
         required = {"profile", "runtime_key_file", "actor_credential_target",
-                    "run_dir", "external_dependencies"}
+                    "run_dir", "external_dependency_root",
+                    "expected_generation", "external_dependencies"}
         if (set(tunnel) != required
                 or any(not isinstance(tunnel[key], str) or not tunnel[key]
                        for key in required - {"external_dependencies"})):
             raise InstallationError("TUNNEL_GENERATION_CONTRACT_INVALID")
         roots = _roots(selection)
+        if (windows.path_key(dependency_root) !=
+                windows.path_key(self.external_dependency_root)
+                or windows.path_key(tunnel["run_dir"]) !=
+                windows.path_key(roots.runtime_root)):
+            raise InstallationError("TUNNEL_GENERATION_CONTRACT_INVALID")
+        try:
+            generations.require_external_dependencies(
+                dependencies, dependency_root=dependency_root)
+        except generations.GenerationConvergenceError as exc:
+            raise InstallationError(exc.code) from exc
         client = next(item for item in dependencies
                       if item["name"] == "tunnel-client")
         arguments = ["-I", "-B", "-m", "console_runtime.tunnel_resident",
             "--tunnel-client", client["locator"], "--profile", tunnel["profile"],
             "--runtime-key-file", tunnel["runtime_key_file"],
             "--actor-credential-target", tunnel["actor_credential_target"],
-            "--run-dir", tunnel["run_dir"]]
+            "--run-dir", tunnel["run_dir"],
+            "--selected-runtime-root", str(roots.install_root),
+            "--expected-generation", tunnel["expected_generation"],
+            "--external-dependency-root", dependency_root]
         for dependency in dependencies:
             arguments.extend(["--external-dependency", json.dumps(
                 dependency, ensure_ascii=True, sort_keys=True,
@@ -2230,12 +2308,30 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         manifest = artifacts.verify_directory(
             _roots(selection).install_root,
             manifest_sha256=selection["artifact"]["manifest_sha256"])
+        roots = _roots(selection)
+        dependencies = tunnel.get("external_dependencies")
+        dependency_root = tunnel.get("external_dependency_root")
+        restart = {
+            "interpreter": "pythonw.exe",
+            "wrapper_module": "console_runtime.tunnel_resident",
+            "selected_runtime_root": str(roots.install_root),
+            "generation_id": tunnel.get("expected_generation"),
+            "external_dependency_contract_sha256":
+                generations.external_dependency_contract_sha256(dependencies),
+            "external_dependency_root": dependency_root,
+            "runtime_attestation_locator": str(
+                roots.runtime_root / TUNNEL_RUNTIME_ATTESTATION),
+            "task_identity": tasks["tunnel"]["identity"],
+            "task_name": tasks["tunnel"]["name"],
+        }
         return generations.build_host_contract(
             artifact_contract=manifest.get("production_generation_contract"),
             selected_manifest_sha256=selection["artifact"]["manifest_sha256"],
             controller_artifact=controller_artifact,
             tasks=tasks,
-            tunnel_dependencies=tunnel.get("external_dependencies"),
+            tunnel_dependencies=dependencies,
+            tunnel_dependency_root=dependency_root,
+            tunnel_restart=restart,
             legacy_tasks=legacy_tasks)
 
     @staticmethod

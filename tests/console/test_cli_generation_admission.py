@@ -40,24 +40,49 @@ def _artifact_contract(source="a"):
 
 
 def _host_contract(tmp_path, artifact=None):
-    client = tmp_path / "tunnel-client.exe"
+    dependency_root = tmp_path / "external-dependencies"
+    client = dependency_root / "tunnel-client" / "tunnel-client.exe"
+    cloudflared = dependency_root / "cloudflared" / "cloudflared.exe"
     client.parent.mkdir(parents=True, exist_ok=True)
+    cloudflared.parent.mkdir(parents=True, exist_ok=True)
     client.write_bytes(b"isolated tunnel client")
+    cloudflared.write_bytes(b"isolated cloudflared")
+    selected_artifact = artifact or _artifact_contract()
+    tasks = {
+        "gateway": {"name": "EMH-MCP-Gateway", "identity": "1" * 64},
+        "console": {"name": installation.CONSOLE_TASK, "identity": "2" * 64},
+        "tunnel": {"name": installation.TUNNEL_TASK, "identity": "3" * 64},
+    }
+    dependencies = [
+        {"name": "tunnel-client", "locator": str(client),
+         "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
+         "version": "test", "provenance":
+             "OPENAI_TUNNEL_CLIENT_RELEASE:test"},
+        {"name": "cloudflared", "locator": str(cloudflared),
+         "sha256": hashlib.sha256(cloudflared.read_bytes()).hexdigest(),
+         "version": "test", "provenance": "CLOUDFLARE_RELEASE:test"},
+    ]
+    restart = {
+        "interpreter": "pythonw.exe",
+        "wrapper_module": "console_runtime.tunnel_resident",
+        "selected_runtime_root": str(tmp_path / "selected"),
+        "generation_id": selected_artifact["generation_id"],
+        "external_dependency_contract_sha256":
+            generations.external_dependency_contract_sha256(dependencies),
+        "external_dependency_root": str(dependency_root),
+        "runtime_attestation_locator": str(tmp_path / "run" /
+                                           installation.TUNNEL_RUNTIME_ATTESTATION),
+        "task_identity": tasks["tunnel"]["identity"],
+        "task_name": tasks["tunnel"]["name"],
+    }
     return generations.build_host_contract(
-        artifact_contract=artifact or _artifact_contract(),
+        artifact_contract=selected_artifact,
         selected_manifest_sha256="d" * 64,
         controller_artifact={"archive_sha256": "e" * 64,
                              "manifest_sha256": "f" * 64},
-        tasks={
-            "gateway": {"name": "EMH-MCP-Gateway", "identity": "1" * 64},
-            "console": {"name": installation.CONSOLE_TASK, "identity": "2" * 64},
-            "tunnel": {"name": installation.TUNNEL_TASK, "identity": "3" * 64},
-        },
-        tunnel_dependencies=[{
-            "name": "tunnel-client", "locator": str(client),
-            "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
-            "version": "test", "provenance": "ISOLATED_TEST",
-        }],
+        tasks=tasks, tunnel_dependencies=dependencies,
+        tunnel_dependency_root=str(dependency_root),
+        tunnel_restart=restart,
         legacy_tasks={"EMH-Console-Watchdog": None,
                       "EMH-Console-Autostart": None,
                       "EMH-MCP-Tunnel": None})

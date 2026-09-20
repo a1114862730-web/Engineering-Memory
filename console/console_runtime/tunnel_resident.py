@@ -12,7 +12,8 @@ from pathlib import Path
 
 from .generation_convergence import (
     GenerationConvergenceError, attestation_headers,
-    require_external_dependencies, runtime_manifest_attestation,
+    external_dependency_contract_sha256, guarded_external_dependencies,
+    runtime_manifest_attestation,
     validate_external_dependencies,
 )
 
@@ -23,6 +24,7 @@ DEFAULT_RUNTIME_KEY_FILE = (
 DEFAULT_ACTOR_CREDENTIAL_TARGET = "EMH/WEB_CHATGPT"
 ACTOR_BEARER_ENV = "EMH_WEB_CHATGPT_BEARER"
 LOG_FILE = "tunnel-resident.log"
+RUNTIME_ATTESTATION_FILE = "tunnel-generation.json"
 PROFILE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 CREDENTIAL_TARGET_PATTERN = re.compile(
     r"^EMH/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -182,22 +184,91 @@ def _terminate_spawned_child(process):
         process.wait(timeout=_CHILD_TERMINATION_TIMEOUT_SECONDS)
 
 
+def _path_key(path):
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _validate_carrier_generation(expected_generation, selected_runtime_root):
+    if (not isinstance(expected_generation, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_generation)
+            or not selected_runtime_root):
+        raise RuntimeError("TUNNEL_CARRIER_GENERATION_REQUIRED")
+    selected = Path(selected_runtime_root)
+    carrier_root = Path(__file__).resolve().parents[2]
+    if (not selected.is_absolute()
+            or _path_key(selected) != _path_key(carrier_root)):
+        raise RuntimeError("TUNNEL_CARRIER_ROOT_MISMATCH")
+    attestation = runtime_manifest_attestation(selected)
+    if (attestation.get("status") != "ATTESTED"
+            or attestation.get("carrier_generation") != expected_generation):
+        raise RuntimeError("TUNNEL_CARRIER_GENERATION_MISMATCH")
+    return attestation
+
+
+def _write_runtime_attestation(run_dir, *, generation_id, dependencies,
+                               dependency_root, child_pid):
+    from . import windows_installation as windows
+    identity = windows.ProcessHandle(os.getpid()).identity()
+    row = {
+        "version": "EMH_TUNNEL_RUNTIME_ATTESTATION_V1",
+        "wrapper_pid": os.getpid(),
+        "wrapper_creation_time": identity["creation_time"],
+        "child_pid": int(child_pid),
+        "generation_id": generation_id,
+        "external_dependency_contract_sha256":
+            external_dependency_contract_sha256(dependencies),
+        "external_dependency_root": str(Path(dependency_root)),
+    }
+    directory = Path(run_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / RUNTIME_ATTESTATION_FILE
+    temporary = directory / (".%s.%s.tmp" % (
+        RUNTIME_ATTESTATION_FILE, os.getpid()))
+    raw = (json.dumps(row, ensure_ascii=True, sort_keys=True,
+                      separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        with temporary.open("xb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+    return row
+
+
+def _remove_runtime_attestation(run_dir, expected):
+    path = Path(run_dir) / RUNTIME_ATTESTATION_FILE
+    try:
+        raw = path.read_bytes()
+        if len(raw) > 4096 or json.loads(raw.decode("utf-8")) != expected:
+            return
+        path.unlink()
+    except (FileNotFoundError, OSError, UnicodeError, ValueError):
+        return
+
+
 def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                actor_credential_target=DEFAULT_ACTOR_CREDENTIAL_TARGET,
-               external_dependencies=None, doctor=False):
+               external_dependencies=None, external_dependency_root=None,
+               expected_generation=None, selected_runtime_root=None,
+               doctor=False):
     if not PROFILE_PATTERN.fullmatch(profile or ""):
         raise RuntimeError("tunnel profile is invalid")
     if not CREDENTIAL_TARGET_PATTERN.fullmatch(actor_credential_target or ""):
         raise RuntimeError("actor credential target is invalid")
-    executable = Path(tunnel_client).resolve()
+    _validate_carrier_generation(expected_generation, selected_runtime_root)
+    executable = Path(tunnel_client)
     try:
         dependencies = validate_external_dependencies(external_dependencies)
         tunnel = next(item for item in dependencies
                       if item["name"] == "tunnel-client")
-        if executable != Path(tunnel["locator"]).resolve():
+        if _path_key(executable) != _path_key(tunnel["locator"]):
             raise GenerationConvergenceError(
                 "TUNNEL_CLIENT_LOCATOR_MISMATCH")
-        require_external_dependencies(dependencies)
     except GenerationConvergenceError as exc:
         raise RuntimeError(exc.code) from exc
     runtime_key = Path(runtime_key_file).resolve()
@@ -206,58 +277,77 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
         raise RuntimeError("tunnel runtime key file is unavailable")
     if runtime_key.is_symlink():
         raise RuntimeError("tunnel runtime key file must not be a symlink")
-    actor_credential = read_generic_credential(actor_credential_target)
-    environment = os.environ.copy()
-    environment.pop("CONTROL_PLANE_API_KEY", None)
-    environment.pop("OPENAI_API_KEY", None)
-    environment[ACTOR_BEARER_ENV] = "Bearer " + actor_credential
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    _log(run_dir, "DOCTOR_STARTING" if doctor else "STARTING", profile=profile)
     try:
-        command = ([str(executable), "doctor", "--profile", profile, "--explain"]
-                   if doctor else [str(executable), "run", "--profile", profile])
-        command.extend([
-            "--control-plane.api-key",
-            "file:" + str(runtime_key),
-            "--mcp.extra-headers",
-            "Authorization: env:" + ACTOR_BEARER_ENV,
-            "--mcp.discovery-extra-headers",
-            "Authorization: env:" + ACTOR_BEARER_ENV,
-        ])
-        carrier_headers = attestation_headers(runtime_manifest_attestation())
-        if not carrier_headers:
-            raise RuntimeError("TUNNEL_CARRIER_ATTESTATION_UNAVAILABLE")
-        for name, value in sorted(carrier_headers.items()):
-            command.extend(["--mcp.extra-headers", "%s: %s" % (name, value),
-                            "--mcp.discovery-extra-headers",
-                            "%s: %s" % (name, value)])
-        if doctor:
-            result = subprocess.run(
-                command,
-                env=environment, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=flags)
-            returncode = result.returncode
-        else:
-            # Bind before spawn so there is no CreateProcess-to-Assign race.
-            # The child inherits job membership, but never the job handle.
-            _bind_current_process_to_kill_on_close_job()
-            process = subprocess.Popen(
-                command,
-                env=environment, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=flags, close_fds=True)
+        with guarded_external_dependencies(
+                dependencies,
+                dependency_root=external_dependency_root):
+            actor_credential = read_generic_credential(actor_credential_target)
+            environment = os.environ.copy()
+            environment.pop("CONTROL_PLANE_API_KEY", None)
+            environment.pop("OPENAI_API_KEY", None)
+            environment[ACTOR_BEARER_ENV] = "Bearer " + actor_credential
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            _log(run_dir, "DOCTOR_STARTING" if doctor else "STARTING",
+                 profile=profile)
             try:
-                returncode = process.wait()
-            except BaseException:
-                _terminate_spawned_child(process)
-                raise
-        _log(run_dir, "DOCTOR_EXITED" if doctor else "EXITED",
-             profile=profile, returncode=returncode)
-        return returncode
-    finally:
-        environment.pop(ACTOR_BEARER_ENV, None)
-        actor_credential = None
+                command = ([str(executable), "doctor", "--profile", profile,
+                            "--explain"] if doctor else
+                           [str(executable), "run", "--profile", profile])
+                command.extend([
+                    "--control-plane.api-key",
+                    "file:" + str(runtime_key),
+                    "--mcp.extra-headers",
+                    "Authorization: env:" + ACTOR_BEARER_ENV,
+                    "--mcp.discovery-extra-headers",
+                    "Authorization: env:" + ACTOR_BEARER_ENV,
+                ])
+                carrier_headers = attestation_headers(
+                    runtime_manifest_attestation(selected_runtime_root))
+                if not carrier_headers:
+                    raise RuntimeError("TUNNEL_CARRIER_ATTESTATION_UNAVAILABLE")
+                for name, value in sorted(carrier_headers.items()):
+                    command.extend([
+                        "--mcp.extra-headers", "%s: %s" % (name, value),
+                        "--mcp.discovery-extra-headers",
+                        "%s: %s" % (name, value)])
+                runtime_attestation = None
+                if doctor:
+                    result = subprocess.run(
+                        command,
+                        env=environment, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=flags)
+                    returncode = result.returncode
+                else:
+                    # Bind before spawn so there is no CreateProcess-to-Assign race.
+                    # The child inherits job membership, but never the job handle.
+                    _bind_current_process_to_kill_on_close_job()
+                    process = subprocess.Popen(
+                        command,
+                        env=environment, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=flags, close_fds=True)
+                    runtime_attestation = _write_runtime_attestation(
+                        run_dir, generation_id=expected_generation,
+                        dependencies=dependencies,
+                        dependency_root=external_dependency_root,
+                        child_pid=process.pid)
+                    try:
+                        returncode = process.wait()
+                    except BaseException:
+                        _terminate_spawned_child(process)
+                        raise
+                    finally:
+                        _remove_runtime_attestation(
+                            run_dir, runtime_attestation)
+                _log(run_dir, "DOCTOR_EXITED" if doctor else "EXITED",
+                     profile=profile, returncode=returncode)
+                return returncode
+            finally:
+                environment.pop(ACTOR_BEARER_ENV, None)
+                actor_credential = None
+    except GenerationConvergenceError as exc:
+        raise RuntimeError(exc.code) from exc
 
 
 def main(argv=None):
@@ -269,6 +359,9 @@ def main(argv=None):
     parser.add_argument("--actor-credential-target",
                         default=DEFAULT_ACTOR_CREDENTIAL_TARGET)
     parser.add_argument("--run-dir", required=True)
+    parser.add_argument("--selected-runtime-root", required=True)
+    parser.add_argument("--expected-generation", required=True)
+    parser.add_argument("--external-dependency-root", required=True)
     parser.add_argument("--external-dependency", action="append", required=True)
     parser.add_argument("--doctor", action="store_true")
     args = parser.parse_args(argv)
@@ -278,6 +371,9 @@ def main(argv=None):
                           args.runtime_key_file, args.run_dir,
                           actor_credential_target=args.actor_credential_target,
                           external_dependencies=dependencies,
+                          external_dependency_root=args.external_dependency_root,
+                          expected_generation=args.expected_generation,
+                          selected_runtime_root=args.selected_runtime_root,
                           doctor=args.doctor)
     except Exception as exc:
         _log(args.run_dir, "FAILED", error_code=type(exc).__name__)

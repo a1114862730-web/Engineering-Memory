@@ -7,11 +7,13 @@ only authority is an exact, request-scoped runtime-manifest attestation.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 
 
 ARTIFACT_CONTRACT_VERSION = "EMH_PRODUCTION_GENERATION_CONVERGENCE_V1"
@@ -42,6 +44,15 @@ ATTESTATION_HEADERS = (
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _GIT_OID = re.compile(r"[0-9a-f]{40}\Z")
+_DEPENDENCY_NAMES = frozenset(("tunnel-client", "cloudflared"))
+_DEPENDENCY_FILES = {
+    "tunnel-client": "tunnel-client.exe",
+    "cloudflared": "cloudflared.exe",
+}
+_PROVENANCE_PREFIX = {
+    "tunnel-client": "OPENAI_TUNNEL_CLIENT_RELEASE:",
+    "cloudflared": "CLOUDFLARE_RELEASE:",
+}
 _ROLE_PATHS = {
     "gateway": ("console/console_runtime/installation.py",),
     "console": (
@@ -294,49 +305,164 @@ def validate_external_dependencies(value):
     for item in value:
         if (not isinstance(item, dict) or set(item) != {
                 "name", "locator", "sha256", "version", "provenance"}
-                or not isinstance(item["name"], str) or not item["name"]
+                or item.get("name") not in _DEPENDENCY_NAMES
                 or item["name"] in names or not _valid_digest(item["sha256"])
                 or not isinstance(item["locator"], str) or not item["locator"]
                 or not isinstance(item["version"], str) or not item["version"]
-                or not isinstance(item["provenance"], str) or not item["provenance"]):
+                or not isinstance(item["provenance"], str)
+                or item["provenance"] != _PROVENANCE_PREFIX[item["name"]]
+                    + item["version"]):
             raise GenerationConvergenceError("TUNNEL_DEPENDENCY_CONTRACT_INVALID")
         path = Path(item["locator"])
-        if not path.is_absolute():
+        if (not path.is_absolute() or ".." in path.parts
+                or path.name.lower() != _DEPENDENCY_FILES[item["name"]]):
             raise GenerationConvergenceError("TUNNEL_DEPENDENCY_LOCATOR_INVALID")
         names.add(item["name"])
         normalized.append(dict(item))
-    if "tunnel-client" not in names:
-        raise GenerationConvergenceError("TUNNEL_CLIENT_CONTRACT_REQUIRED")
+    if names != _DEPENDENCY_NAMES:
+        raise GenerationConvergenceError("INCOMPLETE_DEPENDENCY_CLOSURE")
     return sorted(normalized, key=lambda item: item["name"])
 
 
-def observe_external_dependencies(value):
+def validate_external_dependency_root(value):
+    if not isinstance(value, str) or not value:
+        raise GenerationConvergenceError("TUNNEL_DEPENDENCY_ROOT_REQUIRED")
+    root = Path(value)
+    if not root.is_absolute() or ".." in root.parts:
+        raise GenerationConvergenceError("TUNNEL_DEPENDENCY_ROOT_INVALID")
+    return str(root)
+
+
+def external_dependency_contract_sha256(value):
+    return digest_bytes(_json_bytes(validate_external_dependencies(value)))
+
+
+def _dependency_is_within_root(path, root):
+    try:
+        return os.path.normcase(os.path.commonpath((
+            os.path.abspath(path), os.path.abspath(root)))) == \
+            os.path.normcase(os.path.abspath(root))
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _assert_protected_dependency_path(path, dependency_root):
+    from . import windows_installation as windows
+    root = Path(dependency_root)
+    path = Path(path)
+    if (not root.is_dir() or not _dependency_is_within_root(path, root)
+            or windows.path_key(path.parent) !=
+                windows.path_key(root / path.stem)):
+        raise GenerationConvergenceError("TUNNEL_DEPENDENCY_PATH_NOT_PROTECTED")
+    try:
+        windows.assert_regular(path)
+        for item in windows.path_chain(path):
+            windows.assert_acl(item, ancestor=item != path)
+    except (OSError, windows.WindowsInstallationError) as exc:
+        raise GenerationConvergenceError(
+            "TUNNEL_DEPENDENCY_PATH_NOT_PROTECTED") from exc
+
+
+def _observe_dependency_version(item):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        result = subprocess.run(
+            [item["locator"], "--version"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=flags, timeout=10, check=False)
+        output = result.stdout.decode("utf-8", "strict").strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    if result.returncode != 0:
+        return None
+    first = output.splitlines()[0].strip() if output else ""
+    if item["name"] == "tunnel-client":
+        return first
+    match = re.fullmatch(r"cloudflared version ([^ ]+) \(built .+\)", first)
+    return match.group(1) if match else None
+
+
+def observe_external_dependencies(value, *, dependency_root):
     expected = validate_external_dependencies(value)
+    root = validate_external_dependency_root(dependency_root)
     observed = []
     for item in expected:
         path = Path(item["locator"])
         status = "MATCH"
         try:
+            _assert_protected_dependency_path(path, root)
             if not path.is_file() or path.is_symlink():
                 status = "UNKNOWN"
             elif digest_file(path) != item["sha256"]:
                 status = "MISMATCH"
+            elif _observe_dependency_version(item) != item["version"]:
+                status = "MISMATCH"
+        except GenerationConvergenceError:
+            status = "UNKNOWN"
         except OSError:
             status = "UNKNOWN"
         observed.append({**item, "status": status})
     return observed
 
 
-def require_external_dependencies(value):
-    observed = observe_external_dependencies(value)
-    if any(item["status"] != "MATCH" for item in observed):
-        raise GenerationConvergenceError("TUNNEL_DEPENDENCY_IDENTITY_MISMATCH")
-    return observed
+@contextmanager
+def guarded_external_dependencies(value, *, dependency_root):
+    expected = validate_external_dependencies(value)
+    root = validate_external_dependency_root(dependency_root)
+    try:
+        from . import windows_installation as windows
+        with ExitStack() as stack:
+            for item in expected:
+                path = Path(item["locator"])
+                if not _dependency_is_within_root(path, root):
+                    raise GenerationConvergenceError(
+                        "TUNNEL_DEPENDENCY_PATH_NOT_PROTECTED")
+                stack.enter_context(windows.dependency_file_guard(path))
+            observed = observe_external_dependencies(
+                expected, dependency_root=root)
+            if any(item["status"] != "MATCH" for item in observed):
+                raise GenerationConvergenceError(
+                    "TUNNEL_DEPENDENCY_IDENTITY_MISMATCH")
+            yield observed
+    except GenerationConvergenceError:
+        raise
+    except (OSError, windows.WindowsInstallationError) as exc:
+        raise GenerationConvergenceError(
+            "TUNNEL_DEPENDENCY_PATH_NOT_PROTECTED") from exc
+
+
+def require_external_dependencies(value, *, dependency_root):
+    with guarded_external_dependencies(
+            value, dependency_root=dependency_root) as observed:
+        return observed
+
+
+def _validate_tunnel_restart(value, *, generation_id, tasks,
+                             tunnel_dependencies, dependency_root):
+    required = {"interpreter", "wrapper_module", "selected_runtime_root",
+                "generation_id", "external_dependency_contract_sha256",
+                "external_dependency_root", "runtime_attestation_locator",
+                "task_identity", "task_name"}
+    expected_digest = external_dependency_contract_sha256(tunnel_dependencies)
+    if (not isinstance(value, dict) or set(value) != required
+            or value["interpreter"] != "pythonw.exe"
+            or value["wrapper_module"] != "console_runtime.tunnel_resident"
+            or not isinstance(value["selected_runtime_root"], str)
+            or not Path(value["selected_runtime_root"]).is_absolute()
+            or value["generation_id"] != generation_id
+            or value["external_dependency_contract_sha256"] != expected_digest
+            or value["external_dependency_root"] != dependency_root
+            or not isinstance(value["runtime_attestation_locator"], str)
+            or not Path(value["runtime_attestation_locator"]).is_absolute()
+            or value["task_identity"] != tasks["tunnel"]["identity"]
+            or value["task_name"] != tasks["tunnel"]["name"]):
+        raise GenerationConvergenceError("TUNNEL_RESTART_CONTRACT_INVALID")
+    return dict(value)
 
 
 def build_host_contract(*, artifact_contract, selected_manifest_sha256,
                         controller_artifact, tasks, tunnel_dependencies,
-                        legacy_tasks):
+                        tunnel_dependency_root, tunnel_restart, legacy_tasks):
     contract = validate_artifact_contract(artifact_contract)
     if (not _valid_digest(selected_manifest_sha256)
             or not isinstance(controller_artifact, dict)
@@ -359,6 +485,13 @@ def build_host_contract(*, artifact_contract, selected_manifest_sha256,
             or any(identity is not None and not _valid_digest(identity)
                    for identity in legacy_tasks.values())):
         raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID")
+    dependencies = validate_external_dependencies(tunnel_dependencies)
+    dependency_root = validate_external_dependency_root(
+        tunnel_dependency_root)
+    restart = _validate_tunnel_restart(
+        tunnel_restart, generation_id=contract["generation_id"],
+        tasks=normalized_tasks, tunnel_dependencies=dependencies,
+        dependency_root=dependency_root)
     return {
         "contract_version": HOST_CONTRACT_VERSION,
         "generation_id": contract["generation_id"],
@@ -367,8 +500,9 @@ def build_host_contract(*, artifact_contract, selected_manifest_sha256,
         "artifact_contract": contract,
         "tasks": normalized_tasks,
         "legacy_tasks": dict(legacy_tasks),
-        "tunnel_dependencies": validate_external_dependencies(
-            tunnel_dependencies),
+        "tunnel_dependencies": dependencies,
+        "tunnel_dependency_root": dependency_root,
+        "tunnel_restart": restart,
         "external_ingress": {
             "protocol": INGRESS_PROTOCOL,
             "write_policy": WRITE_POLICY,
@@ -386,6 +520,7 @@ def build_host_contract(*, artifact_contract, selected_manifest_sha256,
 def validate_host_contract(value):
     required = {"contract_version", "generation_id", "selected_manifest_sha256",
                 "artifact_contract", "controller_artifact", "tasks", "legacy_tasks", "tunnel_dependencies",
+                "tunnel_dependency_root", "tunnel_restart",
                 "external_ingress", "local_cli", "rollback_policy"}
     if (not isinstance(value, dict) or set(value) != required
             or value["contract_version"] != HOST_CONTRACT_VERSION
@@ -396,6 +531,8 @@ def validate_host_contract(value):
         selected_manifest_sha256=value["selected_manifest_sha256"],
         controller_artifact=value["controller_artifact"],
         tasks=value["tasks"], tunnel_dependencies=value["tunnel_dependencies"],
+        tunnel_dependency_root=value["tunnel_dependency_root"],
+        tunnel_restart=value["tunnel_restart"],
         legacy_tasks=value["legacy_tasks"])
     if rebuilt != value or value["generation_id"] != rebuilt["generation_id"]:
         raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID")
@@ -509,6 +646,8 @@ def evaluate_convergence(host_contract, observations):
             "running": actual.get("running") is True,
         }
         if role == "tunnel":
+            checks["restart_contract"] = (
+                actual.get("restart_contract") == expected["tunnel_restart"])
             checks["external_dependencies"] = (
                 actual.get("external_dependencies") == [
                     {**item, "status": "MATCH"}
