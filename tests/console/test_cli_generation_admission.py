@@ -74,6 +74,7 @@ def _host_contract(tmp_path, artifact=None):
                                            installation.TUNNEL_RUNTIME_ATTESTATION),
         "task_identity": tasks["tunnel"]["identity"],
         "task_name": tasks["tunnel"]["name"],
+        "tunnel_dependencies": dependencies,
     }
     return generations.build_host_contract(
         artifact_contract=selected_artifact,

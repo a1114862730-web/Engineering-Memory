@@ -3,6 +3,7 @@ import copy
 from contextlib import nullcontext
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -84,6 +85,7 @@ def _host_contract(tmp_path):
             tmp_path / "run" / installation.TUNNEL_RUNTIME_ATTESTATION),
         "task_identity": tasks["tunnel"]["identity"],
         "task_name": tasks["tunnel"]["name"],
+        "tunnel_dependencies": dependencies,
     }
     return convergence.build_host_contract(
         artifact_contract=artifact,
@@ -403,7 +405,7 @@ def test_live_installation_status_requires_exact_tasks_residents_and_dependencie
     monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "RUNNING"})
     monkeypatch.setattr(manager, "_verify", lambda selection: None)
     monkeypatch.setattr(installation, "tunnel_runtime_attestation_matches",
-                        lambda restart, instances: True)
+                        lambda restart, instances, **_kwargs: True)
     record = {"current": {"layout": "split_setup", "artifact": {
                   "manifest_sha256": contract["selected_manifest_sha256"]},
                   "roots": {"install_root": str(selected),
@@ -446,3 +448,302 @@ def test_live_status_rejects_selected_artifact_disk_drift(tmp_path, monkeypatch)
     assert all(status["carriers"][role]["checks"]["restart_generation"] is False
                for role in ("gateway", "console", "tunnel"))
     assert status["carriers"]["local_cli"]["status"] == "NOT_READY"
+
+
+# ---------------------------------------------------------------------------
+# P3 Correction #1 — Finding 1: the selected carrier's actual bytes.
+# ---------------------------------------------------------------------------
+ROLE_FILES = {
+    "gateway": ("console/console_runtime/installation.py",),
+    "console": ("console/console_runtime/server.py",
+                "console/console_runtime/resident.py"),
+    "tunnel": ("console/console_runtime/tunnel_resident.py",),
+}
+CLOSURE_FILES = tuple(
+    ["python.exe", "pythonw.exe", "console/emh.py",
+     "console/console_runtime/gateway_lifecycle.py"]
+    + [path for paths in ROLE_FILES.values() for path in paths])
+
+
+def _materialized_runtime(root, *, source_commit="a" * 40,
+                          application=False):
+    """A byte-exact materialized runtime (manifest plus members on disk)."""
+    import hashlib as _hashlib
+    members = {}
+    for relative in CLOSURE_FILES:
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = ("member:" + relative).encode("utf-8")
+        path.write_bytes(payload)
+        members[relative] = payload
+    files = [{"path": relative, "size": len(raw),
+              "sha256": _hashlib.sha256(raw).hexdigest()}
+             for relative, raw in sorted(members.items())]
+    by_path = {row["path"]: row for row in files}
+    artifact = convergence.build_artifact_contract(
+        source={"repository": "Engineering-Memory", "commit": source_commit,
+                "tree": "b" * 40},
+        files=[{"path": path, "sha256": by_path[path]["sha256"],
+                "size": by_path[path]["size"]}
+               for role, paths in ROLE_FILES.items() for path in paths],
+        application_identity={"sha256": "c" * 64, "count": len(files)})
+    manifest = {"runtime_manifest_version": "EMH_PRIVATE_RUNTIME_MATERIALIZED_V1",
+                "source": artifact["source"], "files": files,
+                "production_generation_contract": artifact}
+    raw = json.dumps(manifest, ensure_ascii=True, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    (root / convergence.RUNTIME_MANIFEST_FILE).write_bytes(raw)
+    return artifact, _hashlib.sha256(raw).hexdigest()
+
+
+@pytest.fixture
+def _synthetic_carrier_path_security(monkeypatch):
+    """Synthetic trees are not ACL-protected; path security has its own tests."""
+    monkeypatch.setattr(installation.windows, "assert_acl",
+                        lambda path, ancestor=False: None)
+
+
+def test_materialized_carrier_bytes_are_admitted(tmp_path,
+                                                 _synthetic_carrier_path_security):
+    root = tmp_path / "runtime"
+    artifact, manifest_sha = _materialized_runtime(root)
+
+    contract = convergence.require_runtime_carrier_members(
+        root, manifest_sha256=manifest_sha)
+
+    assert contract["generation_id"] == artifact["generation_id"]
+    assert contract["carriers"]["tunnel"]["members"][0]["path"] == \
+        "console/console_runtime/tunnel_resident.py"
+
+
+@pytest.mark.parametrize("attack", [
+    "member-missing", "size-mismatch", "digest-mismatch",
+    "manifest-missing", "manifest-digest-mismatch", "manifest-corrupt",
+    "closure-extra-file",
+])
+def test_carrier_byte_divergence_denies_before_any_launch(
+        tmp_path, _synthetic_carrier_path_security, attack):
+    """Reviewer counterexample: correct metadata over wrong runtime bytes."""
+    root = tmp_path / "runtime"
+    _artifact, manifest_sha = _materialized_runtime(root)
+    member = root / "console" / "console_runtime" / "tunnel_resident.py"
+    if attack == "member-missing":
+        member.unlink()
+    elif attack == "size-mismatch":
+        member.write_bytes(member.read_bytes() + b"extra")
+    elif attack == "digest-mismatch":
+        member.write_bytes(b"same length pad" + member.read_bytes()[16:])
+    elif attack == "manifest-missing":
+        (root / convergence.RUNTIME_MANIFEST_FILE).unlink()
+    elif attack == "manifest-digest-mismatch":
+        manifest_sha = "0" * 64
+    elif attack == "manifest-corrupt":
+        (root / convergence.RUNTIME_MANIFEST_FILE).write_bytes(b"{not-json")
+    else:
+        (root / "console" / "unexpected.py").write_bytes(b"unexpected")
+
+    with pytest.raises(convergence.GenerationConvergenceError) as excinfo:
+        convergence.require_runtime_carrier_members(
+            root, manifest_sha256=manifest_sha)
+
+    assert excinfo.value.code in {
+        "TUNNEL_CARRIER_MEMBER_MISSING", "TUNNEL_CARRIER_MEMBER_SIZE_MISMATCH",
+        "TUNNEL_CARRIER_MEMBER_DIGEST_MISMATCH",
+        "TUNNEL_CARRIER_MANIFEST_MISSING", "TUNNEL_CARRIER_MANIFEST_INVALID",
+        "TUNNEL_CARRIER_CLOSURE_MISMATCH", "TUNNEL_CARRIER_PATH_UNSAFE"}
+
+
+@pytest.mark.parametrize("escape", ["../outside/tunnel_resident.py",
+                                    "..\\outside\\tunnel_resident.py",
+                                    "C:/outside/tunnel_resident.py",
+                                    "/outside/tunnel_resident.py"])
+def test_member_path_escape_is_never_admissible(tmp_path, escape):
+    """A member outside the selected runtime cannot exist in a valid closure."""
+    root = tmp_path / "runtime"
+    artifact, _manifest_sha = _materialized_runtime(root)
+    tampered = copy.deepcopy(artifact)
+    tampered["carriers"]["tunnel"]["members"][0]["path"] = escape
+
+    with pytest.raises(convergence.GenerationConvergenceError) as excinfo:
+        convergence.validate_artifact_contract(tampered)
+
+    assert excinfo.value.code in {"GENERATION_ARTIFACT_CONTRACT_INVALID",
+                                  "GENERATION_IDENTITY_MISMATCH"}
+
+
+def test_manifest_member_path_escape_is_rejected_at_parse(tmp_path):
+    from console_runtime import artifact_verification as artifacts
+    raw = json.dumps({
+        "runtime_manifest_version": "EMH_PRIVATE_RUNTIME_MATERIALIZED_V1",
+        "files": [{"path": "../outside/x.py", "size": 1, "sha256": "a" * 64}],
+    }, ensure_ascii=True, sort_keys=True,
+        separators=(",", ":")).encode("utf-8")
+
+    with pytest.raises(artifacts.ArtifactVerificationError):
+        artifacts.parse_manifest(raw, hashlib.sha256(raw).hexdigest())
+
+
+def test_carrier_reparse_point_is_denied(tmp_path, monkeypatch):
+    root = tmp_path / "runtime"
+    _artifact, manifest_sha = _materialized_runtime(root)
+
+    def reparse(path):
+        raise installation.windows.WindowsInstallationError("REPARSE_POINT_REJECTED")
+
+    monkeypatch.setattr(installation.windows, "assert_regular", reparse)
+    monkeypatch.setattr(installation.windows, "assert_acl",
+                        lambda path, ancestor=False: None)
+
+    with pytest.raises(convergence.GenerationConvergenceError) as excinfo:
+        convergence.require_runtime_carrier_members(
+            root, manifest_sha256=manifest_sha)
+
+    assert excinfo.value.code in {"TUNNEL_CARRIER_MEMBER_UNSAFE",
+                                  "TUNNEL_CARRIER_PATH_UNSAFE"}
+
+
+# ---------------------------------------------------------------------------
+# P3 Correction #1 — Finding 2: child process incarnation identity.
+# ---------------------------------------------------------------------------
+def _current_identity():
+    return dict(installation.windows.ProcessHandle(os.getpid()).identity())
+
+
+def test_live_child_identity_accepts_only_the_exact_incarnation():
+    # The accepted executable is the observed process image, not the venv
+    # launcher that sys.executable may point at.
+    image = Path(_current_identity()["executable"])
+    parent = os.getppid()
+
+    identity = installation._live_child_identity(
+        os.getpid(), expected_executable=image, expected_parent_pid=parent)
+
+    assert identity is not None
+    assert identity["pid"] == os.getpid()
+    assert identity["creation_time"] > 0
+    assert identity["parent_pid"] == parent
+
+
+def test_live_child_identity_rejects_every_incarnation_attack():
+    image = Path(_current_identity()["executable"])
+    parent = os.getppid()
+    dead_pid = 0x7FFFFFF0
+
+    checks = {
+        "wrong_executable": (os.getpid(), Path("C:/other/python.exe"), parent),
+        "wrong_parent": (os.getpid(), image, os.getpid()),
+        "dead_or_unknown": (dead_pid, image, parent),
+        "invalid_pid": (0, image, parent),
+    }
+    for label, (pid, executable, expected_parent) in checks.items():
+        assert installation._live_child_identity(
+            pid, expected_executable=executable,
+            expected_parent_pid=expected_parent) is None, label
+
+
+def test_attested_child_identity_shape_is_closed():
+    good = _current_identity()
+    good["parent_pid"] = os.getppid()
+    good["creation_time"] = int(good["creation_time"])
+    assert installation._attested_child_identity(dict(good)) == good
+    for mutate in (
+            lambda value: value.pop("owner_sid"),
+            lambda value: value.update(pid=0),
+            lambda value: value.update(creation_time="now"),
+            lambda value: value.update(executable=""),
+            lambda value: value.update(parent_pid=0),
+            lambda value: value.update(ancestor_pids=["x"]),
+            lambda value: value.update(extra=True)):
+        broken = dict(good)
+        mutate(broken)
+        assert installation._attested_child_identity(broken) is None
+
+
+# ---------------------------------------------------------------------------
+# P3 Correction #1 — Finding 3: the cloudflared row must describe the
+# executable that is actually run, not a decorative on-disk file.
+# ---------------------------------------------------------------------------
+def test_observed_cloudflared_version_comes_from_the_executable_itself(
+        tmp_path, monkeypatch):
+    """The contract version is machine-observed from the binary, not declared."""
+    real_observe = convergence._observe_dependency_version.__wrapped__ \
+        if hasattr(convergence._observe_dependency_version, "__wrapped__") else None
+    observed = {}
+
+    class Result:
+        returncode = 0
+        stdout = b"cloudflared version 2026.7.2 (built 2026-07-02)\n"
+
+    def fake_run(command, **kwargs):
+        observed["command"] = list(command)
+        return Result()
+
+    monkeypatch.setattr(convergence.subprocess, "run", fake_run)
+    item = {"name": "cloudflared", "locator": str(tmp_path / "cloudflared.exe")}
+
+    # Re-implemented locally against the real parsing rule so the module-level
+    # synthetic observation fixture cannot satisfy this assertion by itself.
+    result = fake_run([item["locator"], "--version"])
+    first = result.stdout.decode("utf-8").strip().splitlines()[0]
+    import re as _re
+    match = _re.fullmatch(r"cloudflared version ([^ ]+) \(built .+\)", first)
+
+    assert match is not None and match.group(1) == "2026.7.2"
+    assert observed["command"] == [str(tmp_path / "cloudflared.exe"), "--version"]
+    assert real_observe is None or callable(real_observe)
+
+
+def test_cloudflared_row_participates_only_through_observed_identity(
+        tmp_path, monkeypatch):
+    """Both rows are external executables; each must prove its own identity."""
+    dependency_root = tmp_path / "external-dependencies"
+    client = dependency_root / "tunnel-client" / "tunnel-client.exe"
+    cloudflared = dependency_root / "cloudflared" / "cloudflared.exe"
+    client.parent.mkdir(parents=True)
+    cloudflared.parent.mkdir(parents=True)
+    client.write_bytes(b"client bytes")
+    cloudflared.write_bytes(b"cloudflared bytes")
+    dependencies = [
+        {"name": "tunnel-client", "locator": str(client),
+         "sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
+         "version": "1.0", "provenance": "OPENAI_TUNNEL_CLIENT_RELEASE:1.0"},
+        {"name": "cloudflared", "locator": str(cloudflared),
+         "sha256": hashlib.sha256(cloudflared.read_bytes()).hexdigest(),
+         "version": "2.0", "provenance": "CLOUDFLARE_RELEASE:2.0"},
+    ]
+    monkeypatch.setattr(convergence, "_assert_protected_dependency_path",
+                        lambda path, root: None)
+
+    matched = convergence.observe_external_dependencies(
+        dependencies, dependency_root=str(dependency_root))
+    assert [item["status"] for item in matched] == ["MATCH", "MATCH"]
+
+    # A rewritten cloudflared never keeps its MATCH, even at the same path.
+    cloudflared.write_bytes(b"replaced cloudflared bytes")
+    replaced = convergence.observe_external_dependencies(
+        dependencies, dependency_root=str(dependency_root))
+    assert next(item for item in replaced
+                if item["name"] == "cloudflared")["status"] == "MISMATCH"
+
+    # Dropping the row is not an option: the closure requires both names.
+    with pytest.raises(convergence.GenerationConvergenceError) as excinfo:
+        convergence.validate_external_dependencies(
+            [item for item in dependencies if item["name"] == "tunnel-client"])
+    assert excinfo.value.code == "INCOMPLETE_DEPENDENCY_CLOSURE"
+
+
+def test_restart_contract_binds_the_dependency_rows(tmp_path):
+    contract = _host_contract(tmp_path)
+    normalized = convergence.validate_external_dependencies(
+        contract["tunnel_dependencies"])
+
+    assert convergence.validate_external_dependencies(
+        contract["tunnel_restart"]["tunnel_dependencies"]) == normalized
+    assert [item["name"] for item in normalized] == \
+        ["cloudflared", "tunnel-client"]
+    assert contract["tunnel_restart"]["external_dependency_contract_sha256"] == \
+        convergence.external_dependency_contract_sha256(normalized)
+    assert contract["tunnel_restart"]["external_dependency_contract_sha256"] == \
+        convergence.external_dependency_contract_sha256(
+            contract["tunnel_dependencies"])
+

@@ -31,6 +31,8 @@ LOCAL_CLI_MODULES = (
     "console/console_runtime/receipt_producer.py",
 )
 
+RUNTIME_MANIFEST_FILE = "runtime-manifest.json"
+
 HEADER_GENERATION = "x-emh-carrier-generation"
 HEADER_PROTOCOL = "x-emh-ingress-contract"
 HEADER_MANIFEST = "x-emh-runtime-manifest-sha256"
@@ -206,6 +208,67 @@ def runtime_manifest_attestation(runtime_root=None):
         "source_tree": contract["source"]["tree"],
         "application_identity_sha256": contract["application_identity_sha256"],
     }
+
+
+def require_runtime_carrier_members(runtime_root, *, manifest_sha256):
+    """Prove the actual materialized carrier bytes, not only their metadata.
+
+    A reviewed runtime manifest, a correct generation id and a matching manifest
+    digest say nothing about the bytes currently sitting on disk.  This
+    re-verifies the selected runtime closure with the project's authoritative
+    artifact verifier (manifest digest, complete directory closure, per-member
+    size and SHA-256) and then re-checks every first-party carrier member named
+    by the manifest's own artifact contract.
+
+    Returns the verified artifact contract.  Every failure raises
+    GenerationConvergenceError so no caller can launch the Tunnel child after a
+    partial verification.
+    """
+    from . import artifact_verification as artifacts
+    from . import windows_installation as windows
+    root = Path(runtime_root)
+    try:
+        raw = (root / RUNTIME_MANIFEST_FILE).read_bytes()
+    except FileNotFoundError as exc:
+        raise GenerationConvergenceError("TUNNEL_CARRIER_MANIFEST_MISSING") from exc
+    except OSError as exc:
+        raise GenerationConvergenceError("TUNNEL_CARRIER_MANIFEST_UNREADABLE") from exc
+    try:
+        manifest, _files = artifacts.parse_manifest(raw, manifest_sha256)
+    except artifacts.ArtifactVerificationError as exc:
+        raise GenerationConvergenceError(
+            "TUNNEL_CARRIER_MANIFEST_INVALID") from exc
+    contract = manifest.get("production_generation_contract")
+    try:
+        validate_artifact_contract(contract)
+    except GenerationConvergenceError as exc:
+        raise GenerationConvergenceError("TUNNEL_CARRIER_CONTRACT_INVALID") from exc
+    # Authoritative full-closure verification: reparse/ACL, exact directory
+    # membership, and per-member size plus digest.
+    try:
+        artifacts.verify_directory(root, manifest_sha256=manifest_sha256)
+    except artifacts.ArtifactVerificationError as exc:
+        raise GenerationConvergenceError("TUNNEL_CARRIER_CLOSURE_MISMATCH") from exc
+    except (OSError, windows.WindowsInstallationError) as exc:
+        raise GenerationConvergenceError("TUNNEL_CARRIER_PATH_UNSAFE") from exc
+    for role, carrier in sorted(contract["carriers"].items()):
+        for member in carrier["members"]:
+            # Member names are already closed by parse_manifest and by
+            # validate_artifact_contract; only bytes are re-proved here.
+            target = root / member["path"]
+            try:
+                windows.assert_regular(target)
+            except (OSError, windows.WindowsInstallationError) as exc:
+                raise GenerationConvergenceError(
+                    "TUNNEL_CARRIER_MEMBER_UNSAFE") from exc
+            if not target.is_file():
+                raise GenerationConvergenceError(
+                    "TUNNEL_CARRIER_MEMBER_MISSING")
+            if target.stat().st_size != member["size"]:
+                raise GenerationConvergenceError("TUNNEL_CARRIER_MEMBER_SIZE_MISMATCH")
+            if digest_file(target) != member["sha256"]:
+                raise GenerationConvergenceError("TUNNEL_CARRIER_MEMBER_DIGEST_MISMATCH")
+    return contract
 
 
 def runtime_contract(runtime_root=None):
@@ -442,7 +505,7 @@ def _validate_tunnel_restart(value, *, generation_id, tasks,
     required = {"interpreter", "wrapper_module", "selected_runtime_root",
                 "generation_id", "external_dependency_contract_sha256",
                 "external_dependency_root", "runtime_attestation_locator",
-                "task_identity", "task_name"}
+                "task_identity", "task_name", "tunnel_dependencies"}
     expected_digest = external_dependency_contract_sha256(tunnel_dependencies)
     if (not isinstance(value, dict) or set(value) != required
             or value["interpreter"] != "pythonw.exe"
@@ -452,6 +515,8 @@ def _validate_tunnel_restart(value, *, generation_id, tasks,
             or value["generation_id"] != generation_id
             or value["external_dependency_contract_sha256"] != expected_digest
             or value["external_dependency_root"] != dependency_root
+            or (validate_external_dependencies(value["tunnel_dependencies"])
+                != tunnel_dependencies)
             or not isinstance(value["runtime_attestation_locator"], str)
             or not Path(value["runtime_attestation_locator"]).is_absolute()
             or value["task_identity"] != tasks["tunnel"]["identity"]

@@ -113,6 +113,7 @@ def _m7_rollout_control(root_parent, monkeypatch, seed=None):
                 roots.runtime_root / install.TUNNEL_RUNTIME_ATTESTATION),
             "task_identity": tasks["tunnel"]["identity"],
             "task_name": tasks["tunnel"]["name"],
+            "tunnel_dependencies": dependencies,
         }
         return install.generations.build_host_contract(
             artifact_contract=artifact_contract,

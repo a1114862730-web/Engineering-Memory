@@ -315,19 +315,79 @@ def read_record(path):
     return value
 
 
-def tunnel_runtime_attestation_matches(restart, instances):
-    """Bind the running wrapper to the same restart/dependency contract."""
+def _attested_child_identity(value):
+    """Closed shape of one OS-observed child process incarnation."""
+    required = {"pid", "creation_time", "executable", "parent_pid", "owner_sid"}
+    if (not isinstance(value, dict) or set(value) != required
+            or type(value["pid"]) is not int or value["pid"] <= 0
+            or type(value["creation_time"]) is not int
+            or not isinstance(value["executable"], str) or not value["executable"]
+            or type(value["parent_pid"]) is not int or value["parent_pid"] <= 0
+            or not isinstance(value["owner_sid"], str) or not value["owner_sid"]):
+        return None
+    return value
+
+
+def _attested_ancestry(value):
+    """Audit-only containment witness: bounded, ordered, positive pids."""
+    if (not isinstance(value, list) or len(value) > 32
+            or any(type(pid) is not int or pid <= 0 for pid in value)):
+        return None
+    return list(value)
+
+
+def _live_child_identity(pid, *, expected_executable, expected_parent_pid=None):
+    """Re-observe one live process incarnation; never trust the attestation.
+
+    A matching pid with a different creation time, image or owner is a
+    different incarnation and must not be accepted as the attested child.  The
+    parent is compared through the OS-reported parent pid of the live process,
+    never through a walked ancestry chain: that chain contains short-lived
+    intermediates and is not a stable acceptance criterion.
+    """
+    try:
+        with windows.ProcessHandle(int(pid)) as handle:
+            if handle.exited(0):
+                return None
+            identity = handle.identity()
+    except (windows.ProcessNotRunning, windows.WindowsInstallationError, OSError):
+        return None
+    if windows.path_key(identity["executable"]) != windows.path_key(
+            expected_executable):
+        return None
+    try:
+        parent_pid = windows.process_details(int(pid))["parent_pid"]
+    except (windows.WindowsInstallationError, OSError):
+        return None
+    if not isinstance(parent_pid, int) or parent_pid <= 0:
+        return None
+    if expected_parent_pid is not None and parent_pid != int(expected_parent_pid):
+        return None
+    identity["parent_pid"] = parent_pid
+    return identity
+
+
+def tunnel_runtime_attestation_matches(restart, instances, *,
+                                       manifest_sha256=None, runtime_root=None):
+    """Bind the running wrapper, its child and the executed cloudflared.
+
+    The attestation file is never trusted on its own: the wrapper, the
+    tunnel-client child and the cloudflared it actually executes are all
+    re-observed live, and a matching pid alone is never sufficient.
+    """
     required = {"version", "wrapper_pid", "wrapper_creation_time", "child_pid",
+                "child_identity", "cloudflared_identity",
+                "child_ancestry", "cloudflared_ancestry",
                 "generation_id", "external_dependency_contract_sha256",
                 "external_dependency_root"}
     try:
         path = Path(restart["runtime_attestation_locator"])
         raw = path.read_bytes()
-        if len(raw) > 4096:
+        if len(raw) > 16384:
             return False
         value = json.loads(raw.decode("utf-8"))
         if (not isinstance(value, dict) or set(value) != required
-                or value["version"] != "EMH_TUNNEL_RUNTIME_ATTESTATION_V1"
+                or value["version"] != "EMH_TUNNEL_RUNTIME_ATTESTATION_V2"
                 or value["generation_id"] != restart["generation_id"]
                 or value["external_dependency_contract_sha256"] !=
                     restart["external_dependency_contract_sha256"]
@@ -339,17 +399,63 @@ def tunnel_runtime_attestation_matches(restart, instances):
                 or value["wrapper_pid"] not in {
                     item.get("engine_pid") for item in instances}):
             return False
+        child_identity = _attested_child_identity(value["child_identity"])
+        cloudflared_identity = _attested_child_identity(
+            value["cloudflared_identity"])
+        if (_attested_ancestry(value["child_ancestry"]) is None
+                or _attested_ancestry(value["cloudflared_ancestry"]) is None):
+            return False
+        if (child_identity is None or cloudflared_identity is None
+                or child_identity["pid"] != value["child_pid"]
+                or child_identity["pid"] == value["wrapper_pid"]
+                or child_identity["parent_pid"] != value["wrapper_pid"]
+                or cloudflared_identity["pid"] in (
+                    value["wrapper_pid"], child_identity["pid"])):
+            return False
         with windows.ProcessHandle(value["wrapper_pid"]) as wrapper:
             if (wrapper.identity().get("creation_time") !=
                     value["wrapper_creation_time"] or wrapper.exited(0)):
                 return False
-        with windows.ProcessHandle(value["child_pid"]) as child:
-            if child.exited(0):
-                return False
+        dependencies = restart_dependency_locators(restart)
+        if dependencies is None:
+            return False
+        client_locator, cloudflared_locator = dependencies
+        # The tunnel-client child is spawned by this wrapper: its OS-reported
+        # parent must be the wrapper, and its incarnation must be unchanged.
+        live_child = _live_child_identity(
+            child_identity["pid"], expected_executable=client_locator,
+            expected_parent_pid=value["wrapper_pid"])
+        if live_child is None or live_child != child_identity:
+            return False
+        # cloudflared is started by tunnel-client through its own helper, so the
+        # accepted binding is the recorded incarnation plus the recorded parent,
+        # both re-observed; the pid alone is never sufficient.
+        live_cloudflared = _live_child_identity(
+            cloudflared_identity["pid"], expected_executable=cloudflared_locator,
+            expected_parent_pid=cloudflared_identity["parent_pid"])
+        if live_cloudflared is None or live_cloudflared != cloudflared_identity:
+            return False
+        if manifest_sha256 is not None and runtime_root is not None:
+            generations.require_runtime_carrier_members(
+                runtime_root, manifest_sha256=manifest_sha256)
         return True
     except (FileNotFoundError, OSError, UnicodeError, ValueError, TypeError,
-            KeyError, windows.ProcessNotRunning, windows.WindowsInstallationError):
+            KeyError, generations.GenerationConvergenceError,
+            windows.ProcessNotRunning, windows.WindowsInstallationError):
         return False
+
+
+def restart_dependency_locators(restart):
+    """Accepted external dependency executables for one restart contract."""
+    try:
+        dependencies = generations.validate_external_dependencies(
+            restart["tunnel_dependencies"])
+    except (KeyError, generations.GenerationConvergenceError):
+        return None
+    by_name = {item["name"]: item["locator"] for item in dependencies}
+    if set(by_name) != {"tunnel-client", "cloudflared"}:
+        return None
+    return by_name["tunnel-client"], by_name["cloudflared"]
 
 
 def default_control_root():
@@ -2084,7 +2190,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         tunnel_running = observations["tunnel"]["running"] and \
             tunnel_runtime_attestation_matches(
                 contract["tunnel_restart"],
-                observations["tunnel"].pop("instances"))
+                observations["tunnel"].pop("instances"),
+                manifest_sha256=contract["selected_manifest_sha256"],
+                runtime_root=_roots(record["current"]).install_root)
         observations["tunnel"].update(
             running=tunnel_running,
             resident_generation=generation if tunnel_running else None)
@@ -2284,6 +2392,11 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             "--run-dir", tunnel["run_dir"],
             "--selected-runtime-root", str(roots.install_root),
             "--expected-generation", tunnel["expected_generation"],
+            # The wrapper re-proves the selected carrier bytes before it spawns
+            # anything; the accepted manifest digest is part of the restart
+            # contract, not a runtime guess.
+            "--carrier-manifest-sha256",
+            selection["artifact"]["manifest_sha256"],
             "--external-dependency-root", dependency_root]
         for dependency in dependencies:
             arguments.extend(["--external-dependency", json.dumps(
@@ -2323,6 +2436,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 roots.runtime_root / TUNNEL_RUNTIME_ATTESTATION),
             "task_identity": tasks["tunnel"]["identity"],
             "task_name": tasks["tunnel"]["name"],
+            "tunnel_dependencies": dependencies,
         }
         return generations.build_host_contract(
             artifact_contract=manifest.get("production_generation_contract"),

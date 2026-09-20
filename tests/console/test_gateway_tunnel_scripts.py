@@ -14,7 +14,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from xml.etree import ElementTree
-
 import pytest
 
 
@@ -46,6 +45,12 @@ def _generation_attestation(monkeypatch):
         yield [{**item, "status": "MATCH"} for item in dependencies]
     monkeypatch.setattr(
         tunnel_resident, "guarded_external_dependencies", guarded)
+    # The synthetic runtime trees in this module are not materialized artifacts;
+    # carrier-byte proof has its own focused regression.
+    monkeypatch.setattr(tunnel_resident, "_require_carrier_members",
+                        lambda *args, **kwargs: {"carriers": {}})
+    monkeypatch.setattr(tunnel_resident, "_observe_spawned_children",
+                        _fake_observe_spawned_children)
 
 
 def _fake_client(tmp_path):
@@ -80,12 +85,32 @@ def _dependency_cli(client):
             for item in _dependencies(client)]
 
 
+def _fake_child_identity(pid, *, executable, parent_pid):
+    return {"pid": int(pid), "creation_time": 133000000000000000 + int(pid),
+            "executable": str(executable), "parent_pid": int(parent_pid),
+            "owner_sid": "S-1-5-21-0-0-0-500"}
+
+
+def _fake_observe_spawned_children(pid, *, dependencies):
+    """Synthetic-but-shaped child observation; the real observer has its own test."""
+    client = Path(next(item["locator"] for item in dependencies
+                       if item["name"] == "tunnel-client"))
+    cloudflared = Path(next(item["locator"] for item in dependencies
+                            if item["name"] == "cloudflared"))
+    client_identity = _fake_child_identity(
+        pid, executable=client, parent_pid=os.getpid())
+    cloudflared_identity = _fake_child_identity(
+        int(pid) + 1, executable=cloudflared, parent_pid=int(pid) + 2)
+    return client_identity, cloudflared_identity
+
+
 def _generation_args(client):
     return {
         "external_dependencies": _dependencies(client),
         "external_dependency_root": str(client.parents[1]),
         "expected_generation": "1" * 64,
         "selected_runtime_root": str(WORKSPACE),
+        "carrier_manifest_sha256": "2" * 64,
     }
 
 
@@ -93,6 +118,7 @@ def _main_generation_args(client):
     result = [
         "--selected-runtime-root", str(WORKSPACE),
         "--expected-generation", "1" * 64,
+        "--carrier-manifest-sha256", "2" * 64,
         "--external-dependency-root", str(client.parents[1]),
     ]
     for item in _dependency_cli(client):
@@ -157,6 +183,169 @@ def _capture_run(monkeypatch, returncode=0):
         tunnel_resident, "_bind_current_process_to_kill_on_close_job",
         fake_bind)
     return captured
+
+
+def _live_dependency_pair(tmp_path):
+    """Two real, live process incarnations whose images carry accepted names.
+
+    Native system executables are copied to the accepted dependency file names
+    so the OS-observed image path is exactly the contract locator.  Both are
+    long-lived and are direct children of this process.
+    """
+    import shutil as _shutil
+    import time as _time
+    source = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "ping.exe"
+    if not source.is_file():
+        pytest.exit("LIVE_DEPENDENCY_SOURCE_UNAVAILABLE", returncode=2)
+    deps = tmp_path / "external-dependencies"
+    client = deps / "tunnel-client" / "tunnel-client.exe"
+    cloudflared = deps / "cloudflared" / "cloudflared.exe"
+    client.parent.mkdir(parents=True, exist_ok=True)
+    cloudflared.parent.mkdir(parents=True, exist_ok=True)
+    _shutil.copyfile(source, client)
+    _shutil.copyfile(source, cloudflared)
+    keep_alive = ["-n", "60", "127.0.0.1"]
+    client_process = subprocess.Popen(
+        [str(client), *keep_alive], stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    cloudflared_process = subprocess.Popen(
+        [str(cloudflared), *keep_alive], stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = _time.monotonic() + 30
+    client_identity = None
+    while client_identity is None and _time.monotonic() < deadline:
+        client_identity = tunnel_resident._observe_child_identity(
+            client_process.pid, expected_executable=client,
+            expected_parent_pid=os.getpid())
+        if client_identity is None:
+            _time.sleep(0.05)
+    if client_identity is None:
+        client_process.kill()
+        cloudflared_process.kill()
+        pytest.exit("LIVE_CHILD_OBSERVATION_UNAVAILABLE", returncode=2)
+    return (client, cloudflared, client_process, cloudflared_process,
+            client_identity)
+
+
+def _stop(process):
+    try:
+        process.kill()
+        process.wait(timeout=10)
+    except Exception:  # noqa: BLE001 - teardown must not mask the assertion
+        pass
+
+
+def test_runtime_attestation_round_trip_binds_real_child_incarnations(
+        tmp_path, monkeypatch):
+    """Writer observes the OS; reader re-observes it. Neither trusts the file."""
+    from console_runtime import installation
+    (client, cloudflared, client_process, cloudflared_process,
+     client_identity) = _live_dependency_pair(tmp_path)
+    try:
+        import time as _time
+        cloudflared_identity = None
+        deadline = _time.monotonic() + 30
+        while cloudflared_identity is None and _time.monotonic() < deadline:
+            cloudflared_identity = tunnel_resident._observe_child_identity(
+                cloudflared_process.pid, expected_executable=cloudflared,
+                expected_parent_pid=os.getpid())
+            if cloudflared_identity is None:
+                _time.sleep(0.05)
+        assert cloudflared_identity is not None, "cloudflared unobserved"
+        dependencies = [
+            {"name": "tunnel-client", "locator": str(client),
+             "sha256": "a" * 64, "version": "1", "provenance":
+                 "OPENAI_TUNNEL_CLIENT_RELEASE:1"},
+            {"name": "cloudflared", "locator": str(cloudflared),
+             "sha256": "b" * 64, "version": "1", "provenance":
+                 "CLOUDFLARE_RELEASE:1"},
+        ]
+        run_dir = tmp_path / "run"
+        restart = {
+            "generation_id": "1" * 64,
+            "external_dependency_contract_sha256":
+                tunnel_resident.external_dependency_contract_sha256(dependencies),
+            "external_dependency_root": str(client.parents[1]),
+            "runtime_attestation_locator": str(
+                run_dir / installation.TUNNEL_RUNTIME_ATTESTATION),
+            "tunnel_dependencies": dependencies,
+        }
+        # The writer observes the real wrapper identity through the same seam
+        # the resident uses; the client process is the accepted child.
+        row = tunnel_resident._write_runtime_attestation(
+            run_dir, generation_id="1" * 64, dependencies=dependencies,
+            dependency_root=str(client.parents[1]),
+            client_identity=client_identity,
+            cloudflared_identity=cloudflared_identity)
+        assert row["version"] == "EMH_TUNNEL_RUNTIME_ATTESTATION_V2"
+        assert row["child_pid"] == client_process.pid
+
+        # The reader must observe the wrapper in the task instance list.
+        assert installation.tunnel_runtime_attestation_matches(
+            restart, [{"engine_pid": os.getpid()}],
+            manifest_sha256=None, runtime_root=None) is True
+
+        # A tampered cloudflared identity can never become a live observation.
+        tampered = json.loads(json.dumps(row))
+        tampered["cloudflared_identity"]["creation_time"] += 1
+        (run_dir / installation.TUNNEL_RUNTIME_ATTESTATION).write_text(
+            json.dumps(tampered), encoding="utf-8")
+        assert installation.tunnel_runtime_attestation_matches(
+            restart, [{"engine_pid": os.getpid()}],
+            manifest_sha256=None, runtime_root=None) is False
+
+        # A wrapper that published itself as the child is never accepted.
+        self_child = json.loads(json.dumps(row))
+        self_child["child_identity"] = dict(
+            self_child["child_identity"], pid=os.getpid())
+        self_child["child_pid"] = os.getpid()
+        (run_dir / installation.TUNNEL_RUNTIME_ATTESTATION).write_text(
+            json.dumps(self_child), encoding="utf-8")
+        assert installation.tunnel_runtime_attestation_matches(
+            restart, [{"engine_pid": os.getpid()}],
+            manifest_sha256=None, runtime_root=None) is False
+
+        # A dead child (pid reuse aside) cannot be re-observed.
+        dead = json.loads(json.dumps(row))
+        dead["child_identity"] = dict(dead["child_identity"], pid=0x7FFFFFF0)
+        dead["child_pid"] = 0x7FFFFFF0
+        (run_dir / installation.TUNNEL_RUNTIME_ATTESTATION).write_text(
+            json.dumps(dead), encoding="utf-8")
+        assert installation.tunnel_runtime_attestation_matches(
+            restart, [{"engine_pid": os.getpid()}],
+            manifest_sha256=None, runtime_root=None) is False
+    finally:
+        _stop(client_process)
+        _stop(cloudflared_process)
+
+
+def test_carrier_byte_divergence_denies_before_any_spawn(
+        tmp_path, monkeypatch):
+    """The reviewer counterexample: correct metadata over drifted runtime bytes."""
+    from console_runtime import generation_convergence as convergence
+    client = _fake_client(tmp_path)
+    runtime_key = _runtime_key_file(tmp_path, monkeypatch)
+    run_dir = tmp_path / "run"
+    captured = _capture_run(monkeypatch)
+    seen = {}
+
+    def refused(runtime_root, manifest_sha256):
+        seen["runtime_root"] = str(runtime_root)
+        seen["manifest_sha256"] = manifest_sha256
+        raise convergence.GenerationConvergenceError(
+            "TUNNEL_CARRIER_MEMBER_DIGEST_MISMATCH")
+
+    monkeypatch.setattr(tunnel_resident, "_require_carrier_members", refused)
+
+    with pytest.raises(RuntimeError, match="TUNNEL_CARRIER_MEMBER_DIGEST_MISMATCH"):
+        tunnel_resident.run_tunnel(
+            client, "local-http", runtime_key, run_dir,
+            **_generation_args(client))
+
+    assert seen["manifest_sha256"] == "2" * 64
+    assert captured["events"] == []          # no bind, no spawn, no wait
+    assert not (run_dir / tunnel_resident.RUNTIME_ATTESTATION_FILE).exists()
+    assert not (run_dir / tunnel_resident.LOG_FILE).exists()
 
 
 def _here_string(script, variable):

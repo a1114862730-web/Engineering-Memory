@@ -13,7 +13,7 @@ from pathlib import Path
 from .generation_convergence import (
     GenerationConvergenceError, attestation_headers,
     external_dependency_contract_sha256, guarded_external_dependencies,
-    runtime_manifest_attestation,
+    require_runtime_carrier_members, runtime_manifest_attestation,
     validate_external_dependencies,
 )
 
@@ -32,6 +32,9 @@ _LOG_FIELDS = frozenset(("profile", "returncode", "error_code"))
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _CHILD_TERMINATION_TIMEOUT_SECONDS = 5
+_CHILD_OBSERVATION_TIMEOUT_SECONDS = 20.0
+_CHILD_OBSERVATION_POLL_SECONDS = 0.05
+_MAX_ANCESTRY_DEPTH = 8
 _PROCESS_LIFETIME_JOB_HANDLE = None
 
 
@@ -205,15 +208,135 @@ def _validate_carrier_generation(expected_generation, selected_runtime_root):
     return attestation
 
 
-def _write_runtime_attestation(run_dir, *, generation_id, dependencies,
-                               dependency_root, child_pid):
+def _child_process_identity(pid):
+    """Observe one live process incarnation from the OS, never from a caller."""
     from . import windows_installation as windows
-    identity = windows.ProcessHandle(os.getpid()).identity()
+    try:
+        handle = windows.ProcessHandle(int(pid))
+    except (windows.ProcessNotRunning, windows.WindowsInstallationError, OSError):
+        return None
+    try:
+        identity = handle.identity()
+    finally:
+        handle.handle.Close()
+    try:
+        parent = windows.process_details(int(pid))["parent_pid"]
+    except (windows.WindowsInstallationError, OSError):
+        parent = None
+    identity["parent_pid"] = parent
+    return identity
+
+
+def _observe_child_identity(pid, *, expected_executable, expected_parent_pid):
+    """Prove that one live child process really is the accepted executable.
+
+    Both the executable path and the OS-reported parent are taken from the OS.
+    A caller-supplied pid can therefore never be presented as the accepted
+    dependency, and an unrelated process that merely holds the pid cannot pass.
+    """
+    identity = _child_process_identity(pid)
+    if identity is None:
+        return None
+    if _path_key(identity.get("executable")) != _path_key(expected_executable):
+        return None
+    if identity.get("parent_pid") != int(expected_parent_pid):
+        return None
+    return identity
+
+
+def _observe_spawned_children(pid, *, dependencies):
+    """Bind the spawned tunnel-client and the cloudflared it actually executes.
+
+    The child must report this wrapper as its parent, and cloudflared must be a
+    live descendant of that child with the accepted executable image.  Its own
+    parent is recorded exactly as the OS reports it, because the client starts
+    cloudflared through its own helper process.
+    """
+    client_identity = _observe_child_identity(
+        pid,
+        expected_executable=Path(next(
+            item["locator"] for item in dependencies
+            if item["name"] == "tunnel-client")),
+        expected_parent_pid=os.getpid())
+    if client_identity is None:
+        raise RuntimeError("TUNNEL_CHILD_IDENTITY_UNAVAILABLE")
+    cloudflared_executable = Path(next(
+        item["locator"] for item in dependencies if item["name"] == "cloudflared"))
+    deadline = time.monotonic() + _CHILD_OBSERVATION_TIMEOUT_SECONDS
+    cloudflared_identity = None
+    while cloudflared_identity is None:
+        for candidate in _descendant_pids(int(pid)):
+            identity = _child_process_identity(candidate)
+            if identity is None:
+                continue
+            if _path_key(identity.get("executable")) != _path_key(
+                    cloudflared_executable):
+                continue
+            parent = identity.get("parent_pid")
+            if not isinstance(parent, int) or parent <= 0:
+                continue
+            cloudflared_identity = identity
+            break
+        if cloudflared_identity is not None:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("TUNNEL_CLOUDFLARED_EXECUTION_UNOBSERVED")
+        time.sleep(_CHILD_OBSERVATION_POLL_SECONDS)
+    return client_identity, cloudflared_identity
+
+
+def _descendant_pids(root_pid):
+    """Bounded breadth of the live process tree below one pid."""
+    import win32com.client
+    try:
+        rows = list(win32com.client.GetObject("winmgmts:").ExecQuery(
+            "SELECT ProcessId,ParentProcessId FROM Win32_Process"))
+    except Exception:  # noqa: BLE001 - enumeration failure denies, never widens
+        return []
+    children = {}
+    for row in rows:
+        children.setdefault(int(row.ParentProcessId), []).append(int(row.ProcessId))
+    found = []
+    frontier = [int(root_pid)]
+    for _ in range(_MAX_ANCESTRY_DEPTH):
+        nxt = []
+        for pid in frontier:
+            for child in children.get(pid, []):
+                if child not in found:
+                    found.append(child)
+                    nxt.append(child)
+        if not nxt:
+            break
+        frontier = nxt
+    return found
+
+
+def _write_runtime_attestation(run_dir, *, generation_id, dependencies,
+                               dependency_root, client_identity,
+                               cloudflared_identity):
+    from . import windows_installation as windows
+    wrapper_pid = os.getpid()
+    handle = windows.ProcessHandle(wrapper_pid)
+    try:
+        wrapper_creation_time = handle.identity()["creation_time"]
+    finally:
+        handle.handle.Close()
+    if int(client_identity["pid"]) == wrapper_pid:
+        raise RuntimeError("TUNNEL_CHILD_IDENTITY_IS_WRAPPER")
     row = {
-        "version": "EMH_TUNNEL_RUNTIME_ATTESTATION_V1",
-        "wrapper_pid": os.getpid(),
-        "wrapper_creation_time": identity["creation_time"],
-        "child_pid": int(child_pid),
+        "version": "EMH_TUNNEL_RUNTIME_ATTESTATION_V2",
+        "wrapper_pid": wrapper_pid,
+        "wrapper_creation_time": wrapper_creation_time,
+        "child_pid": int(client_identity["pid"]),
+        "child_identity": dict(client_identity),
+        "cloudflared_identity": dict(cloudflared_identity),
+        # Write-time containment witness, kept for audit only: the walked chain
+        # contains short-lived intermediates (cmd.exe/conhost.exe) that need not
+        # survive, so it is deliberately not an acceptance criterion.
+        "child_ancestry": ([int(client_identity["parent_pid"])]
+                           if client_identity.get("parent_pid") else []),
+        "cloudflared_ancestry": ([int(cloudflared_identity["parent_pid"])]
+                                 if cloudflared_identity.get("parent_pid") else []),
         "generation_id": generation_id,
         "external_dependency_contract_sha256":
             external_dependency_contract_sha256(dependencies),
@@ -251,16 +374,31 @@ def _remove_runtime_attestation(run_dir, expected):
         return
 
 
+def _require_carrier_members(selected_runtime_root, manifest_sha256):
+    """Verify the selected runtime's actual bytes; a named seam for isolation."""
+    return require_runtime_carrier_members(
+        selected_runtime_root, manifest_sha256=manifest_sha256)
+
+
 def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                actor_credential_target=DEFAULT_ACTOR_CREDENTIAL_TARGET,
                external_dependencies=None, external_dependency_root=None,
                expected_generation=None, selected_runtime_root=None,
-               doctor=False):
+               carrier_manifest_sha256=None, doctor=False):
     if not PROFILE_PATTERN.fullmatch(profile or ""):
         raise RuntimeError("tunnel profile is invalid")
     if not CREDENTIAL_TARGET_PATTERN.fullmatch(actor_credential_target or ""):
         raise RuntimeError("actor credential target is invalid")
     _validate_carrier_generation(expected_generation, selected_runtime_root)
+    # Metadata equality is not runtime identity: prove the actual materialized
+    # carrier bytes before any dependency execution, child spawn or MATCH
+    # publication.  Every failure here is fail-closed.
+    try:
+        _require_carrier_members(selected_runtime_root, carrier_manifest_sha256)
+    except GenerationConvergenceError as exc:
+        raise RuntimeError(exc.code) from exc
+    except OSError as exc:
+        raise RuntimeError("TUNNEL_CARRIER_VERIFICATION_UNAVAILABLE") from exc
     executable = Path(tunnel_client)
     try:
         dependencies = validate_external_dependencies(external_dependencies)
@@ -327,11 +465,19 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                         env=environment, stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         creationflags=flags, close_fds=True)
+                    # Observe the accepted executable and the cloudflared that it
+                    # actually executes from the OS; neither pid nor path is ever
+                    # trusted from the caller.  Publication happens only after a
+                    # complete identity is observed.
+                    client_identity, cloudflared_identity = \
+                        _observe_spawned_children(
+                            process.pid, dependencies=dependencies)
                     runtime_attestation = _write_runtime_attestation(
                         run_dir, generation_id=expected_generation,
                         dependencies=dependencies,
                         dependency_root=external_dependency_root,
-                        child_pid=process.pid)
+                        client_identity=client_identity,
+                        cloudflared_identity=cloudflared_identity)
                     try:
                         returncode = process.wait()
                     except BaseException:
@@ -361,6 +507,7 @@ def main(argv=None):
     parser.add_argument("--run-dir", required=True)
     parser.add_argument("--selected-runtime-root", required=True)
     parser.add_argument("--expected-generation", required=True)
+    parser.add_argument("--carrier-manifest-sha256", required=True)
     parser.add_argument("--external-dependency-root", required=True)
     parser.add_argument("--external-dependency", action="append", required=True)
     parser.add_argument("--doctor", action="store_true")
@@ -374,6 +521,7 @@ def main(argv=None):
                           external_dependency_root=args.external_dependency_root,
                           expected_generation=args.expected_generation,
                           selected_runtime_root=args.selected_runtime_root,
+                          carrier_manifest_sha256=args.carrier_manifest_sha256,
                           doctor=args.doctor)
     except Exception as exc:
         _log(args.run_dir, "FAILED", error_code=type(exc).__name__)
