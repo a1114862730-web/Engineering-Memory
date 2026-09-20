@@ -33,6 +33,17 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 - 只有在 `emh_project_context → emh_recall(CURRENT_CONTEXT) → emh_inspect` 三段读链通过并输出 `ENGINEERING_CONTEXT_READY` 后，才可声称已从 EMH 恢复工程上下文。
 - Bootstrap 只建立读上下文，不授予 Candidate approval、Canonical write、Git closeout 或其他写权限。
 
+## 独立攻击复核与跨窗口继承（EMH_AP_V1）
+
+- 任何**独立复核 / 攻击复核 / 精确区间复核**任务，开工前先读协议：
+  [`docs/contracts/EMH_INDEPENDENT_ATTACK_REVIEW_PROTOCOL_V1.md`](docs/contracts/EMH_INDEPENDENT_ATTACK_REVIEW_PROTOCOL_V1.md)
+  ——毒药哨兵（`os._exit(97)`，禁用 `assert`）、控制翻转、宿主隔离、可证伪四附录 + 强制输出块。
+- 可执行工具箱：[`tools/attack/`](tools/attack/README.md)。复核期工具，不属于产品运行时，也不被 `tools/run_tests.ps1` 收集。
+- **跨窗口继承（CONTINUITY）**：新窗口不继承任何对话记忆。任务卡未明确给出包号 / 区间 / 授权时，先读
+  [`docs/reviews/HANDOFF.md`](docs/reviews/HANDOFF.md) 取当前阶段、下一棒候选与残留 dossier，
+  然后**回读并重验**该 dossier（至少抽查一项重跑）；禁止直接沿用历史结论。
+- 协议与工具箱只约束“如何取证”，**不授予任何写权限**；授权范围永远来自本轮任务卡或用户直接指令。
+
 ## EMH MCP 使用纪律
 
 ### 触发规则
