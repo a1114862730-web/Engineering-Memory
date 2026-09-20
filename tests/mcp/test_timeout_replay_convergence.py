@@ -6,6 +6,7 @@ The server fixture binds port 0 on 127.0.0.1, joins only its own server thread.
 import asyncio
 import json
 import os
+import sqlite3
 import threading
 import time
 from copy import deepcopy
@@ -14,7 +15,9 @@ import anyio
 import pytest
 
 from test_gateway_responsiveness import gateway_server, call, wait_until, PROJECT
-from console_runtime.receipt_producer import ReceiptInputCompiler
+from tools.sqlite_restore_lab import freeze_seed, gateway_for
+from console_runtime.receipt_producer import ReceiptInputCompiler, submit_receipt_input
+from console_runtime.receipt_schema import normalize_receipt
 from ingestion.pipeline import IngestionPipeline
 
 
@@ -522,6 +525,74 @@ def test_valid_but_misbound_ledger_row_is_not_commit_authority(tmp_path):
         anyio.run(scenario)
 
 
+@pytest.mark.parametrize('fault', ['wrong', 'empty', 'missing', 'directory', 'both_missing'])
+def test_initialization_witness_blocks_new_effect_without_repair(tmp_path, fault):
+    declare(tmp_path)
+    with gateway_server(tmp_path) as (endpoint, gateway, _mcp, root):
+        async def scenario():
+            first = body(await call(endpoint, 'emh_submit_engineering_receipt', {'receipt': source()}))
+            assert first['ingestion_status'] == 'ACCEPTED', first
+            witness = root / 'run/producer-operations.initialized'
+            if fault in ('missing', 'directory', 'both_missing'):
+                witness.rename(witness.with_suffix('.held'))
+                if fault == 'directory':
+                    witness.mkdir()
+            else:
+                witness.write_bytes(b'' if fault == 'empty' else b'UNKNOWN_FUTURE_INITIALIZATION')
+            db = root / 'run/producer-operations.sqlite3'
+            if fault == 'both_missing':
+                db.rename(db.with_name(db.name + '.held'))
+            db_before = db.read_bytes() if db.exists() else None
+            marker_before = witness.read_bytes() if witness.is_file() else None
+            before = (root / 'canonical/events.jsonl').read_bytes()
+            rejected = body(await call(endpoint, 'emh_submit_engineering_receipt',
+                {'receipt': source('distinct-operation-witness-0002')}))
+            assert rejected['reason_code'] == 'SUBMISSION_LEDGER_UNAVAILABLE', rejected
+            assert rejected['canonical_effect'] == 'UNKNOWN_REQUIRES_RECONCILIATION'
+            assert len(gateway.read_candidate_store().all()) == 1
+            replay = body(await call(endpoint, 'emh_submit_engineering_receipt', {'receipt': source()}))
+            assert replay['candidate_id'] == first['candidate_id']
+            assert replay['receipt_id'] == first['receipt_id']
+            assert replay['canonical_revision'] == first['canonical_revision']
+            assert replay['canonical_effect'] == 'EXISTING_CANONICAL'
+            assert (root / 'canonical/events.jsonl').read_bytes() == before
+            assert (db.read_bytes() if db.exists() else None) == db_before
+            assert (witness.read_bytes() if witness.is_file() else None) == marker_before
+            assert witness.exists() == (fault not in ('missing', 'both_missing'))
+            assert witness.is_dir() == (fault == 'directory')
+        anyio.run(scenario)
+
+
+def test_same_task_new_design_review_operation_and_changed_key_conflict(tmp_path):
+    declare(tmp_path)
+    with gateway_server(tmp_path) as (endpoint, gateway, _mcp, root):
+        async def scenario():
+            design = source('design-operation-0001')
+            design['outcome']['resulting_state']['status'] = 'DESIGN'
+            first = body(await call(endpoint, 'emh_submit_engineering_receipt', {'receipt': design}))
+            assert first['ingestion_status'] == 'ACCEPTED', first
+            review = deepcopy(design)
+            review['outcome']['resulting_state']['status'] = 'REVIEW'
+            conflict = body(await call(endpoint, 'emh_submit_engineering_receipt', {'receipt': review}))
+            assert conflict['reason_code'] == 'IDEMPOTENCY_KEY_PAYLOAD_MISMATCH', conflict
+            review['submission_key'] = 'review-operation-0002'
+            second = body(await call(endpoint, 'emh_submit_engineering_receipt', {'receipt': review}))
+            assert second['ingestion_status'] == 'ACCEPTED', second
+            assert second['candidate_id'] != first['candidate_id']
+            before = (root / 'canonical/events.jsonl').read_bytes()
+            replay = body(await call(endpoint, 'emh_submit_engineering_receipt', {'receipt': design}))
+            assert replay['receipt_id'] == first['receipt_id']
+            assert replay['candidate_id'] == first['candidate_id']
+            assert replay['canonical_revision'] == first['canonical_revision']
+            assert (root / 'canonical/events.jsonl').read_bytes() == before
+            assert len(gateway.read_candidate_store().all()) == 2
+            lookup = body(await call(endpoint, 'emh_inspect',
+                {'kind': 'exact_lookup', 'identifier': design['task_id'], 'project_id': PROJECT}))
+            assert lookup['result']['match_status'] == 'AMBIGUOUS', lookup
+            assert len(lookup['result']['related_locators']) == 2
+        anyio.run(scenario)
+
+
 def test_same_input_with_normalized_role_replays(tmp_path):
     declare(tmp_path)
     with gateway_server(tmp_path) as (endpoint, gateway, _mcp, root):
@@ -534,3 +605,176 @@ def test_same_input_with_normalized_role_replays(tmp_path):
             assert retry['ingestion_status'] == 'ACCEPTED', retry
             assert retry['candidate_id'] == first['candidate_id']
         anyio.run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# Offline durable-boundary regressions (migrated from the task diagnostics
+# carrier). These drive the real Producer, operation ledger, CandidateStore,
+# Pipeline and Journal in process, without an HTTP transport. They are a
+# separate evidence layer from the owned-loopback trials above and are never
+# reported as MCP end-to-end proof. Every actor, project and byte below is a
+# synthetic task-owned fixture; no production store is read or written.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def offline_world(tmp_path):
+    root = tmp_path / 'isolated'
+    freeze_seed(root)
+    gateway = gateway_for(root)
+    gateway.actors.register('WEB_CHATGPT', credential='synthetic-offline-principal')
+    gateway.bind_actor_project('WEB_CHATGPT', PROJECT)
+    return root, gateway
+
+
+def offline_submit(gateway, value=None, actor='WEB_CHATGPT'):
+    return submit_receipt_input(gateway, source() if value is None else value,
+                                transport='MCP', transport_actor=actor)
+
+
+@pytest.mark.parametrize('mutation', [
+    'facts', 'task_id', 'outcome', 'starting_state', 'extensions',
+    'negative_ack', 'malformed_outcome'])
+def test_durable_claim_cannot_turn_ledger_into_fact_authority(tmp_path, monkeypatch, mutation):
+    """A stored claim is a locator, never a substitute for the caller's input."""
+    declare(tmp_path)
+    with gateway_server(tmp_path) as (endpoint, gateway, _mcp, root):
+        original = gateway.submit_engineering_receipt
+
+        def interrupted(*args, **kwargs):
+            raise OSError('synthetic after durable claim before effect')
+
+        monkeypatch.setattr(gateway, 'submit_engineering_receipt', interrupted)
+
+        async def scenario():
+            first = body(await call(endpoint, 'emh_submit_engineering_receipt', {'receipt': source()}))
+            assert first['canonical_effect'] == 'UNKNOWN_REQUIRES_RECONCILIATION'
+            assert len(gateway.read_candidate_store().all()) == 0
+            db = root / 'run/producer-operations.sqlite3'
+            with sqlite3.connect(db) as conn:
+                identity, encoded = conn.execute('SELECT identity,receipt FROM operations').fetchone()
+                compiled = json.loads(encoded)
+                if mutation in ('negative_ack', 'malformed_outcome'):
+                    outcome = ([] if mutation == 'malformed_outcome' else {
+                        'ingestion_status': 'ACCEPTED', 'canonical_effect': 'NONE',
+                        'receipt_id': compiled['receipt_id'], 'candidate_id': None})
+                    conn.execute('UPDATE operations SET outcome=? WHERE identity=?',
+                                 (json.dumps(outcome), identity))
+                else:
+                    if mutation == 'facts':
+                        compiled['facts'] = [{'fact': 'An unauthorized replacement fact'}]
+                    elif mutation == 'task_id':
+                        compiled['task_id'] = 'TASK-UNREQUESTED-REPLACEMENT'
+                    elif mutation == 'outcome':
+                        compiled['outcome']['resulting_state']['status'] = 'UNREQUESTED_STATE'
+                    elif mutation == 'starting_state':
+                        compiled['baseline']['starting_state'] = {'unrequested': True}
+                    else:
+                        compiled['extensions']['unrequested'] = {'value': True}
+                    compiled.pop('receipt_id')
+                    compiled, _ = normalize_receipt(compiled)
+                    conn.execute('UPDATE operations SET receipt=? WHERE identity=?',
+                                 (json.dumps(compiled), identity))
+            before = (root / 'canonical/events.jsonl').read_bytes()
+            monkeypatch.setattr(gateway, 'submit_engineering_receipt', original)
+            result = await call(endpoint, 'emh_submit_engineering_receipt', {'receipt': source()})
+            assert not result.isError, (
+                'Malformed operational evidence must return structured unknown, not a tool exception')
+            answer = result.structuredContent
+            assert answer.get('ingestion_status') != 'ACCEPTED', answer
+            assert answer.get('canonical_effect') == 'UNKNOWN_REQUIRES_RECONCILIATION', answer
+            assert (root / 'canonical/events.jsonl').read_bytes() == before
+            assert len(gateway.read_candidate_store().all()) == 0
+        anyio.run(scenario)
+
+
+@pytest.mark.parametrize('fault', ['report_list', 'checkpoint_list', 'candidates_object',
+                                   'candidate_null', 'wrong_ingestion', 'wrong_checkpoint'])
+def test_recovery_evidence_shape_and_binding_fails_closed(offline_world, fault):
+    """Committed evidence may authorize replay only in its own written shape."""
+    root, gateway = offline_world
+    first = offline_submit(gateway)
+    assert first['ingestion_status'] == 'ACCEPTED', first
+    candidate = gateway.read_candidate_store().get(first['candidate_id'])
+    ingestion_id = candidate['intake_source']['fetch']['ingestion_id']
+    path = root / 'canonical/ingestion/ingestion/receipts' / (ingestion_id + '.json')
+    report = json.loads(path.read_bytes())
+    if fault == 'report_list':
+        report = ['non-object']
+    elif fault == 'checkpoint_list':
+        report['checkpoint'] = ['non-object']
+    elif fault == 'candidates_object':
+        report['candidates'] = {'unrequested': 'entity'}
+    elif fault == 'candidate_null':
+        report['candidates'] = [None]
+    elif fault == 'wrong_ingestion':
+        report['ingestion_id'] = 'ING-UNRELATED'
+    else:
+        report['checkpoint']['canonical_revision'] = 'journal:' + '0' * 64
+    path.write_text(json.dumps(report), encoding='utf-8')
+    before = (root / 'canonical/events.jsonl').read_bytes()
+    answer = offline_submit(gateway)
+    assert answer['canonical_effect'] == 'UNKNOWN_REQUIRES_RECONCILIATION', answer
+    assert answer.get('ingestion_status') != 'ACCEPTED', answer
+    assert (root / 'canonical/events.jsonl').read_bytes() == before
+    assert len(gateway.read_candidate_store().all()) == 1
+
+
+def test_fresh_gateway_replays_original_effect_and_admits_new_operation(offline_world, monkeypatch):
+    """Recovery of the original effect, plus a legitimate new operation."""
+    root, gateway = offline_world
+    original = gateway.submit_engineering_receipt
+    committed = {}
+
+    def lost(*args, **kwargs):
+        committed.update(original(*args, **kwargs))
+        raise OSError('synthetic response lost after actual commit')
+
+    monkeypatch.setattr(gateway, 'submit_engineering_receipt', lost)
+    assert offline_submit(gateway)['canonical_effect'] == 'UNKNOWN_REQUIRES_RECONCILIATION'
+    # A re-constructed Gateway object over the same on-disk state. This is object
+    # reconstruction, not a process restart; cross-process recovery is covered by
+    # the owned-worker lifetime trials above.
+    fresh = gateway_for(root)
+
+    def no_compile(*args, **kwargs):
+        raise AssertionError('Retry recompiled')
+
+    with monkeypatch.context() as guard:
+        guard.setattr(ReceiptInputCompiler, '_compile', no_compile)
+        before = (root / 'canonical/events.jsonl').read_bytes()
+        replay = offline_submit(fresh)
+        for field in ('receipt_id', 'candidate_id', 'canonical_revision'):
+            assert replay[field] == committed[field]
+        assert replay['canonical_effect'] == 'EXISTING_CANONICAL'
+        assert (root / 'canonical/events.jsonl').read_bytes() == before
+    review = source('review-operation-offline-0002')
+    review['outcome']['resulting_state']['status'] = 'REVIEW'
+    assert offline_submit(fresh, review)['ingestion_status'] == 'ACCEPTED'
+    changed = deepcopy(review)
+    changed['submission_key'] = source()['submission_key']
+    assert offline_submit(fresh, changed)['reason_code'] == 'IDEMPOTENCY_KEY_PAYLOAD_MISMATCH'
+    assert len(fresh.read_candidate_store().all()) == 2
+
+
+def test_offline_actor_separation_and_exact_receipt(offline_world):
+    """No cross-actor reuse; the unkeyed exact full Receipt stays content-bound."""
+    root, gateway = offline_world
+    first = offline_submit(gateway)
+    gateway.actors.register('CODEX', credential='synthetic-other-principal')
+    gateway.bind_actor_project('CODEX', PROJECT)
+    second = offline_submit(gateway, actor='CODEX')
+    assert first['candidate_id'] != second['candidate_id']
+    foreign = source()
+    foreign['project_id'] = 'project:sandbox-beta'
+    denied = offline_submit(gateway, foreign)
+    assert denied['reason_code'] == 'ACTOR_NOT_BOUND'
+    assert not denied.get('receipt_id') and not denied.get('candidate_id')
+    full, _ = ReceiptInputCompiler(gateway).compile(
+        {k: v for k, v in source().items() if k != 'submission_key'})
+    accepted = offline_submit(gateway, full)
+    assert accepted['ingestion_status'] == 'ACCEPTED', accepted
+    before = (root / 'canonical/events.jsonl').read_bytes()
+    replay = offline_submit(gateway, full)
+    assert replay['candidate_id'] == accepted['candidate_id']
+    assert (root / 'canonical/events.jsonl').read_bytes() == before

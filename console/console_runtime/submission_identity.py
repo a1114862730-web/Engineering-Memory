@@ -59,6 +59,27 @@ def _encode_outcome(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
 
 
+def _bind_compiled_input(source, compiled):
+    """Operational bytes cannot replace the caller's accepted semantic input."""
+    compiled, _digest_unused = normalize_receipt(compiled)
+    expected = dict(compiled)
+    for field in ("project_id", "goal_id", "task_id", "receipt_type", "outcome",
+                  "facts", "decisions", "friction", "verification", "unresolved",
+                  "next_actions", "constraints", "evidence"):
+        expected[field] = source[field]
+    expected["actor"] = source["executor"]["actor"]
+    expected["actor_role"] = source["executor"]["actor_role"]
+    expected["baseline"] = {"revision": compiled["baseline"]["revision"],
+                            "starting_state": source.get("baseline_starting_state", {})}
+    expected["extensions"] = dict(source.get("extensions") or {})
+    expected["extensions"][EXTENSION] = compiled.get("extensions", {}).get(EXTENSION)
+    expected.pop("receipt_id", None)
+    expected, _digest_unused = normalize_receipt(expected)
+    if canonical_json(expected) != canonical_json(compiled):
+        raise SubmissionIdentityError("SUBMISSION_LEDGER_BINDING_INVALID")
+    return compiled
+
+
 def _failure(code, *, unknown=False):
     return {"transport_status": "OK", "ingestion_status": "CONFLICT",
             "reason_code": code, "candidate_created": False,
@@ -67,10 +88,11 @@ def _failure(code, *, unknown=False):
 
 class OperationLedger:
     """One database, with initialization witness; never recreate a lost ledger."""
-    def __init__(self, root):
+    def __init__(self, root, *, before_initialize=None):
         self.root = Path(root)
         self.path = self.root / "producer-operations.sqlite3"
         self.witness = self.root / "producer-operations.initialized"
+        self.before_initialize = before_initialize
 
     def open(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -78,8 +100,14 @@ class OperationLedger:
         try:
             setup.acquire()
             existed = self.path.exists()
-            if self.witness.exists() and (not existed or self.path.stat().st_size == 0):
+            witnessed = self.witness.exists()
+            if (witnessed and (not self.witness.is_file()
+                    or self.witness.read_bytes() != VERSION.encode("ascii")
+                    or not existed or self.path.stat().st_size == 0)
+                    or existed and not witnessed):
                 raise SubmissionIdentityError("SUBMISSION_LEDGER_UNAVAILABLE")
+            if not existed and self.before_initialize is not None:
+                self.before_initialize()
             conn = sqlite3.connect(str(self.path), timeout=2, isolation_level=None)
             try:
                 conn.execute("PRAGMA synchronous=FULL")
@@ -91,7 +119,7 @@ class OperationLedger:
                 else:
                     conn.execute("CREATE TABLE operations (identity TEXT PRIMARY KEY, payload TEXT NOT NULL, receipt TEXT NOT NULL, selected_root TEXT, outcome TEXT)")
                 # A marker is only an initialization witness, never replay evidence.
-                if not self.witness.exists():
+                if not witnessed:
                     import os
                     with self.witness.open("x", encoding="ascii") as handle:
                         handle.write(VERSION)
@@ -113,7 +141,46 @@ def _ingestion_id(candidate):
     return value
 
 
-def _recover(gateway, identity, fingerprint):
+def _bound_commit_evidence(report, ingestion_id):
+    """Committed evidence may be consumed only in the shape it was written.
+
+    Recovery evidence is the only authority that can return an existing effect
+    without a new business operation, so its own identity and every field read
+    below are validated explicitly. Unusable evidence returns None and reaches
+    the existing structured-unknown path; this is a shape/binding check, not a
+    broad exception catch, and it never invents a second success authority.
+    """
+    if not isinstance(report, dict):
+        return None
+    if report.get("status") != "COMMITTED_CHECKPOINTED":
+        return None
+    if report.get("ingestion_id") != ingestion_id:
+        return None
+    checkpoint = report.get("checkpoint")
+    if not isinstance(checkpoint, dict):
+        return None
+    if not isinstance(checkpoint.get("checkpoint_id"), str) or not checkpoint["checkpoint_id"]:
+        return None
+    if (not isinstance(checkpoint.get("canonical_revision"), str)
+            or not checkpoint["canonical_revision"]):
+        return None
+    candidates = report.get("candidates")
+    if not isinstance(candidates, list):
+        return None
+    expected = set()
+    for item in candidates:
+        if not isinstance(item, dict):
+            return None
+        entity_id = item.get("entity_id")
+        if not isinstance(entity_id, str) or not entity_id:
+            return None
+        expected.add(entity_id)
+    if not expected:
+        return None
+    return checkpoint, expected
+
+
+def _recover(gateway, identity, fingerprint, *, initializing=False):
     matches = []
     # Decode one verified Candidate snapshot. Do not normalize and deep-copy
     # every historical full Receipt just to search a tiny operation binding.
@@ -130,7 +197,12 @@ def _recover(gateway, identity, fingerprint):
             continue
         validate_envelope(envelope)
         found = json.loads(payload_to_bytes(envelope['payload']).decode('utf-8'))
+        found, _digest_unused = normalize_receipt(found)
         binding = (found.get('extensions') or {}).get(EXTENSION) or {}
+        if initializing and binding:
+            # Existing effect evidence forbids silently replacing a lost ledger,
+            # even when the new request carries a different operation identity.
+            raise SubmissionIdentityError('SUBMISSION_LEDGER_UNAVAILABLE')
         if binding.get('identity') == identity:
             _ingestion_id(candidate)
             found = gateway.goal_ledger._resolve_receipt(candidate, require_goal=False)
@@ -157,12 +229,10 @@ def _proof(gateway, receipt, candidate):
     if actual is None or canonical_json(actual) != canonical_json(receipt):
         return None
     report = load_receipt(str(Path(gateway.data_dir) / "ingestion"), ingestion_id) if ingestion_id else None
-    if not report or report.get("status") != "COMMITTED_CHECKPOINTED":
+    evidence = _bound_commit_evidence(report, ingestion_id)
+    if evidence is None:
         return None
-    checkpoint = report.get("checkpoint") or {}
-    expected = {item["entity_id"] for item in report.get("candidates", [])}
-    if not expected:
-        return None
+    checkpoint, expected = evidence
     with CanonicalSession(gateway.data_dir) as canon:
         room = canon.active_project_room(receipt['project_id'])
         if room is None or room['room_id'] != candidate['room_id']:
@@ -224,7 +294,8 @@ def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
         raise
     conn = None
     try:
-        ledger = OperationLedger(root)
+        ledger = OperationLedger(root, before_initialize=lambda: _recover(
+            gateway, identity, fingerprint, initializing=True))
         try:
             conn = ledger.open()
         except (sqlite3.Error, OSError, SubmissionIdentityError):
@@ -240,7 +311,8 @@ def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
             return _failure("IDEMPOTENCY_KEY_PAYLOAD_MISMATCH")
         prior = None
         if row is not None:
-            compiled, selected_root = json.loads(row[1]), row[2]
+            compiled = _bind_compiled_input(source, json.loads(row[1]))
+            selected_root = row[2]
             binding = (compiled.get('extensions') or {}).get(EXTENSION)
             if (binding != {'version': VERSION, 'identity': identity, 'payload': fingerprint}
                     or compiled.get('project_id') != source['project_id'].strip()
@@ -250,6 +322,8 @@ def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
             normalize_receipt(compiled)
             if row[3]:
                 prior = json.loads(row[3])
+                if not isinstance(prior, dict):
+                    return _failure('SUBMISSION_RECOVERY_EVIDENCE_INVALID', unknown=True)
                 candidate_id = prior.get("candidate_id")
                 candidate = gateway.read_candidate_store().get(candidate_id) if candidate_id else None
                 if candidate:
@@ -266,12 +340,10 @@ def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
             # Prepared envelope, partial commit and unfinalized Candidate must
             # never be confused with a successful commit or resubmitted blindly.
             return _failure("SUBMISSION_RECOVERY_REQUIRED", unknown=True)
-        if prior and prior.get('canonical_effect') in ('NONE', 'NONE_PENDING_HUMAN_REVIEW'):
-            # Consult durable evidence first: a prior transport failure may have
-            # happened after commit but before the Candidate status update.
-            prior['idempotent_replay'] = True
-            prior['candidate_created'] = False
-            return gateway.receipts._stamp_identity(prior, compiled, transport_actor, transport, policy)
+        if prior is not None:
+            # A saved response is not effect proof, including a purported
+            # negative result with no remaining Candidate binding.
+            return _failure('SUBMISSION_RECOVERY_REQUIRED', unknown=True)
         if row is None:
             compiled, _digest_unused, selected_root = compiler.compile_for_submit(source)
             compiled = json.loads(canonical_json(compiled))

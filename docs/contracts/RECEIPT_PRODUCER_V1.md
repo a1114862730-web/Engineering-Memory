@@ -128,6 +128,30 @@ materials alone do not prove commit. Missing, corrupt or stale ledger state may
 reconstruct a completed response from this evidence; unresolved states return
 `UNKNOWN_REQUIRES_RECONCILIATION`. A damaged ledger is not silently replaced, and
 new writes remain blocked until separately authorized operational recovery.
+The existing initialization witness must contain the exact operation version
+bytes. An existing database without its witness, a missing/empty database with
+a witness, or a malformed witness is unavailable state, not fresh installation.
+Admission does not replace or rewrite those artifacts. A completed response may
+still be reconstructed from the original committed evidence without repairing
+the ledger; this does not authorize a new operation.
+If both ledger files are missing, existing Candidate/envelope operation bindings
+also prohibit fresh initialization, including for a different key. This check
+uses the existing initialization lock and read-only evidence path.
+Before using a durable claim, its normalized caller-owned Receipt fields must
+still equal the original retry input. A stored fingerprint label alone cannot
+authorize replacement facts, Task identity, starting state or outcome. This
+validation does not collect a new Canonical revision or Git snapshot.
+Recovery also requires the stored ingestion report to be a well-formed object:
+its own `ingestion_id` must equal the ingestion bound to the Candidate under
+recovery, its `checkpoint` must be a `{checkpoint_id, canonical_revision}` object
+of non-empty strings, and every `candidates` entry must be an object carrying a
+non-empty string `entity_id`. Evidence that is malformed, or that is bound to a
+different ingestion, is unavailable evidence rather than a completed effect, and
+reaches the same structured unknown result.
+Stored response JSON is operational evidence only. Without a verified original
+effect, even a saved negative result requires reconciliation; it cannot serve as
+an accepted-response authority. Malformed persisted objects fail closed with a
+structured unknown result.
 No new writer, Canonical schema, permission model or production restore default
 is introduced.
 
