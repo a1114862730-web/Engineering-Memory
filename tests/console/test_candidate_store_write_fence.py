@@ -35,9 +35,21 @@ def make_control(tmp_path, monkeypatch):
     monkeypatch.setattr(install.windows, "current_sid", lambda: "synthetic-owner")
     monkeypatch.setattr(install.windows, "path_guard", lambda path: nullcontext())
     monkeypatch.setenv("EMH_CONTROL_ROOT", str(root))
-    install.atomic_record(root / install.RECORD, record)
     manager = install.Installation(root, scheduler=object())
+    # C2A: the control record is only persisted by its sole sanctioned writer,
+    # which asserts that this execution context owns the installation lock.
+    with manager.locked():
+        manager.save(record)
     return manager, run / "candidates.jsonl", record
+
+
+def plant_control(manager, record, **kwargs):
+    """C2A test setup adaptation: plant a control record through the sanctioned
+    writer under a real Installation.locked() region. No product bypass and no
+    capability is exposed to tests."""
+    with manager.locked():
+        manager.save(record, **kwargs)
+    return record
 
 
 @pytest.fixture
@@ -48,7 +60,7 @@ def control(tmp_path, monkeypatch):
 def writable(manager):
     record = manager.establish_guard()
     record["guard"]["mode"] = "V2_WRITABLE"
-    manager.save(record)
+    plant_control(manager, record)
     return record
 
 
@@ -67,7 +79,7 @@ def open_first_write(manager, path, fingerprint="f" * 64):
         "retirement": {"first_write": {"rollout_operation_id": "e" * 32,
             "expected_request_fingerprint": fingerprint, "bound_attempt_id": None,
             "receipt_id": None, "before_store_token": install.first_write_token(path)}}}
-    manager.save(record)
+    plant_control(manager, record)
     return record
 
 
@@ -433,7 +445,7 @@ def test_blocked_modes_deny_before_data_io(control, monkeypatch, mode):
     create(module.CandidateStore(path))
     before = path.read_bytes()
     record["guard"]["mode"] = mode
-    manager.save(record)
+    plant_control(manager, record)
     store = module.CandidateStore(path)
     monkeypatch.setattr(store, "_load", lambda: pytest.fail("load before precheck"))
     with pytest.raises(install.InstallationError, match="PRODUCTION_WRITE_BLOCKED"):
@@ -478,7 +490,7 @@ def test_block_after_precheck_prevents_recovery_compaction_and_business(control,
     record = manager.read()
     record["guard"]["mode"] = "WRITE_BLOCKED"
     record["guard"]["revision"] += 1
-    manager.save(record)
+    plant_control(manager, record)
     proceed.set()
     thread.join(5)
     assert not thread.is_alive()

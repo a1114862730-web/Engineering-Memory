@@ -35,6 +35,19 @@ ACCEPTED_ROLLBACK_RETENTION_ROLE = "ACCEPTED_ROLLBACK_TARGET"
 V3_GUARD_MODES = frozenset(("WRITE_BLOCKED", "RECOVERY_REQUIRED", "V3_WRITABLE"))
 WRITE_MODES = frozenset(("V2_WRITABLE", "WRITE_BLOCKED", "LEGACY_ACTIVE", "RECOVERY_REQUIRED"))
 RECORD = "selection.json"
+#: Module-private capability: possession of THIS exact object is the only thing
+#: that authorizes persisting the authoritative control record.  Compared with
+#: `is`, never `==`.
+_CONTROL_RECORD_WRITE_CAPABILITY = object()
+#: Execution-context marker holding the LOCK OBJECT this context owns, or None.
+#: `Installation.locked()` sets it on entry and clears it on exit, so `save()`
+#: can require a still-held lock bound to the exact control root.
+#:
+#: A boolean would be an activity proxy, not ownership -- it would keep saying
+#: "yes" after the lease expired (a replayed `contextvars.copy_context()`) and it
+#: would say "yes" for a lock taken on a DIFFERENT root.  Binding the object and
+#: re-checking `lock.held` plus the root path key closes both.
+_CONTROL_LOCK_OWNED = ContextVar("emh_control_lock_owned", default=None)
 RUNTIME_RECORD = "incarnation.json"
 TASK = "EMH-MCP-Gateway"
 CONSOLE_TASK = "EMH-Console-Selected"
@@ -504,8 +517,165 @@ def _writer_binding(pending):
             "target": pending["target"], "source_root": pending["retirement"]["source_root"]}
 
 
-def atomic_record(path, body):
+def _win32_component(name):
+    """Normalize one path component the way Win32 resolved it for the caller.
+
+    Win32 discards trailing dots and spaces and compares case-insensitively, so
+    `SELECTION.JSON`, `Selection.Json`, `selection.json.` and `selection.json `
+    all name the same file.  The answer must NOT depend on filesystem state,
+    because the record may not exist yet.
+    """
+    return name.rstrip(". ").casefold()
+
+
+def _short_name_family(name):
+    """The Win32 8.3 aliases that can resolve to `name`, or an empty set.
+
+    A long name gets a mangled alias of the form ``AAAAAA~n.EXT``; a name that
+    already fits 8.3 has none.  `selection.json` therefore yields
+    ``SELECT~1.JSO`` .. ``SELECT~9.JSO``.  Spelling, not identity, on purpose:
+    when the record does not exist there is no identity to compare against and
+    `same_file_identity` answers None -- which must never mean "not the record".
+    """
+    stem, dot, extension = name.rpartition(".")
+    if not dot:
+        stem, extension = name, ""
+    if len(stem) <= 8 and len(extension) <= 3:
+        return frozenset()
+    prefix = stem.upper()[:6]
+    suffix = extension.upper()[:3]
+    tail = "." + suffix if suffix else ""
+    return frozenset("%s~%d%s" % (prefix, index, tail) for index in range(1, 10))
+
+
+def _without_extended_prefix(path):
+    """Strip a Win32 ``\\\\?\\`` / ``\\\\?\\UNC\\`` prefix so it cannot be used to
+    spell the same file in a way the normalized path key misses."""
+    value = os.fspath(path)
+    if value.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + value[8:])
+    if value.startswith("\\\\?\\"):
+        return Path(value[4:])
+    return Path(value)
+
+
+#: Spellings of the record that must be refused WITHOUT consulting the filesystem.
+_RECORD_COMPONENT = _win32_component(RECORD)
+_RECORD_SHORT_NAMES = frozenset(name.casefold() for name in _short_name_family(RECORD))
+
+
+def _owned_control_lock(root):
+    """The lock THIS execution context currently owns for `root`, else None.
+
+    Ownership is decided by a real, still-held lock object bound to the exact
+    control root -- never by a boolean that would only prove "some locked()
+    region was entered".  Two failure modes that a boolean cannot see:
+
+    * a spent lease: a context copied with `contextvars.copy_context()` inside
+      `locked()` and replayed after release still carries the marker, but the
+      lock object it carries reports `held == False`;
+    * a foreign root: holding root A's lock says nothing about root B.
+    """
+    lock = _CONTROL_LOCK_OWNED.get()
+    if lock is None or not lock.held:
+        return None
+    if windows.path_key(lock.data_dir) != windows.path_key(root):
+        return None
+    return lock
+
+
+def _same_directory(candidate, root):
+    """True when `candidate` IS `root`, by normalized key or by real identity.
+
+    The key comparison is what makes a relative spelling (`Path(".")` with the
+    process CWD inside the record root) resolve to the same directory; the
+    identity comparison is what catches a junction or symlink alias of the root.
+    An unprovable answer DENIES.
+    """
+    if windows.path_key(candidate) == windows.path_key(root):
+        return True
+    try:
+        return windows.same_file_identity(candidate, root) is True
+    except (OSError, windows.WindowsInstallationError):
+        return True
+
+
+def _is_control_record_path(path, record_root=None):
+    """True when `path` names the authoritative control record of `record_root`.
+
+    The anchor is the RECORD of a root -- never "whatever sibling happens to sit
+    next to the path under test".  `record_root` defaults to the path's own
+    parent, which IS the installation root for the sanctioned writer.
+
+    Two state-INDEPENDENT spelling rules, then identity:
+
+    1. the component normalizes to `<RECORD>` and the directory IS the root;
+    2. the component is in the Win32 8.3 alias family of `<RECORD>` and the
+       directory IS the root -- needed because an absent record has no identity
+       to compare, and "identity unprovable" must never mean "not the record";
+    3. real file identity against `<root>/<RECORD>`, which catches an alias whose
+       own name is arbitrary (a hard link, or a differently-spelled link) while
+       the record exists.
+
+    The spelling rules are confined to the record's own root on purpose: an
+    unrelated directory's `SELECT~1.JSO` is that directory's own short name and
+    must stay an ordinary write.
+
+    Identity that cannot be proven DENIES.  Identity that proves the path is a
+    DIFFERENT existing file means it is not the record.
+    """
     path = Path(path)
+    root = Path(record_root) if record_root is not None else path.parent
+    canonical = root / RECORD
+    bare = _without_extended_prefix(path)
+    component = _win32_component(bare.name)
+
+    if component == _RECORD_COMPONENT and _same_directory(bare.parent, root):
+        return True
+    if component in _RECORD_SHORT_NAMES and _same_directory(bare.parent, root):
+        return True
+    try:
+        identity = windows.same_file_identity(path, canonical)
+    except (OSError, windows.WindowsInstallationError):
+        return True
+    if identity is None:
+        # Neither object could be stat'ed.  A record-shaped spelling in the
+        # record's own root was already decided above without the filesystem, so
+        # this is an ordinary file.
+        return False
+    return identity
+
+
+def atomic_record(path, body, *, control_write_capability=None, record_root=None):
+    """Serialize one record atomically.
+
+    The authoritative control record may be persisted ONLY by the sanctioned
+    writer, and only while this execution context owns the installation write
+    lock for that record's root.  Both are required:
+
+    * the module-private capability, compared with `is` so that no
+      equal-but-distinct object can satisfy it;
+    * an owned, still-held lock whose root matches the record root -- so
+      possessing the capability without the lock writes nothing.
+
+    The record is recognized by anchored spelling plus file identity: never by a
+    case-sensitive basename compare, and never by filesystem state alone.
+
+    All other record files are unaffected: their names are disjoint from RECORD
+    (incarnation.json / controller-child.json / launch-intent.json /
+    tunnel-generation.json / gateway-stop.request).
+
+    Threat model: this stops an ordinary future writer from bypassing the
+    control-record authority boundary.  It is not a boundary against an author
+    who can edit this source and delete the check.
+    """
+    path = Path(path)
+    if _is_control_record_path(path, record_root):
+        if control_write_capability is not _CONTROL_RECORD_WRITE_CAPABILITY:
+            raise InstallationError("CONTROL_RECORD_WRITE_AUTHORITY_REQUIRED")
+        root = Path(record_root) if record_root is not None else path.parent
+        if _owned_control_lock(root) is None:
+            raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
     temporary = path.with_name(".%s.%s.tmp" % (path.name, uuid.uuid4().hex))
     try:
         with temporary.open("x", encoding="utf-8", newline="\n") as handle:
@@ -842,6 +1012,82 @@ def validate_guard(record):
             raise InstallationError("ROLLOUT_OPERATION_IDENTITY_CONFLICT")
 
 
+def v3_pristine(record):
+    """True only when control schema is V3 but NO generation fact is established.
+
+    Every generation-bearing slot must be absent at once.  A partial-generation
+    shape (e.g. active set while installed is null) is NOT pristine.
+    """
+    current = record.get("current_generation")
+    guard = record.get("guard")
+    return (record.get("version") == VERSION_V3
+            and isinstance(current, dict)
+            and current.get("installed_generation_id") is None
+            and current.get("active_generation_id") is None
+            and record.get("accepted_baseline") is None
+            and record.get("rollback_target") is None
+            and record.get("pending") is None
+            and isinstance(guard, dict)
+            and guard.get("generation") is None
+            and guard.get("operation") is None)
+
+
+#: V3 control guard key set.  Frozen at six keys for the pristine schema.
+V3_CONTROL_GUARD_KEYS = frozenset((
+    "controller", "production", "mode", "revision", "generation", "operation"))
+
+
+def validate_pristine_v3_control_record(record):
+    """Validate the COMPLETE persisted pristine V3 control record.
+
+    P6-B0 scope boundary: the production reader accepts a V3 control record ONLY
+    while it carries no generation authority.  "Pristine" is not merely the
+    absence of generation facts -- it is a closed, fully validated control shape:
+
+    * the legacy authority fields (owner_sid / release_floor / current) are
+      mandatory and validated exactly as for V1/V2;
+    * every generation-bearing slot is null;
+    * ``guard.mode`` is exactly WRITE_BLOCKED -- the first V3 exists to carry
+      schema, never to grant writability, so V3_WRITABLE and RECOVERY_REQUIRED
+      are both refused until W3 wires a lifecycle that may produce them.
+
+    The generation/accepted-baseline/rollback-target contract is expressed by
+    the separate P6-A validator ``validate_generation_state_v3``, which remains
+    reserved for the future W1/W2/W3 consumers.  P6-B0 never routes an
+    authority-bearing V3 through this function.
+    """
+    if record.get("version") != VERSION_V3 or not v3_pristine(record):
+        raise InstallationError("V3_GENERATION_AUTHORITY_NOT_ENABLED")
+    guard = record["guard"]
+    if (set(guard) != V3_CONTROL_GUARD_KEYS
+            or guard.get("mode") != "WRITE_BLOCKED"
+            or type(guard.get("revision")) is not int or guard["revision"] < 1
+            or guard.get("generation") is not None
+            or guard.get("operation") is not None
+            or record.get("current") is None):
+        raise InstallationError("V3_GENERATION_AUTHORITY_NOT_ENABLED")
+    validate_selection(guard["controller"])
+    if guard["production"] != production_binding(record["current"]):
+        raise InstallationError("PRODUCTION_BINDING_CONFLICT")
+    controller, application = guard["controller"], record["current"]
+    if (controller["task_name"] != application["task_name"]
+            or controller["task_identity"] != application["task_identity"]):
+        raise InstallationError("CONTROLLER_TASK_CONFLICT")
+    return record
+
+
+def require_v1_or_v2_control(record, code="V3_NOT_SUPPORTED_BY_V2_GUARD_LIFECYCLE"):
+    """Refuse a V3 record at a V1/V2-only lifecycle entry point.
+
+    Extending the reader to recognise V3 gave every legacy mutating consumer a
+    previously unreachable input.  Each such consumer must therefore reject V3
+    explicitly BEFORE it mutates anything, rather than relying on the reader.
+    """
+    if record is not None and record.get("version") == VERSION_V3:
+        raise InstallationError(code)
+    return record
+
+
 def recovery_decision(record, facts):
     """Pure decision over validated pending plus fresh, bounded observations.
 
@@ -1158,7 +1404,7 @@ class Installation:
         if not _identifier(operation_id):
             raise InstallationError("ROLLOUT_OPERATION_IDENTITY_REQUIRED")
         with self.locked():  # Deliberately no runtime-owner: old V1 may still own it.
-            record = self.read()
+            record = require_v1_or_v2_control(self.read())
             if (not record or record["version"] != VERSION or record["pending"]
                     or record["current"]["selection_id"] != expected_selection_id
                     or artifacts.digest_file(self.root / RECORD) != expected_v1_sha256
@@ -1910,6 +2156,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                   "admit-first-write", "contain", "rollback", "rollback-prepare"}
         if phase not in phases:
             raise InstallationError("ROLLOUT_PHASE_INVALID")
+        require_v1_or_v2_control(self.read())
         with self.locked():
             record = self._rollout(operation_id, expected_revision)
             self._carrier(record["guard"]["controller"])
@@ -2091,11 +2338,16 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         record = read_record(self.root / RECORD)
         if record is None:
             return None
-        if record.get("version") not in (VERSION, VERSION_V2):
+        if record.get("version") not in (VERSION, VERSION_V2, VERSION_V3):
             raise InstallationError("UNSUPPORTED_CONTROL_RECORD_VERSION")
         required = {"version", "owner_sid", "current", "pending", "release_floor"}
         if record["version"] == VERSION_V2:
             required.add("guard")
+        if record["version"] == VERSION_V3:
+            # V3 is a superset of the V2 authority shape: the legacy control
+            # fields stay authoritative and the generation band is additive.
+            required.update(("guard", "current_generation", "accepted_baseline",
+                             "rollback_target"))
         if (set(record) != required
                 or record["owner_sid"] != windows.current_sid()
                 or type(record["release_floor"]) is not int or record["release_floor"] < 0):
@@ -2175,6 +2427,21 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if windows.path_key(controller["roots"]["install_root"]) != windows.path_key(
                     self.root / "artifacts" / controller["artifact"]["archive_sha256"]):
                 raise InstallationError("ARTIFACT_OUTSIDE_PROTECTED_INSTALLATION")
+        elif record["version"] == VERSION_V3:
+            # P6-B0 reader boundary: read support accepts ONLY a pristine V3
+            # control record.  Anything carrying generation authority (ids,
+            # accepted_baseline, rollback_target, guard.generation,
+            # guard.operation) or a writable/recovery mode fails closed with
+            # V3_GENERATION_AUTHORITY_NOT_ENABLED until W3 wires the lifecycle
+            # that may lawfully produce such state.
+            #
+            # Read support remains a parse+validate capability only: it never
+            # writes, never creates a generation fact and never enables rollback.
+            validate_pristine_v3_control_record(record)
+            controller = record["guard"]["controller"]
+            if windows.path_key(controller["roots"]["install_root"]) != windows.path_key(
+                    self.root / "artifacts" / controller["artifact"]["archive_sha256"]):
+                raise InstallationError("ARTIFACT_OUTSIDE_PROTECTED_INSTALLATION")
         return record
 
     @contextmanager
@@ -2193,12 +2460,154 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                         raise
                     time.sleep(.01)
             try:
+                token = _CONTROL_LOCK_OWNED.set(lock)
+            except BaseException:
+                # `.set()` cannot fail for a well-formed ContextVar; if it ever
+                # does, the physical lock must not be stranded.
+                lock.release()
+                raise
+            try:
                 yield
             finally:
-                lock.release()
+                try:
+                    _CONTROL_LOCK_OWNED.reset(token)
+                except ValueError:
+                    # The region was finalised from a DIFFERENT execution context,
+                    # so the token cannot be reset there.  That is contextvar
+                    # bookkeeping, not a failure of the caller's cleanup: it must
+                    # neither surface as a spurious exception nor delay the
+                    # physical release, which is what actually must not be skipped.
+                    pass
+                finally:
+                    lock.release()
 
-    def save(self, value):
-        atomic_record(self.root / RECORD, value)
+    def save(self, value, *, expected_control_sha256=None):
+        """The SOLE sanctioned writer of the authoritative control record.
+
+        Asserts, rather than assumes, that this execution context owns the
+        installation write lock FOR THIS ROOT: a still-held lock object bound to
+        `self.root`.  A merely-active lock is not ownership, a lock on another
+        root is not ownership, and a replayed context whose lease already ended
+        is not ownership.  This writer never re-acquires the lock (WriterLock is
+        not reentrant, so re-acquiring here would deadlock).
+
+        When `expected_control_sha256` is supplied the write is a compare-and-swap
+        on the RAW BYTES of the on-disk record: two distinct byte images can share
+        one guard.revision, so revision equality must never authorize a write.
+        `guard.revision` is not a content commitment; the digest is.
+        """
+        if _owned_control_lock(self.root) is None:
+            raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
+        path = self.root / RECORD
+        if expected_control_sha256 is not None:
+            try:
+                current = artifacts.digest_file(path)
+            except FileNotFoundError as exc:
+                raise InstallationError("CONTROL_DIGEST_CONFLICT") from exc
+            if not artifacts.valid_digest(expected_control_sha256) \
+                    or current != expected_control_sha256:
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+        # Exact bytes this write must produce: the same recipe atomic_record uses.
+        intended = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                              separators=(",", ":")).encode("utf-8") + b"\n"
+        intended_sha = artifacts.digest_bytes(intended)
+        atomic_record(path, value, record_root=self.root,
+                      control_write_capability=_CONTROL_RECORD_WRITE_CAPABILITY)
+        written = path.read_bytes()
+        if written != intended or artifacts.digest_bytes(written) != intended_sha:
+            raise InstallationError("CONTROL_RECORD_READBACK_MISMATCH")
+        return written
+
+    def save_binding(self, value, *, expected_control_sha256):
+        """Compare-and-swap write.  Delegates to `save()` so the control record
+        has exactly ONE persistence path; it no longer persists directly."""
+        return self.save(value, expected_control_sha256=expected_control_sha256)
+
+    def migrate_v3_state(self, *, expected_control_sha256, operation_id=None):
+        """Explicit one-shot V2 -> pristine V3 control-schema migration.
+
+        Precedent: `establish_guard` performs the V1 -> V2 schema migration as a
+        lock-bound, idempotent, in-memory transform published by ONE atomic
+        record write, with no persisted migration-intent record.  V3 follows the
+        same shape, so there is nothing to resume: the authoritative record is
+        either the old complete V2 image or the new complete V3 image.
+
+        Scope boundary -- this is a SCHEMA migration and nothing else:
+
+        * V1 input is refused (`MIGRATE_TO_V2_FIRST_REQUIRED`).  V1 must first go
+          through the existing `establish_guard()` V1 -> blocked V2 migration.
+        * `guard.mode` must ALREADY be WRITE_BLOCKED.  Writer drain / mode
+          blocking belongs to the existing V2 guard lifecycle, so this transform
+          never changes the mode and never carries writer-quiescence duty.
+        * mode, revision, current, release_floor and owner_sid are all preserved
+          byte-for-byte in value, which is what lets P6-B0 claim that the schema
+          migration does not alter execution authority.
+
+        Safety authority for this transform is the exclusive installation lock
+        plus the exact raw-byte pre-state digest plus the validated version and
+        preconditions.  `operation_id` is an AUDIT CORRELATION ID ONLY: it has no
+        durable carrier and therefore binds nothing.
+        """
+        if operation_id is not None and not _identifier(operation_id):
+            raise InstallationError("MIGRATION_OPERATION_ID_INVALID")
+        with self.locked():
+            path = self.root / RECORD
+            try:
+                raw = path.read_bytes()
+            except FileNotFoundError as exc:
+                raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE") from exc
+            if (not artifacts.valid_digest(expected_control_sha256)
+                    or artifacts.digest_bytes(raw) != expected_control_sha256):
+                # Stale pre-state: refuse with zero writes.
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+            record = self.read()
+            if record is None:
+                raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE")
+            if record["version"] == VERSION_V3:
+                # Idempotent re-entry for a pristine V3.  A non-pristine V3 is
+                # already refused by read() with V3_GENERATION_AUTHORITY_NOT_ENABLED.
+                return {"status": "V3_ALREADY_PERSISTED", "operation_id": operation_id,
+                        "control_sha256": artifacts.digest_bytes(raw),
+                        "version": record["version"], "written": False,
+                        "rollback_enabled": False}
+            if record["version"] != VERSION_V2:
+                # No direct V1 -> V3.  V1 is a different, older authority shape
+                # with no guard at all; it must pass through establish_guard().
+                raise InstallationError("MIGRATE_TO_V2_FIRST_REQUIRED")
+            if record["pending"] is not None:
+                raise InstallationError("MIGRATION_REQUIRES_NO_PENDING_OPERATION")
+            if record["current"] is None:
+                raise InstallationError("MIGRATION_REQUIRES_COMMITTED_SELECTION")
+            if record["owner_sid"] != windows.current_sid():
+                raise InstallationError("CONTROL_RECORD_INVALID")
+            guard = record["guard"]
+            if guard.get("mode") != "WRITE_BLOCKED" or guard.get("operation") is not None:
+                # Writer drain is the existing V2 guard lifecycle's job.
+                raise InstallationError("MIGRATION_REQUIRES_WRITE_BLOCKED")
+            migrated = {key: value for key, value in record.items() if key != "guard"}
+            migrated["version"] = VERSION_V3
+            migrated["current_generation"] = {"installed_generation_id": None,
+                                              "active_generation_id": None}
+            migrated["accepted_baseline"] = None
+            migrated["rollback_target"] = None
+            # guard.mode / revision are carried across unchanged: this transform
+            # adds schema, it does not grant or revoke execution authority.
+            migrated_guard = copy.deepcopy(guard)
+            migrated_guard["generation"] = None
+            migrated_guard["operation"] = None
+            migrated["guard"] = migrated_guard
+            validate_pristine_v3_control_record(migrated)
+            new_bytes = self.save_binding(
+                migrated, expected_control_sha256=expected_control_sha256)
+            reread = self.read()
+            if reread is None or reread["version"] != VERSION_V3:
+                raise InstallationError("MIGRATION_READBACK_INVALID")
+            return {"status": "V3_PERSISTED_VALID", "operation_id": operation_id,
+                    "previous_version": record["version"],
+                    "control_sha256": artifacts.digest_bytes(new_bytes),
+                    "version": VERSION_V3, "written": True,
+                    "rollback_enabled": False,
+                    "generation_facts_created": False}
 
     def establish_guard(self):
         """V1 migration publishes a blocked V2 record under the operation lock."""
@@ -2208,6 +2617,12 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 raise InstallationError("GUARD_REQUIRES_COMMITTED_SELECTION")
             if record["version"] == VERSION_V2:
                 return record
+            if record["version"] != VERSION:
+                # Explicit version gate.  This V2-guard lifecycle must never
+                # rewrite a V3 control record: doing so would relabel it V2 while
+                # the generation band remained, producing an unreadable hybrid.
+                # Fail closed with zero writes; V3 lifecycle work owns V3.
+                raise InstallationError("V3_NOT_SUPPORTED_BY_V2_GUARD_LIFECYCLE")
             record["version"] = VERSION_V2
             record["guard"] = {"controller": copy.deepcopy(record["current"]),
                 "production": production_binding(record["current"]), "mode": "WRITE_BLOCKED",
@@ -2312,7 +2727,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         self._retained_owner(runtime_owner, controller_identity)
         self.block_writes()
         with self.locked():
-            record = self.read()
+            record = require_v1_or_v2_control(self.read())
             if self.observe_v2(record)["status"] != "INSTALLED_STOPPED":
                 raise InstallationError("CHILD_RETIREMENT_REQUIRED")
             from . import candidate_store_maintenance as maintenance
@@ -2347,7 +2762,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("WRITE_MODE_INVALID")
         self._retained_owner(runtime_owner, controller_identity)
         with self.locked():
-            record = self.read()
+            record = require_v1_or_v2_control(self.read())
             if record["pending"] or record["guard"]["operation"]:
                 raise InstallationError("PENDING_OPERATION_REQUIRES_RESUME")
             with self.store_exclusive(record):
@@ -2365,7 +2780,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
     def select_application(self, target):
         """Queue one verified child switch; the retained controller executes it."""
         with self.locked():
-            record = self.read()
+            record = require_v1_or_v2_control(self.read())
             if not record or record["version"] != VERSION_V2 or record["pending"]:
                 raise InstallationError("COMMITTED_V2_SELECTION_REQUIRED")
             validate_selection(target)
@@ -3812,7 +4227,7 @@ def run_selected(control_root, selection_id):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-installation")
     parser.add_argument("action", choices=("status", "plan", "plan-transfer", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy",
-        "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout"))
+        "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout", "migrate-v3-state"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
     parser.add_argument("--operation-id", help="Expected existing pending operation for resume")
@@ -3856,6 +4271,15 @@ def main(argv=None):
             result = installation.continue_v2_rollout(operation_id=args.operation_id, phase=args.phase,
                 expected_revision=args.expected_revision, expected_control_sha256=args.expected_control_sha256,
                 request_fingerprint=args.request_fingerprint)
+        elif args.action == "migrate-v3-state":
+            # Explicit operator entry. Never reachable from read/status/setup.
+            # operation_id here is an audit correlation id only; the authority
+            # is the lock + exact pre-state digest + validated preconditions.
+            if not artifacts.valid_digest(args.expected_control_sha256):
+                raise InstallationError("EXACT_CONTROL_BINDING_REQUIRED")
+            result = installation.migrate_v3_state(
+                expected_control_sha256=args.expected_control_sha256,
+                operation_id=args.operation_id)
         elif args.action in ("select", "plan-transfer"):
             if args.operation_id or args.selection_id:
                 raise InstallationError('PROPOSED_AND_EXISTING_OPERATION_INPUT_CONFLICT')

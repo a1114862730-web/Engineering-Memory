@@ -19,6 +19,20 @@ from console_runtime.distribution import DistributionRoots
 from console_runtime.paths import ResolvedEmhRoots
 
 
+def plant(manager, value, **kwargs):
+    """C2A test-setup adaptation for the authoritative control record.
+
+    `Installation.save()` is the SOLE sanctioned control-record writer and it
+    asserts, rather than assumes, that the calling execution context owns the
+    installation write lock. Test setup therefore has to establish that real
+    ownership too: this helper opens a genuine `Installation.locked()` region
+    instead of weakening the product contract (no sentinel is exposed, no
+    ContextVar is forged, no ownership assertion is monkeypatched).
+    """
+    with manager.locked():
+        return manager.save(value, **kwargs)
+
+
 @pytest.fixture
 def m7_control(tmp_path, monkeypatch):
     return _m7_rollout_control(tmp_path, monkeypatch)
@@ -329,10 +343,27 @@ def test_p6_static_pass_does_not_enable_production_rollback(m7_control, monkeypa
 
 
 def test_p6_v3_foundation_is_not_accepted_by_the_production_reader(m7_control):
+    """The production reader recognises V3 as a VERSION, never as AUTHORITY.
+
+    Two fail-closed outcomes are pinned here, both exact:
+    * the six-key V3 *foundation* body is not a closed control shape at all, so
+      the reader refuses it as an invalid control record;
+    * the same body closed to the full nine-key control shape (legacy authority
+      fields included) is refused by the P6-B0 V3 authority boundary itself.
+    """
     manager = m7_control[0]
-    manager.save(_generation_v3_record(m7_control))
+    record = _generation_v3_record(m7_control)
+    plant(manager, record)
+    with pytest.raises(install.InstallationError, match="CONTROL_RECORD_INVALID"):
+        manager.read()
+    closed = {**record, "owner_sid": "synthetic-owner",
+              "current": copy.deepcopy(m7_control[2]["current"]), "release_floor": 1}
+    assert set(closed) == {"version", "owner_sid", "current", "pending",
+                           "release_floor", "guard", "current_generation",
+                           "accepted_baseline", "rollback_target"}
+    plant(manager, closed)
     with pytest.raises(install.InstallationError,
-                       match="UNSUPPORTED_CONTROL_RECORD_VERSION"):
+                       match="V3_GENERATION_AUTHORITY_NOT_ENABLED"):
         manager.read()
 
 
@@ -515,7 +546,7 @@ def test_g1_lifecycle_fail_closed(m7_control,tmp_path,monkeypatch,attack):
         if attack == "controller-drift": record["guard"]["controller"]["selection_id"]="7"*32
         if attack == "target-drift": record["pending"]["target"]["selection_id"]="7"*32
         if attack == "forged-finalized": record["pending"]["retirement"]["writer_cohort"]["finalized"]=True
-        save(record)
+        plant(manager, record)
     if attack == "digest":
         record=manager.read()
         with pytest.raises(install.InstallationError,match="DIGEST"):
@@ -716,8 +747,9 @@ def _g1_protected_control(monkeypatch):
             "locator_path": str(world / "locator.json")}
         original = {"version": install.VERSION, "owner_sid": install.windows.current_sid(),
             "current": selected, "pending": None, "release_floor": 1}
-        install.atomic_record(control / install.RECORD, original)
         manager = install.Installation(control, scheduler=object())
+        with manager.locked():
+            manager.save(original)
         for key, value in {"USERPROFILE": world / "profile", "HOME": world / "profile",
                 "LOCALAPPDATA": world / "profile", "TEMP": world / "tmp", "TMP": world / "tmp",
                 "EMH_CONTROL_ROOT": control, "EMH_DATA_ROOT": world / "data",
@@ -798,7 +830,7 @@ sock.close()
         selected=original['current']
         selected['roots'].update(install_root=str(runtime),resource_root=str(runtime))
         selected['port']=ready['port']
-        manager.save(original)
+        plant(manager, original)
         task=tasks['ISOLATED-TASK']
         task.update(principal=real_sid,definition_security_valid=True,actions=[{'type':0,'path':argv[0],'arguments':argv[1:],'cwd':str(tmp_path)}],
             instances=[{'guid':'owned-gateway-instance','engine_pid':child.pid,'state':4}],state=4)
@@ -857,8 +889,11 @@ def save(record):
         or (cut=='exit-accounted' and outcome=='EXIT_OBSERVED')):os._exit(23)
 manager.save=save
 original_atomic=install.atomic_record
-def atomic(path,body):
-    original_atomic(path,body)
+def atomic(path,body,**kwargs):
+    # C2A: the sanctioned writer presents a module-private capability to the real
+    # `atomic_record`.  This shim only observes; it forwards the keyword to the
+    # real guarded function, so it can neither forge nor satisfy the capability.
+    original_atomic(path,body,**kwargs)
     if pathlib.Path(path).name=='gateway-stop.request':
         event('graceful-request',identity=body['process'])
         if cut=='effect-before-accounting':
@@ -919,12 +954,12 @@ def _rollback_containment(control, monkeypatch):
     writable(manager)
     create(stores.CandidateStore(path))
     raw = path.read_bytes()
-    manager.save(original)
+    plant(manager, original)
     proposal["expected_v1_sha256"] = install.artifacts.digest_file(manager.root / install.RECORD)
     manager.prepare_v2_rollout(**proposal)
     record = manager.read()
     record["pending"]["stage"] = "containment"
-    manager.save(record)
+    plant(manager, record)
     monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "INSTALLED_STOPPED"})
     # Only the artifact *verification* is synthetic here; the gate itself is not.
     monkeypatch.setattr(install.artifacts, "verify_directory",
@@ -1022,7 +1057,7 @@ def test_m7_control_recovery_preserves_root_operation_and_does_not_start(m7_cont
     m7_phase(manager, "suppress-writers")
     record = manager.read()
     record["pending"]["stage"] = "containment"
-    manager.save(record)
+    plant(manager, record)
     before_calls = list(calls)
     result = m7_phase(manager, "recover-control")
     assert result["activation_authorized"] is False
@@ -1091,7 +1126,7 @@ def test_m7_rollout_closed_state_and_operation(m7_control, attack):
     record = manager.read()
     if attack in ("stage", "kind"):
         record["pending"][attack] = "invented"
-        manager.save(record)
+        plant(manager, record)
         with pytest.raises(install.InstallationError): manager.read()
     else:
         with pytest.raises(install.InstallationError):
@@ -1108,7 +1143,7 @@ def test_m7_g3_admission_is_not_submission(m7_control, monkeypatch):
     record["current"] = copy.deepcopy(record["pending"]["target"])
     record["pending"]["stage"] = "waiting_g3"
     record["guard"]["mode"] = "V2_WRITABLE"
-    manager.save(record)
+    plant(manager, record)
     monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "RUNNING"})
     assert manager.status()["status"] == "READY_WAITING_G3"
     assert manager.plan()["effect_classification"] == "WAITING_HUMAN_GATE"
@@ -1127,7 +1162,7 @@ def test_m7_g3_report_reobserves_runtime_and_health(m7_control, monkeypatch, fai
     record["current"] = copy.deepcopy(record["pending"]["target"])
     record["pending"]["stage"] = "waiting_g3"
     record["guard"]["mode"] = "V2_WRITABLE"
-    manager.save(record)
+    plant(manager, record)
     monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "RUNNING"})
     ready = manager.status()
     assert ready["runtime"]["status"] == "RUNNING" and ready["health"]["status"] == "OK"
@@ -1148,12 +1183,12 @@ def test_m7_status_never_offers_unknown_task_or_corrupt_store_forward_action(m7_
     manager.prepare_v2_rollout(**proposal)
     record = manager.read()
     record["pending"]["stage"] = "cold_recovered"
-    manager.save(record)
+    plant(manager, record)
     tasks["ISOLATED-TASK"].update(identity="6" * 64, enabled=False)
     assert manager.plan()["effect_classification"] == "BLOCKED_BY_IDENTITY"
     assert manager.plan()["allowed_next_action"] is None
     record["pending"]["stage"] = "controller_task_migrated"
-    manager.save(record)
+    plant(manager, record)
     path.write_bytes(b"corrupt\n")
     assert manager.plan()["effect_classification"] == "BLOCKED_BY_PHYSICAL_STORE"
     assert manager.plan()["allowed_next_action"] is None
@@ -1226,12 +1261,12 @@ def test_m7_rollback_surface_gates(m7_control, monkeypatch, physical):
     writable(manager)
     create(stores.CandidateStore(path))
     raw = path.read_bytes()
-    manager.save(original)
+    plant(manager, original)
     proposal["expected_v1_sha256"] = install.artifacts.digest_file(manager.root / install.RECORD)
     manager.prepare_v2_rollout(**proposal)
     record = manager.read()
     record["pending"]["stage"] = "containment"
-    manager.save(record)
+    plant(manager, record)
     monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "INSTALLED_STOPPED"})
     monkeypatch.setattr(install.artifacts, "verify_directory", lambda *a, **kw: {"source": {"commit": LEGACY_COMMIT}})
     if physical == "legacy": path.write_bytes(maintenance.flatten_bytes(raw))
@@ -1387,7 +1422,7 @@ def test_r1_model_d_denies_stale_or_prepared_rollback_state(m7_control, monkeypa
             record["pending"]["retirement"]["rollback_prepared"], record["pending"])
     else:
         record["pending"]["stage"] = "controller_task_migrated"
-    manager.save(record)
+    plant(manager, record)
     before = _control_fingerprint(manager, path)
     reached = []
     for phase in ("rollback", "rollback-prepare", "contain", "suppress-writers"):
@@ -1428,7 +1463,7 @@ def test_r1_model_d_denial_precedes_activation_binding_checks(m7_control, monkey
         lambda selection, payload: actions.append("real-old-gate"))
     record = manager.read()
     # Activation is directly reachable from `containment`.
-    manager.save(record)
+    plant(manager, record)
     monkeypatch.setattr(manager, "_legacy_rollback_target",
         lambda pending, guard: pending["before"])
     monkeypatch.setattr(manager, "_require_rollback_generation_closure",
@@ -1854,12 +1889,12 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
     record["guard"]["mode"] = "V2_WRITABLE"
     record["pending"] = {"id": "a" * 32, "kind": "start", "before": record["current"],
         "target": record["current"], "stage": "intent", "retirement": {}}
-    manager.save(record)
+    plant(manager, record)
     selected = record["current"]
     if attack == "rollout":
         record["pending"]["kind"] = "rollout"
         record["pending"]["stage"] = "activation_pending"
-        manager.save(record)
+        plant(manager, record)
         monkeypatch.setattr(manager, "_rollout_health", lambda record: {"status": "OK"})
     owner = {"pid": os.getpid(), "creation_time": 1001,
         "executable": str(install._roots(selected).install_root / "pythonw.exe"), "owner_sid": "synthetic-owner"}
@@ -1893,12 +1928,12 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
                     with pytest.raises(install.InstallationError, match="WRITE_BLOCKED"):
                         install.candidate_mutation_context(path)
                     pending["pending"]["stage"] = "containment"
-                    manager.save(pending)
+                    plant(manager, pending)
                     return False
                 pending["pending"] = {"id": "f" * 32, "kind": "transfer" if attack == "real-timeout" else "stop", "before": selected,
                     "target": {**selected, "selection_id": "e" * 32} if attack == "real-timeout" else selected,
                     "stage": "intent", "retirement": {}}
-                manager.save(pending)
+                plant(manager, pending)
                 return False
             if timeout == 30000:
                 request = install.read_record(request_path)
@@ -2022,7 +2057,7 @@ def test_control_only_recovery_denies_live_runtime_owner(guard_control):
     manager, _, _, record = guard_control
     record["pending"] = {"id": "f" * 32, "kind": "stop", "before": record["current"],
         "target": record["current"], "stage": "intent", "retirement": {}}
-    manager.save(record)
+    plant(manager, record)
     lock = install.WriterLock(str(manager.root / "runtime-owner"))
     lock.acquire()
     try:
@@ -2108,7 +2143,8 @@ def test_corrupt_and_unsupported_control_are_not_fresh_install(tmp_path):
         manager.read()
 
 
-def test_stop_request_matches_operation_and_process_incarnation(tmp_path):
+def test_stop_request_matches_operation_and_process_incarnation(tmp_path, monkeypatch):
+    monkeypatch.setattr(install.windows, "path_guard", lambda path: nullcontext())
     operation = "a" * 32
     runtime = {"selection_id": "b" * 32, "incarnation": "c" * 32,
                "process": {"pid": 41, "creation_time": "creation-A"},
@@ -2116,14 +2152,15 @@ def test_stop_request_matches_operation_and_process_incarnation(tmp_path):
     request = {"version": install.VERSION, "operation_id": operation,
                "request": "GRACEFUL_STOP", **{k: runtime[k] for k in
                                               ("selection_id", "incarnation", "process")}}
-    install.atomic_record(tmp_path / install.RECORD, {"pending": {"id": operation, "kind": "stop"}})
+    control = install.Installation(tmp_path, scheduler=object())
+    plant(control, {"pending": {"id": operation, "kind": "stop"}})
     path = tmp_path / "stop"
     install.atomic_record(path, request)
     assert install.matching_stop_request(path, runtime)
     for changed in ({"incarnation": "d" * 32}, {"process": {"pid": 41, "creation_time": "creation-B"}},
                     {"selection_id": "e" * 32}):
         assert not install.matching_stop_request(path, {**runtime, **changed})
-    install.atomic_record(tmp_path / install.RECORD, {"pending": {"id": "f" * 32, "kind": "stop"}})
+    plant(control, {"pending": {"id": "f" * 32, "kind": "stop"}})
     assert not install.matching_stop_request(path, runtime)
 
 
@@ -2355,7 +2392,7 @@ def test_pending_record_corruption_fails_before_any_platform_mutation(coordinato
     elif attack == 'wrong_stage': pending['kind'] = 'stop'
     elif attack == 'downgrade': record['release_floor'] = 1
     elif attack == 'wrong_task_name': pending['target']['task_name'] = '../another-task'
-    manager.save(record)
+    plant(manager, record)
     original = (manager.root / install.RECORD).read_bytes()
     with pytest.raises(install.InstallationError): manager.resume()
     assert (manager.root / install.RECORD).read_bytes() == original
@@ -2387,7 +2424,7 @@ def test_task_replaced_but_old_incarnation_alive_is_not_recovery_permission(coor
     manager.select(**{**kwargs, 'archive_sha256': 'd' * 64, 'release_order': 2, 'replaces': 'a' * 64})
     record = manager.read()
     record['pending']['retirement'] = {'process': process, 'incarnation': 'a' * 32}
-    manager.save(record)
+    plant(manager, record)
     target = record['pending']['target']
     backend.row = {'identity': target['task_identity'], 'enabled': False, 'state': 1, 'instances': []}
     class Alive:
@@ -2431,7 +2468,7 @@ def test_logon_entry_cannot_resurrect_fenced_selection(coordinator, monkeypatch,
         record = manager.read()
         record['pending'] = {'id':'a'*32, 'kind':kind, 'stage':stage,
             'target':record['current'], 'before':record['current'], 'retirement':{}}
-        manager.save(record)
+        plant(manager, record)
     monkeypatch.setattr(install, 'Installation', lambda *_: manager)
     with pytest.raises(install.InstallationError, match='FENCED'):
         install.run_selected(manager.root, manager.read()['current']['selection_id'])
@@ -2480,7 +2517,7 @@ def old_selected_pending(coordinator):
                    'owner_sid':'synthetic-sid'}, 'instance_guid':'synthetic-old-instance',
         'port':target['port'], 'data_root':str(data), 'executable_sha256':'e' * 64}}
     record['current'] = copy.deepcopy(target)
-    manager.save(record)
+    plant(manager, record)
     backend.row = {'identity':'c' * 64, 'definition_identity':target['task_identity'],
                    'enabled':False, 'state':1, 'instances':[]}
     return manager, backend, record
@@ -2543,12 +2580,12 @@ def test_stale_plan_never_authorizes_changed_recovery(coordinator, monkeypatch, 
     elif attack == 'listener': monkeypatch.setattr(install.windows, 'listener_pids', lambda _: [123])
     elif attack == 'pending':
         record['pending']['id'] = 'f' * 32
-        manager.save(record)
+        plant(manager, record)
     elif attack == 'corrupt': (manager.root / install.RECORD).write_bytes(b'{')
     elif attack == 'selection':
         record['pending']['target']['selection_id'] = 'f' * 32
         record['current'] = copy.deepcopy(record['pending']['target'])
-        manager.save(record)
+        plant(manager, record)
     elif attack == 'live_old':
         class Alive:
             def __init__(self, *_): pass
@@ -2604,7 +2641,7 @@ def test_old_v1_selected_pending_same_operation_resume(coordinator, monkeypatch,
     if stage == 'intent':
         record['pending']['stage'] = 'intent'
         record['current'] = None
-        manager.save(record)
+        plant(manager, record)
     original_bytes = (manager.root / install.RECORD).read_bytes()
     pending = record['pending']
     repair, enable, start, observe = backend.reconcile_security, backend.enable, backend.start, manager.observe
@@ -2649,7 +2686,7 @@ def test_old_pending_mismatch_never_repairs_security(coordinator, attack):
     if attack == 'artifact': record['pending']['target']['artifact']['archive_sha256'] = 'f' * 64
     if attack == 'unknown_task': backend.row = None
     if attack == 'other_installation': backend.row['definition_identity'] = 'f' * 64
-    manager.save(record)
+    plant(manager, record)
     before = (manager.root / install.RECORD).read_bytes()
     with pytest.raises(install.InstallationError): manager.resume(expected_operation_id=expected)
     assert (manager.root / install.RECORD).read_bytes() == before
@@ -2770,7 +2807,7 @@ def test_select_reobserves_stale_proposal_before_materialization(coordinator, mo
     elif change == 'source':
         record = manager.read()
         record['current']['selection_id'] = 'f' * 32
-        manager.save(record)
+        plant(manager, record)
     elif change in ('task', 'descriptor'):
         backend.row['identity'] = 'f' * 64
     elif change == 'incarnation':

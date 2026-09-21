@@ -10,13 +10,17 @@ import tarfile
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_candidate_store_write_fence import plant_control  # noqa: E402  C2A helper
+
 
 def test_m7_real_b9c_private_runtime_roundtrip(tmp_path, monkeypatch):
     import shutil
     import uuid
     from contextlib import contextmanager
     from console_runtime import installation as install
-    from test_candidate_store_write_fence import make_control, writable, create
+    from test_candidate_store_write_fence import (make_control, writable, create,
+                                                  plant_control)
     from console_runtime.candidate_store import CandidateStore
     archive = os.environ.get("EMH_M7_B9C_ARCHIVE")
     if not archive:
@@ -212,7 +216,7 @@ def test_durable_flatten_crash_recovery(tmp_path, monkeypatch, stage, expected):
     record = manager.establish_guard()
     record["pending"] = {"id": "f" * 32, "kind": "stop", "before": record["current"],
         "target": record["current"], "stage": "intent", "retirement": {}}
-    manager.save(record)
+    plant_control(manager, record)
     raw = b'{"candidate_id":"B"}\n{"candidate_id":"A"}\n'
     if stage == "equal_digest":
         raw = maintenance.flatten_bytes(raw)
