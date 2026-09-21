@@ -53,8 +53,10 @@ def _m7_rollout_control(root_parent, monkeypatch, seed=None):
     monkeypatch.setattr(manager, "production_generation_status", lambda record=None: {
         "status": "CONVERGED", "reason_code": None,
         "selected_generation": {}, "carriers": {}})
-    monkeypatch.setattr(manager, "_require_rollback_generation_closure",
-                        lambda old: None)
+    # Deliberately NO stub for `_require_rollback_generation_closure`.  It is a
+    # fail-closed placeholder and therefore never the barrier that decides an
+    # OLD_B rollback attempt: the exact-commit Model D denial is.  Stubbing it
+    # here would let this fixture impersonate a generation-VIABLE legacy target.
     monkeypatch.setattr(install, "application_write_mode", lambda selection: "V2_WRITABLE")
     monkeypatch.setattr(install.windows, "boot_identity", lambda: "boot-before")
     monkeypatch.setattr(install.windows, "listener_pids", lambda port: [])
@@ -675,7 +677,11 @@ LEGACY_COMMIT = "b9c7e7af4f897c4753c4594625639e8a400c33a7"
 
 
 def _rollback_containment(control, monkeypatch):
-    """Drive the isolated control to the operator state `containment` with a real V2 store."""
+    """Drive the isolated control to the operator state `containment` with a real V2 store.
+
+    `pending["before"]` on this fixture is the exact OLD_B artifact, so under the
+    Model D owner ruling every production rollback surface over it must DENY.
+    """
     from console_runtime import candidate_store as stores
     from test_candidate_store_write_fence import create, writable
     manager, path, original, proposal, tasks, calls = control
@@ -692,40 +698,22 @@ def _rollback_containment(control, monkeypatch):
     # Only the artifact *verification* is synthetic here; the gate itself is not.
     monkeypatch.setattr(install.artifacts, "verify_directory",
         lambda *args, **kwargs: {"source": {"commit": LEGACY_COMMIT}})
+    assert record["pending"]["before"]["artifact"] == original["current"]["artifact"], \
+        "Model D fixture must bind the OLD_B artifact as the pending rollback source"
     return manager, path, raw, calls
 
 
-def _counted_maintenance(monkeypatch, actions):
-    from console_runtime import candidate_store_maintenance as maintenance
-    flatten, replace = maintenance.flatten_bytes, maintenance.replace_flattened
-    def counted_flatten(value):
-        actions.append("flatten")
-        return flatten(value)
-    def counted_replace(*args, **kwargs):
-        actions.append("replace")
-        return replace(*args, **kwargs)
-    monkeypatch.setattr(maintenance, "flatten_bytes", counted_flatten)
-    monkeypatch.setattr(maintenance, "replace_flattened", counted_replace)
+def _control_fingerprint(manager, path):
+    """Everything a production rollback mutation would have to change."""
+    return (path.read_bytes(), (manager.root / install.RECORD).read_bytes())
 
-
-def _rollback_gate_probe(manager, path, monkeypatch, actions, *, failure=None):
-    """Counted stand-in for the REAL gate that also asserts the real preconditions.
-
-    The real-old gate's own byte-level proof lives in
-    test_candidate_store_maintenance.py against the exact b9c carrier; this probe
-    only proves the new operator surface calls it, with which payload, and while
-    the exclusive Candidate Store admission lock is still retained.
-    """
-    def gate(selection, payload):
-        actions.append("real-old-gate")
-        assert path.read_bytes() == payload
-        assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
-        assert install.windows.writer_lock_active(
-            Path(manager.read()["guard"]["production"]["lock_root"]) / "writer.lock")
-        if failure is not None:
-            raise install.InstallationError(failure)
-        return {"status": "PASS", "input_sha256": install.artifacts.digest_bytes(payload), "full_saves": 1}
-    monkeypatch.setattr(manager, "_real_old_gate", gate)
+def _old_b_policy_denies_rollback(policy):
+    """The stated product policy, read from an authoritative status surface."""
+    old_b = policy["OLD_B"]
+    return (old_b["production_target"] is False
+            and old_b["reason"] == install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET
+            and old_b["commit"] == install.EXACT_LEGACY_COMMIT
+            and old_b["forbidden_role"] == "production rollback generation")
 
 
 
@@ -996,6 +984,11 @@ def test_m7_materialize_only_carrier(tmp_path, monkeypatch, attack):
 
 @pytest.mark.parametrize("physical", ["legacy", "v2", "partial", "corrupt", "old-gate-fail", "probe-mutation"])
 def test_m7_rollback_surface_gates(m7_control, monkeypatch, physical):
+    """Model D: no physical store class, gate result or crash history admits OLD_B.
+
+    The physical class is still forced here so the denial is proved to be
+    independent of every input the old surface used to branch on.
+    """
     from console_runtime import candidate_store_maintenance as maintenance, candidate_store as stores
     from test_candidate_store_write_fence import create, writable
     manager, path, original, proposal, _, calls = m7_control
@@ -1009,7 +1002,7 @@ def test_m7_rollback_surface_gates(m7_control, monkeypatch, physical):
     record["pending"]["stage"] = "containment"
     manager.save(record)
     monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "INSTALLED_STOPPED"})
-    monkeypatch.setattr(install.artifacts, "verify_directory", lambda *a, **kw: {"source": {"commit": "b9c7e7af4f897c4753c4594625639e8a400c33a7"}})
+    monkeypatch.setattr(install.artifacts, "verify_directory", lambda *a, **kw: {"source": {"commit": LEGACY_COMMIT}})
     if physical == "legacy": path.write_bytes(maintenance.flatten_bytes(raw))
     if physical == "partial": path.write_bytes(raw + b'{"_candidate_store_record":')
     if physical == "corrupt": path.write_bytes(b"corrupt\n")
@@ -1032,451 +1025,442 @@ def test_m7_rollback_surface_gates(m7_control, monkeypatch, physical):
     monkeypatch.setattr(maintenance, "flatten_bytes", counted_flatten)
     monkeypatch.setattr(maintenance, "replace_flattened", counted_replace)
     monkeypatch.setattr(manager, "_real_old_gate", gate)
-    if physical in ("partial", "corrupt", "old-gate-fail", "probe-mutation"):
-        with pytest.raises(install.InstallationError): m7_phase(manager, "rollback")
-        assert manager.read()["guard"]["mode"] == "RECOVERY_REQUIRED"
-        assert not any(call[0] == "start" for call in calls)
-    else:
-        assert m7_phase(manager, "rollback")["status"] == "LEGACY_START_PENDING"
-        assert manager.read()["guard"]["mode"] == "LEGACY_ACTIVE"
-    if physical == "legacy": assert actions == [] and path.read_bytes() == before
-    elif physical in ("partial", "corrupt"): assert actions == [] and path.read_bytes() == before
-    else: assert actions == ["flatten", "replace", "real-old-gate"]
-    if physical == "old-gate-fail":
-        assert manager.plan()["effect_classification"] == "TARGET_MATCH"
-        monkeypatch.setattr(manager, "_real_old_gate", lambda selection, payload: actions.append("old-gate-recovery"))
-        assert m7_phase(manager, "rollback")["status"] == "LEGACY_START_PENDING"
-        assert actions == ["flatten", "replace", "real-old-gate", "old-gate-recovery"]
-        assert manager.read()["guard"]["operation"] is None
-
-
-def test_r1_prepare_only_surface_reaches_prepared_state(m7_control, monkeypatch):
-    from console_runtime import candidate_store_maintenance as maintenance
-    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
-    actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions)
-    result = m7_phase(manager, "rollback-prepare")
-    assert result["status"] == "ROLLBACK_PREPARED"
-    assert actions == ["flatten", "replace", "real-old-gate"]
-    assert result["flatten_effect"] == "FLATTENED_REPLACED"
-    assert result["store_legacy_safe"] is True and result["real_old_gate_passed"] is True
-    assert result["durable_resume_binding_present"] is True
-    assert result["candidate_writes"] == "DENIED"
-    assert result["guard_mode"] == "WRITE_BLOCKED"
-    assert result["old_binary_started"] is False
-    assert result["scheduler_enabled_for_old_binary"] is False
-    assert result["scheduler_started_old_binary"] is False
-    assert result["legacy_active_transition"] is False
-    record = manager.read()
-    assert record["pending"]["stage"] == "rollback_prepared"
-    assert record["guard"]["mode"] == "WRITE_BLOCKED"
-    assert record["guard"]["operation"] is None
-    token = record["pending"]["retirement"]["rollback_prepared"]["store_token"]
-    assert token == result["prepared_store_token"]
-    assert token["sha256"] == install.artifacts.digest_bytes(path.read_bytes())
-    assert token["physical_class"] == maintenance.PURE_LEGACY
-    assert maintenance.observe_store(path)["legacy_safe"] is True
-    assert path.read_bytes() != raw
-    # Preparation performed no task mutation and never touched the scheduler.
-    assert calls == []
-    report = manager.plan()
-    assert report["status"] == "ROLLOUT_PENDING"
-    assert report["allowed_next_action"] == "rollback"
-    assert report["candidate_writes"] == "DENIED"
-
-
-def test_r1_rollback_prepare_is_a_supported_operator_cli_phase(m7_control, monkeypatch, capsys):
-    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
-    actions = []
-    _counted_maintenance(monkeypatch, actions)
-    monkeypatch.setattr(install.Installation, "_carrier", lambda self, selection: None)
-    monkeypatch.setattr(install.Installation, "_verify", lambda self, selection: None)
-    monkeypatch.setattr(install.Installation, "observe_v2",
-        lambda self, record: {"status": "INSTALLED_STOPPED"})
-    monkeypatch.setattr(install.Installation, "_real_old_gate",
-        lambda self, selection, payload: {"status": "PASS"})
-    record = manager.read()
-    code = install.main(["continue-v2-rollout", "--control-root", str(manager.root),
-        "--operation-id", record["pending"]["id"], "--phase", "rollback-prepare",
-        "--expected-revision", str(record["guard"]["revision"]),
-        "--expected-control-sha256", install.artifacts.digest_file(manager.root / install.RECORD)])
-    report = json.loads(capsys.readouterr().out)
-    assert code == 0 and report["status"] == "ROLLBACK_PREPARED"
-    assert actions == ["flatten", "replace"]
-    assert manager.read()["pending"]["stage"] == "rollback_prepared"
-    assert calls == []
-    # The phase set stays closed: no invented activation/abort spelling is accepted.
-    with pytest.raises(SystemExit):
-        install.main(["continue-v2-rollout", "--phase", "rollback-activate"])
-    with pytest.raises(SystemExit):
-        install.main(["continue-v2-rollout", "--phase", "prepare"])
-
-
-def test_r1_prepared_stage_opens_only_activation_preparation_or_containment(m7_control, monkeypatch):
-    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
-    actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions)
-    assert m7_phase(manager, "rollback-prepare")["status"] == "ROLLBACK_PREPARED"
-    for phase in ("suppress-writers", "recover-cold", "migrate-controller-task", "activate",
-                  "admit-first-write", "recover-control"):
-        with pytest.raises(install.InstallationError, match="ROLLOUT_TRANSITION_REJECTED"):
+    control = _control_fingerprint(manager, path)
+    assert manager.plan()["allowed_next_action"] is None
+    for phase in ("rollback", "rollback-prepare"):
+        with pytest.raises(install.InstallationError,
+                           match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET):
             m7_phase(manager, phase)
-    record = manager.read()
-    assert record["pending"]["stage"] == "rollback_prepared"
-    assert record["guard"]["mode"] == "WRITE_BLOCKED"
-    assert actions == ["flatten", "replace", "real-old-gate"]
+    # No flatten, no replacement, no old-writer probe, no scheduler action, no write.
+    assert actions == []
     assert calls == []
+    assert _control_fingerprint(manager, path) == control
+    current = manager.read()
+    assert current["guard"]["mode"] == "WRITE_BLOCKED"
+    assert current["guard"]["operation"] is None
+    assert current["pending"]["stage"] == "containment"
+    assert "rollback_prepared" not in current["pending"]["retirement"]
+    assert path.read_bytes() == before
 
 
-def test_r1_prepared_state_survives_a_real_process(m7_control, monkeypatch):
-    import subprocess
-    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
-    actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions)
-    assert m7_phase(manager, "rollback-prepare")["status"] == "ROLLBACK_PREPARED"
-    flattened = path.read_bytes()
-    program = '''import json, sys
-from contextlib import nullcontext
-sys.path[:0] = [sys.argv[1], sys.argv[5]]
-from console_runtime import installation as install
-from console_runtime.candidate_store import CandidateStore
-install.windows.current_sid = lambda: "synthetic-owner"
-install.windows.path_guard = lambda path: nullcontext()
-manager = install.Installation(sys.argv[2], scheduler=object())
-record = manager.read()
-assert record["pending"]["stage"] == "rollback_prepared"
-assert record["guard"]["mode"] == "WRITE_BLOCKED"
-assert record["guard"]["operation"] is None
-binding = record["pending"]["retirement"]["rollback_prepared"]
-assert binding["real_old_gate"] == "PASS"
-assert binding["store_token"]["sha256"] == sys.argv[3]
-assert binding["store_token"]["physical_class"] == "PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT"
-try:
-    CandidateStore(sys.argv[4]).create(candidate_type="RUNTIME_OBSERVATION",
-        project_id="project:fixture", room_id="room:fixture", claim="post-prepare append",
-        claim_domain="INTERPRETATION", evidence={"source": "synthetic"},
-        intake_source={"source_store": "fixture"})
-except install.InstallationError as exc:
-    assert exc.code == "PRODUCTION_WRITE_BLOCKED", exc.code
-else:
-    raise AssertionError("candidate append was admitted after prepare")
-print(json.dumps({"stage": record["pending"]["stage"], "mode": record["guard"]["mode"],
-                  "writes": "DENIED"}))
-'''
-    result = subprocess.run([sys.executable, "-B", "-c", program, str(ROOT / "console"),
-        str(manager.root), install.artifacts.digest_bytes(flattened), str(path), str(ROOT)],
-        timeout=60, capture_output=True, text=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"stage": "rollback_prepared",
-                                         "mode": "WRITE_BLOCKED", "writes": "DENIED"}
-    assert path.read_bytes() == flattened
-    assert calls == []
-
-
-def test_r1_activation_is_a_second_invocation_that_reuses_the_verified_store(m7_control, monkeypatch):
-    from test_candidate_store_write_fence import create
+def test_r1_model_d_denies_rollback_before_any_production_mutation(m7_control, monkeypatch):
+    """Attacks D and E: prepare AND direct activation deny before production mutation."""
+    from console_runtime import candidate_store_maintenance as maintenance
     from console_runtime.candidate_store import CandidateStore
+    from test_candidate_store_write_fence import create
     manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
     actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions)
-    prepared = m7_phase(manager, "rollback-prepare")
-    flattened = path.read_bytes()
-    assert actions == ["flatten", "replace", "real-old-gate"] and calls == []
-    # The prepared window denies every Candidate Store append.
-    with pytest.raises(install.InstallationError, match="PRODUCTION_WRITE_BLOCKED"):
-        create(CandidateStore(path))
-    assert path.read_bytes() == flattened and calls == []
-    activated = m7_phase(manager, "rollback")
-    assert activated["status"] == "LEGACY_START_PENDING"
-    # The exact real-old gate ran again for the separate activation invocation.
-    assert actions == ["flatten", "replace", "real-old-gate", "real-old-gate"]
-    assert [call[0] for call in calls] == ["enable", "start"]
-    assert calls[0][2] is True
+    flatten, replace = maintenance.flatten_bytes, maintenance.replace_flattened
+    def counted_flatten(value):
+        actions.append("flatten")
+        return flatten(value)
+    def counted_replace(*args, **kwargs):
+        actions.append("replace")
+        return replace(*args, **kwargs)
+    def gate(selection, payload):
+        actions.append("real-old-gate")
+        return {"status": "PASS", "input_sha256": install.artifacts.digest_bytes(payload),
+                "full_saves": 1}
+    monkeypatch.setattr(maintenance, "flatten_bytes", counted_flatten)
+    monkeypatch.setattr(maintenance, "replace_flattened", counted_replace)
+    monkeypatch.setattr(manager, "_real_old_gate", gate)
+    before = _control_fingerprint(manager, path)
+    revision = manager.read()["guard"]["revision"]
+    plan = manager.plan()
+    assert plan["allowed_next_action"] is None
+    assert plan["stage"] == "containment"
+    assert _old_b_policy_denies_rollback(plan["rollback_policy"])
+    for phase in ("rollback-prepare", "rollback"):
+        with pytest.raises(install.InstallationError,
+                           match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET) as denied:
+            m7_phase(manager, phase)
+        assert denied.value.code == install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET
+    # No mutation, no activation, no writer probe, no scheduler enable/start.
+    assert actions == [] and calls == []
+    assert _control_fingerprint(manager, path) == before
     record = manager.read()
-    assert record["guard"]["mode"] == "LEGACY_ACTIVE"
-    assert record["current"] == record["pending"]["target"] == record["pending"]["before"]
-    assert install.artifacts.digest_bytes(path.read_bytes()) == prepared["prepared_store_token"]["sha256"]
-    assert path.read_bytes() == flattened
-
-
-@pytest.mark.parametrize("tamper", ["different-legacy", "restored-v2", "empty", "removed"])
-def test_r1_store_tamper_after_prepare_fails_closed(m7_control, monkeypatch, tamper):
-    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
-    actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions)
-    prepared = m7_phase(manager, "rollback-prepare")
-    token = prepared["prepared_store_token"]
-    if tamper == "different-legacy":
-        path.write_bytes(b'{"candidate_id":"tampered"}\n')
-    elif tamper == "restored-v2":
-        path.write_bytes(raw)
-    elif tamper == "empty":
-        path.write_bytes(b"")
-    else:
-        path.unlink()
-    with pytest.raises(install.InstallationError, match="ROLLBACK_PREPARED_STORE_CHANGED"):
-        m7_phase(manager, "rollback")
-    record = manager.read()
-    assert record["guard"]["mode"] == "RECOVERY_REQUIRED"
-    assert record["pending"]["stage"] == "rollback_prepared"
-    assert record["pending"]["retirement"]["rollback_prepared"]["store_token"] == token
-    assert actions == ["flatten", "replace", "real-old-gate"]
-    assert calls == []
-
-
-@pytest.mark.parametrize("tamper,code", [
-    ("token-sha", "ROLLBACK_PREPARED_STORE_CHANGED"),
-    ("gate-not-passed", "ROLLBACK_PREPARED_BINDING_INVALID"),
-    ("wrong-operation", "ROLLBACK_PREPARED_BINDING_INVALID"),
-    ("extra-field", "ROLLBACK_PREPARED_BINDING_INVALID"),
-    ("removed", "ROLLBACK_PREPARED_BINDING_REQUIRED")])
-def test_r1_binding_tamper_after_prepare_fails_closed(m7_control, monkeypatch, tamper, code):
-    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
-    actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions)
-    assert m7_phase(manager, "rollback-prepare")["status"] == "ROLLBACK_PREPARED"
-    record = manager.read()
-    binding = record["pending"]["retirement"]["rollback_prepared"]
-    if tamper == "removed":
-        del record["pending"]["retirement"]["rollback_prepared"]
-    elif tamper == "token-sha":
-        binding["store_token"]["sha256"] = "0" * 64
-    elif tamper == "gate-not-passed":
-        binding["real_old_gate"] = "NOT_RUN"
-    elif tamper == "wrong-operation":
-        binding["operation_id"] = "0" * 32
-    else:
-        binding["unexpected"] = True
-    manager.save(record)
-    with pytest.raises(install.InstallationError, match=code):
-        m7_phase(manager, "rollback")
-    assert calls == []
-    # Read raw: a rejected binding makes the durable record unreadable by design.
-    assert install.read_record(manager.root / install.RECORD)["guard"]["mode"] != "LEGACY_ACTIVE"
-
-
-def test_r1_real_old_gate_failure_never_becomes_prepared_state(m7_control, monkeypatch):
-    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
-    actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions, failure="REAL_OLD_MUTATION_GATE_FAILED")
-    with pytest.raises(install.InstallationError, match="REAL_OLD_MUTATION_GATE_FAILED"):
-        m7_phase(manager, "rollback-prepare")
-    assert actions == ["flatten", "replace", "real-old-gate"]
-    record = manager.read()
-    assert record["guard"]["mode"] == "RECOVERY_REQUIRED"
-    assert record["pending"]["stage"] == "rollback_post_write"
+    assert record["guard"]["mode"] == "WRITE_BLOCKED"
+    assert record["guard"]["revision"] == revision
+    assert record["guard"]["operation"] is None
+    assert record["pending"]["stage"] == "containment"
+    assert record["pending"]["before"] == m7_control[2]["current"]
+    assert record["pending"]["target"] != record["pending"]["before"]
     assert "rollback_prepared" not in record["pending"]["retirement"]
-    assert record["guard"]["operation"]["id"] == record["pending"]["id"]
-    assert calls == []
-    # The existing rollback recovery can still finish the same bound operation.
-    monkeypatch.setattr(manager, "_real_old_gate",
-        lambda selection, payload: {"status": "PASS"})
-    assert m7_phase(manager, "rollback")["status"] == "LEGACY_START_PENDING"
-    assert manager.read()["guard"]["mode"] == "LEGACY_ACTIVE"
-    assert manager.read()["guard"]["operation"] is None
+    # The Candidate Store was never flattened: still the exact v2 chain bytes.
+    observed = maintenance.observe_store(path)
+    assert observed["physical_class"] == maintenance.VALID_CHAIN
+    assert observed["legacy_safe"] is False
+    assert path.read_bytes() == raw
+    # Reads still work; nothing about the denial fenced the store.
+    CandidateStore(path, read_only=True).all()
+    with pytest.raises(install.InstallationError):
+        create(CandidateStore(path))
 
 
-def test_r1_scheduler_start_failure_keeps_a_recoverable_prepared_binding(m7_control, monkeypatch):
-    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
-    actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions)
-    prepared = m7_phase(manager, "rollback-prepare")
-    flattened = path.read_bytes()
-    def refusing_start(*args):
-        calls.append(("start", *args))
-        raise install.InstallationError("SCHEDULER_START_REFUSED")
-    monkeypatch.setattr(manager.scheduler, "start", refusing_start)
-    with pytest.raises(install.InstallationError, match="SCHEDULER_START_REFUSED"):
-        m7_phase(manager, "rollback")
-    record = manager.read()
-    assert record["pending"]["retirement"]["rollback_prepared"]["store_token"] == \
-        prepared["prepared_store_token"]
-    assert path.read_bytes() == flattened
-    monkeypatch.setattr(manager.scheduler, "start", lambda *args: calls.append(("start", *args)))
-    # Recovery is an operator action on the same durable prepared store.
-    assert m7_phase(manager, "contain")["status"] == "ROLLOUT_PENDING"
-    actions.clear()
-    again = m7_phase(manager, "rollback-prepare")
-    assert again["status"] == "ROLLBACK_PREPARED"
-    assert actions == ["real-old-gate"]
-    assert path.read_bytes() == flattened
+@pytest.mark.parametrize("mode,allow", [
+    ("recovery-required", {"rollback": "OLD_B", "rollback-prepare": "OLD_B"}),
+    ("rollback-post-write-bound", {"contain": "TRANSITION", "rollback": "OLD_B"}),
+    ("rollback-prepared-stale-token", {"contain": "TRANSITION", "rollback": "OLD_B",
+                                       "rollback-prepare": "OLD_B"}),
+    ("controller-task-migrated", {"rollback": "OLD_B", "rollback-prepare": "OLD_B"})])
+def test_r1_model_d_denies_stale_or_prepared_rollback_state(m7_control, monkeypatch, mode, allow):
+    """Attack F: a stale, bound or fabricated prepared state cannot bypass Model D.
 
-
-def test_r1_repeated_prepare_is_idempotent_and_never_flattens_twice(m7_control, monkeypatch):
-    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
-    actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions)
-    prepared = m7_phase(manager, "rollback-prepare")
-    flattened = path.read_bytes()
-    actions.clear()
-    again = m7_phase(manager, "rollback-prepare")
-    assert again["status"] == "ROLLBACK_PREPARED"
-    assert again["flatten_effect"] == "ALREADY_LEGACY_SAFE"
-    assert actions == ["real-old-gate"]
-    assert path.read_bytes() == flattened
-    assert again["prepared_store_token"]["sha256"] == prepared["prepared_store_token"]["sha256"]
-    assert calls == []
-    assert m7_phase(manager, "rollback")["status"] == "LEGACY_START_PENDING"
-    assert [call[0] for call in calls] == ["enable", "start"]
-
-
-def test_r1_prepare_refuses_an_in_flight_flatten_binding(m7_control, monkeypatch):
+    Two independent facts are proved per state: the phase-transition table still
+    rejects phases that were never legal, and every legally reachable production
+    phase denies OLD_B before that state's own rollback checks can run.
+    """
     from console_runtime import candidate_store_maintenance as maintenance
     manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
     actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions)
+    flatten, replace = maintenance.flatten_bytes, maintenance.replace_flattened
+    def counted_flatten(value):
+        actions.append("flatten")
+        return flatten(value)
+    def counted_replace(*args, **kwargs):
+        actions.append("replace")
+        return replace(*args, **kwargs)
+    def gate(selection, payload):
+        actions.append("real-old-gate")
+        return {"status": "PASS", "input_sha256": install.artifacts.digest_bytes(payload),
+                "full_saves": 1}
+    monkeypatch.setattr(maintenance, "flatten_bytes", counted_flatten)
+    monkeypatch.setattr(maintenance, "replace_flattened", counted_replace)
+    monkeypatch.setattr(manager, "_real_old_gate", gate)
     record = manager.read()
-    record["guard"]["operation"] = {"id": record["pending"]["id"],
-        "before": maintenance.observe_store(path),
-        "expected_after_sha256": install.artifacts.digest_bytes(maintenance.flatten_bytes(raw)),
-        "expected_physical_class": maintenance.PURE_LEGACY}
+    if mode == "recovery-required":
+        record["guard"]["mode"] = "RECOVERY_REQUIRED"
+    elif mode == "rollback-post-write-bound":
+        record["pending"]["stage"] = "rollback_post_write"
+        record["guard"]["operation"] = {"id": record["pending"]["id"],
+            "before": maintenance.observe_store(path),
+            "expected_after_sha256": install.artifacts.digest_bytes(
+                maintenance.flatten_bytes(raw)),
+            "expected_physical_class": maintenance.PURE_LEGACY}
+        record["guard"]["mode"] = "RECOVERY_REQUIRED"
+    elif mode == "rollback-prepared-stale-token":
+        # A durable prepared binding that validates structurally but was never
+        # re-observed against this store: activation must still not start from it.
+        placeholder = b'{"candidate_id":"stale-token-probe"}\n'
+        record["pending"]["stage"] = "rollback_prepared"
+        record["pending"]["retirement"]["rollback_prepared"] = {
+            "operation_id": record["pending"]["id"],
+            "store_token": {"store_file_identity": [1, 2],
+                "sha256": install.artifacts.digest_bytes(placeholder),
+                "bytes": len(placeholder), "rows": 1,
+                "physical_class": "PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT",
+                "last_sequence": 0, "last_record_digest": None},
+            "flatten_source_sha256": install.artifacts.digest_bytes(raw),
+            "real_old_gate": "PASS"}
+        install.validate_rollback_prepared(
+            record["pending"]["retirement"]["rollback_prepared"], record["pending"])
+    else:
+        record["pending"]["stage"] = "controller_task_migrated"
     manager.save(record)
-    actions.clear()
-    with pytest.raises(install.InstallationError, match="ROLLBACK_PREPARE_REQUIRES_UNBOUND_STORE"):
-        m7_phase(manager, "rollback-prepare")
-    assert actions == []
+    before = _control_fingerprint(manager, path)
+    reached = []
+    for phase in ("rollback", "rollback-prepare", "contain", "suppress-writers"):
+        expected = allow.get(phase, "NONE")
+        if expected == "NONE":
+            with pytest.raises(install.InstallationError,
+                               match="ROLLOUT_TRANSITION_REJECTED"):
+                m7_phase(manager, phase)
+            continue
+        if expected == "TRANSITION":
+            # Containment stays a reachable transition but is never rollback
+            # authority: it must not reach the old binary or the production store.
+            m7_phase(manager, phase)
+            assert manager.read()["pending"]["stage"] == "containment"
+            continue
+        with pytest.raises(install.InstallationError,
+                           match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET):
+            m7_phase(manager, phase)
+        reached.append(phase)
+    assert reached == sorted(key for key, value in allow.items() if value == "OLD_B")
+    # The old-writer probe, the replacement path and any start of the old binary
+    # stayed unreachable on every state. Containment legitimately disables the
+    # controller task, but nothing may ever be enabled or started.
+    assert [action for action in actions if action != "flatten"] == []
+    assert not any(call[0] == "start" for call in calls)
+    assert all(call[0] == "enable" and call[2] is False for call in calls)
+    assert path.read_bytes() == raw
+    assert manager.read()["guard"]["mode"] != "LEGACY_ACTIVE"
+    assert manager.read()["guard"]["mode"] in ("WRITE_BLOCKED", "RECOVERY_REQUIRED")
+
+
+def test_r1_model_d_denial_precedes_activation_binding_checks(m7_control, monkeypatch):
+    """Attack F (direct): the denial outranks prepared-token and closure validation."""
+    from console_runtime import candidate_store_maintenance as maintenance
+    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
+    actions = []
+    monkeypatch.setattr(manager, "_real_old_gate",
+        lambda selection, payload: actions.append("real-old-gate"))
+    record = manager.read()
+    # Activation is directly reachable from `containment`.
+    manager.save(record)
+    monkeypatch.setattr(manager, "_legacy_rollback_target",
+        lambda pending, guard: pending["before"])
+    monkeypatch.setattr(manager, "_require_rollback_generation_closure",
+        lambda old: actions.append("closure-gate"))
+    for entry in ("_rollback_rollout", "_prepare_rollback_rollout"):
+        with pytest.raises(install.InstallationError,
+                           match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET):
+            getattr(manager, entry)(record)
+    assert actions == [] and calls == []
     assert path.read_bytes() == raw
     assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
     assert manager.read()["pending"]["stage"] == "containment"
+
+
+@pytest.mark.parametrize("claim", ["bare-manifest", "fabricated-artifact-contract",
+                                   "fabricated-host-contract", "closure-stub-supplied"])
+def test_r1_model_d_denies_a_fabricated_generation_contract(m7_control, monkeypatch, claim):
+    """Attack B: a syntactically valid supplied contract still cannot make OLD_B a target."""
+    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
+    manifest = {"source": {"commit": LEGACY_COMMIT}}
+    if claim == "fabricated-artifact-contract":
+        manifest["production_generation_contract"] = install.generations.build_artifact_contract(
+            source={"repository": "Engineering-Memory", "commit": "1" * 40, "tree": "2" * 40},
+            files=[{"path": name, "sha256": str(index + 3) * 64, "size": 1}
+                   for index, name in enumerate(("console/console_runtime/installation.py",
+                       "console/console_runtime/server.py", "console/console_runtime/resident.py",
+                       "console/console_runtime/tunnel_resident.py"))],
+            application_identity={"fabricated": True})
+        # The supplied contract is genuinely admissible generation metadata:
+        # only the exact OLD_B commit identity still denies the rollback.
+        install.generations.validate_artifact_contract(
+            manifest["production_generation_contract"])
+    elif claim == "fabricated-host-contract":
+        manifest["production_generation_contract"] = {
+            "contract_version": install.generations.HOST_CONTRACT_VERSION}
+    monkeypatch.setattr(install.artifacts, "verify_directory", lambda *a, **kw: manifest)
+    if claim == "closure-stub-supplied":
+        # Even a caller-visible stand-in for the generic closure gate cannot help:
+        # Model D fires before that gate is ever consulted.
+        monkeypatch.setattr(manager, "_require_rollback_generation_closure", lambda old: None)
+    before = _control_fingerprint(manager, path)
+    for phase in ("rollback-prepare", "rollback"):
+        with pytest.raises(install.InstallationError,
+                           match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET):
+            m7_phase(manager, phase)
     assert calls == []
+    assert _control_fingerprint(manager, path) == before
+    assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
 
 
-@pytest.mark.parametrize("physical", ["partial", "corrupt", "noncanonical", "already-legacy"])
-def test_r1_prepare_closed_physical_inputs(m7_control, monkeypatch, physical):
+def test_r1_model_d_successful_real_old_gate_does_not_authorize_rollback(m7_control, monkeypatch):
+    """Attack C: a PASSing `_real_old_gate` proves only what the probe proves."""
     from console_runtime import candidate_store_maintenance as maintenance
     manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
-    if physical == "partial":
-        path.write_bytes(raw + b'{"_candidate_store_record":')
-    elif physical == "corrupt":
-        path.write_bytes(b"corrupt\n")
-    elif physical == "noncanonical":
-        path.write_bytes(b'{"candidate_id":"A"}')
-    else:
-        from console_runtime import candidate_store_maintenance as maintenance
-        path.write_bytes(maintenance.flatten_bytes(raw))
     actions = []
-    _counted_maintenance(monkeypatch, actions)
-    _rollback_gate_probe(manager, path, monkeypatch, actions)
-    before = path.read_bytes()
-    if physical == "already-legacy":
-        result = m7_phase(manager, "rollback-prepare")
-        assert result["status"] == "ROLLBACK_PREPARED"
-        assert result["flatten_effect"] == "ALREADY_LEGACY_SAFE"
-        assert actions == ["real-old-gate"]
-        assert path.read_bytes() == before
-        assert result["prepared_store_token"]["physical_class"] == maintenance.PURE_LEGACY
-    else:
-        with pytest.raises(install.InstallationError, match="^ROLLBACK_INPUT_"):
-            m7_phase(manager, "rollback-prepare")
-        record = manager.read()
-        assert record["guard"]["mode"] == "RECOVERY_REQUIRED"
-        assert record["guard"]["operation"] is None
-        assert record["pending"]["stage"] == "containment"
-        assert "rollback_prepared" not in record["pending"]["retirement"]
-        assert actions == []
-        assert path.read_bytes() == before
+    monkeypatch.setattr(manager, "_real_old_gate", lambda selection, payload: {
+        "status": "PASS", "input_sha256": install.artifacts.digest_bytes(payload),
+        "full_saves": 1})
+    monkeypatch.setattr(manager, "_require_rollback_generation_closure",
+        lambda old: actions.append("closure-gate"))
+    monkeypatch.setattr(maintenance, "flatten_bytes",
+        lambda value: actions.append("flatten"))
+    monkeypatch.setattr(maintenance, "replace_flattened",
+        lambda *a, **kw: actions.append("replace"))
+    before = _control_fingerprint(manager, path)
+    for phase in ("rollback-prepare", "rollback"):
+        with pytest.raises(install.InstallationError,
+                           match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET):
+            m7_phase(manager, phase)
+    # Neither the compatibility gate nor the flatten/replace machinery was reached.
+    assert actions == []
     assert calls == []
+    assert _control_fingerprint(manager, path) == before
+    record = manager.read()
+    assert record["guard"]["mode"] == "WRITE_BLOCKED"
+    assert record["guard"]["mode"] != "LEGACY_ACTIVE"
+    assert "rollback_prepared" not in record["pending"]["retirement"]
 
 
-def test_r1_prepare_binds_the_exact_control_invocation(m7_control, monkeypatch):
+def test_r1_model_d_rollback_prepare_is_recognized_and_denied_at_the_cli(m7_control, monkeypatch, capsys):
+    """The operator phase stays a closed, recognized phase; its OLD_B effect is DENIED."""
+    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
+    actions = []
+    # Earlier control-plane prerequisites are satisfied so that the observed
+    # reason code is the rollback-policy denial and not an unrelated gate.
+    monkeypatch.setattr(install.Installation, "_carrier", lambda self, selection: None)
+    monkeypatch.setattr(install.Installation, "_verify", lambda self, selection: None)
+    monkeypatch.setattr(manager, "_real_old_gate",
+        lambda selection, payload: actions.append("real-old-gate"))
+    record = manager.read()
+    control = _control_fingerprint(manager, path)
+    code = install.main(["continue-v2-rollout", "--control-root", str(manager.root),
+        "--operation-id", record["pending"]["id"], "--phase", "rollback-prepare",
+        "--expected-revision", str(record["guard"]["revision"]),
+        "--expected-control-sha256",
+        install.artifacts.digest_file(manager.root / install.RECORD)])
+    denied = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert denied["status"] == "BLOCKED"
+    assert denied["reason_code"] == install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET
+    assert actions == [] and calls == []
+    assert _control_fingerprint(manager, path) == control
+    current = manager.read()
+    assert current["pending"]["stage"] == "containment"
+    assert current["guard"]["mode"] == "WRITE_BLOCKED"
+    # The phase set stays closed: no invented activation/abort spelling is accepted.
+    for phase in ("rollback-activate", "prepare"):
+        with pytest.raises(SystemExit):
+            install.main(["continue-v2-rollout", "--phase", phase])
+    # `status` is the authoritative read surface and states the truthful policy.
+    assert install.main(["status", "--control-root", str(manager.root)]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert _old_b_policy_denies_rollback(status["rollback_policy"])
+
+
+def test_r1_model_d_denial_is_bound_to_identity_not_to_the_old_b_codename(m7_control, monkeypatch):
+    """Attack J: the OLD_B-specific denial must not forbid a hypothetical other carrier.
+
+    A separately reviewed future rollback generation presents its own source
+    commit and its own carrier root, so it reaches the generic closure gate
+    instead of the named denial.  Identity, not the OLD_B label, decides.
+    """
     manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
     record = manager.read()
-    with pytest.raises(install.InstallationError, match="CONTROL_REVISION_CONFLICT"):
-        manager.continue_v2_rollout(operation_id=record["pending"]["id"], phase="rollback-prepare",
-            expected_revision=record["guard"]["revision"] + 1,
-            expected_control_sha256=install.artifacts.digest_file(manager.root / install.RECORD))
-    with pytest.raises(install.InstallationError, match="CONTROL_DIGEST_CONFLICT"):
-        manager.continue_v2_rollout(operation_id=record["pending"]["id"], phase="rollback-prepare",
-            expected_revision=record["guard"]["revision"], expected_control_sha256="0" * 64)
-    with pytest.raises(install.InstallationError, match="ROLLOUT_OPERATION_IDENTITY_CONFLICT"):
-        manager.continue_v2_rollout(operation_id="0" * 32, phase="rollback-prepare",
-            expected_revision=record["guard"]["revision"],
-            expected_control_sha256=install.artifacts.digest_file(manager.root / install.RECORD))
-    assert manager.read() == record
+    future = copy.deepcopy(record["pending"]["before"])
+    future["roots"] = dict(future["roots"])
+    future["roots"]["install_root"] = str(manager.root / "artifacts" / ("9" * 64))
+    future["roots"]["resource_root"] = future["roots"]["install_root"]
+    future["artifact"] = {"archive_sha256": "9" * 64, "manifest_sha256": "8" * 64}
+    assert future["artifact"] != record["pending"]["before"]["artifact"]
+    assert install._roots(future).install_root != \
+        install._roots(record["pending"]["before"]).install_root
+    # The named denial is keyed on the artifact's own source commit: a future
+    # reviewed carrier is not refused merely for being a rollback generation.
+    # The fixture's manifest stub answers OLD_B for every root, so each carrier is
+    # inspected against a manifest stub that names that carrier's own commit.
+    monkeypatch.setattr(install.artifacts, "verify_directory",
+        lambda *a, **kw: {"source": {"commit": "7" * 40}})
+    manager._deny_old_b_production_rollback(future)
+    monkeypatch.setattr(install.artifacts, "verify_directory",
+        lambda *a, **kw: {"source": {"commit": LEGACY_COMMIT}})
+    with pytest.raises(install.InstallationError,
+                       match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET):
+        manager._deny_old_b_production_rollback(record["pending"]["before"])
+    # The generic closure gate keeps its own, OLD_B-independent semantics: it
+    # still denies every carrier that cannot prove a complete host contract.
+    with pytest.raises(install.InstallationError,
+                       match="ROLLBACK_CROSS_CARRIER_CLOSURE_NOT_PROVEN") as denied:
+        manager._require_rollback_generation_closure(record["pending"]["before"])
+    assert denied.value.code == "ROLLBACK_CROSS_CARRIER_CLOSURE_NOT_PROVEN"
+    # And the exact OLD_B carrier on the resolver surface is denied by name.
+    with pytest.raises(install.InstallationError,
+                       match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET) as named:
+        manager._legacy_rollback_target(record["pending"], record["guard"])
+    assert named.value.code == install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET
     assert calls == []
 
 
-def test_r1_prepare_only_rollback_uses_the_real_b9c_gate(monkeypatch):
-    """R1 end-to-end against the exact b9c carrier: real verify, real old writer.
+def test_r1_model_d_status_and_plan_disclose_the_withdrawn_promise(m7_control, monkeypatch):
+    """Attack I: every authoritative read surface states the withdrawn rollback promise."""
+    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
+    for report in (manager.plan(), manager.status()):
+        assert report["rollback_policy"]["OLD_B"] == {
+            "commit": install.EXACT_LEGACY_COMMIT,
+            "production_target": False,
+            "reason": install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET,
+            "retained_roles": ["forensic reference", "historical compatibility evidence",
+                               "isolated diagnostic target where explicitly safe"],
+            "forbidden_role": "production rollback generation"}
+        assert _old_b_policy_denies_rollback(report["rollback_policy"])
+        # The product no longer offers OLD_B as a future-but-unproven target.
+        assert report["allowed_next_action"] != "rollback"
+        assert report["candidate_writes"] == "DENIED"
+    # An absent control states the same policy instead of staying silent.
+    detached = install.Installation(manager.root.parent / "absent-control",
+                                    scheduler=manager.scheduler)
+    assert detached.status()["rollback_policy"]["OLD_B"]["production_target"] is False
+    assert calls == []
 
-    No stub stands in for `_real_old_gate` or `artifacts.verify_directory` on this
-    path; the old binary is materialized, verified member-by-member and executed
-    for the compatibility probe of the flattened production store.
-    """
-    import shutil
-    import uuid
-    from test_candidate_store_write_fence import create, writable
-    from console_runtime.candidate_store import CandidateStore
-    archive = os.environ.get("EMH_M7_B9C_ARCHIVE")
-    if not archive:
-        pytest.skip("explicit exact b9c archive required for private-runtime integration gate")
-    archive = Path(archive)
-    assert install.artifacts.digest_file(archive) == \
-        "f9292b6c92cd883b983e3f7101ee83771457b35c3ab57fb75ade3d36e5b465fe"
-    manifest_digest = "ec47dfd70b0aa41d12dcbf29e8d41844029227292277095830ad81aa61fa0f10"
-    real_sid, real_path_guard = install.windows.current_sid(), install.windows.path_guard
-    directory = Path.home() / (".emh-r1-real-old-" + uuid.uuid4().hex)
-    install.windows.protect_new_directory(directory)
+
+def test_r1_model_d_old_b_reappearance_is_never_reported_as_rollback_success(m7_control, monkeypatch):
+    """Attack G: OLD_B appearing as process/task stays HOLD, never "rollback succeeded"."""
+    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
+    record = manager.read()
+    # OLD_B is not a production carrier: under the current generation it has no
+    # selected task name of its own and cannot be bound as a restart target.
+    assert record["pending"]["before"]["task_name"] == record["pending"]["target"]["task_name"]
+    assert record["pending"]["before"] != record["pending"]["target"]
+    before = _control_fingerprint(manager, path)
+    # An old owner that reappears is observed, never adopted: control recovery may
+    # fail closed on residue, but it can never report OLD_B as rollback success.
     try:
-        manager, path, original, proposal, tasks, calls = _m7_rollout_control(directory, monkeypatch)
-        # The synthetic control owner is not a Windows SID; OS materialization
-        # needs the real test-process SID and its real ancestor ACL contract.
-        monkeypatch.setattr(install.windows, "current_sid", lambda: real_sid)
-        monkeypatch.setattr(install.windows, "path_guard", real_path_guard)
-        record = install.read_record(manager.root / install.RECORD)
-        record["owner_sid"] = real_sid
-        install.atomic_record(manager.root / install.RECORD, record)
-        root = install.artifacts.materialize(archive,
-            archive_sha256=install.artifacts.digest_file(archive),
-            manifest_sha256=manifest_digest, destination_parent=manager.root / "artifacts")
-        v1 = manager.read()
-        v1["current"]["roots"]["install_root"] = str(root)
-        v1["current"]["roots"]["resource_root"] = str(root)
-        v1["current"]["artifact"] = {"archive_sha256": root.name, "manifest_sha256": manifest_digest}
-        writable(manager)
-        create(CandidateStore(path))
-        manager.save(v1)
-        proposal["expected_v1_sha256"] = install.artifacts.digest_file(manager.root / install.RECORD)
-        proposal["expected_selection_id"] = v1["current"]["selection_id"]
-        proposal["old_artifact"] = v1["current"]["artifact"]
-        manager.prepare_v2_rollout(**proposal)
-        prepared_record = manager.read()
-        prepared_record["pending"]["stage"] = "containment"
-        manager.save(prepared_record)
-        monkeypatch.setattr(manager, "observe_v2", lambda record: {"status": "INSTALLED_STOPPED"})
-        prepared = m7_phase(manager, "rollback-prepare")
-        assert prepared["status"] == "ROLLBACK_PREPARED"
-        assert prepared["real_old_gate_passed"] is True
-        assert prepared["flatten_effect"] == "FLATTENED_REPLACED"
-        assert prepared["old_binary_started"] is False
-        assert calls == []
-        flattened = path.read_bytes()
-        assert prepared["prepared_store_token"]["sha256"] == install.artifacts.digest_bytes(flattened)
-        # A rebuild of the manager still sees the same durable prepared binding.
-        rebuilt = install.Installation(manager.root, scheduler=manager.scheduler)
-        assert rebuilt.read()["pending"]["retirement"]["rollback_prepared"] == \
-            manager.read()["pending"]["retirement"]["rollback_prepared"]
-        with pytest.raises(install.InstallationError, match="PRODUCTION_WRITE_BLOCKED"):
-            create(CandidateStore(path))
-        assert path.read_bytes() == flattened
-        assert m7_phase(manager, "rollback")["status"] == "LEGACY_START_PENDING"
-        assert manager.read()["guard"]["mode"] == "LEGACY_ACTIVE"
-        assert path.read_bytes() == flattened
-        assert [call[0] for call in calls] == ["enable", "start"]
-    finally:
-        assert directory.parent == Path.home() and directory.name.startswith(".emh-r1-real-old-")
-        shutil.rmtree(directory)
+        outcome = manager.recover_control(expected_operation_id=record["pending"]["id"])
+    except install.InstallationError as exc:
+        assert exc.code in ("UNKNOWN_RESIDUE", "LEGACY_RUNTIME_RETIREMENT_REQUIRED",
+                            "COLD_TASK_RESIDUE", "REPLACE_EFFECT_UNKNOWN")
+    else:
+        assert outcome["activation_authorized"] is False
+        assert outcome["status"] == "WRITE_BLOCKED"
+    current = manager.read()
+    assert current["guard"]["mode"] != "LEGACY_ACTIVE"
+    assert current["guard"]["mode"] == "WRITE_BLOCKED"
+    assert current["current"] == current["pending"]["before"]
+    assert calls == []
+    assert _old_b_policy_denies_rollback(manager.plan()["rollback_policy"])
+
+
+def test_r1_model_d_resume_and_control_recovery_cannot_activate_old_b(m7_control, monkeypatch):
+    """Attack H: the recovery surfaces never restore OLD_B as the production writer."""
+    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
+    record = manager.read()
+    assert manager.read()["current"] == manager.read()["pending"]["before"]
+    # A rollout is only ever continued through the exact-bound rollout surface;
+    # the generic resume refuses to touch it at all.
+    with pytest.raises(install.InstallationError) as outcome:
+        manager.resume(expected_operation_id=record["pending"]["id"], timeout=0.2)
+    assert outcome.value.code == "USE_CONTINUE_V2_ROLLOUT"
+    current = manager.read()
+    assert current["guard"]["mode"] == "WRITE_BLOCKED"
+    assert current["guard"]["mode"] != "LEGACY_ACTIVE"
+    assert current["guard"]["operation"] is None
+    assert current["pending"]["stage"] == "containment"
+    assert current["current"] == current["pending"]["before"]
+    # The only rollout phases that could restore the old writer deny by identity.
+    for phase in ("rollback", "rollback-prepare"):
+        with pytest.raises(install.InstallationError,
+                           match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET):
+            m7_phase(manager, phase)
+    assert calls == []
+    assert manager.read() == current
+
+
+def test_r1_model_d_gateway_stopped_does_not_start_old_b(m7_control, monkeypatch):
+    """Attack H (cont.): a stopped Gateway with Selection unswitched never starts OLD_B."""
+    from console_runtime import candidate_store_maintenance as maintenance
+    manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
+    actions = []
+    def counted_flatten(value):
+        actions.append("flatten")
+        return maintenance.flatten_bytes(value)
+    def counted_replace(*args, **kwargs):
+        actions.append("replace")
+        return maintenance.replace_flattened(*args, **kwargs)
+    def gate(selection, payload):
+        actions.append("real-old-gate")
+        return {"status": "PASS", "input_sha256": install.artifacts.digest_bytes(payload),
+                "full_saves": 1}
+    monkeypatch.setattr(maintenance, "flatten_bytes", counted_flatten)
+    monkeypatch.setattr(maintenance, "replace_flattened", counted_replace)
+    monkeypatch.setattr(manager, "_real_old_gate", gate)
+    assert manager.read()["current"] == manager.read()["pending"]["before"]
+    for phase in ("rollback-prepare", "rollback"):
+        with pytest.raises(install.InstallationError,
+                           match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET):
+            m7_phase(manager, phase)
+    # No scheduler enable/start/register could restore service by launching OLD_B.
+    assert calls == [] and actions == []
+    observed = maintenance.observe_store(path)
+    assert observed["physical_class"] == maintenance.VALID_CHAIN
+    assert path.read_bytes() == raw
+    assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
+    assert manager.plan()["allowed_next_action"] is None
+    assert _old_b_policy_denies_rollback(manager.plan()["rollback_policy"])
 
 
 @pytest.fixture

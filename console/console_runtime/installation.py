@@ -44,7 +44,34 @@ ROLLOUT_STAGES = frozenset(("guard_prepared", "writers_suppressed", "writer_supp
     "legacy_ready"))
 # The only pre-V2 carrier whose public writer the rollback gate must reproduce.
 EXACT_LEGACY_COMMIT = "b9c7e7af4f897c4753c4594625639e8a400c33a7"
+# Owner ruling (Model D): OLD_B is NOT a production rollback target.  This is a
+# structural product fact, not a missing-evidence state: OLD_B carries none of
+# the seven current generation capabilities and its rollback gate is a
+# fail-closed placeholder.  The semantic state below is therefore terminal for
+# OLD_B and MUST NOT be restated as "not yet proven".
+OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET = "OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET"
+_OLD_B_RETAINED_ROLES = ("forensic reference", "historical compatibility evidence",
+                         "isolated diagnostic target where explicitly safe")
+OLD_B_ROLLBACK_POLICY = {
+    "OLD_B": {
+        "commit": EXACT_LEGACY_COMMIT,
+        "production_target": False,
+        "reason": OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET,
+        "retained_roles": list(_OLD_B_RETAINED_ROLES),
+        "forbidden_role": "production rollback generation",
+    },
+}
+# The identity check and the stated policy must never drift apart: a rollback
+# request is denied by binding this exact commit, so the policy statement has to
+# name that same commit.
+if OLD_B_ROLLBACK_POLICY["OLD_B"]["commit"] != EXACT_LEGACY_COMMIT:  # pragma: no cover
+    raise RuntimeError("OLD_B_ROLLBACK_POLICY_IDENTITY_DRIFT")
 _ATTEMPT = ContextVar("emh_gateway_first_write_attempt", default=None)
+
+
+def old_b_rollback_policy():
+    """Product-level statement of what OLD_B may and may not be used for."""
+    return copy.deepcopy(OLD_B_ROLLBACK_POLICY)
 
 
 def _execution_identity():
@@ -1011,6 +1038,10 @@ class Installation:
             "rollback_prepared": "rollback", "rollback_post_write": "rollback"}.get(stage)
         gate = {"cold_pending_reboot": "G2", "waiting_g3": "G3"}.get(stage)
         effect = "WAITING_HUMAN_GATE" if gate else "BEFORE_MATCH"
+        # Model D: a stage whose only resolvable target is the legacy OLD_B
+        # carrier never advertises an executable rollback action.  The store is
+        # still classified below, so the report keeps its existing vocabulary.
+        legacy_rollback_stage = action == "rollback"
         if stage == "cold_recovered":
             details = pending["retirement"]
             effect = windows.task_migration_effect(self.scheduler.observe(record["current"]["task_name"]),
@@ -1034,6 +1065,8 @@ class Installation:
             physical = observe_store(guard["production"]["path"])["physical_class"]
             if physical in ("PARTIAL_TAIL", "CORRUPT", "LEGACY_NONCANONICAL_FINAL_ROW"):
                 effect, action = "BLOCKED_BY_PHYSICAL_STORE", None
+        if action is not None and legacy_rollback_stage:
+            action = None
         runtime, health = None, None
         convergence = self.production_generation_status(record)
         ready_g3 = False
@@ -1054,6 +1087,7 @@ class Installation:
             "control_sha256": artifacts.digest_file(self.root / RECORD),
             "before_effect": pending["before"]["artifact"], "target_effect": pending["target"]["artifact"],
             "effect_classification": effect, "allowed_next_action": action,
+            "rollback_policy": old_b_rollback_policy(),
             "physical_store": observe_store(guard["production"]["path"]),
             "runtime": runtime, "health": health,
             "production_generation": convergence,
@@ -1189,6 +1223,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
 
         Shared by rollback preparation and rollback activation so both bind the
         same verified selection: verified artifact bytes plus the frozen commit.
+
+        Owner ruling (Model D) makes this resolver the single denial point: the
+        exact OLD_B carrier is resolved for forensic inspection only and can
+        never be handed back as a production rollback target.
         """
         old = copy.deepcopy(pending["before"])
         old["task_identity"] = guard["controller"]["task_identity"]
@@ -1197,10 +1235,37 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             manifest_sha256=old["artifact"]["manifest_sha256"])
         if old_manifest.get("source", {}).get("commit") != EXACT_LEGACY_COMMIT:
             raise InstallationError("EXACT_B9C_ARTIFACT_REQUIRED")
+        self._deny_old_b_production_rollback(old)
         return old
 
+    def _deny_old_b_production_rollback(self, selection):
+        """Model D: the exact OLD_B carrier may never be a production rollback target.
+
+        The denial is bound to the artifact's own source commit, never to a
+        codename, a supplied contract or a manifest claim: a fabricated but
+        syntactically valid generation contract for OLD_B is still denied here.
+        A hypothetical, separately reviewed future rollback generation is not
+        affected, because it cannot present OLD_B's exact commit identity.
+        """
+        try:
+            manifest = artifacts.verify_directory(_roots(selection).install_root,
+                manifest_sha256=selection["artifact"]["manifest_sha256"])
+        except (KeyError, TypeError, OSError, ValueError):
+            manifest = None
+        if (manifest or {}).get("source", {}).get("commit") != EXACT_LEGACY_COMMIT:
+            return
+        raise InstallationError(OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET)
+
     def _require_rollback_generation_closure(self, old):
-        """OLD_B stays addressable, but Gateway-only rollback is not success."""
+        """Generic cross-carrier closure gate for a future rollback generation.
+
+        This gate states a requirement, not a promise about OLD_B: no first-party
+        artifact contract alone proves restored Console, Tunnel, resident, restart
+        or external-ingress identities, so a future rollback operation must supply
+        and prove its complete host contract.  OLD_B itself never reaches the
+        question, because `_deny_old_b_production_rollback` denies it by exact
+        commit identity before any production mutation.
+        """
         manifest = artifacts.verify_directory(_roots(old).install_root,
             manifest_sha256=old["artifact"]["manifest_sha256"])
         try:
@@ -1209,14 +1274,14 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         except generations.GenerationConvergenceError as exc:
             raise InstallationError(
                 "ROLLBACK_CROSS_CARRIER_CLOSURE_NOT_PROVEN") from exc
-        # A first-party artifact contract alone does not prove restored Console,
-        # Tunnel, resident, restart or external-ingress identities.  A future
-        # rollback operation must supply and prove its complete host contract.
         raise InstallationError("ROLLBACK_CROSS_CARRIER_CLOSURE_NOT_PROVEN")
 
     def _rollback_rollout(self, record):
         from . import candidate_store_maintenance as maintenance
         pending, guard = record["pending"], record["guard"]
+        # Model D denies the exact OLD_B target before any observation, lock,
+        # flatten, replacement, scheduler call or control-record write.
+        self._deny_old_b_production_rollback(pending["before"])
         if (guard["mode"] not in ("WRITE_BLOCKED", "RECOVERY_REQUIRED")
                 or self.observe_v2(record)["status"] != "INSTALLED_STOPPED"):
             raise InstallationError("ROLLBACK_REQUIRES_STOPPED_BLOCKED")
@@ -1225,8 +1290,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         self._require_rollback_generation_closure(old)
         # A proven rollback must publish its own cross-carrier contract.  The
         # selected target contract can never be retained as a false legacy
-        # claim.  Current OLD_B has no such proof, so the production path raises
-        # above and never reaches this compatibility cleanup.
+        # claim.  OLD_B already failed closed above; this window stays closed.
         guard.pop("generation", None)
         path = Path(guard["production"]["path"])
         try:
@@ -1318,9 +1382,14 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         `LEGACY_ACTIVE`, scheduler enable and scheduler start are deliberately
         outside this method. They belong to a separate operator invocation
         (`--phase rollback`) that revalidates the prepared binding first.
+
+        Owner ruling (Model D) denies the exact OLD_B target at the first line:
+        preparation itself flattens the production store and therefore is a
+        production mutation, so even the prepare-only surface fails closed.
         """
         from . import candidate_store_maintenance as maintenance
         pending, guard = record["pending"], record["guard"]
+        self._deny_old_b_production_rollback(pending["before"])
         if (guard["mode"] not in ("WRITE_BLOCKED", "RECOVERY_REQUIRED")
                 or self.observe_v2(record)["status"] != "INSTALLED_STOPPED"):
             raise InstallationError("ROLLBACK_REQUIRES_STOPPED_BLOCKED")
@@ -1391,7 +1460,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         return self._rollback_prepared_report(record)
 
     def _rollback_prepared_report(self, record):
-        """Report the DURABLE prepared binding, never a fresh unbound re-observation."""
+        """Report the DURABLE prepared binding, never a fresh unbound re-observation.
+
+        Unreachable for the exact OLD_B carrier, which Model D denies in
+        `_prepare_rollback_rollout` before this binding can ever be written.  The
+        report still refuses to advertise a rollback activation action, so an
+        independently fabricated durable binding cannot be read as a go-ahead.
+        """
         pending, guard = record["pending"], record["guard"]
         prepared = pending["retirement"]["rollback_prepared"]
         token = prepared["store_token"]
@@ -1400,7 +1475,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             "guard_mode": guard["mode"], "write_mode": guard["mode"],
             "control_revision": guard["revision"],
             "control_sha256": artifacts.digest_file(self.root / RECORD),
-            "allowed_next_action": "rollback",
+            "allowed_next_action": None,
+            "rollback_policy": old_b_rollback_policy(),
             "physical_store": {"sha256": token["sha256"], "size": token["bytes"],
                 "physical_class": token["physical_class"], "legacy_safe": True,
                 "file_identity": token["store_file_identity"]},
@@ -2548,17 +2624,23 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
 
     def status(self):
         if not self.root.exists():
-            return {"status": "UNMANAGED_OWNER" if self.scheduler.observe(TASK) else "NOT_INSTALLED", "pending": None}
+            return {"status": "UNMANAGED_OWNER" if self.scheduler.observe(TASK) else "NOT_INSTALLED",
+                    "pending": None, "rollback_policy": old_b_rollback_policy()}
         with windows.path_guard(self.root):
             record = self.read()
             if record is None:
-                return {"status": "UNMANAGED_OWNER" if self.scheduler.observe(TASK) else "NOT_INSTALLED", "pending": None}
+                return {"status": "UNMANAGED_OWNER" if self.scheduler.observe(TASK) else "NOT_INSTALLED",
+                        "pending": None, "rollback_policy": old_b_rollback_policy()}
             if record["pending"] and record["pending"]["kind"] == "rollout":
                 return self.rollout_report(record)
             if record["current"]:
                 self._verify(record["current"])
             result = self.observe(record["current"])
             result["pending"] = copy.deepcopy(record["pending"])
+            # Model D: the product must state the truthful rollback policy on its
+            # authoritative status surface, never imply OLD_B will become a valid
+            # production rollback target once enough closure evidence appears.
+            result["rollback_policy"] = old_b_rollback_policy()
             return result
 
     def _transfer_eligibility(self, *, archive, archive_sha256, manifest_sha256, layout,
