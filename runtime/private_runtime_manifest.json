@@ -6,6 +6,23 @@
     "storage_layouts": ["legacy", "split_setup"],
     "locator": "EMH_DISCOVERY_LOCATOR_V1"
   },
+  "generation_contract": {
+    "artifact_contract": "EMH_PRODUCTION_GENERATION_CONVERGENCE_V2",
+    "recovery_protocol": {
+      "version": "EMH_GENERATION_RECOVERY_PROTOCOL_V1",
+      "supported_target_mode": "GENERATION_TO_GENERATION",
+      "controller_recovery_capability": "OPERATION_BOUND_CONTROLLER_RECONSTRUCTION",
+      "cross_carrier_restore_capability": "FULL_CROSS_CARRIER_RESTORE"
+    },
+    "state_compatibility": {
+      "contract_version": "EMH_GENERATION_STATE_COMPATIBILITY_V1",
+      "canonical_journal_format": "EMH_CANONICAL_JOURNAL_V1",
+      "candidate_store_format": "EMH_CANDIDATE_STORE_JSONL_V1",
+      "config_registry_format": "EMH_CONFIG_REGISTRY_JSON_V1",
+      "projection_rebuild_contract": "REBUILD_FROM_CANONICAL_JOURNAL",
+      "minimum_readable_generation": "GENESIS"
+    }
+  },
   "application_files": [
     {"path": "console/console_runtime/__init__.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/actor_project_bindings.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},

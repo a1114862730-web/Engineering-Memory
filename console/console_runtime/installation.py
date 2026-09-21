@@ -28,6 +28,11 @@ from .distribution import DistributionRoots, standard_discovery_locator_path
 
 VERSION = "EMH_INSTALLATION_SELECTION_V1"
 VERSION_V2 = "EMH_INSTALLATION_SELECTION_V2"
+VERSION_V3 = "EMH_INSTALLATION_SELECTION_V3"
+GENERAL_GENERATION_ROLLBACK_LIFECYCLE_NOT_ENABLED = \
+    "GENERAL_GENERATION_ROLLBACK_LIFECYCLE_NOT_ENABLED"
+ACCEPTED_ROLLBACK_RETENTION_ROLE = "ACCEPTED_ROLLBACK_TARGET"
+V3_GUARD_MODES = frozenset(("WRITE_BLOCKED", "RECOVERY_REQUIRED", "V3_WRITABLE"))
 WRITE_MODES = frozenset(("V2_WRITABLE", "WRITE_BLOCKED", "LEGACY_ACTIVE", "RECOVERY_REQUIRED"))
 RECORD = "selection.json"
 RUNTIME_RECORD = "incarnation.json"
@@ -72,6 +77,206 @@ _ATTEMPT = ContextVar("emh_gateway_first_write_attempt", default=None)
 def old_b_rollback_policy():
     """Product-level statement of what OLD_B may and may not be used for."""
     return copy.deepcopy(OLD_B_ROLLBACK_POLICY)
+
+
+def _validate_generation_artifact_binding(value, code):
+    if (not isinstance(value, dict) or set(value) != {
+            "archive_sha256", "manifest_sha256", "generation_id",
+            "retained_archive_locator", "materialized_install_root"}
+            or any(not artifacts.valid_digest(value[key]) for key in (
+                "archive_sha256", "manifest_sha256", "generation_id"))
+            or not isinstance(value["retained_archive_locator"], str)
+            or not Path(value["retained_archive_locator"]).is_absolute()
+            or not isinstance(value["materialized_install_root"], str)
+            or not Path(value["materialized_install_root"]).is_absolute()):
+        raise InstallationError(code)
+
+
+def accepted_baseline_sha256(value):
+    """Seal an accepted-baseline record without consulting checkout state."""
+    try:
+        return generations.contract_sha256(value)
+    except generations.GenerationConvergenceError as exc:
+        raise InstallationError(exc.code) from exc
+
+
+def validate_accepted_baseline(value):
+    required = {
+        "generation_id", "source", "artifact", "controller_artifact",
+        "application_artifact", "host_contract", "host_contract_sha256",
+        "selection_id", "accepted_operation_id", "accepted_control_revision",
+        "accepted_control_sha256", "state_compatibility",
+        "restart_acceptance", "retention",
+    }
+    if (not isinstance(value, dict) or set(value) != required
+            or not artifacts.valid_digest(value.get("generation_id"))
+            or not _identifier(value.get("selection_id"))
+            or not _identifier(value.get("accepted_operation_id"))
+            or type(value.get("accepted_control_revision")) is not int
+            or value["accepted_control_revision"] < 1
+            or not artifacts.valid_digest(value.get("accepted_control_sha256"))
+            or not artifacts.valid_digest(value.get("host_contract_sha256"))
+            or value.get("restart_acceptance") != "PASS"):
+        raise InstallationError("ACCEPTED_BASELINE_INVALID")
+    source = value["source"]
+    artifact = value["artifact"]
+    retention = value["retention"]
+    if (not isinstance(source, dict) or set(source) != {
+            "repository", "commit", "tree"}
+            or source["repository"] != "Engineering-Memory"
+            or not isinstance(source["commit"], str) or len(source["commit"]) != 40
+            or not isinstance(source["tree"], str) or len(source["tree"]) != 40
+            or not isinstance(artifact, dict) or set(artifact) != {
+                "archive_sha256", "manifest_sha256", "retained_archive_locator",
+                "materialized_install_root"}
+            or not artifacts.valid_digest(artifact.get("archive_sha256"))
+            or not artifacts.valid_digest(artifact.get("manifest_sha256"))
+            or not isinstance(artifact.get("retained_archive_locator"), str)
+            or not Path(artifact["retained_archive_locator"]).is_absolute()
+            or not isinstance(artifact.get("materialized_install_root"), str)
+            or not Path(artifact["materialized_install_root"]).is_absolute()
+            or not isinstance(retention, dict) or set(retention) != {
+                "lease_id", "role", "deletion_forbidden"}
+            or not _identifier(retention.get("lease_id"))
+            or retention.get("role") != ACCEPTED_ROLLBACK_RETENTION_ROLE
+            or retention.get("deletion_forbidden") is not True):
+        raise InstallationError("ACCEPTED_BASELINE_INVALID")
+    _validate_generation_artifact_binding(
+        value["controller_artifact"], "CONTROLLER_GENERATION_BINDING_INVALID")
+    _validate_generation_artifact_binding(
+        value["application_artifact"], "APPLICATION_GENERATION_BINDING_INVALID")
+    if (value["controller_artifact"]["generation_id"] != value["generation_id"]
+            or value["application_artifact"]["generation_id"] != value["generation_id"]):
+        raise InstallationError("CONTROLLER_APPLICATION_GENERATION_MISMATCH")
+    if (value["application_artifact"]["archive_sha256"] != artifact["archive_sha256"]
+            or value["application_artifact"]["manifest_sha256"] != artifact["manifest_sha256"]
+            or value["application_artifact"]["retained_archive_locator"]
+            != artifact["retained_archive_locator"]
+            or value["application_artifact"]["materialized_install_root"]
+            != artifact["materialized_install_root"]):
+        raise InstallationError("APPLICATION_ARTIFACT_BINDING_MISMATCH")
+    try:
+        host = generations.validate_host_contract(value["host_contract"])
+        generations.validate_state_compatibility(value["state_compatibility"])
+    except generations.GenerationConvergenceError as exc:
+        raise InstallationError(exc.code) from exc
+    host_artifact = host["artifact_contract"]
+    if (generations.contract_sha256(host) != value["host_contract_sha256"]
+            or host["generation_id"] != value["generation_id"]
+            or host["selected_manifest_sha256"] != artifact["manifest_sha256"]
+            or host["controller_artifact"] != {
+                key: value["controller_artifact"][key]
+                for key in ("archive_sha256", "manifest_sha256")}
+            or host_artifact["contract_version"] != generations.ARTIFACT_CONTRACT_VERSION
+            or host_artifact["source"] != source
+            or host_artifact["state_compatibility"] != value["state_compatibility"]):
+        raise InstallationError("ACCEPTED_BASELINE_BINDING_MISMATCH")
+    return value
+
+
+def validate_generation_state_v3(record):
+    """Validate the side-effect-free generation lifecycle state foundation."""
+    required = {"version", "current_generation", "accepted_baseline",
+                "rollback_target", "pending", "guard"}
+    if (not isinstance(record, dict) or set(record) != required
+            or record.get("version") != VERSION_V3):
+        raise InstallationError("GENERATION_BASELINE_V3_REQUIRED")
+    current = record["current_generation"]
+    if (not isinstance(current, dict) or set(current) != {
+            "installed_generation_id", "active_generation_id"}
+            or any(value is not None and not artifacts.valid_digest(value)
+                   for value in current.values())):
+        raise InstallationError("CURRENT_GENERATION_INVALID")
+    baseline = record["accepted_baseline"]
+    target = record["rollback_target"]
+    if baseline is None or target is None:
+        raise InstallationError("ACCEPTED_BASELINE_REQUIRED")
+    validate_accepted_baseline(baseline)
+    if (not isinstance(target, dict) or set(target) != {
+            "accepted_baseline_sha256", "generation_id"}
+            or not artifacts.valid_digest(target.get("accepted_baseline_sha256"))
+            or target.get("generation_id") != baseline["generation_id"]
+            or target["accepted_baseline_sha256"] != accepted_baseline_sha256(baseline)):
+        raise InstallationError("ROLLBACK_TARGET_BINDING_INVALID")
+    pending = record["pending"]
+    if pending is not None and (
+            not isinstance(pending, dict) or set(pending) != {
+                "operation_id", "from_generation_id", "to_generation_id",
+                "rollback_target_generation_id", "prepared_binding_sha256",
+                "current_stage"}
+            or not _identifier(pending.get("operation_id"))
+            or any(not artifacts.valid_digest(pending.get(key)) for key in (
+                "from_generation_id", "to_generation_id",
+                "rollback_target_generation_id", "prepared_binding_sha256"))
+            or pending.get("rollback_target_generation_id") != baseline["generation_id"]
+            or not isinstance(pending.get("current_stage"), str)
+            or not pending["current_stage"]):
+        raise InstallationError("GENERATION_PENDING_INVALID")
+    guard = record["guard"]
+    if (not isinstance(guard, dict) or set(guard) != {
+            "mode", "revision", "generation", "operation"}
+            or guard.get("mode") not in V3_GUARD_MODES
+            or type(guard.get("revision")) is not int or guard["revision"] < 1
+            or guard.get("generation") != current["active_generation_id"]
+            or (guard.get("operation") is not None
+                and not _identifier(guard["operation"]))
+            or (pending is None) != (guard.get("operation") is None)
+            or pending is not None
+            and guard["operation"] != pending["operation_id"]):
+        raise InstallationError("GENERATION_GUARD_INVALID")
+    return record
+
+
+def resolve_generation_rollback_target(record, *, expected_generation_id=None):
+    """Resolve only the sealed accepted target; caller labels carry no authority."""
+    validate_generation_state_v3(record)
+    baseline = record["accepted_baseline"]
+    if baseline["source"]["commit"] == EXACT_LEGACY_COMMIT:
+        raise InstallationError(OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET)
+    if (expected_generation_id is not None
+            and expected_generation_id != baseline["generation_id"]):
+        raise InstallationError("CALLER_GENERATION_OVERRIDE_DENIED")
+    return copy.deepcopy(baseline)
+
+
+def validate_static_rollback_target(record, *, expected_generation_id=None):
+    """Pure read verifier. It never authorizes or performs lifecycle mutation."""
+    baseline = resolve_generation_rollback_target(
+        record, expected_generation_id=expected_generation_id)
+    expected_contract = baseline["host_contract"]["artifact_contract"]
+    for role in ("controller_artifact", "application_artifact"):
+        binding = baseline[role]
+        archive = Path(binding["retained_archive_locator"])
+        root = Path(binding["materialized_install_root"])
+        try:
+            archive_manifest = artifacts.verify_archive(
+                archive, archive_sha256=binding["archive_sha256"],
+                manifest_sha256=binding["manifest_sha256"],
+                require_application_identity=True)
+            directory_manifest = artifacts.verify_directory(
+                root, manifest_sha256=binding["manifest_sha256"],
+                require_application_identity=True)
+            contract = artifacts.verify_generation_contract(
+                directory_manifest, lambda name: (root / name).read_bytes(),
+                require_v2=True)
+        except artifacts.ArtifactVerificationError as exc:
+            raise InstallationError(exc.code) from exc
+        except OSError as exc:
+            raise InstallationError("RETAINED_ARTIFACT_UNAVAILABLE") from exc
+        if archive_manifest != directory_manifest:
+            raise InstallationError("ARCHIVE_MATERIALIZED_MANIFEST_MISMATCH")
+        if (contract != expected_contract
+                or contract["generation_id"] != baseline["generation_id"]
+                or contract["source"] != baseline["source"]
+                or contract["state_compatibility"] != baseline["state_compatibility"]):
+            raise InstallationError("STATIC_ROLLBACK_GENERATION_MISMATCH")
+    return {
+        "status": "STATIC_ROLLBACK_TARGET_VALID",
+        "generation_id": baseline["generation_id"],
+        "accepted_baseline_sha256": record["rollback_target"][
+            "accepted_baseline_sha256"],
+        "production_lifecycle_enabled": False,
+    }
 
 
 def _execution_identity():
@@ -1257,24 +1462,24 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         raise InstallationError(OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET)
 
     def _require_rollback_generation_closure(self, old):
-        """Generic cross-carrier closure gate for a future rollback generation.
+        """Production lifecycle gate; P6-A validation never authorizes mutation.
 
-        This gate states a requirement, not a promise about OLD_B: no first-party
-        artifact contract alone proves restored Console, Tunnel, resident, restart
-        or external-ingress identities, so a future rollback operation must supply
-        and prove its complete host contract.  OLD_B itself never reaches the
-        question, because `_deny_old_b_production_rollback` denies it by exact
-        commit identity before any production mutation.
+        A V2 artifact contract is necessary but deliberately insufficient here.
+        The V3 accepted-baseline resolver and static verifier are read-only
+        foundation surfaces; P6-B must supply the operation-bound lifecycle before
+        this production path can ever proceed.
         """
         manifest = artifacts.verify_directory(_roots(old).install_root,
             manifest_sha256=old["artifact"]["manifest_sha256"])
         try:
-            generations.validate_artifact_contract(
+            contract = generations.validate_artifact_contract(
                 manifest.get("production_generation_contract"))
         except generations.GenerationConvergenceError as exc:
             raise InstallationError(
                 "ROLLBACK_CROSS_CARRIER_CLOSURE_NOT_PROVEN") from exc
-        raise InstallationError("ROLLBACK_CROSS_CARRIER_CLOSURE_NOT_PROVEN")
+        if contract["contract_version"] != generations.ARTIFACT_CONTRACT_VERSION:
+            raise InstallationError("ROLLBACK_CROSS_CARRIER_CLOSURE_NOT_PROVEN")
+        raise InstallationError(GENERAL_GENERATION_ROLLBACK_LIFECYCLE_NOT_ENABLED)
 
     def _rollback_rollout(self, record):
         from . import candidate_store_maintenance as maintenance

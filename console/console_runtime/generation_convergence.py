@@ -16,8 +16,22 @@ import re
 import subprocess
 
 
-ARTIFACT_CONTRACT_VERSION = "EMH_PRODUCTION_GENERATION_CONVERGENCE_V1"
+ARTIFACT_CONTRACT_VERSION_V1 = "EMH_PRODUCTION_GENERATION_CONVERGENCE_V1"
+ARTIFACT_CONTRACT_VERSION = "EMH_PRODUCTION_GENERATION_CONVERGENCE_V2"
 HOST_CONTRACT_VERSION = "EMH_PRODUCTION_CARRIER_HOST_CONTRACT_V1"
+RECOVERY_PROTOCOL_VERSION = "EMH_GENERATION_RECOVERY_PROTOCOL_V1"
+RECOVERY_TARGET_MODE = "GENERATION_TO_GENERATION"
+CONTROLLER_RECOVERY_CAPABILITY = "OPERATION_BOUND_CONTROLLER_RECONSTRUCTION"
+CROSS_CARRIER_RESTORE_CAPABILITY = "FULL_CROSS_CARRIER_RESTORE"
+STATE_COMPATIBILITY_VERSION = "EMH_GENERATION_STATE_COMPATIBILITY_V1"
+DEFAULT_STATE_COMPATIBILITY = {
+    "contract_version": STATE_COMPATIBILITY_VERSION,
+    "canonical_journal_format": "EMH_CANONICAL_JOURNAL_V1",
+    "candidate_store_format": "EMH_CANDIDATE_STORE_JSONL_V1",
+    "config_registry_format": "EMH_CONFIG_REGISTRY_JSON_V1",
+    "projection_rebuild_contract": "REBUILD_FROM_CANONICAL_JOURNAL",
+    "minimum_readable_generation": "GENESIS",
+}
 INGRESS_PROTOCOL = "EMH_EXTERNAL_INGRESS_ATTESTATION_V1"
 WRITE_POLICY = "EXACT_SELECTED_RUNTIME_MANIFEST"
 LOCAL_CLI_WRITE_POLICY = "EXACT_SELECTED_RUNTIME_REQUEST_BOUND"
@@ -109,7 +123,47 @@ def _application_identity_digest(value) -> str:
     return digest_bytes(_json_bytes(value))
 
 
-def build_artifact_contract(*, source, files, application_identity):
+def contract_sha256(value) -> str:
+    """Digest a closed JSON contract using the generation canonicalization."""
+    if not isinstance(value, dict):
+        raise GenerationConvergenceError("GENERATION_CONTRACT_REQUIRED")
+    return digest_bytes(_json_bytes(value))
+
+
+def recovery_protocol_contract():
+    return {
+        "version": RECOVERY_PROTOCOL_VERSION,
+        "supported_target_mode": RECOVERY_TARGET_MODE,
+        "controller_recovery_capability": CONTROLLER_RECOVERY_CAPABILITY,
+        "cross_carrier_restore_capability": CROSS_CARRIER_RESTORE_CAPABILITY,
+    }
+
+
+def validate_recovery_protocol(value):
+    if value != recovery_protocol_contract():
+        raise GenerationConvergenceError("GENERATION_RECOVERY_CAPABILITY_INVALID")
+    return value
+
+
+def validate_state_compatibility(value):
+    required = {
+        "contract_version", "canonical_journal_format", "candidate_store_format",
+        "config_registry_format", "projection_rebuild_contract",
+        "minimum_readable_generation",
+    }
+    if (not isinstance(value, dict) or set(value) != required
+            or value["contract_version"] != STATE_COMPATIBILITY_VERSION
+            or any(not isinstance(value[key], str) or not value[key]
+                   or value[key].upper() == "UNKNOWN"
+                   for key in required - {"minimum_readable_generation"})
+            or (value["minimum_readable_generation"] != "GENESIS"
+                and not _valid_digest(value["minimum_readable_generation"]))):
+        raise GenerationConvergenceError("GENERATION_STATE_COMPATIBILITY_INVALID")
+    return value
+
+
+def build_artifact_contract(*, source, files, application_identity,
+                            state_compatibility=None):
     """Build the self-contained first-party carrier contract for a manifest."""
     if (not isinstance(source, dict) or set(source) != {"repository", "commit", "tree"}
             or source["repository"] != "Engineering-Memory"
@@ -129,11 +183,17 @@ def build_artifact_contract(*, source, files, application_identity):
             members.append({"path": path, "sha256": row["sha256"],
                             "size": row["size"]})
         carriers[role] = {"members": members}
+    compatibility = dict(DEFAULT_STATE_COMPATIBILITY if state_compatibility is None
+                         else state_compatibility)
+    validate_state_compatibility(compatibility)
+    recovery = recovery_protocol_contract()
     material = {
         "source": source,
         "application_identity_sha256": _application_identity_digest(
             application_identity),
         "carriers": carriers,
+        "recovery_protocol": recovery,
+        "state_compatibility": compatibility,
         "external_ingress": {
             "protocol": INGRESS_PROTOCOL,
             "write_policy": WRITE_POLICY,
@@ -148,13 +208,18 @@ def build_artifact_contract(*, source, files, application_identity):
 
 
 def validate_artifact_contract(value):
-    required = {
+    legacy_required = {
         "contract_version", "generation_id", "source",
         "application_identity_sha256", "carriers", "external_ingress",
         "rollback_policy",
     }
+    version = value.get("contract_version") if isinstance(value, dict) else None
+    required = set(legacy_required)
+    if version == ARTIFACT_CONTRACT_VERSION:
+        required.update(("recovery_protocol", "state_compatibility"))
+    elif version != ARTIFACT_CONTRACT_VERSION_V1:
+        raise GenerationConvergenceError("GENERATION_ARTIFACT_CONTRACT_INVALID")
     if (not isinstance(value, dict) or set(value) != required
-            or value["contract_version"] != ARTIFACT_CONTRACT_VERSION
             or not _valid_digest(value["generation_id"])
             or not _valid_digest(value["application_identity_sha256"])
             or value["rollback_policy"] != "FULL_CROSS_CARRIER_CLOSURE_REQUIRED"
@@ -180,8 +245,13 @@ def validate_artifact_contract(value):
                        or type(item["size"]) is not int or item["size"] < 0
                        for item in members)):
             raise GenerationConvergenceError("GENERATION_ARTIFACT_CONTRACT_INVALID")
-    material = {key: value[key] for key in (
-        "source", "application_identity_sha256", "carriers", "external_ingress")}
+    material_keys = [
+        "source", "application_identity_sha256", "carriers", "external_ingress"]
+    if version == ARTIFACT_CONTRACT_VERSION:
+        validate_recovery_protocol(value["recovery_protocol"])
+        validate_state_compatibility(value["state_compatibility"])
+        material_keys[3:3] = ["recovery_protocol", "state_compatibility"]
+    material = {key: value[key] for key in material_keys}
     if digest_bytes(_json_bytes(material)) != value["generation_id"]:
         raise GenerationConvergenceError("GENERATION_IDENTITY_MISMATCH")
     return value

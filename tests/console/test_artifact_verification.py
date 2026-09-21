@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
 from console_runtime import artifact_verification as artifact
+from console_runtime import generation_convergence as generations
 from console_runtime import windows_installation as windows
 
 
@@ -136,6 +137,46 @@ def test_byte_recomputation_does_not_trust_manifest_agreement():
         'application_identity':artifact.application_identity(records)}
     with pytest.raises(artifact.ArtifactVerificationError,match='APPLICATION_MEMBER_CHANGED'):
         artifact.verify_application_identity(manifest,lambda name:b'forged',required=True)
+
+
+def test_generation_contract_is_bound_to_recomputed_application_bytes(tmp_path):
+    payload = {
+        "python.exe": b"synthetic", "pythonw.exe": b"synthetic",
+        "console/emh.py": b"entry",
+        "console/console_runtime/gateway_lifecycle.py": b"gateway-lifecycle",
+        "console/console_runtime/installation.py": b"installation",
+        "console/console_runtime/server.py": b"server",
+        "console/console_runtime/resident.py": b"resident",
+        "console/console_runtime/tunnel_resident.py": b"tunnel",
+    }
+    files = [{"path": name, "size": len(raw), "sha256": artifact.digest_bytes(raw)}
+             for name, raw in sorted(payload.items())]
+    application_paths = sorted(payload)
+    identity = artifact.application_identity(files)
+    source = {"repository": "Engineering-Memory", "commit": "a" * 40,
+              "tree": "b" * 40}
+    contract = generations.build_artifact_contract(
+        source=source, files=files, application_identity=identity)
+    manifest = {"runtime_manifest_version": "EMH_PRIVATE_RUNTIME_MATERIALIZED_V1",
+        "source": source, "files": files, "application_paths": application_paths,
+        "application_identity": identity, "production_generation_contract": contract}
+    raw = json.dumps(manifest, sort_keys=True).encode()
+    archive = tmp_path / "generation.zip"
+    with zipfile.ZipFile(archive, "w") as packed:
+        for name, content in payload.items():
+            packed.writestr(name, content)
+        packed.writestr("runtime-manifest.json", raw)
+    verified = artifact.verify_archive(
+        archive, archive_sha256=artifact.digest_file(archive),
+        manifest_sha256=artifact.digest_bytes(raw), require_application_identity=True)
+    with zipfile.ZipFile(archive) as packed:
+        assert artifact.verify_generation_contract(
+            verified, packed.read, require_v2=True) == contract
+        forged = dict(verified)
+        forged["application_identity"] = dict(verified["application_identity"])
+        forged["application_identity"]["subtree_sha256"] = "f" * 64
+        with pytest.raises(artifact.ArtifactVerificationError):
+            artifact.verify_generation_contract(forged, packed.read, require_v2=True)
 
 
 def test_baseline_v1_reader_accepts_extended_shape_without_claiming_new_check(tmp_path):

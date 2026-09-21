@@ -148,6 +148,237 @@ def m7_phase(manager, phase, **kwargs):
         expected_control_sha256=install.artifacts.digest_file(manager.root / install.RECORD), **kwargs)
 
 
+def _generation_v3_record(m7_control):
+    manager, _path, _original, proposal, _tasks, _calls = m7_control
+    manager.prepare_v2_rollout(**proposal)
+    control = manager.read()
+    host = copy.deepcopy(control["guard"]["generation"])
+    generation_id = host["generation_id"]
+    target = control["pending"]["target"]
+    baseline = {
+        "generation_id": generation_id,
+        "source": copy.deepcopy(host["artifact_contract"]["source"]),
+        "artifact": {
+            **copy.deepcopy(target["artifact"]),
+            "retained_archive_locator": str(manager.root / "retained" / "target.zip"),
+            "materialized_install_root": target["roots"]["install_root"],
+        },
+        "controller_artifact": {**copy.deepcopy(proposal["controller_artifact"]),
+            "generation_id": generation_id,
+            "retained_archive_locator": str(manager.root / "retained" / "controller.zip"),
+            "materialized_install_root": target["roots"]["install_root"]},
+        "application_artifact": {**copy.deepcopy(proposal["application_artifact"]),
+            "generation_id": generation_id,
+            "retained_archive_locator": str(manager.root / "retained" / "target.zip"),
+            "materialized_install_root": target["roots"]["install_root"]},
+        "host_contract": host,
+        "host_contract_sha256": install.generations.contract_sha256(host),
+        "selection_id": target["selection_id"],
+        "accepted_operation_id": proposal["operation_id"],
+        "accepted_control_revision": control["guard"]["revision"],
+        "accepted_control_sha256": install.artifacts.digest_file(manager.root / install.RECORD),
+        "state_compatibility": copy.deepcopy(
+            host["artifact_contract"]["state_compatibility"]),
+        "restart_acceptance": "PASS",
+        "retention": {"lease_id": "a" * 32,
+                      "role": install.ACCEPTED_ROLLBACK_RETENTION_ROLE,
+                      "deletion_forbidden": True},
+    }
+    return {
+        "version": install.VERSION_V3,
+        "current_generation": {
+            "installed_generation_id": generation_id,
+            "active_generation_id": generation_id,
+        },
+        "accepted_baseline": baseline,
+        "rollback_target": {
+            "accepted_baseline_sha256": install.accepted_baseline_sha256(baseline),
+            "generation_id": generation_id,
+        },
+        "pending": None,
+        "guard": {"mode": "V3_WRITABLE", "revision": 1,
+                  "generation": generation_id, "operation": None},
+    }
+
+
+def test_p6_generation_v3_resolves_only_the_sealed_accepted_baseline(m7_control):
+    record = _generation_v3_record(m7_control)
+    resolved = install.resolve_generation_rollback_target(record)
+    assert resolved == record["accepted_baseline"]
+    assert resolved is not record["accepted_baseline"]
+
+
+@pytest.mark.parametrize("attack", [
+    "accepted-missing", "target-mismatch", "generation-not-recomputed",
+    "controller-application-mismatch", "retention-lease-missing",
+    "state-unknown", "recovery-capability-missing", "stale-baseline-digest",
+    "current-without-accepted", "installed-without-active-or-accepted",
+])
+def test_p6_generation_v3_state_attacks_fail_closed(m7_control, attack):
+    record = _generation_v3_record(m7_control)
+    baseline = record["accepted_baseline"]
+    if attack == "accepted-missing":
+        record["accepted_baseline"] = None
+    elif attack == "target-mismatch":
+        record["rollback_target"]["generation_id"] = "f" * 64
+    elif attack == "generation-not-recomputed":
+        baseline["host_contract"]["artifact_contract"]["source"]["tree"] = "f" * 40
+    elif attack == "controller-application-mismatch":
+        baseline["controller_artifact"]["generation_id"] = "f" * 64
+    elif attack == "retention-lease-missing":
+        del baseline["retention"]["lease_id"]
+    elif attack == "state-unknown":
+        baseline["state_compatibility"]["candidate_store_format"] = "UNKNOWN"
+    elif attack == "recovery-capability-missing":
+        del baseline["host_contract"]["artifact_contract"]["recovery_protocol"]
+    elif attack == "stale-baseline-digest":
+        record["rollback_target"]["accepted_baseline_sha256"] = "f" * 64
+    elif attack == "current-without-accepted":
+        record["accepted_baseline"] = None
+    else:
+        record["current_generation"]["active_generation_id"] = None
+        record["accepted_baseline"] = None
+        record["rollback_target"] = None
+        record["guard"]["generation"] = None
+    with pytest.raises(install.InstallationError):
+        install.validate_generation_state_v3(record)
+
+
+@pytest.mark.parametrize("legacy_version", [install.VERSION, install.VERSION_V2])
+def test_p6_legacy_selection_cannot_be_promoted_to_generation_baseline(
+        m7_control, legacy_version):
+    record = _generation_v3_record(m7_control)
+    record["version"] = legacy_version
+    with pytest.raises(install.InstallationError,
+                       match="GENERATION_BASELINE_V3_REQUIRED"):
+        install.resolve_generation_rollback_target(record)
+
+
+def test_p6_caller_generation_label_cannot_override_control_record(m7_control):
+    record = _generation_v3_record(m7_control)
+    with pytest.raises(install.InstallationError,
+                       match="CALLER_GENERATION_OVERRIDE_DENIED"):
+        install.resolve_generation_rollback_target(
+            record, expected_generation_id="f" * 64)
+
+
+def test_p6_old_b_identity_is_terminally_denied(m7_control, monkeypatch):
+    record = _generation_v3_record(m7_control)
+    monkeypatch.setattr(install, "EXACT_LEGACY_COMMIT",
+                        record["accepted_baseline"]["source"]["commit"])
+    with pytest.raises(install.InstallationError,
+                       match=install.OLD_B_NOT_A_PRODUCTION_ROLLBACK_TARGET):
+        install.resolve_generation_rollback_target(record)
+
+
+@pytest.mark.parametrize("attack", [
+    "manifest-source", "archive-missing", "archive-digest", "application-drift",
+    "generation-mismatch",
+])
+def test_p6_static_rollback_validator_attacks_fail_closed(
+        m7_control, monkeypatch, attack):
+    record = _generation_v3_record(m7_control)
+    contract = copy.deepcopy(
+        record["accepted_baseline"]["host_contract"]["artifact_contract"])
+    manifest = {"production_generation_contract": contract}
+    if attack == "archive-missing":
+        monkeypatch.setattr(install.artifacts, "verify_archive",
+                            lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError()))
+    elif attack == "archive-digest":
+        monkeypatch.setattr(install.artifacts, "verify_archive",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                install.artifacts.ArtifactVerificationError(
+                    "EXTERNAL_ARCHIVE_DIGEST_MISMATCH")))
+    else:
+        monkeypatch.setattr(install.artifacts, "verify_archive",
+                            lambda *a, **kw: copy.deepcopy(manifest))
+    monkeypatch.setattr(install.artifacts, "verify_directory",
+                        lambda *a, **kw: copy.deepcopy(manifest))
+    if attack == "application-drift":
+        monkeypatch.setattr(install.artifacts, "verify_generation_contract",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                install.artifacts.ArtifactVerificationError(
+                    "GENERATION_MANIFEST_BINDING_MISMATCH")))
+    else:
+        observed = copy.deepcopy(contract)
+        if attack == "manifest-source":
+            observed["source"] = {**observed["source"], "commit": "f" * 40}
+        elif attack == "generation-mismatch":
+            observed["generation_id"] = "f" * 64
+        monkeypatch.setattr(install.artifacts, "verify_generation_contract",
+                            lambda *a, **kw: observed)
+    with pytest.raises(install.InstallationError):
+        install.validate_static_rollback_target(record)
+
+
+def test_p6_static_pass_does_not_enable_production_rollback(m7_control, monkeypatch):
+    record = _generation_v3_record(m7_control)
+    contract = record["accepted_baseline"]["host_contract"]["artifact_contract"]
+    manifest = {"production_generation_contract": contract}
+    monkeypatch.setattr(install.artifacts, "verify_archive", lambda *a, **kw: manifest)
+    monkeypatch.setattr(install.artifacts, "verify_directory", lambda *a, **kw: manifest)
+    monkeypatch.setattr(install.artifacts, "verify_generation_contract",
+                        lambda *a, **kw: contract)
+    result = install.validate_static_rollback_target(record)
+    assert result["status"] == "STATIC_ROLLBACK_TARGET_VALID"
+    assert result["production_lifecycle_enabled"] is False
+    manager = m7_control[0]
+    with pytest.raises(install.InstallationError,
+                       match=install.GENERAL_GENERATION_ROLLBACK_LIFECYCLE_NOT_ENABLED):
+        manager._require_rollback_generation_closure(m7_control[2]["current"])
+
+
+def test_p6_v3_foundation_is_not_accepted_by_the_production_reader(m7_control):
+    manager = m7_control[0]
+    manager.save(_generation_v3_record(m7_control))
+    with pytest.raises(install.InstallationError,
+                       match="UNSUPPORTED_CONTROL_RECORD_VERSION"):
+        manager.read()
+
+
+def test_p6_arbitrary_file_path_cannot_become_a_rollback_target(m7_control):
+    record = _generation_v3_record(m7_control)
+    baseline = record["accepted_baseline"]
+    baseline["controller_artifact"]["retained_archive_locator"] = str(
+        m7_control[0].root / install.RECORD)
+    record["rollback_target"]["accepted_baseline_sha256"] = \
+        install.accepted_baseline_sha256(baseline)
+    with pytest.raises(install.InstallationError):
+        install.validate_static_rollback_target(record)
+
+
+def test_p6_materialized_directory_does_not_replace_missing_archive(m7_control):
+    record = _generation_v3_record(m7_control)
+    baseline = record["accepted_baseline"]
+    baseline["controller_artifact"]["retained_archive_locator"] = str(
+        m7_control[0].root / "missing-controller.zip")
+    baseline["controller_artifact"]["materialized_install_root"] = str(
+        m7_control[0].root)
+    record["rollback_target"]["accepted_baseline_sha256"] = \
+        install.accepted_baseline_sha256(baseline)
+    with pytest.raises(install.InstallationError,
+                       match="RETAINED_ARTIFACT_UNAVAILABLE"):
+        install.validate_static_rollback_target(record)
+
+
+def test_p6_controller_and_application_bytes_must_resolve_same_generation(
+        m7_control, monkeypatch):
+    record = _generation_v3_record(m7_control)
+    expected = record["accepted_baseline"]["host_contract"]["artifact_contract"]
+    manifest = {"production_generation_contract": expected}
+    monkeypatch.setattr(install.artifacts, "verify_archive", lambda *a, **kw: manifest)
+    monkeypatch.setattr(install.artifacts, "verify_directory", lambda *a, **kw: manifest)
+    calls = []
+    def generation(*args, **kwargs):
+        calls.append(True)
+        return expected if len(calls) == 1 else {**expected, "generation_id": "f" * 64}
+    monkeypatch.setattr(install.artifacts, "verify_generation_contract", generation)
+    with pytest.raises(install.InstallationError,
+                       match="STATIC_ROLLBACK_GENERATION_MISMATCH"):
+        install.validate_static_rollback_target(record)
+    assert len(calls) == 2
+
+
 def _g1_live_control(control, tmp_path, monkeypatch):
     from test_windows_installation import g1_os_world
     manager,path,original,proposal,tasks,calls = control

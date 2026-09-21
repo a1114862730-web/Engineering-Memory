@@ -136,6 +136,30 @@ def verify_application_identity(manifest, read_member, *, required=False):
     return {"status": "VERIFIED", **computed}
 
 
+def verify_generation_contract(manifest, read_member, *, require_v2=False):
+    """Recompute the application bytes and bind them to the generation contract."""
+    from . import generation_convergence as generations
+    contract = manifest.get("production_generation_contract") \
+        if isinstance(manifest, dict) else None
+    try:
+        generations.validate_artifact_contract(contract)
+    except generations.GenerationConvergenceError as exc:
+        raise ArtifactVerificationError(exc.code) from exc
+    if require_v2 and contract["contract_version"] != generations.ARTIFACT_CONTRACT_VERSION:
+        raise ArtifactVerificationError("GENERATION_V2_CONTRACT_REQUIRED")
+    identity = verify_application_identity(manifest, read_member, required=True)
+    identity_value = {
+        "identity_version": identity["identity_version"],
+        "file_count": identity["file_count"],
+        "subtree_sha256": identity["subtree_sha256"],
+    }
+    if (manifest.get("source") != contract["source"]
+            or generations.contract_sha256(identity_value)
+            != contract["application_identity_sha256"]):
+        raise ArtifactVerificationError("GENERATION_MANIFEST_BINDING_MISMATCH")
+    return contract
+
+
 def parse_manifest(raw, expected_digest):
     if not valid_digest(expected_digest) or digest_bytes(raw) != expected_digest:
         raise ArtifactVerificationError("EXTERNAL_MANIFEST_DIGEST_MISMATCH")

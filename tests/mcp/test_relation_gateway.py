@@ -167,6 +167,17 @@ def test_local_cli_is_the_production_confirmation_entry(
     operation = _prepare(gateway_world)["result"]
     monkeypatch.setattr(emh_cli, "_relations", lambda: gateway.relations)
 
+    # Bind the CLI's own route roots to this test's synthetic world. Without
+    # this, `emh_cli.main` builds a root_routes-less gateway from `paths.run_dir()`
+    # and the generation-admission probe classifies that store against whatever
+    # production installation this host happens to carry -- so the test's result
+    # would depend on host state (legacy V1 -> PRODUCTION_GUARD_NOT_ESTABLISHED,
+    # other carrier -> STORE_ROLE_UNRESOLVED). `EMH_RUN_DIR` is the declared test
+    # isolation seam in console_runtime/paths.py; with it the store resolves under
+    # TEMP and stays a NON_PRODUCTION_STORE. No product behaviour is changed.
+    monkeypatch.setenv("EMH_RUN_DIR", str(gateway_world["run_dir"]))
+    monkeypatch.setenv("EMH_READMODEL_DIR", str(gateway_world["readmodel_dir"]))
+
     exit_code = emh_cli.main([
         "relation", "confirm-local", operation["operation_id"],
         "--review-packet-digest-confirm", operation["review_packet_digest"],
