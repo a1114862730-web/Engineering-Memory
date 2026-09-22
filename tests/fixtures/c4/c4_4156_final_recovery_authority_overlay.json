@@ -1,0 +1,136 @@
+{
+  "schema": "EMH_C4_4156_FINAL_RECOVERY_AUTHORITY_OVERLAY_V1",
+  "issued_by": "OPERATOR_TASK_CARD",
+  "issued_at": "2026-09-22",
+  "task": "TASK-EMH-P6-B0-C2B-C4-4156-FINAL-RECOVERY-CLOSURE-1",
+  "status": "AUTHORITATIVE_FOR_THIS_CLOSURE",
+  "precedence": "HIGHER_THAN_C4_4156_RECOVERY_AUTHORITY_ERRATA_OVERLAY",
+  "authority_order": [
+    "this overlay",
+    "C4_4156_RECOVERY_AUTHORITY_ERRATA_OVERLAY.json (historical evidence, still byte-identical)",
+    "C4_OPERATOR_ADJUDICATION_OVERLAY.json",
+    "C3_WITNESS_ERRATA_OVERLAY.json",
+    "frozen C4 branch spec + lockfile (Phase A package, READ-ONLY)"
+  ],
+  "preserved_untouched": [
+    "frozen Phase A package (branch spec, lockfile, intent identity, test contract, deriver)",
+    "C4_OPERATOR_ADJUDICATION_OVERLAY.json",
+    "C3_WITNESS_ERRATA_OVERLAY.json",
+    "C4_4156_RECOVERY_AUTHORITY_ERRATA_OVERLAY.json"
+  ],
+
+  "already_approved_by_operator": {
+    "branch": "ALREADY_RECOVERY_REQUIRED_NONROLLOUT",
+    "operator_ruling": "approved without a design round; the Phase B package already accepted the rollout form of the same realization, and the non-rollout form is the same idempotent revision-only recovery"
+  },
+
+  "executed_evidence": {
+    "file": "tests/console/test_c2b_c4_4156_recovery_reachability.py",
+    "shared_harness": "each test drives the REAL run_controller; the pre-state is planted with the repository's plant() helper and every transition under test is executed by the sanctioned writer",
+    "ALREADY_RECOVERY_REQUIRED_NONROLLOUT": {
+      "test": "test_already_recovery_required_nonrollout_recovery_is_a_legitimate_window",
+      "reached_via": [
+        "run_selected (5445-5461) gates a V2 record only on the controller selection_id and then calls run_controller: no guard-mode precondition",
+        "a durable RECOVERY_REQUIRED record is produced by this very handler, so the controller task can be re-invoked in that state",
+        "the loop head 5280 raises RUNTIME_NOT_SELECTED_OR_FENCED from INSIDE the try, so the handler still runs",
+        "5423-5425 then assign the mode the record already holds and save, so the realized write is revision + 1"
+      ],
+      "measured_before_correction": "refused with WRITE_INTENT_STATE_PRECONDITION_UNSATISFIED, replacing the original RUNTIME_NOT_SELECTED_OR_FENCED"
+    },
+    "LEGACY_ACTIVE_NO_PENDING": {
+      "test": "test_legacy_active_no_pending_recovery_is_reached_after_the_completion_write",
+      "reached_via": [
+        "5310-5315 complete: store replaced, operation cleared, mode published LEGACY_ACTIVE",
+        "5320-5374: the launch intent is written durably and the non-rollout launch-completion write runs (`V2_NONROLLOUT_LAUNCH_COMPLETE`, changed set ['/pending'])",
+        "5375-5383: the post-completion child observation ends the wait loop without a break, so the `while ... else` raises UNEXPECTED_CHILD_EXIT_NO_RESTART inside the same try",
+        "the handler at 5420 then re-reads LEGACY_ACTIVE with pending and guard.operation both null"
+      ],
+      "measured_at_the_handler": {
+        "source_class": "V2_LEGACY_ACTIVE",
+        "target_class": "V2_RECOVERY",
+        "changed_fields": ["/guard/mode", "/guard/revision"],
+        "completion_write_measured": {
+          "intent": "V2_NONROLLOUT_LAUNCH_COMPLETE",
+          "source_class": "V2_LEGACY_ACTIVE",
+          "changed_fields": ["/pending"]
+        }
+      },
+      "measured_before_correction": "refused with WRITE_INTENT_STATE_PRECONDITION_UNSATISFIED",
+      "verdict": "REACHABLE_AND_LEGITIMATE"
+    }
+  },
+
+  "granted_branches": {
+    "intent": "V2_CONTROL_RECOVERY_REQUIRED",
+    "site": 4156,
+    "branches": [
+      {
+        "name": "ALREADY_RECOVERY_REQUIRED_NONROLLOUT",
+        "source": {"class": "V2_RECOVERY", "guard.mode": "RECOVERY_REQUIRED"},
+        "target": {"class": "V2_RECOVERY", "guard.mode": "RECOVERY_REQUIRED"},
+        "fields": ["/guard/revision"],
+        "projection": ["guard/revision"],
+        "pins": {"guard.mode": "RECOVERY_REQUIRED"},
+        "relationship": {"guard.revision": "before_plus_one"},
+        "preserve_all_other_fields": true,
+        "not_pinned": ["pending.kind", "guard.operation"],
+        "why_the_pins_are_exact": "source class V2_RECOVERY together with guard.mode == RECOVERY_REQUIRED separates this branch from the WRITE_BLOCKED + bound-operation window, and a rollout pending classifies as V2_ROLLOUT, so no rollout state can reach it.  The changed-set is EXACTLY {/guard/revision}: the branch grants no permission to clear the operation, mutate the pending or swap `current`.",
+        "exactness": "changed_fields == {/guard/revision}; a subset test would let a union in, so equality is required"
+      },
+      {
+        "name": "LEGACY_ACTIVE_NO_PENDING",
+        "source": {"class": "V2_LEGACY_ACTIVE", "guard.mode": "LEGACY_ACTIVE", "guard.operation": null, "pending": null},
+        "target": {"class": "V2_RECOVERY"},
+        "fields": ["/guard/mode", "/guard/revision"],
+        "projection": ["guard/mode", "guard/revision"],
+        "pins": {"guard.mode": "LEGACY_ACTIVE", "operation": "none", "pending_kinds": [null]},
+        "preserved": ["guard/operation", "pending", "current", "all_other_fields"]
+      }
+    ]
+  },
+
+  "already_granted_and_preserved": {
+    "NONROLLOUT_OPERATION_BOUND": {"source": "V2_RECOVERY", "target": "V2_RECOVERY"},
+    "NONROLLOUT_LEGACY_ACTIVE_WITH_PENDING": {"source": "V2_LEGACY_ACTIVE", "target": "V2_RECOVERY"},
+    "ROLLOUT_MODE_CHANGING": {"source": "V2_ROLLOUT", "target": "V2_ROLLOUT"},
+    "ROLLOUT_ALREADY_RECOVERY_REQUIRED_REVISION_ONLY": {"source": "V2_ROLLOUT", "target": "V2_ROLLOUT"},
+    "V2_LEGACY_PENDING_TO_RECOVERY": {"source": "V2_LEGACY_PENDING", "target": "V2_RECOVERY"},
+    "V2_COMMITTED_TO_RECOVERY": {"source": "V2_COMMITTED", "target": "V2_RECOVERY"},
+    "statement": "this overlay adds the two branches above and disturbs nothing else; no broad union replaces the branch table"
+  },
+
+  "explicitly_not_granted": {
+    "broad_source_widening": false,
+    "not_granted": [
+      "a mode-changing proposal on the already-RECOVERY_REQUIRED window (the changed set must be exactly revision-only)",
+      "V2_RECOVERY with guard.mode V2_WRITABLE or LEGACY_ACTIVE (an operation bound in a non-WRITE_BLOCKED mode is still denied)",
+      "V2_RECOVERY with a stop/uninstall pending plus a bound operation (those kinds never reach the 5307 bind)",
+      "V2_LEGACY_ACTIVE with a bound operation (impossible in the product: 5312/5313 clear it before the publish)",
+      "any pending kind other than start/transfer on the WITH_PENDING legacy branch",
+      "any intent other than V2_CONTROL_RECOVERY_REQUIRED"
+    ]
+  },
+
+  "runtime_taxonomy": {
+    "production": 29,
+    "bootstrap": 1,
+    "reserved_denied": 2,
+    "enum_members": 32,
+    "changed_by_this_overlay": false
+  },
+
+  "mutation_expectation": {
+    "preserved": {
+      "M_C4_11": "SUPERSEDED_WRONG_AUTHORITY",
+      "M_C4_12": "SUPERSEDED_WRONG_AUTHORITY",
+      "M_C4_19": "KILLED",
+      "M_C4_20": "KILLED"
+    },
+    "added": {
+      "M_C4_21": {"purpose": "remove the already-RECOVERY_REQUIRED revision-only recovery", "expected": "KILLED"},
+      "M_C4_22": {"purpose": "remove the LEGACY_ACTIVE/no-pending recovery", "expected": "KILLED", "conditional_on_reachability": true, "reachability": "EXECUTED_TRUE"}
+    }
+  },
+
+  "closure_statement": "with this overlay the 4156 handler has no known reachable-and-refused product window: every pre-state its writer can produce is either authorized by exactly one branch of V2_CONTROL_RECOVERY_REQUIRED or is denied by a product argument recorded above."
+}

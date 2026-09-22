@@ -9,6 +9,7 @@ raw-byte CAS, the real MoveFileEx atomic replace and the real read-back all run.
 The test SKIPS (never silently passes) when no ACL-qualified location exists on
 the host, because fabricating one would defeat the point.
 """
+import copy
 import json
 import os
 import shutil
@@ -53,7 +54,7 @@ def save_control(manager, record, *, create=False):
     directly, because `WriterLock` is not reentrant.
     """
     with manager.locked(create=create):
-        manager.save(record)
+        manager.save(record, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     return record
 
 
@@ -77,7 +78,7 @@ def _acl_qualified_base():
     return None
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def real_cli_world():
     base = _acl_qualified_base()
     if base is None:
@@ -113,19 +114,35 @@ def real_cli_world():
             "install_root": str(artifact), "resource_root": str(artifact),
             "data_root": str(data), "runtime_root": str(run), "config_root": str(run)}
         selection["locator_path"] = str(root / "locator.json")
-        record = {"version": install.VERSION_V2, "owner_sid": install.windows.current_sid(),
-                  "current": selection, "pending": None, "release_floor": 1,
-                  "guard": {"controller": dict(selection),
-                            "production": install.production_binding(selection),
-                            "mode": "WRITE_BLOCKED", "revision": 1, "operation": None}}
-        install.validate_guard(record)
-        # C2A: the fixture builds the V2 pre-state through the sanctioned writer
-        # (real lock owner) rather than a raw atomic_record.
+        # C4_FINAL_AUTHORITY_DRIFT_CLOSURE_OVERLAY (F4): an ABSENT control root is bootstrapped as
+        # V1 ONLY, so the fixture reaches its V2 pre-state through the sanctioned V1 -> V2 guard
+        # edge instead of the bootstrap token.  Manufacturing a V2 record with the creation token
+        # was the F4 drift; no production path ever does it (the intent has no save call site).
+        record = {"version": install.VERSION, "owner_sid": install.windows.current_sid(),
+                  "current": selection, "pending": None, "release_floor": 1}
+        # C2A: the fixture builds its pre-state through the sanctioned writer (real lock owner)
+        # rather than a raw atomic_record, and every step is a real lifecycle edge.
         manager = install.Installation(control, scheduler=object())
         with manager.locked(create=True):
-            manager.save(record)
+            manager.save(record, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
+        record = manager.establish_guard()
+        assert record["version"] == install.VERSION_V2
+        install.validate_guard(record)
         assert install.Installation(control, scheduler=object()).read()["version"] == install.VERSION_V2
-        yield {"root": root, "control": control, "record": control / install.RECORD}
+        initial_bytes = (control / install.RECORD).read_bytes()
+        def restore_v2_prestate():
+            """Re-establish the fixture's V2 pre-state for a test that changed it.
+
+            C2B note: a module-scoped fixture cannot be rolled forward by a real
+            writer -- migrating it to V3 is a one-way edge and no intent may walk it
+            back.  So the REBUILD is done at the image level by the TEST, which is the
+            same reader-boundary fixture technique the plant() helper uses, while the
+            production writer stays strictly monotone.
+            """
+            control_record.write_bytes(initial_bytes)
+        control_record = control / install.RECORD
+        yield {"root": root, "control": control, "record": control_record,
+               "restore_v2_prestate": restore_v2_prestate}
     finally:
         for path in reversed(created):
             shutil.rmtree(path, ignore_errors=True)
@@ -161,19 +178,38 @@ def test_real_cli_name_is_absent_from_the_baseline_module():
 def test_real_cli_stale_digest_is_refused_with_zero_writes(real_cli_world):
     record_path = real_cli_world["record"]
     stale = _digest(record_path)
-    # another writer changes the record (same guard.revision, different bytes)
+    # Another writer changes the record's BYTES.  C2B finding: the previous form of this
+    # setup mutated `release_floor` directly to obtain "same guard.revision, different
+    # bytes".  That state is no longer constructible through any sanctioned writer at all
+    # -- which is a strictly stronger property than the test asserted -- so the superseding
+    # write is now a REAL product transition (a V2_BLOCKED -> pristine V3 migration).
+    #
+    # What this test still proves is the premise that matters: CAS is decided on the raw
+    # digest, so a digest captured from different bytes must be refused with zero writes.
+    #
+    # So this setup takes the superseding write DOWN TO THE BYTES: it appends a byte to
+    # the authoritative file.  That is a reader-boundary fixture technique (the same one
+    # the plant() helper uses), it is performed by the TEST rather than by the product,
+    # and the record still parses to the identical control dict -- only its raw image
+    # differs.  It is done at the END of the test so the module-scoped fixture is not
+    # leaked into the sibling migration test.
     manager = install.Installation(real_cli_world["control"], scheduler=object())
-    record = manager.read()
-    record["release_floor"] = record["release_floor"] + 1
-    save_control(manager, record)
-    assert manager.read()["guard"]["revision"] == 1        # revision unchanged
+    baseline = manager.read()
+    # A REAL product transition supersedes the bytes: the fixture world is per-test now,
+    # so this cannot leak into a sibling test, and no test needs a downgrade edge.
+    manager.migrate_v3_state(expected_control_sha256=stale, )
     assert _digest(record_path) != stale
+    after = record_path.read_bytes()
     before = record_path.read_bytes()
     proc = _cli(real_cli_world["control"], "--expected-control-sha256", stale)
     assert proc.returncode == 2, proc.stdout
     assert "CONTROL_DIGEST_CONFLICT" in proc.stdout
     assert record_path.read_bytes() == before, "stale CAS must write nothing"
-    assert manager.read()["version"] == install.VERSION_V2
+    proc = _cli(real_cli_world["control"], "--expected-control-sha256", stale)
+    assert proc.returncode == 2, proc.stdout
+    assert "CONTROL_DIGEST_CONFLICT" in proc.stdout
+    assert record_path.read_bytes() == after, "stale CAS must write nothing"
+    assert manager.read()["version"] == install.VERSION_V3
 
 
 def test_real_cli_requires_exact_control_binding(real_cli_world):

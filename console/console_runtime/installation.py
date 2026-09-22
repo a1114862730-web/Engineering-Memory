@@ -491,7 +491,7 @@ def gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
                         permit["receipt_id"] = receipt_id
                         pending["stage"] = "first_write_attempt_bound"
                         record["guard"]["revision"] += 1
-                        manager.save(record)
+                        manager.save(record, intent=WriteIntent.V2_FIRST_WRITE_ATTEMPT_BIND)
                         context = {"audit_attempt_id": attempt["audit_id"],
                             "rollout_operation_id": pending["id"], "request_fingerprint": fingerprint,
                             "receipt_identity": receipt_id, "execution": _execution_identity()}
@@ -963,6 +963,63 @@ def candidate_mutation_context(path):
                 **({"first_write": first_write} if first_write is not None else {})}
 
 
+def validate_control_record_structure(record):
+    """The STRUCTURAL invariants of a legal control record, shared by reader and writer.
+
+    Every rule here is drawn from `Installation.read()`; nothing here is stricter than the reader,
+    so a record this accepts may still be refused by read() for a rule that needs the artifact
+    layout.  It is a necessary-condition gate, not a second reader.
+
+    Applied by `Installation.save()` -- the single persistence path -- to the record it is about to
+    commit and to the authoritative pre-state it re-read under its own lock.  It is deliberately NOT
+    applied inside `authorize_control_write`: that function is a pure AUTHORIZATION decision over the
+    branch table, and the C4 policy suites exercise it with policy-shaped fixtures.  Authorization
+    answers "may this actor, under this intent and this exact branch, make this change?"; this
+    primitive answers "is the result a record the product may hold at all?".  Reason codes are the
+    reader's own, so a refusal names the same defect on both sides.
+    """
+    if record.get("version") not in (VERSION, VERSION_V2, VERSION_V3):
+        raise InstallationError("UNSUPPORTED_CONTROL_RECORD_VERSION")
+    required = {"version", "owner_sid", "current", "pending", "release_floor"}
+    if record["version"] == VERSION_V2:
+        required.add("guard")
+    if record["version"] == VERSION_V3:
+        required.update(("guard", "current_generation", "accepted_baseline", "rollback_target"))
+    if set(record) != required:
+        raise InstallationError("CONTROL_RECORD_INVALID")
+    if type(record["release_floor"]) is not int or record["release_floor"] < 0:
+        raise InstallationError("CONTROL_RECORD_INVALID")
+    if record["current"] is not None and not isinstance(record["current"], dict):
+        raise InstallationError("CONTROL_RECORD_INVALID")
+    pending = record["pending"]
+    if isinstance(pending, dict) and pending.get("kind") == "rollout":
+        if record["version"] != VERSION_V2:
+            raise InstallationError("CONTROL_ROLLOUT_REQUIRES_V2")
+        if (set(pending) != {"id", "kind", "stage", "before", "target", "retirement"}
+                or not _identifier(pending["id"])
+                or pending["stage"] not in ROLLOUT_STAGES
+                or not isinstance(pending["retirement"], dict)):
+            raise InstallationError("CONTROL_ROLLOUT_INVALID")
+    elif pending is not None:
+        if (not isinstance(pending, dict) or set(pending) != {
+                "id", "kind", "before", "target", "retirement", "stage"}
+                or pending["kind"] not in ("transfer", "start", "stop", "uninstall")
+                or pending["stage"] not in ("intent", "selected")
+                or not _identifier(pending["id"])):
+            raise InstallationError("CONTROL_PENDING_INVALID")
+        if not isinstance(pending["retirement"], dict):
+            raise InstallationError("CONTROL_PENDING_INVALID")
+        if pending["stage"] == "selected" and record["current"] != pending["target"]:
+            raise InstallationError("CONTROL_SELECTION_CONFLICT")
+        if pending["stage"] == "intent" and record["current"] != pending["before"]:
+            raise InstallationError("CONTROL_SELECTION_CONFLICT")
+        if pending["kind"] != "transfer" and (
+                pending["before"] is None or pending["before"] != pending["target"]
+                or pending["stage"] != "intent"):
+            raise InstallationError("CONTROL_PENDING_INVALID")
+    return record
+
+
 def validate_guard(record):
     guard = record["guard"]
     if (not isinstance(guard, dict) or set(guard) not in ({
@@ -1337,6 +1394,1322 @@ def validate_selection(value):
     _roots(value)
 
 
+# =============================================================================
+# C2B: the closed WriteIntent set, the state classifier and the transition policy
+# =============================================================================
+# C2A made "who may write" mechanically checkable.  C2B answers the next question:
+# a writer that owns the lock and holds the capability is still only allowed to
+# perform the mutation its intent names, against the state the record is actually
+# in.  Everything below is deny-by-default; nothing here consults a caller name,
+# a stack frame or a caller-held snapshot.
+#
+# Frozen authority: docs/reviews/P6_B0_C2B_WRITE_INTENT_DESIGN_CORRECTION_3.md.
+# The matrix this policy implements is produced by that dossier's embedded
+# generator (lockfile sha256 3C169D83...), and
+# tests/console/test_c2b_write_intent_transition_policy.py asserts this
+# implementation reproduces that matrix cell for cell.
+
+
+class _SealedWriteIntentMeta(type):
+    """Makes `WriteIntent` a CLOSED runtime type rather than a string holder.
+
+    After the class body has been sealed, constructing any new member raises, and a
+    bare string can never be a member: `intent="V2_TRANSFER_RESUME"` fails P0 with
+    the closed unknown-intent reason instead of being silently accepted because its
+    TEXT happens to match.  `__eq__` compares by name but never against a plain
+    string, so `WriteIntent.X == "X"` is False by construction.
+    """
+
+    def __call__(cls, *args, **kwargs):
+        raise TypeError("WriteIntent is closed: construct members with WriteIntent.define()")
+
+    def __setattr__(cls, name, value):
+        raise TypeError("WriteIntent is closed: %s cannot be rebound" % name)
+
+
+class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
+    """Closed set of authorized control-record mutations.  Not free strings.
+
+    Membership is explicit rather than derived, so a typo is an AttributeError at the
+    call site and an unknown value is refused by the policy rather than silently
+    accepted.  Each member is a unique instance carrying its own name.
+    """
+
+    __slots__ = ("_name",)
+    _sealed = False
+    _members = {}
+
+    def __init__(self, name):
+        raise TypeError("WriteIntent is closed: construct members with WriteIntent.define()")
+
+    @classmethod
+    def define(cls, name):
+        if cls._sealed:
+            raise TypeError("WriteIntent is closed: cannot add %s" % name)
+        member = object.__new__(cls)
+        object.__setattr__(member, "_name", name)
+        cls._members[name] = member
+        # Bypass the sealing metaclass deliberately: this is the one sanctioned binding,
+        # and it is only reachable while the class is unsealed.
+        type.__setattr__(cls, name, member)
+        return member
+
+    @classmethod
+    def seal(cls):
+        """Close the class: no further member may be added or rebound."""
+        type.__setattr__(cls, "_sealed", True)
+
+    @property
+    def name(self):
+        return self._name
+
+    def __repr__(self):
+        return "WriteIntent.%s" % self._name
+
+    def __str__(self):
+        return self._name
+
+    def __eq__(self, other):
+        # Identity, not text: a bare string never compares equal to a member.
+        return self is other
+
+    def __ne__(self, other):
+        return self is not other
+
+    def __hash__(self):
+        return hash((WriteIntent, self._name))
+
+    # --- version establishment / migration -------------------------------
+    CONTROL_RECORD_INITIAL_ESTABLISH = None
+    V1_TO_V2_GUARD_ESTABLISH = None
+    V2_TO_PRISTINE_V3_MIGRATION = None
+
+    # --- rollout ----------------------------------------------------------
+    V2_ROLLOUT_PREPARE = None
+    V2_ROLLOUT_WRITER_SUPPRESSION = None
+    V2_WRITER_CHECKPOINT = None
+    V2_ROLLOUT_COLD_RECOVERED = None
+    V2_ROLLOUT_TASK_MIGRATED = None
+    V2_ROLLOUT_ACTIVATE = None
+    V2_ROLLOUT_FIRST_WRITE_ADMISSION = None
+    V2_FIRST_WRITE_ATTEMPT_BIND = None
+    V2_ROLLOUT_CONTAIN = None
+    V2_CONTROL_RECOVERY = None
+    V2_ROLLOUT_LAUNCH_READY = None
+    V2_LEGACY_MODE_PUBLISH = None
+    V2_CONTROL_RECOVERY_REQUIRED = None
+    # C4: run_controller's persistent store-flatten binding (baseline 4049).  It is
+    # NOT V2_ROLLOUT_ACTIVATE (whose persistence anchor is continue_v2_rollout:activate)
+    # and NOT V2_TASK_FLATTEN_BIND (whose anchor is flatten_selected).
+    V2_CONTROLLER_STORE_FLATTEN_BIND = None
+    # C4: the reachable non-rollout launch completion at run_controller 4108.
+    V2_NONROLLOUT_LAUNCH_COMPLETE = None
+
+    # --- maintenance ------------------------------------------------------
+    V2_WRITER_SUPPRESSION_PUBLISH = None
+    V2_TASK_FLATTEN_BIND = None
+    V2_TASK_FLATTEN_RELEASE = None
+    V2_TASK_FLATTEN_RECOVERY = None
+    V2_GUARD_MODE_UPDATE = None
+
+    # --- legacy transfer --------------------------------------------------
+    V2_TRANSFER_REQUEST = None
+    V2_TRANSFER_SELECT = None
+    V2_TRANSFER_RESUME = None
+    V2_TRANSFER_ABORT = None
+    V2_TRANSFER_UNINSTALL = None
+    V2_TRANSFER_STOP = None
+
+    # --- application ------------------------------------------------------
+    V2_APPLICATION_SELECT = None
+
+    # --- reserved-denied: present so the frozen rollback writers are
+    #     explicitly annotated, but the policy ALWAYS denies them.  C2B does
+    #     not enable the rollback lifecycle.
+    V2_ROLLBACK_PREPARE = None
+    V2_ROLLBACK_EXECUTE = None
+
+
+#: The final runtime taxonomy, in declaration order.  `V2_ROLLOUT_TASK_SELECT` is
+#: REMOVED by C4 (its 4149 write is the V2 arm of V2_TRANSFER_RESUME and its 4249
+#: carrier write is V2_ROLLOUT_LAUNCH_READY); `V2_CONTROLLER_STORE_FLATTEN_BIND` and
+#: `V2_NONROLLOUT_LAUNCH_COMPLETE` are ADDED.
+_WRITE_INTENT_DECLARATION = (
+    "CONTROL_RECORD_INITIAL_ESTABLISH",
+    "V1_TO_V2_GUARD_ESTABLISH",
+    "V2_TO_PRISTINE_V3_MIGRATION",
+    "V2_ROLLOUT_PREPARE",
+    "V2_ROLLOUT_WRITER_SUPPRESSION",
+    "V2_WRITER_CHECKPOINT",
+    "V2_ROLLOUT_COLD_RECOVERED",
+    "V2_ROLLOUT_TASK_MIGRATED",
+    "V2_ROLLOUT_ACTIVATE",
+    "V2_ROLLOUT_FIRST_WRITE_ADMISSION",
+    "V2_FIRST_WRITE_ATTEMPT_BIND",
+    "V2_ROLLOUT_CONTAIN",
+    "V2_CONTROL_RECOVERY",
+    "V2_ROLLOUT_LAUNCH_READY",
+    "V2_LEGACY_MODE_PUBLISH",
+    "V2_CONTROL_RECOVERY_REQUIRED",
+    "V2_CONTROLLER_STORE_FLATTEN_BIND",
+    "V2_NONROLLOUT_LAUNCH_COMPLETE",
+    "V2_WRITER_SUPPRESSION_PUBLISH",
+    "V2_TASK_FLATTEN_BIND",
+    "V2_TASK_FLATTEN_RELEASE",
+    "V2_TASK_FLATTEN_RECOVERY",
+    "V2_GUARD_MODE_UPDATE",
+    "V2_TRANSFER_REQUEST",
+    "V2_TRANSFER_SELECT",
+    "V2_TRANSFER_RESUME",
+    "V2_TRANSFER_ABORT",
+    "V2_TRANSFER_UNINSTALL",
+    "V2_TRANSFER_STOP",
+    "V2_APPLICATION_SELECT",
+    "V2_ROLLBACK_PREPARE",
+    "V2_ROLLBACK_EXECUTE",
+)
+for _name in _WRITE_INTENT_DECLARATION:
+    WriteIntent.define(_name)
+WriteIntent.seal()
+del _name
+
+#: Runtime enum members, by class.  The generator-only anti-intent
+#: (V2_TRANSFER_UNINSTALL_V2_REFUSED) is deliberately NOT a member: it is a
+#: design-time negative witness with no production writer and no policy consumer.
+RUNTIME_WRITE_INTENTS = tuple(getattr(WriteIntent, name) for name in _WRITE_INTENT_DECLARATION)
+WRITE_INTENT_CLASSES = {
+    "RUNTIME_PRODUCTION_INTENT": frozenset(
+        member for member in RUNTIME_WRITE_INTENTS
+        if member.name not in ("CONTROL_RECORD_INITIAL_ESTABLISH",
+                               "V2_ROLLBACK_PREPARE", "V2_ROLLBACK_EXECUTE")),
+    "RUNTIME_BOOTSTRAP_INTENT": frozenset((WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH,)),
+    "RUNTIME_RESERVED_DENIED_INTENT": frozenset(
+        (WriteIntent.V2_ROLLBACK_PREPARE, WriteIntent.V2_ROLLBACK_EXECUTE)),
+}
+#: The taxonomy the build refuses to leave: 29 + 1 + 2 = 32 runtime members.
+RUNTIME_TAXONOMY_TARGET = {
+    "production": 29,
+    "bootstrap": 1,
+    "reserved_denied": 2,
+    "enum_members": 32,
+    "anti_intent_runtime_members": 0,
+}
+if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
+        or len(WRITE_INTENT_CLASSES["RUNTIME_PRODUCTION_INTENT"])
+        != RUNTIME_TAXONOMY_TARGET["production"]
+        or len(WRITE_INTENT_CLASSES["RUNTIME_BOOTSTRAP_INTENT"])
+        != RUNTIME_TAXONOMY_TARGET["bootstrap"]
+        or len(WRITE_INTENT_CLASSES["RUNTIME_RESERVED_DENIED_INTENT"])
+        != RUNTIME_TAXONOMY_TARGET["reserved_denied"]):
+    raise AssertionError("WRITE_INTENT_TAXONOMY_TARGET_UNMET")
+if any(not isinstance(member, WriteIntent) for member in RUNTIME_WRITE_INTENTS):
+    raise AssertionError("WRITE_INTENT_TAXONOMY_NOT_CLOSED")
+#: Never a runtime member; asserted absent by the taxonomy detector.
+GENERATOR_ONLY_ANTI_INTENTS = ("V2_TRANSFER_UNINSTALL_V2_REFUSED",)
+
+#: One intent, one source class, one projection.  `sources` are state classes the
+#: authoritative record may be in; `projection` is the set of record paths this
+#: intent may touch (a trailing "/" prefix means "this subtree"); `target` is the
+#: mandatory resulting state class when the mutation is legal.
+#: C4 branch-level policy.  The decision unit is the EXACT BRANCH, never the intent
+#: name: field authority belongs to (intent, exact branch) and a union over the
+#: branches of one intent is forbidden.  Every entry is a list of branches; a write is
+#: authorized only when it matches exactly one branch of its intent.
+#:
+#: Each branch declares:
+#:   site        the C4 baseline save line it models (NEGATIVE_ONLY for unreachable rows)
+#:   fields      the EXACT changed-leaf signature this branch may produce
+#:   sources     authoritative state classes it accepts
+#:   targets     resulting state classes it may produce
+#:   modes / pending_kinds / pending_stages / operation
+#:               authoritative pre-state pins, taken from the frozen C4 rows
+#:   projection  authorized leaf paths (defaults to `fields`)
+#:   relationship / whole_record / target_from_source / supersedes
+#:               extra frozen constraints
+_WRITE_INTENT_POLICY = {
+    WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH: [{
+
+            # Fixture/bootstrap creation.  This is the only sanctioned way NON-PRODUCTION
+            # code can bring a control record into existence, so it must be able to create
+            # the fixtures the suites need -- BOTH legacy schema versions, because the C2A
+            # and Candidate-Store suites legitimately need a V2 control record with a guard.
+            # What it may NOT create is any record carrying generation authority: that is the
+            # shape the P6-B0 reader boundary exists to refuse, and a fixture token must never
+            # be able to mint it.  The write itself is still gated by the C2A capability and
+            # the same-root lock, so this is not a bypass of the writer boundary.
+            "sources": ("ABSENT", "V1", "V2_BLOCKED", "V2_COMMITTED"), "target": None,
+            "projection": ("version", "owner_sid", "current", "pending", "release_floor",
+                           "guard"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V1_TO_V2_GUARD_ESTABLISH: [{
+
+            "sources": ("V1",), "target": "V2_BLOCKED",
+            "projection": ("version", "guard", "current/task_identity"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_ROLLOUT_PREPARE: [{
+
+            "sources": ("V1",), "target": "V2_ROLLOUT",
+            "projection": ("version", "guard", "pending", "current/task_identity"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_TRANSFER_SELECT: [{
+
+            # `select()` is ALSO the record-creation path: on a fresh control root it
+            # establishes the first (V1) record while queueing the transfer pending.  The
+            # frozen policy row lists it as a V1 -> V1 intent because that is how the
+            # generator modelled it; in the product the same write is what brings the
+            # record into existence, so ABSENT is a legal source here (and nowhere else
+            # beyond the bootstrap intent).  The resulting class depends on WHICH write it
+            # is: an initial installation writes current=None and lands in V1_UNINSTALLED,
+            # while an upgrade keeps the existing selection and lands in V1.
+            "sources": ("ABSENT", "V1"), "target": ("V1", "V1_UNINSTALLED"),
+            "projection": ("pending",),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_TRANSFER_ABORT: [{
+
+            "sources": ("V1",), "target": ("V1", "V1_UNINSTALLED"),
+            "projection": ("pending",),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_TRANSFER_REQUEST: [{
+
+            "sources": ("V1", "V2_COMMITTED", "V2_LEGACY_ACTIVE"), "target": None,
+            "projection": ("pending", "guard/mode", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_TRANSFER_STOP: [{
+
+            # reached from the V1 branch of resume as well as the V2 one; a V1 record simply
+            # clears its pending and stays V1.
+            "sources": ("V2_LEGACY_PENDING", "V1"), "target": ("V2_BLOCKED", "V1"),
+            "projection": ("pending",),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_TRANSFER_UNINSTALL: [{
+
+            "sources": ("V1",), "target": "V1_UNINSTALLED",
+            "projection": ("current", "pending"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_APPLICATION_SELECT: [{
+
+            "sources": ("V2_COMMITTED",), "target": "V2_LEGACY_PENDING",
+            "projection": ("guard/mode", "guard/revision", "pending"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_TO_PRISTINE_V3_MIGRATION: [{
+
+            "sources": ("V2_BLOCKED",), "target": "V3_PRISTINE",
+            "projection": ("version", "guard/generation", "guard/operation",
+                           "current_generation", "accepted_baseline", "rollback_target"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_ROLLOUT_WRITER_SUPPRESSION: [{
+
+            "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+            "projection": ("pending", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_WRITER_CHECKPOINT: [{
+
+            "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+            "projection": ("pending", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_ROLLOUT_COLD_RECOVERED: [{
+
+            "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+            "projection": ("pending", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_ROLLOUT_TASK_MIGRATED: [{
+
+            "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+            "projection": ("pending", "guard/revision", "guard/controller/task_identity",
+                           "current/task_identity"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_ROLLOUT_ACTIVATE: [{
+
+            "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+            "projection": ("current", "pending", "guard/mode", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_ROLLOUT_FIRST_WRITE_ADMISSION: [{
+
+            "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+            "projection": ("pending", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_FIRST_WRITE_ATTEMPT_BIND: [{
+
+            "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+            "projection": ("pending/retirement/first_write", "pending/stage", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_ROLLOUT_CONTAIN: [{
+
+            "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+            "projection": ("pending/stage", "guard/mode", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_WRITER_SUPPRESSION_PUBLISH: [{
+
+            # _publish_writer_suppression only requires a V2 record; it is deliberately
+            # state-agnostic, so a record carrying a non-rollout pending is a legal source
+            # (block_writes is called from the legacy transfer paths as well).
+            "sources": ("V2_ROLLOUT", "V2_COMMITTED", "V2_BLOCKED", "V2_LEGACY_PENDING"),
+            "target": None,
+            "projection": ("guard/mode", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_TASK_FLATTEN_BIND: [{
+
+            # The frozen lockfile authorizes exactly ONE source class for this intent:
+            # V2_BLOCKED (`flatten_sequence.path == ["V2_BLOCKED", "V2_RECOVERY",
+            # "V2_BLOCKED"]`).  C2B initially declared V2_LEGACY_PENDING here on the
+            # reasoning that `block_writes()` leaves a non-rollout pending resident; the
+            # frozen table DENIES that cell, and re-reading the product shows why it is
+            # right: `V2_LEGACY_PENDING` is `mode == "WRITE_BLOCKED"` with a pending
+            # operation, and a resident pending means an operation is already mid-flight,
+            # which fail-closes ahead of the bind.  The declaration was therefore reverted
+            # to the frozen cell rather than kept, and the release target below is the only
+            # remaining declared delta.
+            "sources": ("V2_BLOCKED",), "target": "V2_RECOVERY",
+            "projection": ("guard/operation", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_TASK_FLATTEN_RELEASE: [{
+
+            # Frozen cell: release is authorized from V2_RECOVERY into V2_BLOCKED, which is the
+            # only outcome the frozen `flatten_sequence` path produces.
+            #
+            # C2B audit trail.  This target was briefly widened to
+            # ("V2_BLOCKED", "V2_LEGACY_PENDING") on the reasoning that the release clears only
+            # `guard.operation` and leaves `pending` alone, so a transaction bound while a legacy
+            # pending was resident would land in V2_LEGACY_PENDING and find its precondition
+            # unsatisfiable.  That reasoning was WRONG and the widening was withdrawn: the frozen
+            # table DENIES `V2_TASK_FLATTEN_BIND` from V2_LEGACY_PENDING, so this transaction can
+            # never legally START with a legacy pending resident, and the release can never land
+            # in V2_LEGACY_PENDING.  The reachable path is exactly the frozen one.  Pinned by
+            # test_flatten_bind_is_refused_while_a_legacy_pending_is_resident.
+            "sources": ("V2_RECOVERY",), "target": "V2_BLOCKED",
+            "projection": ("guard/operation", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_TASK_FLATTEN_RECOVERY: [{
+
+            "sources": ("V2_RECOVERY",), "target": "V2_RECOVERY",
+            "projection": ("guard/mode", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_GUARD_MODE_UPDATE: [{
+
+            "sources": ("V2_BLOCKED",), "target": None,
+            "projection": ("guard/mode", "guard/revision"),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_ROLLBACK_PREPARE: [{
+
+            "sources": (), "target": None, "projection": (),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_ROLLBACK_EXECUTE: [{
+
+            "sources": (), "target": None, "projection": (),
+     "site": None, "fields": None, "modes": None, "pending_kinds": None,
+     "pending_stages": None, "operation": None},
+    ],
+    WriteIntent.V2_CONTROL_RECOVERY: [
+            {"site": 3012, "fields": ['/guard/mode', '/guard/revision'],
+             # UNKNOWN or KNOWN replacement effect under a BOUND operation and WRITE_BLOCKED:
+             # publish RECOVERY_REQUIRED.  Operation and pending are preserved.
+             "projection": ('guard/mode', 'guard/revision'),
+             "sources": ['V2_RECOVERY', 'V2_ROLLOUT'],
+             "target": ['V2_RECOVERY', 'V2_ROLLOUT'],
+             "targets": ['V2_RECOVERY', 'V2_ROLLOUT'],
+             "modes": ['WRITE_BLOCKED'],
+             "pending_kinds": ['stop', 'uninstall', 'start', 'transfer', 'rollout'],
+             "pending_stages": ['intent', 'selected', 'activation_pending', 'rollback_pre_write',
+                                'rollback_post_write', 'containment', 'rollback_prepared',
+                                'cold_recovered', 'controller_task_migrated',
+                                'first_write_admission_open', 'first_write_attempt_bound',
+                                'first_write_resolved', 'writer_suppression_pending',
+                                'legacy_ready', 'waiting_g3'],
+             "operation": ['bound']},
+            {"site": 3023, "fields": ['/guard/mode', '/guard/operation', '/guard/revision'],
+             # COMPLETED EFFECT, NON-ROLLOUT: clear the operation, publish WRITE_BLOCKED, keep
+             # the pending (so the class becomes V2_LEGACY_PENDING).
+             "projection": ('guard/mode', 'guard/operation', 'guard/revision'),
+             "sources": ['V2_RECOVERY'], "target": ['V2_LEGACY_PENDING'],
+             "targets": ['V2_LEGACY_PENDING'],
+             "modes": ['WRITE_BLOCKED', 'RECOVERY_REQUIRED'],
+             "pending_kinds": ['stop', 'uninstall', 'start', 'transfer'],
+             "pending_stages": ['intent', 'selected', 'containment'],
+             "operation": ['bound']},
+            {"site": 3023, "fields": ['/guard/mode', '/guard/revision', '/pending/stage'],
+             # COMPLETED EFFECT, ROLLOUT: publish WRITE_BLOCKED and advance the stage; the
+             # operation is preserved for a rollout pending.
+             "projection": ('guard/mode', 'guard/revision', 'pending/stage'),
+             "sources": ['V2_ROLLOUT'], "target": ['V2_ROLLOUT'],
+             "targets": ['V2_ROLLOUT'],
+             "modes": ['WRITE_BLOCKED', 'RECOVERY_REQUIRED'],
+             "pending_kinds": ['rollout'],
+             "pending_stages": ['activation_pending', 'rollback_pre_write', 'rollback_post_write'],
+             "operation": ['bound']},
+            {"site": 3023, "fields": ['/guard/operation', '/guard/revision'],
+             # COMPLETED EFFECT with the MODE ALREADY WRITE_BLOCKED: 3019 re-assigns the mode it
+             # already holds, so only the operation and the revision move and `pending` stays.
+             "projection": ('guard/operation', 'guard/revision'),
+             "sources": ['V2_RECOVERY'], "target": ['V2_LEGACY_PENDING', 'V2_BLOCKED'],
+             "targets": ['V2_LEGACY_PENDING', 'V2_BLOCKED'],
+             "modes": ['WRITE_BLOCKED'],
+             "pending_kinds": ['stop', 'uninstall', 'start', 'transfer'],
+             "pending_stages": ['intent', 'selected', 'containment'],
+             "operation": ['bound']},
+            {"site": 3023, "fields": ['/guard/revision'],
+             # COMPLETED EFFECT MAKING NO OTHER CHANGE: the mode is already WRITE_BLOCKED and no
+             # operation is bound, so both 3019's mode assignment and the 3015 operation clear
+             # are no-ops and only the revision advances.  This is the containment write of a
+             # rollout whose operation was already released.
+             "projection": ('guard/revision',),
+             "sources": ['V2_ROLLOUT', 'V2_BLOCKED', 'V2_LEGACY_PENDING'],
+             "target": ['V2_ROLLOUT', 'V2_BLOCKED', 'V2_LEGACY_PENDING'],
+             "targets": ['V2_ROLLOUT', 'V2_BLOCKED', 'V2_LEGACY_PENDING'],
+             "target_from_source": True,
+             "modes": ['WRITE_BLOCKED'],
+             "pending_kinds": ['rollout', 'stop', 'uninstall', 'start', 'transfer'],
+             "pending_stages": ['containment', 'intent', 'selected'],
+             "operation": ['none']},
+    ],
+    WriteIntent.V2_CONTROL_RECOVERY_REQUIRED: [
+            {"site": 4156, "fields": ['/guard/mode', '/guard/revision'],
+             # ROLLOUT WINDOW: publish RECOVERY_REQUIRED, advance the revision, and leave
+             # `pending` and `guard.operation` exactly as the handler read them.
+             "projection": ('guard/mode', 'guard/revision'),
+             "sources": ['V2_ROLLOUT'], "target": ['V2_ROLLOUT'], "targets": ['V2_ROLLOUT'],
+             "pending_kinds": ['rollout']},
+            {"site": 4156, "fields": ['/guard/revision'],
+             # ROLLOUT WINDOW ALREADY IN RECOVERY: the same ALLOW cell realized, with the mode
+             # assignment a no-op, so only the revision moves.  Refusing this shape would refuse
+             # a save the authority allows.
+             "projection": ('guard/revision',),
+             "sources": ['V2_ROLLOUT'], "target": ['V2_ROLLOUT'], "targets": ['V2_ROLLOUT'],
+             "modes": ['RECOVERY_REQUIRED'],
+             "pending_kinds": ['rollout']},
+            {"site": 4156, "fields": ['/guard/mode', '/guard/revision'],
+             # LEGACY PENDING WINDOW: a WRITE_BLOCKED record still carrying a non-rollout
+             # pending, with no durable operation bound.  The resulting class is V2_RECOVERY.
+             "projection": ('guard/mode', 'guard/revision'),
+             "sources": ['V2_LEGACY_PENDING'], "target": ['V2_RECOVERY'], "targets": ['V2_RECOVERY'],
+             "modes": ['WRITE_BLOCKED'],
+             "pending_kinds": ['start', 'transfer', 'stop', 'uninstall'],
+             "operation": ['none']},
+            {"site": 4156, "fields": ['/guard/mode', '/guard/revision'],
+             # COMMITTED WINDOW: the published V2_WRITABLE record with no operation bound.
+             # The resulting class is V2_RECOVERY.
+             "projection": ('guard/mode', 'guard/revision'),
+             "sources": ['V2_COMMITTED'], "target": ['V2_RECOVERY'], "targets": ['V2_RECOVERY'],
+             "modes": ['V2_WRITABLE'],
+             "operation": ['none']},
+            {"site": 4156, "fields": ['/guard/mode', '/guard/revision'],
+             # OPERATION-BOUND NON-ROLLOUT WINDOW (4156 errata overlay
+             # NONROLLOUT_OPERATION_BOUND).  The 4049-equivalent bind at run_controller 5307 is
+             # durable and the store replacement at 5310 fails before the 4057-equivalent mode
+             # publish at 5315, so the handler re-reads WRITE_BLOCKED + a BOUND operation + a
+             # start/transfer pending: class V2_RECOVERY.  It publishes RECOVERY_REQUIRED and
+             # PRESERVES the operation, so the write is V2_RECOVERY -> V2_RECOVERY.  The pins are
+             # exact: only the WRITE_BLOCKED arm binds an operation, only the kinds the loop head
+             # admits reach it, and `operation: bound` keeps this branch off the
+             # already-RECOVERY_REQUIRED realization, which this card does not grant.
+             "projection": ('guard/mode', 'guard/revision'),
+             "sources": ['V2_RECOVERY'], "target": ['V2_RECOVERY'], "targets": ['V2_RECOVERY'],
+             "modes": ['WRITE_BLOCKED'],
+             "pending_kinds": ['start', 'transfer'],
+             "operation": ['bound']},
+            {"site": 4156, "fields": ['/guard/mode', '/guard/revision'],
+             # LEGACY_ACTIVE NON-ROLLOUT WINDOW (4156 errata overlay NONROLLOUT_LEGACY_ACTIVE).
+             # After the 4057-equivalent publish at 5315 the durable record is LEGACY_ACTIVE with
+             # the operation cleared and the pending still resident; any later failure in the
+             # same try region (launch checkpoint, spawn, readiness, exit accounting, graceful
+             # stop) reaches the handler, which publishes RECOVERY_REQUIRED: the write is
+             # V2_LEGACY_ACTIVE -> V2_RECOVERY.
+             "projection": ('guard/mode', 'guard/revision'),
+             "sources": ['V2_LEGACY_ACTIVE'], "target": ['V2_RECOVERY'],
+             "targets": ['V2_RECOVERY'],
+             "modes": ['LEGACY_ACTIVE'],
+             "pending_kinds": ['start', 'transfer'],
+             "operation": ['none']},
+            {"site": 4156, "fields": ['/guard/revision'],
+             # ALREADY-RECOVERY_REQUIRED REVISION-ONLY WINDOW (final closure overlay
+             # ALREADY_RECOVERY_REQUIRED_NONROLLOUT, operator-approved).  `run_selected` gates a
+             # V2 record only on the controller selection_id, so the controller can be
+             # re-invoked while the durable mode is already RECOVERY_REQUIRED; the loop-head
+             # refusal at 5280 is raised from INSIDE the try and the handler's mode assignment is
+             # then a no-op, so the realized write is exactly revision + 1.  The changed set is
+             # EXACTLY {/guard/revision}: a subset test would let a union in.  No pending.kind or
+             # operation pin is needed -- class V2_RECOVERY together with the RECOVERY_REQUIRED
+             # mode pin already separates this window from the WRITE_BLOCKED bound-operation one,
+             # and a rollout pending classifies as V2_ROLLOUT.
+             "projection": ('guard/revision',),
+             "sources": ['V2_RECOVERY'], "target": ['V2_RECOVERY'], "targets": ['V2_RECOVERY'],
+             "modes": ['RECOVERY_REQUIRED']},
+            {"site": 4156, "fields": ['/guard/mode', '/guard/revision'],
+             # LEGACY_ACTIVE NO-PENDING WINDOW (final closure overlay LEGACY_ACTIVE_NO_PENDING,
+             # reachability EXECUTED).  The non-rollout launch-completion write at 5374 clears the
+             # pending, and the post-completion child observation then raises
+             # UNEXPECTED_CHILD_EXIT_NO_RESTART inside the same try, so the handler re-reads
+             # LEGACY_ACTIVE with pending and guard.operation both null: class V2_LEGACY_ACTIVE,
+             # and it publishes RECOVERY_REQUIRED.
+             "projection": ('guard/mode', 'guard/revision'),
+             "sources": ['V2_LEGACY_ACTIVE'], "target": ['V2_RECOVERY'],
+             "targets": ['V2_RECOVERY'],
+             "modes": ['LEGACY_ACTIVE'],
+             "pending_kinds": [None],
+             "operation": ['none']},
+    ],
+    WriteIntent.V2_LEGACY_MODE_PUBLISH: [
+            {"site": 4057, "fields": ['/guard/mode', '/guard/operation', '/guard/revision'],
+             # a C4 branch authorizes exactly the leaves its field signature
+             # names, so its projection IS that signature (leading slash stripped)
+             "projection": ('guard/mode', 'guard/operation', 'guard/revision'),
+             "sources": ['V2_RECOVERY', 'V2_ROLLOUT'], "target": ['V2_LEGACY_ACTIVE', 'V2_ROLLOUT'], "targets": ['V2_LEGACY_ACTIVE', 'V2_ROLLOUT'],
+             "modes": ['WRITE_BLOCKED'],
+             "pending_kinds": ['rollout', 'start', 'transfer'], "pending_stages": ['activation_pending', 'intent', 'rollback_post_write', 'rollback_pre_write', 'selected'],
+             "operation": ['bound']
+},
+            {"site": 4057, "fields": ['/guard/mode', '/guard/revision'],
+             # a C4 branch authorizes exactly the leaves its field signature
+             # names, so its projection IS that signature (leading slash stripped)
+             "projection": ('guard/mode', 'guard/revision'),
+             "sources": ['V2_LEGACY_PENDING', 'V2_ROLLOUT'], "target": ['V2_COMMITTED', 'V2_ROLLOUT'], "targets": ['V2_COMMITTED', 'V2_ROLLOUT'],
+             "modes": ['WRITE_BLOCKED'],
+             "pending_kinds": ['rollout', 'start', 'transfer'], "pending_stages": ['activation_pending', 'intent', 'rollback_post_write', 'rollback_pre_write', 'selected'],
+             "operation": ['none']
+},
+    ],
+    WriteIntent.V2_ROLLOUT_LAUNCH_READY: [
+            {"site": 4108, "fields": ['/guard/revision', '/pending/stage'],
+             # a C4 branch authorizes exactly the leaves its field signature
+             # names, so its projection IS that signature (leading slash stripped)
+             "projection": ('guard/revision', 'pending/stage'),
+             "sources": ['V2_ROLLOUT'], "target": ['V2_ROLLOUT'], "targets": ['V2_ROLLOUT'],
+             "modes": ['LEGACY_ACTIVE', 'V2_WRITABLE'],
+             "pending_kinds": ['rollout'], "pending_stages": ['activation_pending', 'rollback_post_write', 'rollback_pre_write'],
+             "operation": ['none']
+},
+    ],
+    WriteIntent.V2_TRANSFER_RESUME: [
+            {"site": 3691, "fields": ['/current', '/pending/stage'],
+             # a C4 branch authorizes exactly the leaves its field signature
+             # names, so its projection IS that signature (leading slash stripped)
+             "projection": ('current', 'pending/stage'),
+             "sources": ['V1'], "target": ['V1'], "targets": ['V1'],
+             "modes": [None],
+             "pending_kinds": ['transfer'], "pending_stages": ['intent', 'selected'],
+             "operation": ['none']
+},
+            {"site": 3712, "fields": ['/pending', '/release_floor'],
+             # a C4 branch authorizes exactly the leaves its field signature
+             # names, so its projection IS that signature (leading slash stripped)
+             "projection": ('pending', 'release_floor'),
+             "sources": ['V1'], "target": ['V1'], "targets": ['V1'],
+             "modes": [None],
+             "pending_kinds": ['transfer'], "pending_stages": ['intent', 'selected'],
+             "operation": ['none']
+             , "relationship": "release_floor_from_authoritative_target"},
+            {"site": 4149, "fields": ['/current', '/guard/revision', '/pending/stage'],
+             # a C4 branch authorizes exactly the leaves its field signature
+             # names, so its projection IS that signature (leading slash stripped)
+             "projection": ('current', 'guard/revision', 'pending/stage'),
+             "sources": ['V2_LEGACY_PENDING'], "target": ['V2_LEGACY_PENDING'], "targets": ['V2_LEGACY_PENDING'],
+             "modes": ['WRITE_BLOCKED'],
+             "pending_kinds": ['transfer'], "pending_stages": ['intent', 'selected'],
+             "operation": ['none']
+},
+            {"site": 3712, "fields": ['/pending'],
+             # V1 completion of a stop/uninstall pending: clear it, keep the
+             # current selection and leave the floor alone.
+             "projection": ('pending',),
+             "sources": ['V1'], "target": ['V1'], "targets": ['V1'],
+             "modes": [None],
+             "pending_kinds": ['start', 'stop', 'uninstall'],
+             "pending_stages": ['intent', 'selected', 'containment'],
+             "operation": ['none']},
+    ],
+    WriteIntent.V2_CONTROLLER_STORE_FLATTEN_BIND: [
+            {"site": 4049, "fields": ['/guard/operation'],
+             # a C4 branch authorizes exactly the leaves its field signature
+             # names, so its projection IS that signature (leading slash stripped)
+             "projection": ('guard/operation',),
+             "sources": ['V2_LEGACY_PENDING', 'V2_ROLLOUT'], "target": ['V2_RECOVERY', 'V2_ROLLOUT'], "targets": ['V2_RECOVERY', 'V2_ROLLOUT'],
+             "modes": ['WRITE_BLOCKED'],
+             "pending_kinds": ['rollout', 'start', 'transfer'], "pending_stages": ['activation_pending', 'intent', 'rollback_post_write', 'rollback_pre_write', 'selected'],
+             "operation": ['none']
+},
+    ],
+    WriteIntent.V2_NONROLLOUT_LAUNCH_COMPLETE: [
+            {"site": 4108, "fields": ['/pending'],
+             # a C4 branch authorizes exactly the leaves its field signature
+             # names, so its projection IS that signature (leading slash stripped)
+             "projection": ('pending',),
+             "sources": ['V2_COMMITTED', 'V2_LEGACY_ACTIVE', 'V2_LEGACY_PENDING'], "target": ['V2_BLOCKED', 'V2_COMMITTED', 'V2_LEGACY_ACTIVE'], "targets": ['V2_BLOCKED', 'V2_COMMITTED', 'V2_LEGACY_ACTIVE'],
+             "modes": ['LEGACY_ACTIVE', 'V2_WRITABLE'],
+             "pending_kinds": ['start', 'transfer'], "pending_stages": ['intent', 'selected'],
+             "operation": ['none']
+},
+    ],
+}
+
+#: `continue_v2_rollout` reaches one save site from several writing phases, so the
+#: intent is resolved from the phase the caller declared -- never from the guard
+#: mode, which a rollout's own stage machine may legitimately have moved.
+_ROLLOUT_PHASE_INTENTS = {
+    # The suppression phase itself returns through `_suppress_writers`, whose FIRST
+    # checkpoint call (the one that publishes `pending.stage = "writer_suppression_pending"`)
+    # carries V2_ROLLOUT_WRITER_SUPPRESSION explicitly; the later generic checkpoints of that
+    # same phase -- and every checkpoint not driven by a declared writing phase -- carry
+    # V2_WRITER_CHECKPOINT.  Neither intent is broadened: this mapping only names the entry
+    # for a caller that declares no other phase.
+    "suppress-writers": WriteIntent.V2_ROLLOUT_WRITER_SUPPRESSION,
+    "recover-cold": WriteIntent.V2_ROLLOUT_COLD_RECOVERED,
+    "migrate-controller-task": WriteIntent.V2_ROLLOUT_TASK_MIGRATED,
+    "activate": WriteIntent.V2_ROLLOUT_ACTIVATE,
+    "admit-first-write": WriteIntent.V2_ROLLOUT_FIRST_WRITE_ADMISSION,
+    "contain": WriteIntent.V2_ROLLOUT_CONTAIN,
+}
+
+
+def _rollout_intent(phase):
+    """The intent for one writing phase of `continue_v2_rollout`."""
+    try:
+        return _ROLLOUT_PHASE_INTENTS[phase]
+    except KeyError as exc:
+        raise InstallationError("ROLLOUT_PHASE_INTENT_UNKNOWN") from exc
+
+
+def classify_control_record(record):
+    """State class of an authoritative control record (or None when absent).
+
+    Ordering is load-bearing and frozen by the design authority:
+
+    * a `rollout` pending IS its own stage machine and is classified before the
+      ordinary V2 mode test, so a mode change cannot move a rollout's class;
+    * a bound ``guard.operation`` is the recovery classification, whatever the
+      mode says, which is exactly what makes the flatten two-write transaction
+      legible: BIND lands in V2_RECOVERY and RELEASE is judged from there;
+    * pristine V3 is decided from the generation MEMBERS, never from the
+      ``current_generation`` container, which is present-with-nulls when pristine.
+    """
+    if record is None:
+        return "ABSENT"
+    version = record.get("version")
+    if version == VERSION_V3:
+        current = record.get("current_generation")
+        guard = record.get("guard") or {}
+        authority_bearing = (
+            not isinstance(current, dict)
+            or current.get("installed_generation_id") is not None
+            or current.get("active_generation_id") is not None
+            or record.get("accepted_baseline") is not None
+            or record.get("rollback_target") is not None
+            or record.get("pending") is not None
+            or guard.get("mode") in ("V2_WRITABLE", "RECOVERY_REQUIRED", "V3_WRITABLE")
+            or guard.get("generation") is not None
+            or guard.get("operation") is not None)
+        return "V3_AUTHORITY_BEARING" if authority_bearing else "V3_PRISTINE"
+    if version == VERSION:
+        return "V1" if record.get("current") is not None else "V1_UNINSTALLED"
+    if version != VERSION_V2:
+        return "V2_UNREACHABLE_GUARD"
+    guard = record.get("guard") or {}
+    mode = guard.get("mode")
+    pending = record.get("pending")
+    kind = pending.get("kind") if isinstance(pending, dict) else None
+    if kind == "rollout":
+        return "V2_ROLLOUT"
+    if mode == "RECOVERY_REQUIRED" or guard.get("operation") is not None:
+        return "V2_RECOVERY"
+    if mode == "WRITE_BLOCKED":
+        return "V2_LEGACY_PENDING" if pending is not None else "V2_BLOCKED"
+    if mode == "V2_WRITABLE":
+        return "V2_UNINSTALLED" if record.get("current") is None else "V2_COMMITTED"
+    if mode == "LEGACY_ACTIVE":
+        return "V2_LEGACY_ACTIVE"
+    return "V2_UNREACHABLE_GUARD"
+
+
+def _canonical_record_bytes(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+class _AbsentLeaf(object):
+    __slots__ = ()
+
+    def __repr__(self):
+        return "<absent>"
+
+
+#: Sentinel for "this path does not exist in that record".  It must be bound before the
+#: diff helpers below run, so it is defined here rather than next to them.
+_ABSENT_LEAF = _AbsentLeaf()
+
+#: The FROZEN field vocabulary of the C4 branch rules: every mutation_steps atom the frozen
+#: rows declare.  Branch SELECTION speaks exactly these atoms, so a path outside the vocabulary
+#: can never select a branch.
+_C4_FIELD_ATOMS = frozenset((
+    "owner_sid", "version", "current", "pending", "release_floor",
+    "/guard/mode", "/guard/revision", "/guard/operation", "/guard/generation",
+    "/guard/production", "/guard/controller",
+    "/pending/stage", "/pending/kind", "/pending/target", "/pending/retirement",
+))
+#: Atomic containers: reported ONCE when their content changes, which is what makes a
+#: whole-subtree replacement (current re-pointed, pending.target swapped) and an array
+#: length change single fields rather than a list of leaves.
+_C4_CONTAINER_ATOMS = frozenset((
+    "current", "release_floor",
+    "/guard/operation", "/guard/generation", "/guard/production", "/guard/controller",
+    "/pending/target", "/pending/retirement",
+))
+#: Pass-through containers: the container itself is a field when it appears or disappears
+#: (pending cleared), AND its changed children are named independently (pending/stage),
+#: because the frozen rows use both atoms.
+_C4_PASSTHROUGH_ATOMS = frozenset(("pending", "guard"))
+
+
+def _same_value(before, after):
+    """TYPED value equality for the delta layer.  Never Python's bare `==`.
+
+    `1 == True` and `1 == 1.0` are True in Python, but the serializer writes different bytes for
+    them (`1` vs `true` vs `1.0`), so a type-only change is a REAL mutation of the persisted
+    record.  Comparing with `==` made the policy see "no change", authorize the write, and hand the
+    reader a record it refuses.
+
+    Scalars must match in both TYPE and value.  Containers are compared recursively, so a type-only
+    change nested inside a dict or an array element is still a mutation -- an important detail,
+    because the field-granularity layer compares whole sub-containers at once.
+    """
+    if before is after:
+        return True
+    if isinstance(before, bool) != isinstance(after, bool):
+        return False
+    if isinstance(before, dict) and isinstance(after, dict):
+        if set(before) != set(after):
+            return False
+        return all(_same_value(before[key], after[key]) for key in before)
+    if isinstance(before, list) and isinstance(after, list):
+        return len(before) == len(after) and all(
+            _same_value(left, right) for left, right in zip(before, after))
+    if type(before) is not type(after):
+        return False
+    if type(before) is float:
+        # `-0.0 == 0.0` is True in Python, but the serializer writes `-0.0` and `0.0`: the sign of
+        # zero is a REAL mutation of the persisted record, exactly like a type change.  NaN stays
+        # the deliberate one-sided case -- `nan == nan` is False, so it is reported as a mutation,
+        # and a reported mutation can only refuse a write.
+        return before == after and str(before) == str(after)
+    return before == after
+
+
+def _record_leaves(value, prefix=""):
+    """Flatten a record to {path: leaf} so a mutation can be diffed path by path.
+
+    Containers are recursed; every non-container is a leaf.  A LIST records each element
+    under its own index (`/...[]/0`, `/...[]/1`, ...) and records the list itself as a leaf
+    only when it is EMPTY, so a length change is expressed as a change of the list node while
+    an equal-length change is expressed per element.  Collapsing every element into one `[]`
+    key would make a change to element 0 and a change to element 1 indistinguishable, and
+    would hide a pure length change completely.
+    """
+    leaves = {}
+    if isinstance(value, dict) and value:
+        for key in value:
+            leaves.update(_record_leaves(value[key], "%s/%s" % (prefix, key)))
+    elif isinstance(value, list) and value:
+        for index, item in enumerate(value):
+            leaves.update(_record_leaves(item, "%s[]/%d" % (prefix, index)))
+    else:
+        leaves[prefix or "/"] = value
+    return leaves
+
+
+def _changed_paths(current, proposed):
+    """LEAF paths whose value differs between two control records.
+
+    This is the finest granularity and is what the projection check consumes, so a branch can
+    only authorize the exact leaves it names.  The walk is structural:
+
+      * a container is compared per child;
+      * an equal-length LIST is compared ELEMENT-WISE, so a change to element 0 and a change to
+        element 1 are different paths (/x[]/0 vs /x[]/1);
+      * a LENGTH change is a change of the list NODE itself (/x), so it can never be confused
+        with an element change and can never hide behind one.
+
+    Collapsing every element into a single [] key -- the pre-C4 behaviour -- made the first
+    and second indistinguishable and hid the third completely.
+    """
+    changed = set()
+
+    def walk(before, after, path):
+        if isinstance(before, dict) and isinstance(after, dict):
+            for key in set(before) | set(after):
+                walk(before.get(key, _ABSENT_LEAF), after.get(key, _ABSENT_LEAF),
+                     "%s/%s" % (path, key))
+            return
+        if isinstance(before, list) and isinstance(after, list):
+            if len(before) != len(after):
+                changed.add(path or "/")
+                return
+            for index, (left, right) in enumerate(zip(before, after)):
+                walk(left, right, "%s[]/%d" % (path, index))
+            return
+        if not _same_value(before, after):
+            changed.add(path or "/")
+
+    walk(current, proposed, "")
+    return changed
+
+
+def _changed_fields(current, proposed):
+    """Changed paths at the FROZEN C4 FIELD GRANULARITY.
+
+    The frozen rows declare each branch's mutation set in this vocabulary, so branch SELECTION
+    must speak it too.  Three rules produce it:
+
+      * a pass-through container (`pending`, `guard`) that appears or disappears is reported by
+        its own name, and its changed children are reported independently (`pending/stage`);
+      * an atomic container (`current`, `release_floor`, `guard.operation`, `pending.target`)
+        is reported ONCE when its content changes;
+      * anything else is reported by its own name.
+
+    Projections stay at leaf granularity, which is strictly narrower, so this never widens what
+    a branch may write.
+    """
+    current = current or {}
+    proposed = proposed or {}
+    changed = set()
+    for key in set(current) | set(proposed):
+        before = current.get(key, _ABSENT_LEAF)
+        after = proposed.get(key, _ABSENT_LEAF)
+        if _same_value(before, after):
+            continue
+        if not (isinstance(before, dict) and isinstance(after, dict)):
+            changed.add("/" + key)
+            continue
+        if key in _C4_PASSTHROUGH_ATOMS:
+            if before is _ABSENT_LEAF or after is _ABSENT_LEAF:
+                changed.add("/" + key)
+            for sub in set(before) | set(after):
+                left = before.get(sub, _ABSENT_LEAF)
+                right = after.get(sub, _ABSENT_LEAF)
+                if _same_value(left, right):
+                    continue
+                atom = "/%s/%s" % (key, sub)
+                changed.add(atom if atom in _C4_FIELD_ATOMS else "/" + key)
+        else:
+            # every other container (atomic, or outside the vocabulary) is one field
+            changed.add("/" + key)
+    return changed
+
+
+def _branch_projection(branch):
+    """The leaf paths this branch may write, whichever shape it declares them in.
+
+    A carried-over branch declares a `projection`; a C4 branch declares a `fields` signature
+    (with a leading slash) that IS its projection.  A branch declaring neither projects
+    nothing, so the projection check refuses every change rather than waving it through.
+    """
+    projection = branch.get("projection")
+    if projection is not None:
+        return projection
+    return tuple(str(path).lstrip("/") for path in (branch.get("fields") or ()))
+
+
+def _path_is_authorized(path, projection):
+    """True when `path` lies inside one of the branch's authorized projections.
+
+    A projection naming an array element path (`.../cohort[]`) also authorizes the bare
+    subtree, because a length change is reported at the list node.
+    """
+    for allowed in projection:
+        if path == "/" + allowed or path.startswith("/" + allowed + "/"):
+            return True
+        if allowed.endswith("[]") and path.startswith("/" + allowed[:-2]):
+            return True
+    return False
+
+
+#: A version family and its "no current selection" sibling are the SAME authority
+#: shape with respect to write permission: `V1_UNINSTALLED` is simply a V1 record whose
+#: `current` is null, which is exactly what a first installation leaves behind.  An
+#: intent that names one therefore accepts both, and never a different version.
+_SOURCE_FAMILY = {
+    # ONLY the V1 family is merged: an absent or uninstalled V1 record and an installed V1 record
+    # are the same authority shape with respect to write permission.  The V2 entries that used to
+    # live here merged V2_LEGACY_PENDING with the write-barren V2_UNINSTALLED exit state and were
+    # removed by C4_FINAL_AUTHORITY_DRIFT_CLOSURE_OVERLAY: a branch naming V2_LEGACY_PENDING now
+    # serves only V2_LEGACY_PENDING unless it names another source explicitly.
+    "V1": ("V1", "V1_UNINSTALLED"),
+    "V1_UNINSTALLED": ("V1", "V1_UNINSTALLED"),
+}
+
+
+def _source_classes(sources):
+    expanded = []
+    for name in sources:
+        for member in _SOURCE_FAMILY.get(name, (name,)):
+            if member not in expanded:
+                expanded.append(member)
+    return tuple(expanded)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def authorize_control_write(intent, authoritative_record, proposed_record):
+    """The central C2B transition policy.  Pure: no I/O, deny by default.
+
+    Returns None when the write is authorized and raises InstallationError with a closed
+    reason code otherwise.  The authoritative record is the one the caller read INSIDE the
+    sanctioned write path under its own lock; a caller-held snapshot is never accepted as
+    authority.
+
+    The decision unit is the EXACT BRANCH, not the intent: `_WRITE_INTENT_POLICY[intent]` is a
+    list of branches, each with its own changed-field signature, projection and authoritative
+    pins.  Field authority therefore belongs to (intent, exact branch), and the union of a
+    multi-branch intent's projections is never an authority.
+    """
+    # P0 -- the intent must be a member of the CLOSED runtime type.  A bare string is not
+    # a member even when its text matches: WriteIntent.__eq__ compares by identity, so
+    # `intent="V2_TRANSFER_RESUME"` reaches this branch and is refused with the closed
+    # unknown-intent reason instead of being accepted because the text looked right.
+    if not isinstance(intent, WriteIntent) or intent not in RUNTIME_WRITE_INTENTS:
+        raise InstallationError("WRITE_INTENT_UNKNOWN")
+    branches = _WRITE_INTENT_POLICY[intent]
+    if not branches or not branches[0]["sources"]:
+        # reserved-denied: present in the enum so the frozen rollback writers are
+        # annotated, but C2B never authorizes the rollback lifecycle.
+        raise InstallationError("WRITE_INTENT_RESERVED_DENIED")
+
+    current_class = classify_control_record(authoritative_record)
+    next_class = classify_control_record(proposed_record)
+
+    # P1/P2 -- the AUTHORITATIVE control version is decided first.  No C2B intent serves a V3
+    # record, and the old authority gave that refusal its own closed reason code, so it must
+    # be reached BEFORE the proposal validators: otherwise a V3-shaped proposal is refused as
+    # an invalid record and the version reason is lost.
+    if current_class in ("V3_PRISTINE", "V3_AUTHORITY_BEARING") and \
+            not any("V3_PRISTINE" in branch["sources"] or "V3_AUTHORITY_BEARING" in branch["sources"]
+                    for branch in branches):
+        raise InstallationError("WRITE_INTENT_NOT_PERMITTED_FOR_CONTROL_VERSION")
+
+    # P3 -- the proposal must pass the version-specific reader validator.  This runs before
+    # branch selection so an invalid proposal is refused as an invalid proposal, never as a
+    # policy denial that happens to be caused by its broken shape.
+    next_version = proposed_record.get("version")
+    if next_version == VERSION_V2:
+        if "guard" in proposed_record:
+            validate_guard(proposed_record)
+        pending = proposed_record.get("pending")
+        if isinstance(pending, dict) and pending.get("kind") == "rollout":
+            validate_rollout(pending)
+    elif next_version == VERSION_V3:
+        validate_pristine_v3_control_record(proposed_record)
+    elif next_version != VERSION:
+        raise InstallationError("WRITE_INTENT_NEXT_RECORD_INVALID")
+
+    # P3b -- the AUTHORITATIVE record is validated with the same pure validators.  It was
+    # written by a previous sanctioned write, so a record that fails here is a corrupt or
+    # unknown-shape control record: refuse rather than reason about it.
+    if authoritative_record is not None:
+        current_version = authoritative_record.get("version")
+        if current_version == VERSION_V2:
+            if "guard" in authoritative_record:
+                validate_guard(authoritative_record)
+            current_pending = authoritative_record.get("pending")
+            if isinstance(current_pending, dict) and current_pending.get("kind") == "rollout":
+                validate_rollout(current_pending)
+        elif current_version == VERSION_V3:
+            validate_pristine_v3_control_record(authoritative_record)
+        elif current_version != VERSION:
+            raise InstallationError("WRITE_INTENT_AUTHORITATIVE_RECORD_INVALID")
+
+    changed = _changed_paths(authoritative_record, proposed_record)
+    changed_fields = _changed_fields(authoritative_record, proposed_record)
+
+    # P6 -- exact branch selection.  A branch matches when the authoritative class is one it
+    # serves, the proposal lands on a class it declares, EVERY authoritative discriminator pin
+    # holds, and the changed-leaf signature is exactly the branch's.  Exactly one branch of the
+    # intent must match: field authority belongs to (intent, exact branch), so the union of a
+    # multi-branch intent's projections is never an authority and two matching branches are a
+    # policy defect, not a permission.
+    matched = [branch for branch in branches
+               if _branch_matches(branch, authoritative_record, proposed_record,
+                                  current_class, next_class, changed_fields)]
+    if not matched:
+        # A V3 record is refused as a VERSION problem, not as an unsatisfied precondition: no
+        # C2B intent serves the V3 control version, and the old authority gave that reason its
+        # own code.  Consumers match these codes exactly, so the distinction is preserved.
+        if current_class in ("V3_PRISTINE", "V3_AUTHORITY_BEARING"):
+            raise InstallationError("WRITE_INTENT_NOT_PERMITTED_FOR_CONTROL_VERSION")
+        raise InstallationError("WRITE_INTENT_STATE_PRECONDITION_UNSATISFIED")
+    if len(matched) > 1:
+        raise InstallationError("WRITE_INTENT_BRANCH_AMBIGUOUS")
+    branch = matched[0]
+
+    # P4/P5 -- the target version is DERIVED from the branch table, never read out of a
+    # caller-chosen proposal, and only declared migration edges may move it.
+    current_version = authoritative_record.get("version") if authoritative_record else None
+    if "ABSENT" in branch["sources"]:
+        # F4: an ABSENT control root may only be bootstrapped as V1.  F9's generation fuse below
+        # is a SEPARATE rule and stays independent: it refuses minting generation AUTHORITY, while
+        # this refuses creating a V2 record at all -- even one that carries no generation fields,
+        # which is exactly the shape the bootstrap token used to smuggle through.  Bootstrap fuse
+        # (a), which forbids any change over an EXISTING record, does not run when the
+        # authoritative record is absent, so this check is what governs that case.
+        if current_class == "ABSENT" and next_version != VERSION:
+            raise InstallationError("WRITE_INTENT_CANNOT_CHANGE_CONTROL_VERSION")
+        if next_version not in (VERSION, VERSION_V2):
+            raise InstallationError("WRITE_INTENT_CANNOT_CHANGE_CONTROL_VERSION")
+    elif intent in (WriteIntent.V1_TO_V2_GUARD_ESTABLISH, WriteIntent.V2_ROLLOUT_PREPARE):
+        if next_version != VERSION_V2 or current_version != VERSION:
+            raise InstallationError("WRITE_INTENT_ILLEGAL_VERSION_EDGE")
+    elif intent == WriteIntent.V2_TO_PRISTINE_V3_MIGRATION:
+        if next_version != VERSION_V3 or current_version != VERSION_V2:
+            raise InstallationError("WRITE_INTENT_ILLEGAL_VERSION_EDGE")
+    else:
+        if next_version != current_version:
+            raise InstallationError("WRITE_INTENT_CANNOT_CHANGE_CONTROL_VERSION")
+        if next_version == VERSION_V3:
+            raise InstallationError("WRITE_INTENT_NOT_PERMITTED_FOR_CONTROL_VERSION")
+
+    # Bootstrap generation fuse (b): the creation token may create a RECORD, never a
+    # GENERATION.  Hoisted out of the `current_class != "ABSENT"` block on purpose: on a fresh
+    # root the authoritative record is None, so a fuse that lives inside that block cannot
+    # hold exactly where it matters most.
+    if intent == WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH:
+        proposed_guard = proposed_record.get("guard")
+        generated = (proposed_record.get("version") == VERSION_V3
+                     or (isinstance(proposed_guard, dict)
+                         and proposed_guard.get("generation") is not None)
+                     or proposed_record.get("current_generation") is not None
+                     or proposed_record.get("accepted_baseline") is not None
+                     or proposed_record.get("rollback_target") is not None)
+        if generated:
+            raise InstallationError("WRITE_INTENT_NOT_PERMITTED_FOR_CONTROL_VERSION")
+
+    if current_class != "ABSENT":
+        if proposed_record.get("owner_sid") != authoritative_record.get("owner_sid"):
+            raise InstallationError("WRITE_INTENT_FIELD_FROZEN")
+        current_guard = authoritative_record.get("guard")
+        if isinstance(current_guard, dict):
+            next_guard = proposed_record.get("guard")
+            if not isinstance(next_guard, dict) or \
+                    next_guard.get("production") != current_guard.get("production"):
+                raise InstallationError("WRITE_INTENT_FIELD_FROZEN")
+
+        # The release floor is FROZEN for every branch that does not name it; the ONE branch
+        # that may move it (V2_TRANSFER_RESUME V1 completion) is then checked against the
+        # AUTHORITATIVE pending target -- never against the proposal's own `current`, which a
+        # caller controls.  A branch names the field in `fields` (C4 shape) or in `projection`
+        # (carried-over shape), so both spellings are honoured and a branch naming neither
+        # keeps the blanket freeze.
+        before_floor = authoritative_record.get("release_floor")
+        after_floor = proposed_record.get("release_floor")
+        if branch.get("relationship") == "release_floor_from_authoritative_target":
+            _check_release_floor_relationship(
+                authoritative_record, proposed_record, current_class)
+        elif after_floor != before_floor:
+            raise InstallationError("WRITE_INTENT_MUTATION_OUTSIDE_AUTHORITY")
+
+        before_revision = (current_guard or {}).get("revision")
+        after_revision = (proposed_record.get("guard") or {}).get("revision")
+        if before_revision != after_revision:
+            if before_revision is None and type(after_revision) is int:
+                # The guard APPEARED (V1 -> V2 guard establishment): the schema migration
+                # itself, not a revision bump.
+                pass
+            elif (type(before_revision) is not int or type(after_revision) is not int
+                    or after_revision != before_revision + 1):
+                raise InstallationError("WRITE_INTENT_MUTATION_OUTSIDE_AUTHORITY")
+
+        # Bootstrap fuse (a): over an EXISTING record the creation token may only reproduce
+        # the authoritative bytes verbatim, so it can never become a general mutation
+        # authority.  Fuse (b) is hoisted above because it must also hold with no predecessor.
+        if intent == WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH and changed:
+            raise InstallationError("WRITE_INTENT_MUTATION_OUTSIDE_AUTHORITY")
+
+        for path in sorted(changed):
+            if not _path_is_authorized(path, _branch_projection(branch)):
+                # The offending path rides a SEPARATE closed reason code so a denial names
+                # the field it refused without changing the general code consumers match.
+                raise InstallationError(
+                    "WRITE_INTENT_MUTATION_OUTSIDE_AUTHORITY_FIELD:%s" % path.lstrip("/"))
+
+    # P7 (cont.) -- the resulting state class must be exactly the class this branch declares.
+    allowed_targets = _branch_targets(branch)
+    if allowed_targets and next_class not in allowed_targets:
+        raise InstallationError("WRITE_INTENT_STATE_PRECONDITION_UNSATISFIED")
+
+
+def _branch_targets(branch):
+    """The outcome classes this branch declares, as a tuple of names (empty = unconstrained).
+
+    A C4 branch spells its outcome SET as 	arget/	argets -- a LIST; a carried-over branch
+    spells one outcome, possibly a tuple or None.  One canonical reader keeps branch selection
+    and the post-match outcome check from disagreeing about the same branch.
+    """
+    raw = branch.get("target")
+    if raw is None:
+        raw = branch.get("targets")
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        return tuple(raw)
+    return (raw,)
+
+
+def _branch_matches(branch, authoritative_record, proposed_record, current_class, next_class,
+                    changed):
+    """True when a write matches this exact branch.  Pure; no I/O, no caller state."""
+    if current_class not in _source_classes(branch["sources"]):
+        return False
+    if branch.get("target_from_source"):
+        target = (current_class,)
+    else:
+        target = _branch_targets(branch)
+    if target:
+        if next_class not in target:
+            return False
+    if branch.get("whole_record"):
+        if current_class != "ABSENT" and changed:
+            return False
+    if branch.get("fields") is not None and set(changed) != set(branch["fields"]):
+        return False
+    guard = (authoritative_record or {}).get("guard") or {}
+    pending = (authoritative_record or {}).get("pending")
+    kind = pending.get("kind") if isinstance(pending, dict) else None
+    stage = pending.get("stage") if isinstance(pending, dict) else None
+    if branch.get("modes") is not None and guard.get("mode") not in branch["modes"]:
+        return False
+    if branch.get("pending_kinds") is not None and kind not in branch["pending_kinds"]:
+        return False
+    if branch.get("pending_stages") is not None and stage not in branch["pending_stages"]:
+        return False
+    if branch.get("operation") is not None:
+        bound = "bound" if guard.get("operation") is not None else "none"
+        if bound not in branch["operation"]:
+            return False
+    relationship = branch.get("relationship")
+    if relationship == "release_floor_from_authoritative_target":
+        return _release_floor_relationship_ok(authoritative_record, proposed_record,
+                                              current_class)
+    return True
+
+
+def _branch_may_touch(branch, path):
+    """True when the branch names `path` as a field it may write.
+
+    A C4 branch declares its field signature in `fields` (leading slash) and repeats it as the
+    leaf `projection`; a carried-over branch declares only a `projection`.  Both shapes are
+    accepted here so the caller never has to guess which one is present.
+    """
+    fields = branch.get("fields")
+    if fields and ("/" + path) in fields:
+        return True
+    return path in (branch.get("projection") or ())
+
+
+def _authoritative_pending_target(authoritative_record):
+    """The target selection of the AUTHORITATIVE pending transfer, or None."""
+    pending = (authoritative_record or {}).get("pending")
+    if not isinstance(pending, dict):
+        return None
+    if pending.get("kind") != "transfer" or pending.get("stage") != "selected":
+        return None
+    target = pending.get("target")
+    return target if isinstance(target, dict) else None
+
+
+def _release_floor_relationship_ok(authoritative_record, proposed_record, current_class):
+    """The exact release-floor contract: target > before, and the floor lands ON the target.
+
+    `proposed.release_floor == authoritative.pending.target.release_order` is MANDATORY; what
+    is refused is a target that does not advance the floor, a proposed floor that is not the
+    authoritative target's release order, any non-int (a bool is an int subclass and is
+    refused explicitly), and any proposal that does not commit the authoritative target.
+    """
+    target = _authoritative_pending_target(authoritative_record)
+    if target is None:
+        return False
+    before = (authoritative_record or {}).get("release_floor")
+    after = proposed_record.get("release_floor")
+    order = target.get("release_order")
+    for value in (before, after, order):
+        if type(value) is not int:
+            return False
+    if order <= before:
+        return False
+    if after != order:
+        return False
+    if proposed_record.get("current") != target:
+        return False
+    if proposed_record.get("pending") is not None:
+        return False
+    if current_class not in ("V1", "V1_UNINSTALLED"):
+        return False
+    return True
+
+
+def _check_release_floor_relationship(authoritative_record, proposed_record, current_class):
+    if not _release_floor_relationship_ok(authoritative_record, proposed_record, current_class):
+        raise InstallationError("WRITE_INTENT_RELEASE_FLOOR_CONTRACT")
+
 class Installation:
     def __init__(self, control_root=None, *, scheduler=None):
         self.root = Path(control_root or default_control_root())
@@ -1461,7 +2834,7 @@ class Installation:
                     "tunnel": copy.deepcopy(tunnel)}}
             validate_rollout(record["pending"])
             validate_guard(record)
-            self.save(record)
+            self.save(record, intent=WriteIntent.V2_ROLLOUT_PREPARE)
         return {"status": "GUARD_PREPARED", "operation_id": operation_id,
             "application_start": False, "task_mutation": False}
 
@@ -1750,7 +3123,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     raise InstallationError("ROLLBACK_RECOVERY_BINDING_REQUIRED")
                 guard["mode"] = "WRITE_BLOCKED"
                 guard["revision"] += 1
-                self.save(record)
+                self.save(record, intent=WriteIntent.V2_ROLLBACK_EXECUTE)
             with self.store_exclusive(record) as lock:
                 prepared_window = pending["stage"] == "rollback_prepared"
                 try:
@@ -1796,7 +3169,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                         "expected_after_sha256": artifacts.digest_bytes(payload), "expected_physical_class": maintenance.PURE_LEGACY}
                     guard["operation"] = operation
                     guard["revision"] += 1
-                    self.save(record)
+                    self.save(record, intent=WriteIntent.V2_ROLLBACK_EXECUTE)
                     maintenance.replace_flattened(path, before=before, payload=payload, operation=operation, retained_lock=lock)
                     flattened = maintenance.observe_store(path)
                     self._real_old_gate(old, payload)
@@ -1811,11 +3184,11 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 record["current"] = copy.deepcopy(old)
                 guard["mode"] = "LEGACY_ACTIVE"
                 guard["revision"] += 1
-                self.save(record)
+                self.save(record, intent=WriteIntent.V2_ROLLBACK_EXECUTE)
         except Exception:
             guard["mode"] = "RECOVERY_REQUIRED"
             guard["revision"] += 1
-            self.save(record)
+            self.save(record, intent=WriteIntent.V2_ROLLBACK_EXECUTE)
             raise
         controller = guard["controller"]
         self.scheduler.enable(controller["task_name"], controller["task_identity"], True)
@@ -1873,7 +3246,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 pending["stage"] = "rollback_post_write"
                 guard["operation"] = operation
                 guard["revision"] += 1
-                self.save(record)
+                self.save(record, intent=WriteIntent.V2_ROLLBACK_PREPARE)
                 if self.read()["guard"]["operation"] != operation:
                     raise InstallationError("DURABLE_OPERATION_BINDING_REQUIRED")
                 if before["sha256"] != expected:
@@ -1898,7 +3271,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 pending["stage"] = "rollback_prepared"
                 guard["mode"] = "WRITE_BLOCKED"
                 guard["revision"] += 1
-                self.save(record)
+                self.save(record, intent=WriteIntent.V2_ROLLBACK_PREPARE)
                 if self.read() != record:
                     raise InstallationError("ROLLBACK_PREPARED_STATE_NOT_DURABLE")
         except Exception:
@@ -1906,7 +3279,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             # denying every later Candidate Store mutation.
             guard["mode"] = "RECOVERY_REQUIRED"
             guard["revision"] += 1
-            self.save(record)
+            self.save(record, intent=WriteIntent.V2_ROLLBACK_PREPARE)
             raise
         return self._rollback_prepared_report(record)
 
@@ -1966,10 +3339,20 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         except ValueError as exc:
             raise InstallationError(str(exc)) from exc
 
-    def _writer_checkpoint(self, record):
+    def _writer_checkpoint(self, record, *, intent=None):
+        """One durable writer-cohort checkpoint.
+
+        The intent is supplied by the caller when the checkpoint IS the persistence point of
+        a declared writing phase, and defaults to the generic V2_WRITER_CHECKPOINT otherwise.
+        The suppression phase's FIRST checkpoint -- the one publishing
+        `pending.stage = "writer_suppression_pending"` -- therefore carries
+        V2_ROLLOUT_WRITER_SUPPRESSION, while its later checkpoints and every other checkpoint
+        stay generic.  No default widening: the parameter only ever names the exact mutation
+        this call performs.
+        """
         record["guard"]["revision"] += 1
         validate_rollout(record["pending"])
-        self.save(record)
+        self.save(record, intent=intent or WriteIntent.V2_WRITER_CHECKPOINT)
 
     def _writer_exit_observed(self, declaration):
         expected = declaration["identity"]
@@ -2006,7 +3389,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 "signature": writers.signature(declarations),
                 "members": [{"declaration": declaration, "outcome": "PLANNED"} for declaration in declarations]}
             pending["stage"] = "writer_suppression_pending"
-            self._writer_checkpoint(record)
+            # The FIRST checkpoint of the suppression phase is this phase's authoritative
+            # persistence point: it is the write that publishes the suppression stage and the
+            # freshly planned writer cohort.  Later checkpoints in this method are generic.
+            self._writer_checkpoint(record, intent=WriteIntent.V2_ROLLOUT_WRITER_SUPPRESSION)
         else:
             writers.validate_state(state, {"rollout": _writer_binding(pending), "controller": guard["controller"]})
 
@@ -2197,7 +3583,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                         details["boot_after"] = boot
                         pending["stage"] = "cold_recovered"
                         guard["revision"] += 1
-                        self.save(record)
+                        self.save(record, intent=_rollout_intent(phase))
                 finally:
                     owner.release()
                 return {"status": "COLD_RECOVERED", "application_start": False, "store": token}
@@ -2242,7 +3628,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     selection["task_identity"] = details["task_target"]
                 pending["stage"] = "controller_task_migrated"
                 guard["revision"] += 1
-                self.save(record)
+                self.save(record, intent=_rollout_intent(phase))
                 return {"status": "CONTROLLER_TASK_MIGRATED", "effect_classification": effect, "enabled": False}
             if phase == "activate":
                 self._assert_no_runtime_owner()
@@ -2276,7 +3662,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     guard["mode"] = "V2_WRITABLE"
                     pending["stage"] = "activation_pending"
                     guard["revision"] += 1
-                    self.save(record)
+                    self.save(record, intent=_rollout_intent(phase))
             elif phase == "admit-first-write":
                 if (not artifacts.valid_digest(request_fingerprint)
                         or self.observe_v2(record)["status"] != "RUNNING"
@@ -2293,13 +3679,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                         "receipt_id": None, "before_store_token": token}
                     pending["stage"] = "first_write_admission_open"
                     guard["revision"] += 1
-                    self.save(record)
+                    self.save(record, intent=_rollout_intent(phase))
                 return {"status": "FIRST_WRITE_ADMISSION_OPEN", "receipt_submitted": False, "before_store_token": token}
             elif phase == "contain":
                 guard["mode"] = "WRITE_BLOCKED"
                 pending["stage"] = "containment"
                 guard["revision"] += 1
-                self.save(record)
+                self.save(record, intent=_rollout_intent(phase))
                 self._quiesce_successor_carriers(record)
                 controller = guard["controller"]
                 self.scheduler.enable(controller["task_name"], controller["task_identity"], False)
@@ -2414,6 +3800,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     validate_process(legacy["process"])
                 else:
                     raise InstallationError("CONTROL_RETIREMENT_INVALID")
+        # the shared structural rule set -- the writer applies exactly this before it persists
+        validate_control_record_structure(record)
         if (record["version"] == VERSION and record["current"] is not None and pending is None
                 and record["release_floor"] != record["current"]["release_order"]):
             raise InstallationError("CONTROL_RELEASE_FLOOR_CONFLICT")
@@ -2481,7 +3869,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 finally:
                     lock.release()
 
-    def save(self, value, *, expected_control_sha256=None):
+    def save(self, value, *, intent, expected_control_sha256=None):
         """The SOLE sanctioned writer of the authoritative control record.
 
         Asserts, rather than assumes, that this execution context owns the
@@ -2495,6 +3883,24 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         on the RAW BYTES of the on-disk record: two distinct byte images can share
         one guard.revision, so revision equality must never authorize a write.
         `guard.revision` is not a content commitment; the digest is.
+
+        `intent` is a MANDATORY keyword naming the exact mutation being performed.
+        The check order is frozen by the C2B design authority and must not be
+        rearranged -- each step has its own reviewed reason code:
+
+            LOCK -> CAS -> POLICY -> VALIDATE -> WRITE -> READBACK
+
+        The policy is evaluated against the AUTHORITATIVE record re-read here,
+        under this context's own lock.  A caller-held snapshot is never authority:
+        a writer is free to build `value` from a stale read, and the policy will
+        judge the difference against what is actually on disk.
+
+        VALIDATE is the TARGET-SIDE gate and a separate decision from authorization:
+        the structural rule set the reader applies (`validate_control_record_structure`)
+        is applied to the exact record this call is about to commit, and to the
+        authoritative pre-state.  A sanctioned writer must never persist a record the
+        reader refuses on the very next read, and must never silently launder a
+        pre-state the reader refuses into a legal one by clearing its defect.
         """
         if _owned_control_lock(self.root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
@@ -2507,6 +3913,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if not artifacts.valid_digest(expected_control_sha256) \
                     or current != expected_control_sha256:
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
+        # Authoritative pre-state: read the record from disk, not from the caller.
+        authoritative = read_record(path)
+        authorize_control_write(intent, authoritative, value)
+        # VALIDATE -- target-side, after authorization and before the durable commit.
+        if authoritative is not None:
+            validate_control_record_structure(authoritative)
+        validate_control_record_structure(value)
         # Exact bytes this write must produce: the same recipe atomic_record uses.
         intended = json.dumps(value, ensure_ascii=False, sort_keys=True,
                               separators=(",", ":")).encode("utf-8") + b"\n"
@@ -2518,10 +3931,11 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("CONTROL_RECORD_READBACK_MISMATCH")
         return written
 
-    def save_binding(self, value, *, expected_control_sha256):
+    def save_binding(self, value, *, intent, expected_control_sha256):
         """Compare-and-swap write.  Delegates to `save()` so the control record
-        has exactly ONE persistence path; it no longer persists directly."""
-        return self.save(value, expected_control_sha256=expected_control_sha256)
+        has exactly ONE persistence path; it no longer persists directly, and it
+        carries its own mandatory intent rather than inheriting one."""
+        return self.save(value, intent=intent, expected_control_sha256=expected_control_sha256)
 
     def migrate_v3_state(self, *, expected_control_sha256, operation_id=None):
         """Explicit one-shot V2 -> pristine V3 control-schema migration.
@@ -2598,7 +4012,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             migrated["guard"] = migrated_guard
             validate_pristine_v3_control_record(migrated)
             new_bytes = self.save_binding(
-                migrated, expected_control_sha256=expected_control_sha256)
+                migrated, intent=WriteIntent.V2_TO_PRISTINE_V3_MIGRATION,
+                expected_control_sha256=expected_control_sha256)
             reread = self.read()
             if reread is None or reread["version"] != VERSION_V3:
                 raise InstallationError("MIGRATION_READBACK_INVALID")
@@ -2628,7 +4043,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 "production": production_binding(record["current"]), "mode": "WRITE_BLOCKED",
                 "revision": 1, "operation": None}
             validate_guard(record)
-            self.save(record)
+            self.save(record, intent=WriteIntent.V1_TO_V2_GUARD_ESTABLISH)
             return self.read()
 
     def _retained_owner(self, lock, acquired_identity):
@@ -2665,19 +4080,21 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         finally:
             lock.release()
 
-    def _publish_writer_suppression(self):
+    def _publish_writer_suppression(self, *, durable_begin=None):
         """Publish the durable WRITE_BLOCKED refusal; caller owns the control lock."""
         record = self.read()
         if not record or record["version"] != VERSION_V2:
             raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
         record["guard"]["mode"] = "WRITE_BLOCKED"
         record["guard"]["revision"] += 1
-        self.save(record)
+        if durable_begin is not None:
+            durable_begin()
+        self.save(record, intent=WriteIntent.V2_WRITER_SUPPRESSION_PUBLISH)
         return record
 
-    def block_writes(self, *, lock_timeout=0):
+    def block_writes(self, *, lock_timeout=0, durable_begin=None):
         with self.locked(timeout=lock_timeout):
-            record = self._publish_writer_suppression()
+            record = self._publish_writer_suppression(durable_begin=durable_begin)
         # Publication alone does not prove drain; admission owns this same lock.
         #
         # RT-01 作用域修正（独立复核裁决）：`store_exclusive` 取的锁来自
@@ -2740,7 +4157,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     "expected_physical_class": maintenance.PURE_LEGACY}
                 record["guard"]["operation"] = operation
                 record["guard"]["revision"] += 1
-                self.save(record)
+                self.save(record, intent=WriteIntent.V2_TASK_FLATTEN_BIND)
                 # Reread durable intent before replace; never trust a caller token.
                 if self.read()["guard"]["operation"] != operation:
                     raise InstallationError("DURABLE_OPERATION_BINDING_REQUIRED")
@@ -2750,11 +4167,11 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 except Exception:
                     record["guard"]["mode"] = "RECOVERY_REQUIRED"
                     record["guard"]["revision"] += 1
-                    self.save(record)
+                    self.save(record, intent=WriteIntent.V2_TASK_FLATTEN_RECOVERY)
                     raise
                 record["guard"]["operation"] = None
                 record["guard"]["revision"] += 1
-                self.save(record)
+                self.save(record, intent=WriteIntent.V2_TASK_FLATTEN_RELEASE)
                 return result
 
     def publish_write_mode(self, mode, *, runtime_owner, controller_identity):
@@ -2774,7 +4191,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                         raise InstallationError("LEGACY_ACTIVE_REQUIRES_PURE_LEGACY")
                 record["guard"]["mode"] = mode
                 record["guard"]["revision"] += 1
-                self.save(record)
+                self.save(record, intent=WriteIntent.V2_GUARD_MODE_UPDATE)
                 return self.read()
 
     def select_application(self, target):
@@ -2806,7 +4223,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 "before": copy.deepcopy(record["current"]), "target": copy.deepcopy(target),
                 "retirement": {"process": observed["process"], "incarnation": observed["incarnation"]},
                 "stage": "intent"}
-            self.save(record)
+            self.save(record, intent=WriteIntent.V2_APPLICATION_SELECT)
             return {"status": "PENDING_TRANSFER", "operation_id": record["pending"]["id"]}
 
     def observe_v2(self, record, *, launch_readiness=False):
@@ -3009,7 +4426,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                         if replacement_effect(operation["before"], operation["expected_after_sha256"], actual) == "UNKNOWN_EFFECT":
                             record["guard"]["mode"] = "RECOVERY_REQUIRED"
                             record["guard"]["revision"] += 1
-                            self.save(record)
+                            self.save(record, intent=WriteIntent.V2_CONTROL_RECOVERY)
                             raise InstallationError("REPLACE_EFFECT_UNKNOWN")
                         if pending["kind"] != "rollout":
                             record["guard"]["operation"] = None
@@ -3020,7 +4437,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 if pending["kind"] == "rollout":
                     pending["stage"] = "rollback_post_write" if record["guard"]["operation"] else "containment"
                 record["guard"]["revision"] += 1
-                self.save(record)
+                self.save(record, intent=WriteIntent.V2_CONTROL_RECOVERY)
                 return {"status": "WRITE_BLOCKED", "operation_id": pending["id"], "activation_authorized": False}
             finally:
                 owner.release()
@@ -3385,7 +4802,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
 
     def select(self, **proposal):
         with self.locked(create=True):
-            existing = self.read()
+            existing = require_v1_or_v2_control(self.read())
             if existing and existing["version"] == VERSION_V2:
                 raise InstallationError("V2_APPLICATION_SELECTION_REQUIRED")
             record, target, before_observed, legacy, _manifest, _binding, same = self._transfer_eligibility(**proposal)
@@ -3415,7 +4832,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if legacy:
                 record["pending"]["retirement"] = {"legacy": legacy,
                     "authorization_ref": proposal['legacy_maintenance']["authorization_ref"]}
-            self.save(record)
+            self.save(record, intent=WriteIntent.V2_TRANSFER_SELECT)
             return {"status": "PENDING_TRANSFER", "operation_id": record["pending"]["id"]}
 
     def recognize_legacy(self, *, task_name, data_root, port):
@@ -3480,7 +4897,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if kind not in ("start", "stop", "uninstall"):
             raise InstallationError("ACTION_INVALID")
         with self.locked():
-            record = self.read()
+            record = require_v1_or_v2_control(self.read())
             if not record or not record["current"]:
                 raise InstallationError("NOT_INSTALLED")
             if record["pending"]:
@@ -3494,12 +4911,12 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if record["version"] == VERSION_V2:
                 record["guard"]["mode"] = "WRITE_BLOCKED"
                 record["guard"]["revision"] += 1
-            self.save(record)
+            self.save(record, intent=WriteIntent.V2_TRANSFER_REQUEST)
         return self.resume(expected_operation_id=record["pending"]["id"])
 
     def abort(self):
         with self.locked():
-            record = self.read()
+            record = require_v1_or_v2_control(self.read())
             if record and record["version"] == VERSION_V2:
                 raise InstallationError("V2_CONTROL_RECOVERY_REQUIRED")
             pending = record and record["pending"]
@@ -3514,7 +4931,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                      or actual["identity"] != before["task_identity"])):
                 raise InstallationError("ABORT_BOUNDARY_PASSED_FORWARD_REPAIR_REQUIRED")
             record["pending"] = None
-            self.save(record)
+            self.save(record, intent=WriteIntent.V2_TRANSFER_ABORT)
             return {"status": "ABORTED_BEFORE_RETIREMENT", "software_rollback": False}
 
     def _retire(self, pending, timeout):
@@ -3641,13 +5058,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             return recovery_decision(record, {'error': 'RECOVERY_OBSERVATION_UNKNOWN'})
 
     def resume(self, *, timeout=30, expected_operation_id=None):
-        initial = self.read()
+        initial = require_v1_or_v2_control(self.read())
         if initial and initial["pending"] and initial["pending"]["kind"] == "rollout":
             raise InstallationError("USE_CONTINUE_V2_ROLLOUT")
         if initial and initial["version"] == VERSION_V2:
             return self._resume_v2(timeout=timeout, expected_operation_id=expected_operation_id)
         with self.locked():
-            record = self.read()
+            record = require_v1_or_v2_control(self.read())
             if expected_operation_id is not None and (
                     not record or not record["pending"] or record["pending"]["id"] != expected_operation_id):
                 raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
@@ -3674,11 +5091,11 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     self.scheduler.delete(before["task_name"], before["task_identity"])
                     self._cleanup_locator(before)
                     record.update(current=None, pending=None)
-                    self.save(record)
+                    self.save(record, intent=WriteIntent.V2_TRANSFER_UNINSTALL)
                     return {"status": "UNINSTALLED", "data_preserved": True}
                 if pending["kind"] == "stop":
                     record["pending"] = None
-                    self.save(record)
+                    self.save(record, intent=WriteIntent.V2_TRANSFER_STOP)
                     return self.observe(record["current"])
                 self._verify(target)
                 if 'REGISTER_TARGET_DEFINITION' in steps:
@@ -3688,7 +5105,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 self._reconcile_pending_security(record)
                 pending["stage"] = "selected"
                 record["current"] = target
-                self.save(record)
+                self.save(record, intent=WriteIntent.V2_TRANSFER_RESUME)
             self._verify(target)
             if pending["kind"] == "transfer":
                 self._reconcile_pending_security(record)
@@ -3707,9 +5124,20 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 self.scheduler.start(target["task_name"], target["task_identity"])
             if not _wait(lambda: self.observe(target)["status"] == "RUNNING", timeout):
                 raise InstallationError("TARGET_NOT_VERIFIED_MAINTENANCE_FORWARD_REPAIR")
-            record["release_floor"] = max(record["release_floor"], target["release_order"])
+            # C2B invariant (not a free assignment): the release floor is monotone and may
+            # only ever advance to the release the operation is COMMITTING.  Enforced here
+            # so the property is a checked precondition of the write below, and so an
+            # out-of-range or non-advancing commit is a hard error instead of a silent
+            # floor movement.  A commit that does not advance the floor leaves it
+            # untouched, which keeps the field out of the write's changed-path set.
+            committed_release = int(target["release_order"])
+            current_floor = int(record["release_floor"])
+            if committed_release < current_floor or committed_release < 1:
+                raise InstallationError("RELEASE_FLOOR_INVARIANT_VIOLATION")
+            if committed_release > current_floor:
+                record["release_floor"] = committed_release
             record["pending"] = None
-            self.save(record)
+            self.save(record, intent=WriteIntent.V2_TRANSFER_RESUME)
             return self.observe(target)
 
     def _resume_v2(self, *, timeout, expected_operation_id):
@@ -3764,7 +5192,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 # V2 control/guard must survive; removing its authority is a separate operation.
                 raise InstallationError("V2_CONTROL_UNINSTALL_NOT_AUTHORIZED")
             fresh["pending"] = None
-            self.save(fresh)
+            self.save(fresh, intent=WriteIntent.V2_TRANSFER_STOP)
             return {"status": "INSTALLED_STOPPED"}
 
     def _reconcile_pending_security(self, record):
@@ -4009,16 +5437,38 @@ def run_controller(manager, record):
     if read_record(manager.root / RUNTIME_RECORD) is not None:
         raise InstallationError("LEGACY_RUNTIME_RETIREMENT_REQUIRED")
     child, job = None, None
+    # RECOVERY DOMAIN PHASE.  A recovery state is only meaningful once the CURRENT operation has
+    # begun a durable mutation -- or the record is already in the recovery lifecycle.  Every refusal
+    # raised before the operation's first durable write (the artifact /
+    # application-mode admission check, the store-lock admission, the legacy-suppression
+    # observation, the store-flatten preparation, the launch-intent precondition) leaves no durable
+    # trace to recover from, so it propagates unchanged instead of labelling a healthy control
+    # record.  The flag is set BEFORE each durable write on purpose: `save` may already have landed
+    # bytes when its own readback step refuses, and "a durable mutation may have begun" is the
+    # correct semantics for a recovery domain.
+    committed = False
+    operation_id = None
+
+    def mark_durable_begin():
+        nonlocal committed
+        committed = True
+
     try:
         while True:
-            record = manager.read()
+            record = require_v1_or_v2_control(manager.read())
+            pending = record["pending"]
+            observed_operation_id = pending["id"] if pending else None
+            if observed_operation_id != operation_id:
+                # A transfer/continuation keeps its ID across iterations; a newly requested
+                # operation must not inherit the previous one's durable stage.
+                operation_id = observed_operation_id
+                committed = False
             application = record["current"]
             manager._verify(application)
             manager._verify_stores(application)
             if windows.listener_pids(application["port"]):
                 raise InstallationError("UNKNOWN_RESIDUE")
             mode = application_write_mode(application)
-            pending = record["pending"]
             if (record["guard"]["mode"] == "RECOVERY_REQUIRED"
                     or pending and pending["kind"] not in ("start", "transfer", "rollout")
                     or pending and pending["kind"] == "rollout" and pending["stage"] not in (
@@ -4046,7 +5496,8 @@ def run_controller(manager, record):
                                 "expected_after_sha256": artifacts.digest_bytes(payload),
                                 "expected_physical_class": maintenance.PURE_LEGACY}
                             record["guard"]["operation"] = operation
-                            manager.save(record)
+                            committed = True
+                            manager.save(record, intent=WriteIntent.V2_CONTROLLER_STORE_FLATTEN_BIND)
                             if manager.read()["guard"]["operation"] != operation:
                                 raise InstallationError("DURABLE_OPERATION_BINDING_REQUIRED")
                             maintenance.replace_flattened(path, before=before, payload=payload,
@@ -4054,7 +5505,8 @@ def run_controller(manager, record):
                             record["guard"]["operation"] = None
                         record["guard"]["mode"] = mode
                         record["guard"]["revision"] += 1
-                        manager.save(record)
+                        committed = True
+                        manager.save(record, intent=WriteIntent.V2_LEGACY_MODE_PUBLISH)
             if record["guard"]["mode"] != mode:
                 raise InstallationError("APPLICATION_WRITE_MODE_CONFLICT")
             incarnation = uuid.uuid4().hex
@@ -4069,6 +5521,7 @@ def run_controller(manager, record):
                     "application_artifact": application["artifact"], "launch_incarnation": incarnation,
                     "expected_child_spec": argv, "controller_identity": manager._controller_identity,
                     "control_revision": record["guard"]["revision"], "status": "LAUNCH_PENDING"}
+                committed = True
                 atomic_record(manager.root / LAUNCH_INTENT, intent)
                 if read_record(manager.root / LAUNCH_INTENT) != intent:
                     raise InstallationError("DURABLE_LAUNCH_INTENT_REQUIRED")
@@ -4101,11 +5554,19 @@ def run_controller(manager, record):
                     manager._rollout_health(record)
                     record["pending"]["stage"] = "waiting_g3" if mode == "V2_WRITABLE" else "legacy_ready"
                     record["guard"]["revision"] += 1
+                    completion_intent = WriteIntent.V2_ROLLOUT_LAUNCH_READY
                 else:
                     record["pending"] = None
+                    # C4 split: clearing a completed NON-rollout launch is a different
+                    # mutation with a different target than publishing rollout readiness, so
+                    # the two arms carry different exact intents.  The WRITE_BLOCKED arm of
+                    # this non-rollout branch is unreachable (4055 publishes the mode, 4058
+                    # requires it to match), so no branch authorizes it: those three evidence
+                    # rows stay NEGATIVE_ONLY.
+                    completion_intent = WriteIntent.V2_NONROLLOUT_LAUNCH_COMPLETE
                 intent["status"] = "LAUNCH_COMPLETE"
                 atomic_record(manager.root / LAUNCH_INTENT, intent)
-                manager.save(record)
+                manager.save(record, intent=completion_intent)
             while not child.observer.exited(100):
                 fresh = manager.read()
                 pending = fresh["pending"]
@@ -4115,13 +5576,18 @@ def run_controller(manager, record):
                     break
             else:
                 raise InstallationError("UNEXPECTED_CHILD_EXIT_NO_RESTART")
+            if pending["id"] != operation_id:
+                # The child just observed a separate request while this controller invocation
+                # was waiting.  No controller-side write for that request has begun yet.
+                operation_id = pending["id"]
+                committed = False
             if (pending["kind"] not in ("stop", "uninstall", "transfer")
                     and not (pending["kind"] == "rollout" and pending["stage"] == "containment")):
                 raise InstallationError("CONTROLLER_OPERATION_CONFLICT")
             manager._retained_owner(manager._runtime_owner, manager._controller_identity)
             if manager.observe_v2(fresh)["status"] != "RUNNING":
                 raise InstallationError("CHILD_OWNERSHIP_NOT_PROVEN")
-            manager.block_writes()
+            manager.block_writes(durable_begin=mark_durable_begin)
             request = {**identity, "operation_id": pending["id"], "request": "GRACEFUL_STOP"}
             validate_stop_request(request)
             atomic_record(_roots(application).runtime_root / "gateway-stop.request", request)
@@ -4146,16 +5612,61 @@ def run_controller(manager, record):
                 fresh["current"] = copy.deepcopy(pending["target"])
                 fresh["pending"]["stage"] = "selected"
                 fresh["guard"]["revision"] += 1
-                manager.save(fresh)
+                # C4: this is the V2 arm of transfer RESUME -- the controller-side selection
+                # step.  It does NOT clear the pending; the non-rollout launch-completion
+                # write above performs the completion.
+                manager.save(fresh, intent=WriteIntent.V2_TRANSFER_RESUME)
             # Exactly one next child for this explicit operation, never failure restart.
     except Exception as exc:
+        # RECOVERY DOMAIN -- the pre-states this handler may lawfully publish recovery for are the
+        # ones the FROZEN 4156 table actually serves.  The recovery intent is not a universal
+        # cleanup: each branch carries its own class, mode, pending and operation pins, and a
+        # pre-state outside them is refused by the very authorizer the writer calls.  Asking that
+        # SAME pure authorizer ONCE, before the write, turns the refusal into a DOMAIN BOUNDARY
+        # decided with zero writes, instead of a secondary policy failure raised from inside the
+        # handler in place of the failure that actually stopped the controller.
+        #
+        # The probe grants nothing -- `save()` re-authorizes against the record it re-reads under
+        # this same lock -- and it widens nothing: every window the table grants still publishes
+        # recovery exactly as before, including the revision-only realization of a record that is
+        # ALREADY RECOVERY_REQUIRED (its grant changes no mode at all).  A refusal is the domain
+        # boundary; any OTHER exception out of the probe is a defect and is deliberately not hidden.
+        #
+        # A record that cannot even carry a guard (V1) or is gone has nothing to recover in the V2
+        # recovery lifecycle either, so it is outside the domain by the same rule rather than by a
+        # second, hand-written policy.
         with manager.locked():
-            failed = manager.read()
-            failed["guard"]["mode"] = "RECOVERY_REQUIRED"
-            failed["guard"]["revision"] += 1
-            manager.save(failed)
-            if manager.read() != failed:
-                raise InstallationError("DURABLE_RECOVERY_STATE_NOT_PROVEN") from exc
+            # The domain question itself must not be able to replace the original failure either.  A
+            # pre-state the READER refuses -- or a record that is gone -- is outside the domain for
+            # the same reason a pre-state with no branch is: the recovery lifecycle may not act on a
+            # record the product cannot lawfully hold, and the original failure then propagates
+            # through the `raise` at the end of this handler.
+            try:
+                failed = manager.read()
+            except InstallationError:
+                failed = None
+            # ... and the PHASE condition: this operation must have begun a durable mutation, or
+            # the record must already be in the recovery lifecycle.  A preflight/admission refusal
+            # publishes nothing and the original failure propagates through the `raise` below.
+            recoverable = (isinstance(failed, dict) and "guard" in failed
+                           and (failed["guard"]["mode"] == "RECOVERY_REQUIRED"
+                                or committed and (failed["pending"] is None
+                                                  or failed["pending"]["id"] == operation_id)))
+            if recoverable:
+                candidate = copy.deepcopy(failed)
+                candidate["guard"]["mode"] = "RECOVERY_REQUIRED"
+                candidate["guard"]["revision"] += 1
+                try:
+                    authorize_control_write(WriteIntent.V2_CONTROL_RECOVERY_REQUIRED,
+                                            failed, candidate)
+                except InstallationError:
+                    recoverable = False
+            if recoverable:
+                failed["guard"]["mode"] = "RECOVERY_REQUIRED"
+                failed["guard"]["revision"] += 1
+                manager.save(failed, intent=WriteIntent.V2_CONTROL_RECOVERY_REQUIRED)
+                if manager.read() != failed:
+                    raise InstallationError("DURABLE_RECOVERY_STATE_NOT_PROVEN") from exc
         if isinstance(exc, InstallationError) and exc.code == "GRACEFUL_STOP_TIMEOUT_ABORT_REQUIRED":
             job.close()
             job = None

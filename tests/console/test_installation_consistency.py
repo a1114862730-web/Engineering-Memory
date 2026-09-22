@@ -19,18 +19,40 @@ from console_runtime.distribution import DistributionRoots
 from console_runtime.paths import ResolvedEmhRoots
 
 
-def plant(manager, value, **kwargs):
-    """C2A test-setup adaptation for the authoritative control record.
+def plant(manager, value, *, intent=None, **kwargs):
+    """Persist a fixture control-record IMAGE for reader-boundary tests.
 
-    `Installation.save()` is the SOLE sanctioned control-record writer and it
-    asserts, rather than assumes, that the calling execution context owns the
-    installation write lock. Test setup therefore has to establish that real
-    ownership too: this helper opens a genuine `Installation.locked()` region
-    instead of weakening the product contract (no sentinel is exposed, no
-    ContextVar is forged, no ownership assertion is monkeypatched).
+    C2B note (construction finding, recorded in the construction dossier): these
+    tests exercise the READER's refusal of malformed or unauthorized control
+    images, so their fixture is by construction NOT producible by a legal
+    lifecycle transition -- that is the subject under test.  Routing such a
+    fixture through the sanctioned writer is therefore impossible by design now
+    that the writer enforces transition authority, and it was always the wrong
+    seam: a reader-boundary test should not depend on the writer at all.
+
+    So this helper writes the fixture image DIRECTLY to the record path.  That is
+    not a weakened product contract:
+
+    * the C2A capability is untouched -- `atomic_record` still refuses a direct
+      write of the authoritative record, and this helper never obtains, forges or
+      monkeypatches it (proved by the frozen C2A suite);
+    * the sanctioned writer is untouched -- any production caller that omits or
+      misuses an intent still fails;
+    * the intent keyword is retained so that a caller which DOES want the
+      sanctioned writer can pass one, and the writer path is then exercised
+      exactly as production does.
+
+    Fixtures that must be produced the way production produces them call
+    `manager.save(...)` themselves, which is where writer coverage belongs.
     """
-    with manager.locked():
-        return manager.save(value, **kwargs)
+    if intent is not None:
+        with manager.locked():
+            return manager.save(value, intent=intent, **kwargs)
+    manager.root.mkdir(parents=True, exist_ok=True)
+    body = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8") + b"\n"
+    (manager.root / install.RECORD).write_bytes(body)
+    return body
 
 
 @pytest.fixture
@@ -452,8 +474,8 @@ def test_g1_legacy_prestop_reobservation_has_no_wrong_stop(m7_control, tmp_path,
     world.task["actions"][0]["arguments"] = world.argv[1:]
     save = manager.save
     injected = []
-    def checkpoint(record):
-        save(record)
+    def checkpoint(record, **kwargs):
+        save(record, **kwargs)
         state = record["pending"]["retirement"].get("writer_cohort")
         if not state or state["members"][0]["outcome"] != "STOP_INTENT" or injected:
             return
@@ -503,8 +525,8 @@ def test_g1_legacy_prestop_reobservation_has_no_wrong_stop(m7_control, tmp_path,
 def test_g1_every_persistence_cut_resumes_without_blind_stop(m7_control,tmp_path,monkeypatch,cut):
     manager,world,path = _g1_live_control(m7_control,tmp_path,monkeypatch)
     save=manager.save; calls=[]
-    def interrupted(record):
-        save(record); calls.append(record["guard"]["revision"])
+    def interrupted(record, **kwargs):
+        save(record, **kwargs); calls.append(record["guard"]["revision"])
         if len(calls)==cut: raise SystemExit("owned control crash")
     monkeypatch.setattr(manager,"save",interrupted)
     with pytest.raises(SystemExit): m7_phase(manager,"suppress-writers")
@@ -534,8 +556,8 @@ def test_g1_lifecycle_fail_closed(m7_control,tmp_path,monkeypatch,attack):
         monkeypatch.setattr(install.windows,"writer_process_rows",lambda candidate_pids: (_ for _ in ()).throw(RuntimeError("scan failed")))
     if attack in {"reuse","respawn","controller-drift","target-drift","forged-finalized"}:
         save=manager.save
-        def capture(record):
-            save(record)
+        def capture(record, **kwargs):
+            save(record, **kwargs)
             if record["pending"]["stage"] == "writer_suppression_pending": raise SystemExit()
         monkeypatch.setattr(manager,"save",capture)
         with pytest.raises(SystemExit): m7_phase(manager,"suppress-writers")
@@ -605,8 +627,8 @@ def test_g1_multi_member_partial_exit_resumes_exact_remaining_member(m7_control,
         task.update(instances=[],state=3)
     manager.scheduler.stop_instance=stop
     save=manager.save
-    def cut(record):
-        save(record)
+    def cut(record, **kwargs):
+        save(record, **kwargs)
         members=record['pending']['retirement']['writer_cohort']['members']
         if [m['outcome'] for m in members]==['EXIT_OBSERVED','PLANNED']:raise SystemExit()
     monkeypatch.setattr(manager,'save',cut)
@@ -696,8 +718,8 @@ def test_g1_new_rogue_listener_is_not_lost_during_suppression(m7_control,tmp_pat
     monkeypatch.setattr(install.windows,"cold_listener_pids",lambda p:
         [rogue_pid] if rogue_live and p==port else listeners(p))
     save=manager.save
-    def checkpoint(record):
-        save(record)
+    def checkpoint(record, **kwargs):
+        save(record, **kwargs)
         state=record['pending']['retirement'].get('writer_cohort')
         if not state:return
         outcome=state['members'][0]['outcome']
@@ -749,7 +771,8 @@ def _g1_protected_control(monkeypatch):
             "current": selected, "pending": None, "release_floor": 1}
         manager = install.Installation(control, scheduler=object())
         with manager.locked():
-            manager.save(original)
+            manager.save(original,
+                         intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
         for key, value in {"USERPROFILE": world / "profile", "HOME": world / "profile",
                 "LOCALAPPDATA": world / "profile", "TEMP": world / "tmp", "TMP": world / "tmp",
                 "EMH_CONTROL_ROOT": control, "EMH_DATA_ROOT": world / "data",
@@ -879,8 +902,11 @@ windows.cold_listener_pids=lambda port:owned_listeners(port) if port==config['po
 manager=install.Installation(config['control'],scheduler=Tasks())
 manager._carrier=lambda selection:None  # Synthetic artifact adapter only, NOT protected-carrier evidence.
 original_save=manager.save
-def save(record):
-    original_save(record)
+def save(record,**kwargs):
+    # C2B: the sanctioned writer now requires an explicit intent, so this observer
+    # forwards it verbatim. It still only observes, and it neither forges nor withholds
+    # the keyword, so the product's own authorization remains the thing under test.
+    original_save(record,**kwargs)
     state=record['pending']['retirement'].get('writer_cohort')
     outcome=state and state['members'][0]['outcome']
     event('persist',stage=record['pending']['stage'],outcome=outcome,revision=record['guard']['revision'])
@@ -1013,8 +1039,8 @@ def test_m7_guard_binding_and_busy_old_owner(m7_control, attack):
 def test_m7_guard_atomic_crash(m7_control, monkeypatch, when):
     manager, _, original, proposal, _, _ = m7_control
     save = manager.save
-    def crash(record):
-        if when == "after": save(record)
+    def crash(record, **kwargs):
+        if when == "after": save(record, **kwargs)
         raise OSError("atomic publication crash")
     monkeypatch.setattr(manager, "save", crash)
     with pytest.raises(OSError): manager.prepare_v2_rollout(**proposal)
@@ -2273,10 +2299,10 @@ def test_task_mutated_selection_write_lost_resumes_without_second_registration(c
     manager, backend, kwargs = coordinator
     manager.select(**kwargs)
     save = manager.save
-    def interrupted(record):
+    def interrupted(record, **kwargs):
         if record["current"]:
             raise OSError("synthetic power loss after task registration")
-        save(record)
+        save(record, **kwargs)
     monkeypatch.setattr(manager, "save", interrupted)
     with pytest.raises(OSError):
         manager.resume()
@@ -2447,9 +2473,9 @@ def test_commit_write_fault_keeps_operation_recoverable(coordinator, monkeypatch
     manager.resume()
     backend.row.update(state=1, instances=[])
     save = manager.save
-    def fault(record):
+    def fault(record, **kwargs):
         if record['pending'] is None: raise OSError('synthetic completion write fault')
-        save(record)
+        save(record, **kwargs)
     monkeypatch.setattr(manager, 'save', fault)
     with pytest.raises(OSError): manager.request(kind)
     assert manager.read()['pending']['kind'] == kind
@@ -2851,16 +2877,61 @@ def test_select_checks_under_lock_and_rejects_change_during_materialization(coor
     manager, _, proposal = _fixture_upgrade(coordinator)
     from runtime.writer_lock import WriterLock
     original = install.artifacts.materialize
+    record_path = manager.root / install.RECORD
+
     def changed(*args, **kwargs):
         assert install.windows.writer_lock_active(manager.root / 'writer.lock')
-        record = manager.read()
-        record['current']['selection_id'] = 'e'*32
-        manager.save(record)
+        # C2B finding: the original sabotage mutated `current.selection_id` and persisted
+        # it through an UNLABELLED save.  That write is now refused by the central policy,
+        # so the bytes are changed at the IMAGE level instead -- the same reader-boundary
+        # fixture technique the plant() helper uses.  The property under test is unchanged:
+        # select must notice that the authoritative record moved during materialization.
+        body = json.loads(record_path.read_text(encoding="utf-8"))
+        body['current']['selection_id'] = 'e' * 32
+        record_path.write_bytes(json.dumps(body, ensure_ascii=False, sort_keys=True,
+                                           separators=(",", ":")).encode("utf-8") + b"\n")
         return original(*args, **kwargs)
+
     monkeypatch.setattr(install.artifacts, 'materialize', changed)
     with pytest.raises(install.InstallationError, match='CHANGED_AFTER_MATERIALIZATION'):
         manager.select(**proposal)
     assert manager.read()['pending'] is None
+
+
+_MINIMAL_SELECTION_FOR_POLICY = {
+    "selection_id": "b" * 32,
+    "artifact": {"archive_sha256": "a" * 64, "manifest_sha256": "c" * 64},
+    "layout": "legacy",
+    "roots": {"install_root": "/i", "resource_root": "/i", "data_root": "/d",
+              "runtime_root": "/d/console/run", "config_root": "/d/console/run"},
+    "task_name": "ISOLATED-POLICY", "task_identity": "d" * 64, "port": 19191,
+    "delegation_mode": "MANUAL", "projection_restore": False,
+    "release_order": 1, "locator_path": "/locator.json",
+}
+
+
+def test_a_production_save_may_not_mutate_an_unauthorized_field():
+    """C2B field-freeze regression, extracted from the sabotage above.
+
+    `/current/selection_id` belongs to no intent's authorized projection, so the central
+    policy must refuse it and NAME the offending field.  Driven directly against the pure
+    policy so the property does not depend on a world fixture.
+    """
+    selection = copy.deepcopy(_MINIMAL_SELECTION_FOR_POLICY)
+    before = {"version": install.VERSION, "owner_sid": "synthetic-sid", "current": selection,
+              "pending": {"id": "e" * 32, "kind": "transfer", "stage": "intent",
+                          "before": copy.deepcopy(selection),
+                          "target": copy.deepcopy(selection), "retirement": {}},
+              "release_floor": 1}
+    after = copy.deepcopy(before)
+    after["current"]["selection_id"] = "f" * 32
+    # V2_TRANSFER_SELECT authorizes `/pending` only, so `current` is outside its projection
+    # by construction -- a deep copy is required or both records share the same dict and the
+    # mutation becomes invisible to the diff.
+    with pytest.raises(install.InstallationError,
+                       match="WRITE_INTENT_MUTATION_OUTSIDE_AUTHORITY_FIELD:current/selection_id"):
+        install.authorize_control_write(
+            install.WriteIntent.V2_TRANSFER_SELECT, before, after)
 
 
 def test_cli_does_not_silently_ignore_proposed_target_on_recovery_plan(monkeypatch, capsys):

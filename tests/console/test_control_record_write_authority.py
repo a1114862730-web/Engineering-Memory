@@ -95,17 +95,17 @@ def test_save_without_owning_the_lock_is_refused_and_writes_nothing(world):
     manager, record, body = world
     assert digest(record) is None
     with refused("CONTROL_RECORD_WRITE_WITHOUT_LOCK"):
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     assert digest(record) is None
 
 
 def test_save_after_the_lock_region_closes_is_refused(world):
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     before = record.read_bytes()
     with refused("CONTROL_RECORD_WRITE_WITHOUT_LOCK"):
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     assert record.read_bytes() == before
 
 
@@ -115,7 +115,7 @@ def test_ownership_does_not_survive_an_exception_in_the_lock_region(world):
         with manager.locked():
             raise RuntimeError("synthetic in-region failure")
     with refused("CONTROL_RECORD_WRITE_WITHOUT_LOCK"):
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
 
 
 def test_a_sibling_thread_is_not_the_lock_owner(world):
@@ -124,7 +124,7 @@ def test_a_sibling_thread_is_not_the_lock_owner(world):
 
     def sibling():
         try:
-            manager.save(body)
+            manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
         except install.InstallationError as exc:
             observed["code"] = exc.code
         else:
@@ -152,7 +152,7 @@ def test_another_thread_holding_the_lock_does_not_authorize_this_context(world):
         assert held.wait(30)
         assert install.windows.writer_lock_active(manager.root / "writer.lock")
         with refused("CONTROL_RECORD_WRITE_WITHOUT_LOCK"):
-            manager.save(body)
+            manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     finally:
         release.set()
         thread.join(30)
@@ -172,7 +172,7 @@ def test_another_process_holding_the_lock_does_not_authorize_this_context(world)
     try:
         assert child.stdout.readline().strip() == "HELD", child.stderr.read()
         with refused("CONTROL_RECORD_WRITE_WITHOUT_LOCK"):
-            manager.save(body)
+            manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
         with pytest.raises(install.WriterAlreadyActiveError):
             with manager.locked():
                 pytest.fail("a foreign owner must not be preempted")
@@ -208,7 +208,7 @@ def second_world(tmp_path, name="control-b"):
             "pending": None, "release_floor": 1}
     manager = install.Installation(control, scheduler=object())
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     return manager, control / install.RECORD, body
 
 
@@ -226,7 +226,7 @@ def test_a_lock_on_a_different_root_does_not_authorize_this_record(world):
                 "current": None, "pending": None, "release_floor": 9}
     with manager_a.locked():
         with refused("CONTROL_RECORD_WRITE_WITHOUT_LOCK"):
-            manager_b.save(forged_b)
+            manager_b.save(forged_b, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     assert record_b.read_bytes() == before_b
     assert not install.windows.writer_lock_active(manager_b.root / "writer.lock")
 
@@ -241,12 +241,21 @@ def test_a_replayed_context_from_a_spent_lease_does_not_authorize_a_write(world)
     import contextvars
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     before = record.read_bytes()
     with manager.locked():
         copied = contextvars.copy_context()
     with refused("CONTROL_RECORD_WRITE_WITHOUT_LOCK"):
-        copied.run(manager.save, {**body, "release_floor": 7})
+        # C2B CASE_A (measured on the frozen tree): the copied context carries NO
+        # ownership marker, because `locked()` resets it before the region returns, so
+        # the refusal observed here is the frozen LOCK check -- not a C2B policy refusal.
+        # The mutated release_floor is deliberate: it guarantees the write would not be a
+        # trivial no-op if the lock check let it through, so this asserts authority rather
+        # than content.  `copied.run` cannot pass a keyword, so the intent is bound here.
+        copied.run(
+            lambda value: manager.save(
+                value, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH),
+            {**body, "release_floor": 7})
     assert record.read_bytes() == before
     assert manager.read() == body
 
@@ -255,14 +264,14 @@ def test_an_asyncio_task_created_inside_the_region_cannot_write_after_release(wo
     import asyncio
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     before = record.read_bytes()
     captured = {}
 
     async def write_later():
         await asyncio.sleep(0)
         try:
-            manager.save(body)
+            manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
         except install.InstallationError as exc:
             captured["code"] = exc.code
         else:
@@ -365,16 +374,16 @@ def test_record_file_names_stay_disjoint_from_every_other_record():
 def test_the_capability_guard_leaves_the_authoritative_bytes_unchanged(world):
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     before = record.read_bytes()
     attacks = [
-        lambda: manager.save(body),
+        lambda: manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH),
         lambda: install.atomic_record(record, {"forged": True}),
         lambda: install.atomic_record(record, {"forged": True},
                                       control_write_capability=object()),
         lambda: getattr(install.atomic_record, "__call__")(record, {"forged": True}),
         lambda: functools.partial(install.atomic_record, record)({"forged": True}),
-        lambda: manager.save(body, expected_control_sha256="0" * 64),
+        lambda: manager.save(body, expected_control_sha256='0' * 64, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH),
     ]
     for attack in attacks:
         with pytest.raises(install.InstallationError):
@@ -400,7 +409,7 @@ def test_windows_name_variants_of_the_control_record_are_refused(world, alias):
     """
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     before = record.read_bytes()
     with refused("CONTROL_RECORD_WRITE_AUTHORITY_REQUIRED"):
         install.atomic_record(record.parent / alias, {"variant": alias})
@@ -414,7 +423,7 @@ def test_the_short_8_3_alias_of_the_control_record_is_refused(world):
     win32api = pytest.importorskip("win32api")
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     short = pathlib.Path(win32api.GetShortPathName(str(record)))
     if install.windows.path_key(short) == install.windows.path_key(record):
         pytest.skip("PLATFORM_8_3_SHORT_NAMES_UNAVAILABLE")
@@ -615,7 +624,7 @@ def test_an_alias_inside_the_record_root_is_classified_as_the_record(world):
     root, resolves to the record and must require capability + the same-root lock."""
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     for name in ("alias-hardlink.json", "alias-symlink.json"):
         link = manager.root / name
         try:
@@ -643,7 +652,7 @@ def test_an_external_hard_link_write_leaves_the_authoritative_record_untouched(w
     """
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     link = foreign / "linked-record.json"
@@ -678,11 +687,11 @@ def test_the_root_binding_compares_normalized_path_keys(tmp_path, world):
         pytest.skip("PLATFORM_CASE_INSENSITIVE_PATHS_UNAVAILABLE")
     twin = install.Installation(other_spelling, scheduler=object())
     with manager.locked():
-        manager.save(body)
-        twin.save(body)          # same installation: the lock authorizes both
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
+        twin.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)          # same installation: the lock authorizes both
     assert manager.read() == body
     with refused("CONTROL_RECORD_WRITE_WITHOUT_LOCK"):
-        twin.save(body)
+        twin.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
 
 
 # --------------------------------------------------------------------------
@@ -716,7 +725,7 @@ def test_finalising_the_lock_region_from_a_foreign_context_raises_nothing(world)
     state["region"].__exit__(None, None, None)      # finalised from THIS context
     assert not lock.held
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     assert manager.read() == body
 
 
@@ -768,7 +777,7 @@ def test_only_one_test_site_couples_to_the_private_capability():
 def test_the_sanctioned_writer_returns_the_exact_bytes_it_persisted(world):
     manager, record, body = world
     with manager.locked():
-        written = manager.save(body)
+        written = manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     assert written == canonical(body)
     assert record.read_bytes() == written
     assert hashlib.sha256(written).hexdigest() == digest(record)
@@ -777,30 +786,30 @@ def test_the_sanctioned_writer_returns_the_exact_bytes_it_persisted(world):
 def test_save_is_a_compare_and_swap_on_raw_record_bytes(world):
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     before = digest(record)
     with manager.locked():
         with refused("CONTROL_DIGEST_CONFLICT"):
-            manager.save(body, expected_control_sha256="0" * 64)
+            manager.save(body, expected_control_sha256='0' * 64, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
         with refused("CONTROL_DIGEST_CONFLICT"):
-            manager.save(body, expected_control_sha256="not-a-digest")
-        manager.save(body, expected_control_sha256=before)
+            manager.save(body, expected_control_sha256='not-a-digest', intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
+        manager.save(body, expected_control_sha256=before, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     assert digest(record) == before
 
 
 def test_save_binding_goes_through_the_sanctioned_writer(world):
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     before = digest(record)
     with refused("CONTROL_RECORD_WRITE_WITHOUT_LOCK"):
-        manager.save_binding(body, expected_control_sha256=before)
+        manager.save_binding(body, expected_control_sha256=before, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     # ... and it inherits the raw-byte compare-and-swap: a direct write that
     # skipped save() would silently accept the stale digest here.
     with manager.locked():
         with refused("CONTROL_DIGEST_CONFLICT"):
-            manager.save_binding(body, expected_control_sha256="0" * 64)
-        manager.save_binding(body, expected_control_sha256=before)
+            manager.save_binding(body, expected_control_sha256='0' * 64, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
+        manager.save_binding(body, expected_control_sha256=before, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     assert digest(record) == before
 
 
@@ -809,10 +818,10 @@ def test_authority_is_checked_before_content(world):
     CAS digest is also stale: authority outranks content."""
     manager, record, body = world
     with manager.locked():
-        manager.save(body)
+        manager.save(body, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     before = record.read_bytes()
     with refused("CONTROL_RECORD_WRITE_WITHOUT_LOCK"):
-        manager.save(body, expected_control_sha256="0" * 64)
+        manager.save(body, expected_control_sha256='0' * 64, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     assert record.read_bytes() == before
 
 
