@@ -80,6 +80,50 @@ def _manifest():
     return entries
 
 
+def _assert_manifest_pin(name, raw, entries):
+    assert name in entries, "authority fixture has no manifest pin: %s" % name
+    assert hashlib.sha256(raw).hexdigest().upper() == entries[name], name
+
+
+def _assert_p6_b1_forward_taxonomy(forward, historical, runtime_target, names):
+    """Exact forward authority, retaining the pinned C4 and B0 count history."""
+    assert forward["schema"] == "EMH_P6_B1_W1_W2_TAXONOMY_FORWARD_AMENDMENT_V1"
+    assert forward["issued_by"] == "PROJECT_OWNER"
+    assert forward["status"] == "AUTHORITATIVE_FOR_P6_B1_TAXONOMY_ONLY"
+    assert forward["effective_phase"] == "P6-B1"
+    assert forward["owner_ruling_receipt"] == "EFR-B23E46E1A37D8028211BD59C0296A05E"
+    assert forward["source_head"] == "6561110e863d60bdf373bd530f8803401128f2a2"
+    old = forward["historical_C4_overlay"]
+    assert old["file"] == "c4_operator_adjudication_overlay.json"
+    assert old["sha256"] == hashlib.sha256(
+        (FIXTURES / old["file"]).read_bytes()).hexdigest().upper()
+    assert old["historically_valid"] is True and old["reopened"] is False
+    assert old["taxonomy_target"] == {
+        key: historical[key] for key in (
+            "production", "bootstrap", "reserved_denied", "enum_members",
+            "anti_intent_runtime_members")}
+    b0 = forward["historical_B0_C4_plus_owner_migration_target"]
+    assert b0 == {**old["taxonomy_target"],
+                  "production": historical["production"] + 1,
+                  "enum_members": historical["enum_members"] + 1}
+    delta = forward["allowed_delta"]
+    assert delta == {
+        "added_members": ["W2_ACCEPTED_CONTROL_ESTABLISH",
+                          "W2_ACCEPTED_CONTROL_REFRESH"],
+        "removed_members": [], "renamed_members": [],
+        "other_taxonomy_expansion": False}
+    target = forward["forward_P6_B1_target"]
+    assert target == {**b0, "production": b0["production"] + 2,
+                      "enum_members": b0["enum_members"] + 2}
+    assert target == {"production": 32, "bootstrap": 1, "reserved_denied": 2,
+                      "enum_members": 35, "anti_intent_runtime_members": 0}
+    assert runtime_target == target
+    baseline = forward["base_head_runtime_members_in_declaration_order"]
+    assert len(baseline) == len(set(baseline)) == b0["enum_members"]
+    assert len(names) == len(set(names)) == target["enum_members"]
+    assert names == baseline[:4] + delta["added_members"] + baseline[4:]
+
+
 def _source_tree():
     text = SOURCE.read_text(encoding="utf-8")
     return text, ast.parse(text)
@@ -117,8 +161,7 @@ def test_the_vendored_authority_fixtures_match_their_manifest():
     assert listed == present, "manifest and fixtures disagree: %s" % (
         sorted(listed ^ present),)
     for name, digest in sorted(entries.items()):
-        actual = hashlib.sha256((FIXTURES / name).read_bytes()).hexdigest().upper()
-        assert actual == digest, "%s: %s != %s" % (name, actual, digest)
+        _assert_manifest_pin(name, (FIXTURES / name).read_bytes(), entries)
 
 
 def test_the_overlay_records_the_hashes_these_fixtures_carry(overlay, errata):
@@ -209,17 +252,15 @@ def test_the_runtime_taxonomy_retains_c4_and_adds_owner_migration_edges(overlay)
     assert final["production"] + final["bootstrap"] + final["reserved_denied"] == \
         final["enum_members"] == 32
     assert final["anti_intent_runtime_members"] == 0
-    assert install.RUNTIME_TAXONOMY_TARGET == {
-        "production": final["production"] + 1,
-        "bootstrap": final["bootstrap"],
-        "reserved_denied": final["reserved_denied"],
-        "enum_members": final["enum_members"] + 1,
-        "anti_intent_runtime_members": final["anti_intent_runtime_members"]}
+    forward = _load("p6_b1_w1_w2_taxonomy_forward_amendment.json")
     members = install.RUNTIME_WRITE_INTENTS
-    assert len(members) == len(set(members)) == 33
+    _assert_p6_b1_forward_taxonomy(
+        forward, final, install.RUNTIME_TAXONOMY_TARGET,
+        [member.name for member in members])
     reserved = [member for member in members
                 if not install._WRITE_INTENT_POLICY[member][0]["sources"]]
     assert len(reserved) == final["reserved_denied"]
+    assert len(install.WRITE_INTENT_CLASSES["RUNTIME_PRODUCTION_INTENT"]) == 32
     names = {member.name for member in members}
     assert "V2_TO_PRISTINE_V3_MIGRATION" not in names
     assert {"V2_MIGRATION_INTENT_OPEN", "V2_MIGRATION_INTENT_COMMIT_TO_V3"} <= names
@@ -228,6 +269,46 @@ def test_the_runtime_taxonomy_retains_c4_and_adds_owner_migration_edges(overlay)
     for removed in final["remove"]:
         assert removed not in names, "%s must not be a runtime member" % removed
     assert names & set(install.GENERATOR_ONLY_ANTI_INTENTS) == set()
+
+
+@pytest.mark.parametrize("attack", [
+    "TA-1-one-W2-missing", "TA-2-third-intent", "TA-3-old-production-count",
+    "TA-4-wrong-name", "TA-7-anti-intent", "TA-8-historical-C4-rewritten",
+])
+def test_p6_b1_forward_taxonomy_rejects_count_name_and_history_attacks(
+        overlay, attack):
+    forward = _load("p6_b1_w1_w2_taxonomy_forward_amendment.json")
+    target = dict(install.RUNTIME_TAXONOMY_TARGET)
+    names = [member.name for member in install.RUNTIME_WRITE_INTENTS]
+    if attack == "TA-1-one-W2-missing":
+        names.remove("W2_ACCEPTED_CONTROL_REFRESH")
+    elif attack == "TA-2-third-intent":
+        names.append("W2_UNAUTHORIZED_THIRD_INTENT")
+    elif attack == "TA-3-old-production-count":
+        target["production"] = 30
+    elif attack == "TA-4-wrong-name":
+        names[names.index("W2_ACCEPTED_CONTROL_REFRESH")] = "W2_WRONG_AUTHORITY"
+    elif attack == "TA-7-anti-intent":
+        target["anti_intent_runtime_members"] = 1
+    else:
+        forward["historical_C4_overlay"]["historically_valid"] = False
+    with pytest.raises(AssertionError):
+        _assert_p6_b1_forward_taxonomy(
+            forward, overlay["runtime_taxonomy_final"], target, names)
+
+
+@pytest.mark.parametrize("attack", ["TA-5-stale-hash", "TA-6-pin-removed"])
+def test_p6_b1_forward_overlay_requires_exact_manifest_pin(attack):
+    name = "p6_b1_w1_w2_taxonomy_forward_amendment.json"
+    original = (FIXTURES / name).read_bytes()
+    entries = _manifest()
+    _assert_manifest_pin(name, original, entries)
+    if attack == "TA-5-stale-hash":
+        original += b" "
+    else:
+        entries.pop(name)
+    with pytest.raises(AssertionError):
+        _assert_manifest_pin(name, original, entries)
 
 
 def test_the_removed_intent_has_no_caller_and_no_policy_consumer(identity):

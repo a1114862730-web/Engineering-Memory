@@ -879,7 +879,7 @@ TRANSITIVELY_LOCKED_SAVE_SCOPES = {
     "_writer_checkpoint": 1,
     "save_binding": 1,
 }
-LEXICALLY_LOCKED_SAVE_SITES = 24  # two migration edges replace one direct V2-to-V3 site
+LEXICALLY_LOCKED_SAVE_SITES = 25  # W2 accepted-control save owns the same lock
 
 
 def test_production_save_census_includes_both_locked_migration_edges():

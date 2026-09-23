@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from functools import wraps
 import argparse
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,9 @@ VERSION_V2 = "EMH_INSTALLATION_SELECTION_V2"
 VERSION_V3 = "EMH_INSTALLATION_SELECTION_V3"
 GENERAL_GENERATION_ROLLBACK_LIFECYCLE_NOT_ENABLED = \
     "GENERAL_GENERATION_ROLLBACK_LIFECYCLE_NOT_ENABLED"
+V3_ACCEPTED_CONTROL_OPERATION_NOT_ENABLED = \
+    "V3_ACCEPTED_CONTROL_OPERATION_NOT_ENABLED"
+W2_ACCEPTED_CONTROL_VERSION = "EMH_P6_B1_ACCEPTED_CONTROL_V1"
 ACCEPTED_ROLLBACK_RETENTION_ROLE = "ACCEPTED_ROLLBACK_TARGET"
 V3_GUARD_MODES = frozenset(("WRITE_BLOCKED", "RECOVERY_REQUIRED", "V3_WRITABLE"))
 WRITE_MODES = frozenset(("V2_WRITABLE", "WRITE_BLOCKED", "LEGACY_ACTIVE", "RECOVERY_REQUIRED"))
@@ -1215,7 +1219,57 @@ def require_v1_or_v2_control(record, code="V3_NOT_SUPPORTED_BY_V2_GUARD_LIFECYCL
     """
     require_no_migration_intent(record)
     if record is not None and record.get("version") == VERSION_V3:
+        if classify_control_record(record) == "V3_ACCEPTED_CONTROL":
+            raise InstallationError(V3_ACCEPTED_CONTROL_OPERATION_NOT_ENABLED)
         raise InstallationError(code)
+    return record
+
+
+def validate_accepted_v3_control_record(record):
+    """Validate W2 history without granting generation or effect authority."""
+    baseline = record.get("accepted_baseline")
+    required = {"contract_version", "accepted_operation_id",
+                "source_control_raw_sha256", "source_control_file_identity",
+                "control_root_identity", "control_core_sha256", "selection_id",
+                "selected_generation_id", "generation_state",
+                "accepted_control_revision", "w1_proof"}
+    if (record.get("version") != VERSION_V3 or not isinstance(baseline, dict)
+            or set(baseline) != required
+            or baseline.get("contract_version") != W2_ACCEPTED_CONTROL_VERSION
+            or not _identifier(baseline.get("accepted_operation_id"))
+            or not artifacts.valid_digest(baseline.get("source_control_raw_sha256"))
+            or not artifacts.valid_digest(baseline.get("control_core_sha256"))
+            or not artifacts.valid_digest(baseline.get("selected_generation_id"))
+            or not isinstance(baseline.get("source_control_file_identity"), dict)
+            or set(baseline["source_control_file_identity"]) != {
+                "volume", "file_index", "usn"}
+            or not isinstance(baseline.get("control_root_identity"), dict)
+            or set(baseline["control_root_identity"]) != {
+                "volume", "file_index", "owner_sid"}
+            or baseline["control_root_identity"]["owner_sid"] != record.get("owner_sid")
+            or baseline.get("selection_id") != (record.get("current") or {}).get("selection_id")
+            or type(baseline.get("accepted_control_revision")) is not int
+            or baseline["accepted_control_revision"] < 1
+            or baseline.get("generation_state") != {
+                "installed_generation_id": None, "active_generation_id": None,
+                "guard_generation": None}):
+        raise InstallationError("V3_ACCEPTED_CONTROL_INVALID")
+    core = copy.deepcopy(record)
+    core["accepted_baseline"] = None
+    validate_pristine_v3_control_record(core)
+    if hashlib.sha256(_canonical_record_bytes(core)).hexdigest() != baseline["control_core_sha256"]:
+        raise InstallationError("V3_ACCEPTED_CONTROL_CORE_MISMATCH")
+    try:
+        generations.validate_w1_proof(baseline["w1_proof"])
+    except generations.GenerationConvergenceError as exc:
+        raise InstallationError(exc.code) from exc
+    proof = baseline["w1_proof"]
+    if (proof["compatibility"] != "COMPATIBLE"
+            or proof["selection_id"] != baseline["selection_id"]
+            or proof["selected_generation_id"] != baseline["selected_generation_id"]
+            or proof["control_preimage_raw_sha256"] != baseline["source_control_raw_sha256"]
+            or proof["control_core_sha256"] != baseline["control_core_sha256"]):
+        raise InstallationError("V3_ACCEPTED_CONTROL_PROOF_MISMATCH")
     return record
 
 
@@ -1594,6 +1648,8 @@ class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
     V1_TO_V2_GUARD_ESTABLISH = None
     V2_MIGRATION_INTENT_OPEN = None
     V2_MIGRATION_INTENT_COMMIT_TO_V3 = None
+    W2_ACCEPTED_CONTROL_ESTABLISH = None
+    W2_ACCEPTED_CONTROL_REFRESH = None
 
     # --- rollout ----------------------------------------------------------
     V2_ROLLOUT_PREPARE = None
@@ -1650,6 +1706,8 @@ _WRITE_INTENT_DECLARATION = (
     "V1_TO_V2_GUARD_ESTABLISH",
     "V2_MIGRATION_INTENT_OPEN",
     "V2_MIGRATION_INTENT_COMMIT_TO_V3",
+    "W2_ACCEPTED_CONTROL_ESTABLISH",
+    "W2_ACCEPTED_CONTROL_REFRESH",
     "V2_ROLLOUT_PREPARE",
     "V2_ROLLOUT_WRITER_SUPPRESSION",
     "V2_WRITER_CHECKPOINT",
@@ -1698,12 +1756,12 @@ WRITE_INTENT_CLASSES = {
     "RUNTIME_RESERVED_DENIED_INTENT": frozenset(
         (WriteIntent.V2_ROLLBACK_PREPARE, WriteIntent.V2_ROLLBACK_EXECUTE)),
 }
-#: Owner migration adds one net production intent: 30 + 1 + 2 = 33 runtime members.
+#: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 30,
+    "production": 32,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 33,
+    "enum_members": 35,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -1844,6 +1902,22 @@ _WRITE_INTENT_POLICY = {
                        "current_generation", "accepted_baseline", "rollback_target"),
         "site": None, "modes": ("WRITE_BLOCKED",), "pending_kinds": (None,),
         "pending_stages": (None,), "operation": ("none",)},
+    ],
+    WriteIntent.W2_ACCEPTED_CONTROL_ESTABLISH: [{
+        "sources": ("V3_PRISTINE",), "target": "V3_ACCEPTED_CONTROL",
+        "fields": ("/accepted_baseline",),
+        "projection": ("accepted_baseline",),
+        "site": None, "modes": ("WRITE_BLOCKED",),
+        "pending_kinds": (None,), "pending_stages": (None,),
+        "operation": ("none",)},
+    ],
+    WriteIntent.W2_ACCEPTED_CONTROL_REFRESH: [{
+        "sources": ("V3_ACCEPTED_CONTROL",), "target": "V3_ACCEPTED_CONTROL",
+        "fields": ("/accepted_baseline",),
+        "projection": ("accepted_baseline",),
+        "site": None, "modes": ("WRITE_BLOCKED",),
+        "pending_kinds": (None,), "pending_stages": (None,),
+        "operation": ("none",)},
     ],
     WriteIntent.V2_ROLLOUT_WRITER_SUPPRESSION: [{
 
@@ -2267,6 +2341,18 @@ def classify_control_record(record):
     if version == VERSION_V3:
         current = record.get("current_generation")
         guard = record.get("guard") or {}
+        baseline = record.get("accepted_baseline")
+        if (isinstance(baseline, dict)
+                and baseline.get("contract_version") == W2_ACCEPTED_CONTROL_VERSION
+                and isinstance(current, dict)
+                and current.get("installed_generation_id") is None
+                and current.get("active_generation_id") is None
+                and record.get("rollback_target") is None
+                and record.get("pending") is None
+                and guard.get("mode") == "WRITE_BLOCKED"
+                and guard.get("generation") is None
+                and guard.get("operation") is None):
+            return "V3_ACCEPTED_CONTROL"
         authority_bearing = (
             not isinstance(current, dict)
             or current.get("installed_generation_id") is not None
@@ -2576,8 +2662,15 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
     # record, and the old authority gave that refusal its own closed reason code, so it must
     # be reached BEFORE the proposal validators: otherwise a V3-shaped proposal is refused as
     # an invalid record and the version reason is lost.
-    if current_class in ("V3_PRISTINE", "V3_AUTHORITY_BEARING") and \
-            not any("V3_PRISTINE" in branch["sources"] or "V3_AUTHORITY_BEARING" in branch["sources"]
+    if current_class == "V3_ACCEPTED_CONTROL" and intent not in (
+            WriteIntent.W2_ACCEPTED_CONTROL_ESTABLISH,
+            WriteIntent.W2_ACCEPTED_CONTROL_REFRESH):
+        raise InstallationError(V3_ACCEPTED_CONTROL_OPERATION_NOT_ENABLED)
+    if current_class in ("V3_PRISTINE", "V3_ACCEPTED_CONTROL",
+                         "V3_AUTHORITY_BEARING") and \
+            not any("V3_PRISTINE" in branch["sources"]
+                    or "V3_ACCEPTED_CONTROL" in branch["sources"]
+                    or "V3_AUTHORITY_BEARING" in branch["sources"]
                     for branch in branches):
         raise InstallationError("WRITE_INTENT_NOT_PERMITTED_FOR_CONTROL_VERSION")
 
@@ -2592,7 +2685,10 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
         if isinstance(pending, dict) and pending.get("kind") == "rollout":
             validate_rollout(pending)
     elif next_version == VERSION_V3:
-        validate_pristine_v3_control_record(proposed_record)
+        if next_class == "V3_ACCEPTED_CONTROL":
+            validate_accepted_v3_control_record(proposed_record)
+        else:
+            validate_pristine_v3_control_record(proposed_record)
     elif next_version != VERSION:
         raise InstallationError("WRITE_INTENT_NEXT_RECORD_INVALID")
 
@@ -2608,7 +2704,10 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
             if isinstance(current_pending, dict) and current_pending.get("kind") == "rollout":
                 validate_rollout(current_pending)
         elif current_version == VERSION_V3:
-            validate_pristine_v3_control_record(authoritative_record)
+            if current_class == "V3_ACCEPTED_CONTROL":
+                validate_accepted_v3_control_record(authoritative_record)
+            else:
+                validate_pristine_v3_control_record(authoritative_record)
         elif current_version != VERSION:
             raise InstallationError("WRITE_INTENT_AUTHORITATIVE_RECORD_INVALID")
 
@@ -2628,7 +2727,12 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
         # A V3 record is refused as a VERSION problem, not as an unsatisfied precondition: no
         # C2B intent serves the V3 control version, and the old authority gave that reason its
         # own code.  Consumers match these codes exactly, so the distinction is preserved.
-        if current_class in ("V3_PRISTINE", "V3_AUTHORITY_BEARING"):
+        if current_class == "V3_ACCEPTED_CONTROL" and intent not in (
+                WriteIntent.W2_ACCEPTED_CONTROL_ESTABLISH,
+                WriteIntent.W2_ACCEPTED_CONTROL_REFRESH):
+            raise InstallationError(V3_ACCEPTED_CONTROL_OPERATION_NOT_ENABLED)
+        if current_class in ("V3_PRISTINE", "V3_ACCEPTED_CONTROL",
+                             "V3_AUTHORITY_BEARING"):
             raise InstallationError("WRITE_INTENT_NOT_PERMITTED_FOR_CONTROL_VERSION")
         raise InstallationError("WRITE_INTENT_STATE_PRECONDITION_UNSATISFIED")
     if len(matched) > 1:
@@ -2658,7 +2762,9 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
     else:
         if next_version != current_version:
             raise InstallationError("WRITE_INTENT_CANNOT_CHANGE_CONTROL_VERSION")
-        if next_version == VERSION_V3:
+        if next_version == VERSION_V3 and intent not in (
+                WriteIntent.W2_ACCEPTED_CONTROL_ESTABLISH,
+                WriteIntent.W2_ACCEPTED_CONTROL_REFRESH):
             raise InstallationError("WRITE_INTENT_NOT_PERMITTED_FOR_CONTROL_VERSION")
 
     # Bootstrap generation fuse (b): the creation token may create a RECORD, never a
@@ -3954,16 +4060,12 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     self.root / "artifacts" / controller["artifact"]["archive_sha256"]):
                 raise InstallationError("ARTIFACT_OUTSIDE_PROTECTED_INSTALLATION")
         elif record["version"] == VERSION_V3:
-            # P6-B0 reader boundary: read support accepts ONLY a pristine V3
-            # control record.  Anything carrying generation authority (ids,
-            # accepted_baseline, rollback_target, guard.generation,
-            # guard.operation) or a writable/recovery mode fails closed with
-            # V3_GENERATION_AUTHORITY_NOT_ENABLED until W3 wires the lifecycle
-            # that may lawfully produce such state.
-            #
-            # Read support remains a parse+validate capability only: it never
-            # writes, never creates a generation fact and never enables rollback.
-            validate_pristine_v3_control_record(record)
+            # W2 accepts a strictly versioned accepted-control history subtype.
+            # Dynamic freshness is separately required at every authority use.
+            if classify_control_record(record) == "V3_ACCEPTED_CONTROL":
+                validate_accepted_v3_control_record(record)
+            else:
+                validate_pristine_v3_control_record(record)
             controller = record["guard"]["controller"]
             if windows.path_key(controller["roots"]["install_root"]) != windows.path_key(
                     self.root / "artifacts" / controller["artifact"]["archive_sha256"]):
@@ -4084,6 +4186,140 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         has exactly ONE persistence path; it no longer persists directly, and it
         carries its own mandatory intent rather than inheriting one."""
         return self.save(value, intent=intent, expected_control_sha256=expected_control_sha256)
+
+    @staticmethod
+    def _same_w1_external(expected, observed):
+        if (observed.get("compatibility") != "COMPATIBLE"
+                or expected["reader_capability_identity"]
+                != observed.get("reader_capability_identity")
+                or expected["selection_id"] != observed.get("selection_id")
+                or expected["selected_generation_id"]
+                != observed.get("selected_generation_id")
+                or expected["control_core_sha256"]
+                != observed.get("control_core_sha256")):
+            return False
+        old = [entry for entry in expected["observed_state_identity_vector"]
+               if entry["source_kind"] != "CONTROL"]
+        new = [entry for entry in observed["observed_state_identity_vector"]
+               if entry["source_kind"] != "CONTROL"]
+        return old == new
+
+    def accepted_control_freshness(self):
+        """Revalidate an accepted history at this use boundary, without effects."""
+        record = self.read()
+        if classify_control_record(record) != "V3_ACCEPTED_CONTROL":
+            raise InstallationError(V3_ACCEPTED_CONTROL_OPERATION_NOT_ENABLED)
+        baseline = record["accepted_baseline"]
+        root = windows.monotonic_file_identity(self.root, directory=True)
+        if {"volume": root["volume"], "file_index": root["file_index"],
+                "owner_sid": record["owner_sid"]} != baseline["control_root_identity"]:
+            return {"status": "STALE"}
+        before_identity = windows.monotonic_file_identity(self.root / RECORD)
+        before = (self.root / RECORD).read_bytes()
+        observation = generations.observe_w1_compatibility(self)
+        after = (self.root / RECORD).read_bytes()
+        after_identity = windows.monotonic_file_identity(self.root / RECORD)
+        if (before != after or before_identity != after_identity
+                or self.read() != record):
+            return {"status": "STALE"}
+        if observation["compatibility"] != "COMPATIBLE":
+            return {"status": "UNKNOWN", "reason_code": observation["reason_code"]}
+        if not self._same_w1_external(baseline["w1_proof"], observation):
+            return {"status": "STALE"}
+        return {"status": "CURRENTLY_VALID",
+                "accepted_operation_id": baseline["accepted_operation_id"],
+                "control_sha256": artifacts.digest_bytes(after)}
+
+    def accept_w2_control(self, *, w1_proof, expected_control_sha256,
+                          expected_selection_id, expected_generation_id,
+                          refresh=False, replay_operation_id=None):
+        """Exactly one pristine/refresh accepted-baseline write under raw CAS."""
+        if (not artifacts.valid_digest(expected_control_sha256)
+                or not _identifier(expected_selection_id)
+                or not artifacts.valid_digest(expected_generation_id)
+                or type(refresh) is not bool):
+            raise InstallationError("W2_EXACT_INPUT_REQUIRED")
+        generations.validate_w1_proof(w1_proof)
+        if w1_proof["compatibility"] != "COMPATIBLE":
+            raise InstallationError("W1_COMPATIBLE_PROOF_REQUIRED")
+        if (w1_proof["selection_id"] != expected_selection_id
+                or w1_proof["selected_generation_id"] != expected_generation_id
+                or w1_proof["control_preimage_raw_sha256"]
+                != expected_control_sha256):
+            raise InstallationError("W1_PROOF_INPUT_CONFLICT")
+        if replay_operation_id is not None and not _identifier(replay_operation_id):
+            raise InstallationError("W2_REPLAY_OPERATION_INVALID")
+        with self.locked():
+            path = self.root / RECORD
+            raw = path.read_bytes()
+            record = self.read()
+            state = classify_control_record(record)
+            if replay_operation_id is not None:
+                baseline = (record["accepted_baseline"]
+                            if state == "V3_ACCEPTED_CONTROL" else None)
+                if (state != "V3_ACCEPTED_CONTROL"
+                        or baseline["accepted_operation_id"] != replay_operation_id
+                        or baseline["source_control_raw_sha256"]
+                        != expected_control_sha256
+                        or baseline["selection_id"] != expected_selection_id
+                        or baseline["selected_generation_id"]
+                        != expected_generation_id
+                        or baseline["w1_proof"] != w1_proof):
+                    raise InstallationError("W2_REPLAY_OPERATION_CONFLICT")
+                return {"status": "IDEMPOTENT_PASS",
+                        "historical_operation_id": replay_operation_id,
+                        "freshness": self.accepted_control_freshness()["status"]}
+            if ((not refresh and state != "V3_PRISTINE")
+                    or (refresh and state != "V3_ACCEPTED_CONTROL")):
+                raise InstallationError("W2_STATE_PRECONDITION_UNSATISFIED")
+            if (artifacts.digest_bytes(raw) != expected_control_sha256
+                    or record["current"]["selection_id"] != expected_selection_id):
+                raise InstallationError("W2_CONTROL_PRESTATE_STALE")
+            fresh = generations.observe_w1_compatibility(self)
+            if fresh["compatibility"] != "COMPATIBLE":
+                raise InstallationError("W1_UNKNOWN_OR_INCOMPATIBLE")
+            if (fresh["control_preimage_raw_sha256"] != expected_control_sha256
+                    or fresh["selection_id"] != expected_selection_id
+                    or fresh["selected_generation_id"] != expected_generation_id
+                    or fresh["observed_state_identity_vector"]
+                    != w1_proof["observed_state_identity_vector"]
+                    or fresh["reader_capability_identity"]
+                    != w1_proof["reader_capability_identity"]
+                    or fresh["control_core_sha256"] != w1_proof["control_core_sha256"]):
+                raise InstallationError("W1_PROOF_STALE")
+            root = windows.monotonic_file_identity(self.root, directory=True)
+            target = copy.deepcopy(record)
+            target["accepted_baseline"] = {
+                "contract_version": W2_ACCEPTED_CONTROL_VERSION,
+                "accepted_operation_id": uuid.uuid4().hex,
+                "source_control_raw_sha256": expected_control_sha256,
+                "source_control_file_identity":
+                    fresh["observed_state_identity_vector"][0]["physical_file_identity"],
+                "control_root_identity": {
+                    "volume": root["volume"], "file_index": root["file_index"],
+                    "owner_sid": record["owner_sid"]},
+                "control_core_sha256": fresh["control_core_sha256"],
+                "selection_id": expected_selection_id,
+                "selected_generation_id": expected_generation_id,
+                "generation_state": {
+                    "installed_generation_id": None,
+                    "active_generation_id": None, "guard_generation": None},
+                "accepted_control_revision": record["guard"]["revision"],
+                "w1_proof": w1_proof,
+            }
+            intent = (WriteIntent.W2_ACCEPTED_CONTROL_REFRESH if refresh else
+                      WriteIntent.W2_ACCEPTED_CONTROL_ESTABLISH)
+            written = self.save(target, intent=intent,
+                                expected_control_sha256=expected_control_sha256)
+            if written != _canonical_record_bytes(target) or self.read() != target:
+                raise InstallationError("W2_CONTROL_READBACK_MISMATCH")
+            post = generations.observe_w1_compatibility(self)
+            status = ("CURRENTLY_VALID" if self._same_w1_external(w1_proof, post)
+                      else "STALE_AFTER_COMMIT")
+            return {"status": status,
+                    "accepted_operation_id": target["accepted_baseline"][
+                        "accepted_operation_id"],
+                    "control_sha256": artifacts.digest_bytes(written)}
 
     def _migration_application_stopped(self, record):
         """Observe the selected task, owner and listener before either migration edge."""

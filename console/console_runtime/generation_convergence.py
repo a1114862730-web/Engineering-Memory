@@ -8,12 +8,14 @@ only authority is an exact, request-scoped runtime-manifest attestation.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 
 ARTIFACT_CONTRACT_VERSION_V1 = "EMH_PRODUCTION_GENERATION_CONVERGENCE_V1"
@@ -23,14 +25,20 @@ RECOVERY_PROTOCOL_VERSION = "EMH_GENERATION_RECOVERY_PROTOCOL_V1"
 RECOVERY_TARGET_MODE = "GENERATION_TO_GENERATION"
 CONTROLLER_RECOVERY_CAPABILITY = "OPERATION_BOUND_CONTROLLER_RECONSTRUCTION"
 CROSS_CARRIER_RESTORE_CAPABILITY = "FULL_CROSS_CARRIER_RESTORE"
-STATE_COMPATIBILITY_VERSION = "EMH_GENERATION_STATE_COMPATIBILITY_V1"
+STATE_COMPATIBILITY_VERSION_V1 = "EMH_GENERATION_STATE_COMPATIBILITY_V1"
+STATE_COMPATIBILITY_VERSION = "EMH_GENERATION_STATE_COMPATIBILITY_V2"
+W1_PROOF_VERSION = "EMH_P6_B1_W1_PROOF_V1"
+W1_REASONS = frozenset((
+    "READERS_CONFIRMED", "FORMAT_UNSUPPORTED", "EMPTY_STATE_NO_EVIDENCE",
+    "MIXED_FORMAT_UNREADABLE", "SOURCE_UNAVAILABLE", "SNAPSHOT_CHANGED",
+    "READER_IDENTITY_CHANGED", "CARRIER_INVALID"))
 DEFAULT_STATE_COMPATIBILITY = {
     "contract_version": STATE_COMPATIBILITY_VERSION,
     "canonical_journal_format": "EMH_CANONICAL_JOURNAL_V1",
     "candidate_store_format": "EMH_CANDIDATE_STORE_JSONL_V1",
     "config_registry_format": "EMH_CONFIG_REGISTRY_JSON_V1",
     "projection_rebuild_contract": "REBUILD_FROM_CANONICAL_JOURNAL",
-    "minimum_readable_generation": "GENESIS",
+    "minimum_readable_generation": None,
 }
 INGRESS_PROTOCOL = "EMH_EXTERNAL_INGRESS_ATTESTATION_V1"
 WRITE_POLICY = "EXACT_SELECTED_RUNTIME_MANIFEST"
@@ -152,14 +160,430 @@ def validate_state_compatibility(value):
         "minimum_readable_generation",
     }
     if (not isinstance(value, dict) or set(value) != required
-            or value["contract_version"] != STATE_COMPATIBILITY_VERSION
+            or value["contract_version"] not in (
+                STATE_COMPATIBILITY_VERSION_V1, STATE_COMPATIBILITY_VERSION)
             or any(not isinstance(value[key], str) or not value[key]
                    or value[key].upper() == "UNKNOWN"
                    for key in required - {"minimum_readable_generation"})
-            or (value["minimum_readable_generation"] != "GENESIS"
+            or (value["contract_version"] == STATE_COMPATIBILITY_VERSION_V1
+                and value["minimum_readable_generation"] != "GENESIS"
+                and not _valid_digest(value["minimum_readable_generation"]))
+            or (value["contract_version"] == STATE_COMPATIBILITY_VERSION
+                and value["minimum_readable_generation"] is not None
                 and not _valid_digest(value["minimum_readable_generation"]))):
         raise GenerationConvergenceError("GENERATION_STATE_COMPATIBILITY_INVALID")
     return value
+
+
+def w1_proof_token(value):
+    """Commit one complete W1 observation; the token grants no authority alone."""
+    material = {key: item for key, item in value.items()
+                if key != "observation_token"}
+    return digest_bytes(b"EMH_P6_B1_W1_PROOF_V1\0" + _json_bytes(material))
+
+
+def validate_w1_proof(value):
+    required = {"proof_schema_version", "compatibility", "reason_code",
+                "observed_state_identity_vector", "reader_capability_identity",
+                "control_preimage_raw_sha256", "control_core_sha256",
+                "selection_id", "selected_generation_id",
+                "observation_created_at", "minimum_readable_generation",
+                "observation_token"}
+    if (not isinstance(value, dict) or set(value) != required
+            or value.get("proof_schema_version") != W1_PROOF_VERSION
+            or value.get("compatibility") not in (
+                "COMPATIBLE", "INCOMPATIBLE", "UNKNOWN")
+            or value.get("reason_code") not in W1_REASONS
+            or (value.get("compatibility") == "COMPATIBLE"
+                and value.get("reason_code") != "READERS_CONFIRMED")
+            or not isinstance(value.get("observed_state_identity_vector"), list)
+            or not value["observed_state_identity_vector"]
+            or not _valid_digest(value.get("reader_capability_identity"))
+            or not _valid_digest(value.get("control_preimage_raw_sha256"))
+            or not _valid_digest(value.get("control_core_sha256"))
+            or not isinstance(value.get("selection_id"), str)
+            or not re.fullmatch(r"[0-9a-f]{32}", value["selection_id"])
+            or not _valid_digest(value.get("selected_generation_id"))
+            or not isinstance(value.get("observation_created_at"), str)
+            or not value["observation_created_at"].endswith("Z")
+            or value.get("minimum_readable_generation") is not None
+            and not _valid_digest(value["minimum_readable_generation"])
+            or not _valid_digest(value.get("observation_token"))
+            or value["observation_token"] != w1_proof_token(value)):
+        raise GenerationConvergenceError("W1_PROOF_INVALID")
+    for entry in value["observed_state_identity_vector"]:
+        required_entry = {"source_kind", "resolved_source_identity", "existence",
+                          "physical_file_identity", "raw_sha256", "byte_length",
+                          "source_native_tip", "mutation_epoch"}
+        if not isinstance(entry, dict) or not required_entry <= set(entry):
+            raise GenerationConvergenceError("W1_PROOF_INVALID")
+        if entry["source_kind"] == "CANDIDATE_STORE" and set(entry) != (
+                required_entry | {"layout", "resolved_authoritative_path",
+                                  "lock_root", "selected_roots_identity"}):
+            raise GenerationConvergenceError("W1_PROOF_INVALID")
+        if entry["source_kind"] != "CANDIDATE_STORE" and set(entry) != required_entry:
+            raise GenerationConvergenceError("W1_PROOF_INVALID")
+    return value
+
+
+def _w1_file(path, kind):
+    """Capture exact bytes and a non-reversible source epoch, or refuse proof."""
+    from . import installation
+    from . import windows_installation as windows
+    path = Path(path)
+    resolved = installation._plain_path(path)
+    try:
+        if not path.exists():
+            parent_before = windows.monotonic_file_identity(
+                path.parent, directory=True)
+            if path.exists():
+                raise GenerationConvergenceError("W1_SNAPSHOT_CHANGED")
+            parent_after = windows.monotonic_file_identity(
+                path.parent, directory=True)
+            if parent_before != parent_after or path.exists():
+                raise GenerationConvergenceError("W1_SNAPSHOT_CHANGED")
+            return ({"source_kind": kind, "resolved_source_identity": resolved,
+                     "existence": "ABSENT", "physical_file_identity": None,
+                     "raw_sha256": None, "byte_length": 0,
+                     "source_native_tip": None,
+                     "mutation_epoch": parent_after}, None)
+        before = windows.monotonic_file_identity(path)
+        with path.open("rb") as handle:
+            start = os.fstat(handle.fileno())
+            raw = handle.read()
+            end = os.fstat(handle.fileno())
+        after = windows.monotonic_file_identity(path)
+        current = path.stat()
+        if (before != after or not os.path.samestat(start, end)
+                or not os.path.samestat(end, current)
+                or end.st_size != len(raw)):
+            raise GenerationConvergenceError("W1_SNAPSHOT_CHANGED")
+        return ({"source_kind": kind, "resolved_source_identity": resolved,
+                 "existence": "PRESENT", "physical_file_identity": after,
+                 "raw_sha256": digest_bytes(raw), "byte_length": len(raw),
+                 "source_native_tip": None,
+                 "mutation_epoch": after["usn"]}, raw)
+    except GenerationConvergenceError:
+        raise
+    except (OSError, ValueError, windows.WindowsInstallationError,
+            installation.InstallationError) as exc:
+        raise GenerationConvergenceError("W1_SOURCE_UNAVAILABLE") from exc
+
+
+def _w1_directory(path, kind):
+    from . import installation
+    from . import windows_installation as windows
+    path = Path(path)
+    resolved = installation._plain_path(path)
+    try:
+        if not path.exists():
+            entry, _ = _w1_file(path, kind)
+            return entry, []
+        before = windows.monotonic_file_identity(path, directory=True)
+        names = sorted(item.name for item in path.iterdir())
+        after = windows.monotonic_file_identity(path, directory=True)
+        if before != after or names != sorted(item.name for item in path.iterdir()):
+            raise GenerationConvergenceError("W1_SNAPSHOT_CHANGED")
+        return ({"source_kind": kind, "resolved_source_identity": resolved,
+                 "existence": "PRESENT", "physical_file_identity": after,
+                 "raw_sha256": digest_bytes(_json_bytes(names)),
+                 "byte_length": len(names), "source_native_tip": names,
+                 "mutation_epoch": after["usn"]}, names)
+    except GenerationConvergenceError:
+        raise
+    except (OSError, ValueError, windows.WindowsInstallationError,
+            installation.InstallationError) as exc:
+        raise GenerationConvergenceError("W1_SOURCE_UNAVAILABLE") from exc
+
+
+def _w1_sources(selection, control_root):
+    """Resolve the selected physical sources anew on every observation."""
+    import io
+    from . import candidate_store
+    from . import candidate_store_maintenance
+    from . import installation
+    roots = installation._roots(selection)
+    binding = installation.production_binding(selection)
+    source_paths = [(Path(control_root) / installation.RECORD, "CONTROL"),
+                    (Path(binding["path"]), "CANDIDATE_STORE"),
+                    (roots.data_root / "canonical-main" / "events.jsonl",
+                     "CANONICAL_JOURNAL")]
+    for name in ("actor-registry.json", "project-registry.json",
+                 "actor-project-bindings.json", "transport-principal-bindings.json"):
+        source_paths.append((roots.config_root / name, "CONFIG_REGISTRY"))
+    vector, captured = [], {}
+    roots_identity = digest_bytes(_json_bytes({
+        "selection_id": selection["selection_id"], "layout": selection["layout"],
+        "roots": selection["roots"]}))
+    for path, kind in source_paths:
+        entry, raw = _w1_file(path, kind)
+        if kind == "CANDIDATE_STORE":
+            entry.update(layout=selection["layout"],
+                         resolved_authoritative_path=binding["path"],
+                         lock_root=binding["lock_root"],
+                         selected_roots_identity=roots_identity)
+            if raw is not None:
+                physical = candidate_store_maintenance.scan_bytes(raw)
+                tip = {"physical_class": physical["physical_class"],
+                       "record_sequence": None, "record_digest": None}
+                if physical["physical_class"] not in (
+                        candidate_store_maintenance.CORRUPT,
+                        candidate_store_maintenance.PARTIAL_TAIL):
+                    decoded = candidate_store.CandidateStore._decode_snapshot(
+                        io.BytesIO(raw))
+                    tip.update(record_sequence=decoded[1], record_digest=decoded[2])
+                entry["source_native_tip"] = tip
+        elif kind == "CANONICAL_JOURNAL" and raw:
+            try:
+                last = json.loads(raw.splitlines()[-1])
+                entry["source_native_tip"] = {
+                    "sequence": last["sequence_number"],
+                    "digest": last["event_digest"]}
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise GenerationConvergenceError("W1_SOURCE_UNAVAILABLE") from exc
+        elif kind == "CONFIG_REGISTRY" and raw:
+            try:
+                parsed = json.loads(raw)
+                entry["source_native_tip"] = (parsed.get("registry_version")
+                                              or parsed.get("store_version"))
+            except (ValueError, TypeError) as exc:
+                raise GenerationConvergenceError("W1_SOURCE_UNAVAILABLE") from exc
+        vector.append(entry)
+        captured[str(path)] = raw
+    checkpoint_dir = roots.data_root / "canonical-main" / "checkpoints"
+    directory, names = _w1_directory(checkpoint_dir, "CHECKPOINT_DIRECTORY")
+    vector.append(directory)
+    if names:
+        for name in names:
+            if ".tmp" in name:
+                continue
+            if not name.endswith(".json"):
+                raise GenerationConvergenceError("W1_SOURCE_UNAVAILABLE")
+            path = checkpoint_dir / name
+            entry, raw = _w1_file(path, "CHECKPOINT_FILE")
+            vector.append(entry)
+            captured[str(path)] = raw
+    return vector, captured, binding
+
+
+_W1_READER_SCRIPT = r'''import hashlib,json,pathlib,sys
+root=pathlib.Path(sys.argv[1]).resolve()
+snapshot=pathlib.Path(sys.argv[2]).resolve()
+sys.path.insert(0,str(root))
+sys.path.insert(0,str(root/'console'))
+from console_runtime import candidate_store, actor_registry, projects
+from console_runtime import actor_project_bindings, transport_principal_bindings
+from runtime import engine, journal, checkpoint, sqlite_projection
+def origins_now():
+    origins={}
+    for name,module in sorted(sys.modules.items()):
+        if not (name=='console_runtime' or name.startswith('console_runtime.')
+                or name=='runtime' or name.startswith('runtime.')):
+            continue
+        member=getattr(module,'__file__',None)
+        if member is None:
+            continue
+        path=pathlib.Path(member).resolve()
+        if not path.is_relative_to(root):
+            raise RuntimeError('FIRST_PARTY_ORIGIN_INVALID')
+        origins[name]={'path':path.relative_to(root).as_posix(),
+                       'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+    return origins
+try:
+    candidate=candidate_store.CandidateStore(snapshot/'candidates.jsonl',read_only=True).all()
+    session=engine.JournalEngine(str(snapshot/'canonical-main'))
+    session.open(read_only=True)
+    state_digest=session.state.aggregate_digest()
+    journal_tip=session.last_event
+    checkpoint_tip=session.checkpoints.latest
+    events=session.journal.events
+    session.close()
+    projection=sqlite_projection.SQLiteProjection(
+        str(snapshot/'projection'),journal_mode='DELETE')
+    projection.create()
+    projection.apply_events(events)
+    projection_digest=projection.state_digest()
+    projection.close()
+    if projection_digest!=state_digest:
+        raise ValueError('ISOLATED_PROJECTION_STATE_MISMATCH')
+    config=snapshot/'config'
+    actor_registry.ActorRegistry(config_root=config,run_dir_path=config)._load()
+    projects.ProjectRegistry(config,lock_root=config/'locks'/'projects')._load()
+    actor_project_bindings.ActorProjectBindings(config_root=config,run_dir_path=config)._load()
+    transport_principal_bindings.TransportPrincipalBindings(config_root=config,run_dir_path=config)._load()
+    journal_file=snapshot/'canonical-main'/'events.jsonl'
+    journal_partial=(journal_file.exists() and
+                     journal_file.read_bytes()[-1:] not in (b'',b'\n'))
+    print(json.dumps({'status':'READABLE','origins':origins_now(),
+        'interpreter':str(pathlib.Path(sys.executable).resolve()),
+        'candidate_count':len(candidate),'state_digest':state_digest,
+        'journal_partial':journal_partial,
+        'journal_tip':None if journal_tip is None else
+            [journal_tip['sequence_number'],journal_tip['event_digest']],
+        'checkpoint_tip':None if checkpoint_tip is None else
+            [checkpoint_tip['checkpoint_id'],checkpoint_tip['checkpoint_digest']]}))
+except Exception as exc:
+    print(json.dumps({'status':'UNREADABLE','origins':origins_now(),
+        'interpreter':str(pathlib.Path(sys.executable).resolve()),
+        'error_type':type(exc).__name__}))
+'''
+
+
+def _w1_run_reader(selection, captured):
+    """Execute the verified selected carrier on isolated captured state."""
+    from . import artifact_verification as artifacts
+    from . import installation
+    from . import windows_installation as windows
+    roots = installation._roots(selection)
+    with windows.path_guard(roots.install_root):
+        manifest = artifacts.verify_directory(
+            roots.install_root,
+            manifest_sha256=selection["artifact"]["manifest_sha256"],
+            require_application_identity=True)
+        contract = artifacts.verify_generation_contract(
+            manifest, lambda name: (roots.install_root / name).read_bytes(),
+            require_v2=True)
+    compatibility = contract["state_compatibility"]
+    if compatibility["contract_version"] != STATE_COMPATIBILITY_VERSION:
+        raise GenerationConvergenceError("W1_CARRIER_INVALID")
+    with tempfile.TemporaryDirectory(prefix="emh-w1-reader-") as directory:
+        snapshot = Path(directory)
+        (snapshot / "canonical-main" / "checkpoints").mkdir(parents=True)
+        (snapshot / "config").mkdir()
+        binding = installation.production_binding(selection)
+        roots = installation._roots(selection)
+        mapping = {str(Path(binding["path"])): snapshot / "candidates.jsonl",
+                   str(roots.data_root / "canonical-main" / "events.jsonl"):
+                       snapshot / "canonical-main" / "events.jsonl"}
+        for name in ("actor-registry.json", "project-registry.json",
+                     "actor-project-bindings.json",
+                     "transport-principal-bindings.json"):
+            mapping[str(roots.config_root / name)] = snapshot / "config" / name
+        checkpoint_dir = roots.data_root / "canonical-main" / "checkpoints"
+        for path in captured:
+            if Path(path).parent == checkpoint_dir:
+                mapping[path] = snapshot / "canonical-main" / "checkpoints" / Path(path).name
+        for original, target in mapping.items():
+            raw = captured.get(original)
+            if raw is not None:
+                target.write_bytes(raw)
+        result = subprocess.run(
+            [str(roots.install_root / "python.exe"), "-I", "-B", "-c",
+             _W1_READER_SCRIPT, str(roots.install_root), str(snapshot)],
+            cwd=directory, capture_output=True, text=True, timeout=120,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode != 0:
+        raise GenerationConvergenceError("W1_READER_UNAVAILABLE")
+    try:
+        outcome = json.loads(result.stdout)
+        if (outcome.get("status") not in ("READABLE", "UNREADABLE")
+                or windows.path_key(outcome["interpreter"])
+                != windows.path_key(roots.install_root / "python.exe")):
+            raise GenerationConvergenceError("W1_READER_IDENTITY_CHANGED")
+        members = {item["path"]: item for item in manifest["files"]}
+        for identity in outcome["origins"].values():
+            if members[identity["path"]]["sha256"] != identity["sha256"]:
+                raise GenerationConvergenceError("W1_READER_IDENTITY_CHANGED")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise GenerationConvergenceError("W1_READER_IDENTITY_CHANGED") from exc
+    with windows.path_guard(roots.install_root):
+        artifacts.verify_directory(
+            roots.install_root,
+            manifest_sha256=selection["artifact"]["manifest_sha256"],
+            require_application_identity=True)
+    reader_files = {"python.exe"}
+    reader_files.update(item["path"] for item in outcome["origins"].values())
+    try:
+        outcome["physical_reader_identities"] = {
+            name: windows.monotonic_file_identity(roots.install_root / name)
+            for name in sorted(reader_files)}
+        outcome["manifest_physical_identity"] = windows.monotonic_file_identity(
+            roots.install_root / "runtime-manifest.json")
+    except (OSError, windows.WindowsInstallationError) as exc:
+        raise GenerationConvergenceError("W1_READER_UNAVAILABLE") from exc
+    return contract, outcome
+
+
+def observe_w1_compatibility(manager):
+    """Real selected-reader/physical-state observation; no acceptance write."""
+    from . import artifact_verification as artifacts
+    from . import installation
+    from . import windows_installation as windows
+    try:
+        record = manager.read()
+        if record is None or record.get("version") != installation.VERSION_V3:
+            raise GenerationConvergenceError("W1_SOURCE_UNAVAILABLE")
+        selection = record["current"]
+        vector, captured, _ = _w1_sources(selection, manager.root)
+        raw = captured[str(manager.root / installation.RECORD)]
+        if (raw is None or json.loads(raw) != record
+                or vector[0]["raw_sha256"] != digest_bytes(raw)):
+            raise GenerationConvergenceError("W1_SNAPSHOT_CHANGED")
+        contract, reader = _w1_run_reader(selection, captured)
+        again, _, _ = _w1_sources(selection, manager.root)
+        if vector != again or manager.read() != record:
+            raise GenerationConvergenceError("W1_SNAPSHOT_CHANGED")
+        core = dict(record, accepted_baseline=None)
+        core_sha = digest_bytes(installation._canonical_record_bytes(core))
+        identity = digest_bytes(_json_bytes({
+            "selection_id": selection["selection_id"],
+            "generation_id": contract["generation_id"],
+            "manifest_sha256": selection["artifact"]["manifest_sha256"],
+            "interpreter": reader["interpreter"],
+            "origins": reader["origins"],
+            "physical_reader_identities": reader["physical_reader_identities"],
+            "manifest_physical_identity": reader["manifest_physical_identity"],
+            "reader_result": reader["status"],
+            "state_digest": reader.get("state_digest"),
+            "journal_tip": reader.get("journal_tip"),
+            "checkpoint_tip": reader.get("checkpoint_tip"),
+            "candidate_count": reader.get("candidate_count")}))
+        empty = (reader["status"] == "READABLE"
+                 and reader.get("candidate_count") == 0
+                 and reader.get("journal_tip") is None)
+        candidate_physical = next(entry["source_native_tip"] for entry in vector
+                                  if entry["source_kind"] == "CANDIDATE_STORE")
+        invalid_physical = (isinstance(candidate_physical, dict)
+                            and candidate_physical["physical_class"] in (
+                                "CORRUPT", "PARTIAL_TAIL"))
+        if reader["status"] != "READABLE" or invalid_physical:
+            compatibility, reason = "INCOMPATIBLE", "FORMAT_UNSUPPORTED"
+        elif reader.get("journal_partial"):
+            compatibility, reason = "UNKNOWN", "SOURCE_UNAVAILABLE"
+        elif empty:
+            compatibility, reason = "UNKNOWN", "EMPTY_STATE_NO_EVIDENCE"
+        else:
+            compatibility, reason = "COMPATIBLE", "READERS_CONFIRMED"
+        proof = {
+            "proof_schema_version": W1_PROOF_VERSION,
+            "compatibility": compatibility, "reason_code": reason,
+            "observed_state_identity_vector": vector,
+            "reader_capability_identity": identity,
+            "control_preimage_raw_sha256": digest_bytes(raw),
+            "control_core_sha256": core_sha,
+            "selection_id": selection["selection_id"],
+            "selected_generation_id": contract["generation_id"],
+            "observation_created_at": datetime.now(timezone.utc).isoformat(
+                timespec="seconds").replace("+00:00", "Z"),
+            "minimum_readable_generation": None,
+        }
+        proof["observation_token"] = w1_proof_token(proof)
+        validate_w1_proof(proof)
+        return proof
+    except (GenerationConvergenceError, installation.InstallationError,
+            artifacts.ArtifactVerificationError,
+            windows.WindowsInstallationError,
+            OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+        return {"proof_schema_version": W1_PROOF_VERSION,
+                "compatibility": "UNKNOWN",
+                "reason_code": "READER_IDENTITY_CHANGED" if (
+                    isinstance(exc, GenerationConvergenceError)
+                    and exc.code == "W1_READER_IDENTITY_CHANGED") else
+                    "SNAPSHOT_CHANGED" if (isinstance(exc, GenerationConvergenceError)
+                    and exc.code == "W1_SNAPSHOT_CHANGED") else
+                    "CARRIER_INVALID" if (isinstance(exc, GenerationConvergenceError)
+                    and exc.code == "W1_CARRIER_INVALID") else
+                    "SOURCE_UNAVAILABLE"}
 
 
 def build_artifact_contract(*, source, files, application_identity,

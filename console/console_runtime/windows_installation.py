@@ -183,6 +183,43 @@ def same_file_identity(requested, expected):
     return os.path.samestat(requested_info, expected_info)
 
 
+def monotonic_file_identity(path, *, directory=False):
+    """Read a file/directory identity and NTFS change-journal epoch by handle.
+
+    A missing or unsupported USN is not replaced with mtime: W1 then has no
+    proof that an in-place same-byte rewrite did not occur.
+    """
+    import struct
+    import win32file
+    handle = None
+    try:
+        handle = win32file.CreateFile(str(path), 0, 7, None, 3,
+                                      0x02000000, None)
+        info = win32file.GetFileInformationByHandle(handle)
+        if bool(info[0] & 0x10) != directory or info[0] & 0x400:
+            raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+        raw = win32file.DeviceIoControl(
+            handle, 0x000900eb, struct.pack("<HH", 2, 3), 4096)
+        if len(raw) < 48:
+            raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+        length, major, minor = struct.unpack_from("<IHH", raw)
+        if length > len(raw) or minor != 0 or major not in (2, 3):
+            raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+        offset = 24 if major == 2 else 40
+        if length < offset + 8:
+            raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+        return {"volume": info[4],
+                "file_index": (info[8] << 32) | info[9],
+                "usn": struct.unpack_from("<q", raw, offset)[0]}
+    except WindowsInstallationError:
+        raise
+    except Exception as exc:
+        raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE") from exc
+    finally:
+        if handle is not None:
+            handle.Close()
+
+
 def current_sid():
     import win32api
     import win32security

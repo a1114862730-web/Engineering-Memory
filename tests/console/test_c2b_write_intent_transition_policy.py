@@ -38,8 +38,8 @@ CLASS_ORDER = ["V1", "V1_UNINSTALLED", "V2_ROLLOUT", "V2_COMMITTED", "V2_LEGACY_
                "V2_BLOCKED", "V2_RECOVERY", "V2_LEGACY_ACTIVE", "V2_UNINSTALLED",
                "V2_UNREACHABLE_GUARD", "V3_PRISTINE", "V3_AUTHORITY_BEARING"]
 
-RUNTIME_MEMBER_COUNT = 33
-PRODUCTION_COUNT = 30
+RUNTIME_MEMBER_COUNT = 35
+PRODUCTION_COUNT = 32
 BOOTSTRAP_COUNT = 1
 RESERVED_COUNT = 2
 #: Intents that produce no matrix cell by construction.
@@ -59,6 +59,7 @@ RETIRED_CELLS = (("V2_TRANSFER_RESUME", "V2_LEGACY_PENDING", "V2_BLOCKED"),)
 RUNTIME_MEMBER_NAMES = frozenset((
     "CONTROL_RECORD_INITIAL_ESTABLISH", "V1_TO_V2_GUARD_ESTABLISH",
     "V2_MIGRATION_INTENT_OPEN", "V2_MIGRATION_INTENT_COMMIT_TO_V3",
+    "W2_ACCEPTED_CONTROL_ESTABLISH", "W2_ACCEPTED_CONTROL_REFRESH",
     "V2_ROLLOUT_PREPARE", "V2_ROLLOUT_WRITER_SUPPRESSION",
     "V2_WRITER_CHECKPOINT", "V2_ROLLOUT_COLD_RECOVERED", "V2_ROLLOUT_TASK_MIGRATED",
     "V2_ROLLOUT_ACTIVATE", "V2_ROLLOUT_FIRST_WRITE_ADMISSION", "V2_FIRST_WRITE_ATTEMPT_BIND",
@@ -242,7 +243,7 @@ def _declared_triples(intent_name):
 
 # --------------------------------------------------------------------------- taxonomy
 def test_runtime_taxonomy_is_the_c4_split():
-    """33 runtime members = 30 production + 1 bootstrap + 2 reserved."""
+    """The C4 members remain closed beside two new W2-only intents."""
     classes = install.WRITE_INTENT_CLASSES
     assert len(install.RUNTIME_WRITE_INTENTS) == RUNTIME_MEMBER_COUNT
     assert len(set(install.RUNTIME_WRITE_INTENTS)) == RUNTIME_MEMBER_COUNT

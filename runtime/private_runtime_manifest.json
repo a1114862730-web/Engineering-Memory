@@ -15,12 +15,12 @@
       "cross_carrier_restore_capability": "FULL_CROSS_CARRIER_RESTORE"
     },
     "state_compatibility": {
-      "contract_version": "EMH_GENERATION_STATE_COMPATIBILITY_V1",
+      "contract_version": "EMH_GENERATION_STATE_COMPATIBILITY_V2",
       "canonical_journal_format": "EMH_CANONICAL_JOURNAL_V1",
       "candidate_store_format": "EMH_CANDIDATE_STORE_JSONL_V1",
       "config_registry_format": "EMH_CONFIG_REGISTRY_JSON_V1",
       "projection_rebuild_contract": "REBUILD_FROM_CANONICAL_JOURNAL",
-      "minimum_readable_generation": "GENESIS"
+      "minimum_readable_generation": null
     }
   },
   "application_files": [
