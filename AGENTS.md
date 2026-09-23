@@ -17,7 +17,7 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 
 1. **产品主线**：Engineering Task → Executor Receipt → Receipt Gateway → Project Room → machine contract → Canonical → Readback。
 2. **Canonical Memory Contract**：`docs/CANONICAL_MEMORY_CONTRACT_V0_1.md`。
-3. **工程交账连续性**：任何真实工程任务只要发生实际调查、施工、验证、复核、阻断或有意义工程摩擦，执行体结束时都必须交回足够生成 Engineering Fact Receipt 的结构化工程事实。有 EMH 接入且获得本轮提交授权时按 Executor Front Door 执行；无 EMH 接入时返回 `EMH_HANDOFF`，不得因无接入省略交账，也不得伪称已提交 EMH、已生成 Candidate 或已产生 Canonical effect。当前默认链路保持半自动：执行 AI 返回 → 用户 + ChatGPT 审阅 → 提交者读取 live contract 后经 EMH Front Door 正式提交；Runtime Event / emitter / daemon 均不是必要前提。
+3. **工程生命周期自记账**：EMH 是工程生命周期账本，不只是最终结果存储。Executor、reviewer、诊断、修正及 Git closeout 执行体各自负责将自己形成的工程生命周期事实经 Receipt Gateway 写入 EMH；同一 Goal 下不同 Actor 追加各自 provenance 是正常且必要的。无 EMH 接入时返回结构化 `EMH_HANDOFF` 并停止该工程链的后续推进，不得伪称已生成 Receipt、Candidate 或 Canonical effect。
 4. **Agent != Canonical Writer**：Agent 只作为 evidence producer，不得直接写 canonical。
 5. **Receipt != Durable Canonical Memory**：Receipt 本身不是 Canonical；普通工程记录在机器合同完整通过后，由 `EMH_MACHINE_CONTRACT` 经既有 digest-bound WriteLoop/Pipeline 晋升。真正 authority-changing/destructive mutation 与 `MANUAL` 模式仍停在人工确认边界。
 6. **Machine Fact > Agent Self-report**：机器事实（Git/PowerShell 输出）可信度最高；Agent 自报不自动提升。
@@ -26,6 +26,14 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 9. **ROUTINE_RECORD_PIPELINE_NON_BLOCKING**：Routine append-only engineering recording is a default authorized capability of EMH. Future authorization, confirmation, security, policy or governance mechanisms MUST NOT make per-record human approval a prerequisite for routine engineering memory ingestion. 普通工程记录默认可写；安全机制约束 destructive mutation、authority change 与 high-impact Relation，不得以保护名义阻断正常工程记忆流。
 10. **大 Goal 连续执行**：一个统一 Goal 可以在同一任务内按阶段执行，但 `Phase != Package Boundary`。只要目标、授权范围、架构与安全模型未改变，普通 friction、局部修复和有界验证应在包内消化并继续；只有真实边界才允许停止或另开任务。`1 个主包 + 1 次综合复核 + 必要时 1 个统一修复/收口包` 是推荐模式，不是硬性数量上限。
 11. **CONTINUOUS_FRICTION_FEEDBACK**：执行体在调查、施工、验证、复核或真实 Client 使用期间必须持续识别有复用价值的工程摩擦，并在最终返回中始终包含结构化 `FRICTION_FEEDBACK`；没有摩擦时显式返回 `FRICTION_FEEDBACK: []`。每项必须区分 `EMH_PRODUCT`、`ORCHESTRATION_TEMPLATE`、`HOST_CLIENT_EXTERNAL` 与 `EXECUTOR_SELF_ERROR`，并给出本包已修、外部不可控但可诊断，或机器证明非产品缺陷的处置。摩擦反馈是证据，不自动扩大 allowlist、写权限、产品范围或 Canonical authority，也不得因最终 PASS 而省略。
+
+## 工程生命周期闭环
+
+- 有工程意义的 `PASS`、`FAIL`、`BLOCKED`、设计/复核结果、反例、`EVIDENCE_GAP`、Owner 或其他获授权裁决、修正、Git closeout、阶段迁移、Goal/阶段收口、摩擦及下一动作，默认由形成该事实的同一执行体记录。只读取证一旦形成上述结果，也属于生命周期事实。
+- 普通任务默认按 `执行 → 验证 → 读取实时 emh_write_contract → 同一执行体提交 Receipt → 核验 Receipt → Candidate → Canonical/readback → handoff` 结束；成功 handoff 不得早于 EMH 生命周期回读。始终遵守实时合同的机器/人工审批与安全边界，不得直接写 Canonical。
+- 工程结果已形成而 EMH 记录失败时，保留原有 `PASS`/`FAIL` 等工程事实，明确报告 `EMH_RECORDING: BLOCKED_OR_FAILED`，并停止该链后续工程推进；不得为继续推进而改写结果。
+- `EMH_WRITE: FORBIDDEN` 仅用于尚未形成应记录结果的纯只读取证、明确的安全/审批/裁决边界，或任务卡写明理由的例外。它不再是普通工程任务的默认值。
+- Git 证明代码、提交、树和 diff；Handoff 传递执行体之间的事实；EMH 记录 Goal 生命周期、工程事实、判断、决策、状态迁移、provenance 和证据绑定。任何改变或解释工程生命周期的事实，不得只存在于一个 AI 对话中。
 
 ## ChatGPT 读启动
 
@@ -49,7 +57,7 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 ### 触发规则
 
 - 用户输入“继续 EMH”或“恢复工程状态”时，完整执行 [`docs/EMH_BOOTSTRAP_V1.md`](docs/EMH_BOOTSTRAP_V1.md) 定义的 Bootstrap 读取流程。
-- 用户输入“保存到 EMH”或“按合同保存”时，进入 [`docs/EMH_EXECUTOR_FRONTDOOR_V1.md`](docs/EMH_EXECUTOR_FRONTDOOR_V1.md) 定义的 EMH 提交流程。
+- 用户输入“保存到 EMH”或“按合同保存”，或本轮任务形成应记录的工程生命周期事实时，进入 [`docs/EMH_EXECUTOR_FRONTDOOR_V1.md`](docs/EMH_EXECUTOR_FRONTDOOR_V1.md) 定义的 EMH 提交流程；明确的写入例外仍按上节处理。
 
 ### 执行纪律
 
