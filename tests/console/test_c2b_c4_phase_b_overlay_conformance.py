@@ -204,19 +204,25 @@ def test_the_three_unreachable_4108_rows_are_denied_by_the_window_pin(spec, over
 
 # --------------------------------------------------------------------------- the taxonomy
 
-def test_the_runtime_taxonomy_is_the_final_thirty_two_member_enum(overlay):
+def test_the_runtime_taxonomy_retains_c4_and_adds_owner_migration_edges(overlay):
     final = overlay["runtime_taxonomy_final"]
     assert final["production"] + final["bootstrap"] + final["reserved_denied"] == \
         final["enum_members"] == 32
     assert final["anti_intent_runtime_members"] == 0
     assert install.RUNTIME_TAXONOMY_TARGET == {
-        key: final[key] for key in install.RUNTIME_TAXONOMY_TARGET}
+        "production": final["production"] + 1,
+        "bootstrap": final["bootstrap"],
+        "reserved_denied": final["reserved_denied"],
+        "enum_members": final["enum_members"] + 1,
+        "anti_intent_runtime_members": final["anti_intent_runtime_members"]}
     members = install.RUNTIME_WRITE_INTENTS
-    assert len(members) == len(set(members)) == 32
+    assert len(members) == len(set(members)) == 33
     reserved = [member for member in members
                 if not install._WRITE_INTENT_POLICY[member][0]["sources"]]
     assert len(reserved) == final["reserved_denied"]
     names = {member.name for member in members}
+    assert "V2_TO_PRISTINE_V3_MIGRATION" not in names
+    assert {"V2_MIGRATION_INTENT_OPEN", "V2_MIGRATION_INTENT_COMMIT_TO_V3"} <= names
     for added in final["add"]:
         assert added in names, "%s must be a runtime member" % added
     for removed in final["remove"]:

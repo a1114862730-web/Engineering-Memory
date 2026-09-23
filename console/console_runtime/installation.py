@@ -48,6 +48,8 @@ _CONTROL_RECORD_WRITE_CAPABILITY = object()
 #: would say "yes" for a lock taken on a DIFFERENT root.  Binding the object and
 #: re-checking `lock.held` plus the root path key closes both.
 _CONTROL_LOCK_OWNED = ContextVar("emh_control_lock_owned", default=None)
+_SELECTED_CLI_MIGRATION_READ_ONLY = ContextVar(
+    "emh_selected_cli_migration_read_only", default=False)
 RUNTIME_RECORD = "incarnation.json"
 TASK = "EMH-MCP-Gateway"
 CONSOLE_TASK = "EMH-Console-Selected"
@@ -60,6 +62,14 @@ ROLLOUT_STAGES = frozenset(("guard_prepared", "writers_suppressed", "writer_supp
     "first_write_admission_open", "first_write_attempt_bound", "first_write_resolved",
     "containment", "rollback_pre_write", "rollback_post_write", "rollback_prepared",
     "legacy_ready"))
+MIGRATION_INTENT_SCHEMA = "V2_TO_V3_MIGRATION_INTENT_V1"
+MIGRATION_INTENT_KEYS = frozenset((
+    "schema", "operation_id", "source_control_sha256", "source_format", "target_format",
+    "selection_identity", "installation_identity"))
+MIGRATION_SELECTION_KEYS = frozenset((
+    "current_selection_id", "controller_selection_id", "current_artifact_sha256",
+    "controller_artifact_sha256"))
+MIGRATION_INSTALLATION_KEYS = frozenset(("control_root", "owner_sid"))
 # The only pre-V2 carrier whose public writer the rollback gate must reproduce.
 EXACT_LEGACY_COMMIT = "b9c7e7af4f897c4753c4594625639e8a400c33a7"
 # Owner ruling (Model D): OLD_B is NOT a production rollback target.  This is a
@@ -372,6 +382,11 @@ def first_write_request_gate(path):
         return
     with windows.path_guard(root):
         record = Installation(root, scheduler=object()).read()
+    if record and "migration" in record:
+        selected_path = record["guard"]["production"]["path"]
+        if (windows.path_key(path) == windows.path_key(selected_path)
+                or windows.same_file_identity(path, selected_path) is True):
+            require_no_migration_intent(record)
     if (not record or record["version"] != VERSION_V2
             or windows.path_key(path) != windows.path_key(record["guard"]["production"]["path"])):
         return
@@ -467,6 +482,11 @@ def gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
         manager = Installation(root, scheduler=object())
         with windows.path_guard(root):
             record = manager.read()
+        if record and "migration" in record:
+            selected_path = record["guard"]["production"]["path"]
+            if (windows.path_key(path) == windows.path_key(selected_path)
+                    or windows.same_file_identity(path, selected_path) is True):
+                require_no_migration_intent(record)
         if record and record["version"] == VERSION_V2 and (
                 windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
                 or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True):
@@ -942,6 +962,7 @@ def candidate_mutation_context(path):
                     raise InstallationError("STORE_PATH_ALIAS_REJECTED")
                 return None
             raise InstallationError("STORE_ROLE_UNRESOLVED")
+        require_no_migration_intent(record)
         if record["version"] != VERSION_V2:
             raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
         guard = record["guard"]
@@ -961,6 +982,54 @@ def candidate_mutation_context(path):
         return {**binding, "control_root": str(root), "revision": guard["revision"],
                 "selection_id": selected["selection_id"], "mode": guard["mode"],
                 **({"first_write": first_write} if first_write is not None else {})}
+
+
+def validate_migration_intent(record, *, control_root=None):
+    """Validate the one operation-bearing V2 subtype before it is classified."""
+    if (not isinstance(record, dict) or record.get("version") != VERSION_V2
+            or set(record) != {"version", "owner_sid", "current", "pending",
+                               "release_floor", "guard", "migration"}
+            or record.get("pending") is not None or not isinstance(record.get("current"), dict)
+            or not isinstance(record.get("guard"), dict)):
+        raise InstallationError("CONTROL_RECORD_INVALID")
+    guard = record["guard"]
+    if guard.get("mode") != "WRITE_BLOCKED" or guard.get("operation") is not None:
+        raise InstallationError("CONTROL_RECORD_INVALID")
+    migration = record["migration"]
+    if not isinstance(migration, dict) or set(migration) != MIGRATION_INTENT_KEYS:
+        raise InstallationError("CONTROL_RECORD_INVALID")
+    selection = migration["selection_identity"]
+    installation = migration["installation_identity"]
+    operation_id = migration["operation_id"]
+    try:
+        operation_v4 = (_identifier(operation_id)
+                        and uuid.UUID(hex=operation_id).version == 4)
+        expected_selection = {
+            "current_selection_id": record["current"]["selection_id"],
+            "controller_selection_id": guard["controller"]["selection_id"],
+            "current_artifact_sha256": record["current"]["artifact"]["archive_sha256"],
+            "controller_artifact_sha256": guard["controller"]["artifact"]["archive_sha256"],
+        }
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise InstallationError("CONTROL_RECORD_INVALID") from exc
+    if (migration["schema"] != MIGRATION_INTENT_SCHEMA or not operation_v4
+            or not artifacts.valid_digest(migration["source_control_sha256"])
+            or type(migration["source_format"]) is not int or migration["source_format"] != 2
+            or type(migration["target_format"]) is not int or migration["target_format"] != 3
+            or not isinstance(selection, dict) or set(selection) != MIGRATION_SELECTION_KEYS
+            or selection != expected_selection
+            or not isinstance(installation, dict)
+            or set(installation) != MIGRATION_INSTALLATION_KEYS
+            or installation["owner_sid"] != record.get("owner_sid")
+            or not isinstance(installation["control_root"], str)
+            or not Path(installation["control_root"]).is_absolute()):
+        raise InstallationError("CONTROL_RECORD_INVALID")
+    if (control_root is not None and windows.path_key(installation["control_root"])
+            != windows.path_key(control_root)):
+        raise InstallationError("CONTROL_RECORD_INVALID")
+    validate_selection(record["current"])
+    validate_guard(record)
+    return record
 
 
 def validate_control_record_structure(record):
@@ -983,10 +1052,14 @@ def validate_control_record_structure(record):
     required = {"version", "owner_sid", "current", "pending", "release_floor"}
     if record["version"] == VERSION_V2:
         required.add("guard")
+        if "migration" in record:
+            required.add("migration")
     if record["version"] == VERSION_V3:
         required.update(("guard", "current_generation", "accepted_baseline", "rollback_target"))
     if set(record) != required:
         raise InstallationError("CONTROL_RECORD_INVALID")
+    if "migration" in record:
+        validate_migration_intent(record)
     if type(record["release_floor"]) is not int or record["release_floor"] < 0:
         raise InstallationError("CONTROL_RECORD_INVALID")
     if record["current"] is not None and not isinstance(record["current"], dict):
@@ -1140,9 +1213,32 @@ def require_v1_or_v2_control(record, code="V3_NOT_SUPPORTED_BY_V2_GUARD_LIFECYCL
     previously unreachable input.  Each such consumer must therefore reject V3
     explicitly BEFORE it mutates anything, rather than relying on the reader.
     """
+    require_no_migration_intent(record)
     if record is not None and record.get("version") == VERSION_V3:
         raise InstallationError(code)
     return record
+
+
+def require_no_migration_intent(record):
+    """Fence ordinary effects from the dedicated transitional control subtype."""
+    if record is not None and "migration" in record:
+        validate_migration_intent(record)
+        raise InstallationError("MIGRATION_OPERATION_ACTIVE")
+    return record
+
+
+def require_no_migration_claim_on_disk(control_root):
+    """Narrow artifact fence: inspect the raw record only for migration authority.
+
+    Materialization historically did not require a valid installation record.
+    An unrelated, parseable legacy/unsupported shape therefore remains outside
+    this fence.  A record claiming migration must pass its exact validator before
+    we refuse it; unreadable/corrupt bytes cannot safely exclude a claim.
+    """
+    record = read_record(Path(control_root) / RECORD)
+    if record is not None and "migration" in record:
+        validate_migration_intent(record, control_root=control_root)
+        raise InstallationError("MIGRATION_OPERATION_ACTIVE")
 
 
 def recovery_decision(record, facts):
@@ -1252,7 +1348,17 @@ def recovery_decision(record, facts):
     return result
 
 
-def selected_cli_routes(carrier_root, *, control_root=None):
+@contextmanager
+def selected_cli_migration_mode(read_only):
+    """Pass parsed CLI intent internally without changing the route callback's call shape."""
+    token = _SELECTED_CLI_MIGRATION_READ_ONLY.set(read_only is True)
+    try:
+        yield
+    finally:
+        _SELECTED_CLI_MIGRATION_READ_ONLY.reset(token)
+
+
+def selected_cli_routes(carrier_root, *, control_root=None, migration_read_only=None):
     """Read-only route selection for installed CLI; source checkout stays source.
 
     An unselected artifact must not silently initialize stores next to its code.
@@ -1264,6 +1370,10 @@ def selected_cli_routes(carrier_root, *, control_root=None):
     installation = Installation(control_root)
     with windows.path_guard(installation.root):
         record = installation.read()
+        if migration_read_only is None:
+            migration_read_only = _SELECTED_CLI_MIGRATION_READ_ONLY.get()
+        if not migration_read_only:
+            require_no_migration_intent(record)
         selection = record and record["current"]
         if (not selection or windows.path_key(selection["roots"]["install_root"])
                 != windows.path_key(carrier) or record["pending"] is not None):
@@ -1482,7 +1592,8 @@ class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
     # --- version establishment / migration -------------------------------
     CONTROL_RECORD_INITIAL_ESTABLISH = None
     V1_TO_V2_GUARD_ESTABLISH = None
-    V2_TO_PRISTINE_V3_MIGRATION = None
+    V2_MIGRATION_INTENT_OPEN = None
+    V2_MIGRATION_INTENT_COMMIT_TO_V3 = None
 
     # --- rollout ----------------------------------------------------------
     V2_ROLLOUT_PREPARE = None
@@ -1537,7 +1648,8 @@ class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
 _WRITE_INTENT_DECLARATION = (
     "CONTROL_RECORD_INITIAL_ESTABLISH",
     "V1_TO_V2_GUARD_ESTABLISH",
-    "V2_TO_PRISTINE_V3_MIGRATION",
+    "V2_MIGRATION_INTENT_OPEN",
+    "V2_MIGRATION_INTENT_COMMIT_TO_V3",
     "V2_ROLLOUT_PREPARE",
     "V2_ROLLOUT_WRITER_SUPPRESSION",
     "V2_WRITER_CHECKPOINT",
@@ -1586,12 +1698,12 @@ WRITE_INTENT_CLASSES = {
     "RUNTIME_RESERVED_DENIED_INTENT": frozenset(
         (WriteIntent.V2_ROLLBACK_PREPARE, WriteIntent.V2_ROLLBACK_EXECUTE)),
 }
-#: The taxonomy the build refuses to leave: 29 + 1 + 2 = 32 runtime members.
+#: Owner migration adds one net production intent: 30 + 1 + 2 = 33 runtime members.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 29,
+    "production": 30,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 32,
+    "enum_members": 33,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -1709,13 +1821,29 @@ _WRITE_INTENT_POLICY = {
      "site": None, "fields": None, "modes": None, "pending_kinds": None,
      "pending_stages": None, "operation": None},
     ],
-    WriteIntent.V2_TO_PRISTINE_V3_MIGRATION: [{
-
-            "sources": ("V2_BLOCKED",), "target": "V3_PRISTINE",
-            "projection": ("version", "guard/generation", "guard/operation",
-                           "current_generation", "accepted_baseline", "rollback_target"),
-     "site": None, "fields": None, "modes": None, "pending_kinds": None,
-     "pending_stages": None, "operation": None},
+    WriteIntent.V2_MIGRATION_INTENT_OPEN: [{
+        "sources": ("V2_BLOCKED",), "target": "V2_MIGRATION_INTENT",
+        "fields": ("/migration", "/guard/revision"),
+        "projection": ("migration", "guard/revision"),
+        "site": None, "modes": ("WRITE_BLOCKED",), "pending_kinds": (None,),
+        "pending_stages": (None,), "operation": ("none",)},
+    ],
+    WriteIntent.V2_MIGRATION_INTENT_COMMIT_TO_V3: [{
+        "sources": ("V2_MIGRATION_INTENT",), "target": "V3_PRISTINE",
+        "fields": ("/version", "/migration", "/current_generation",
+                   "/accepted_baseline", "/rollback_target"),
+        "projection": ("version", "migration", "current_generation",
+                       "accepted_baseline", "rollback_target"),
+        "site": None, "modes": ("WRITE_BLOCKED",), "pending_kinds": (None,),
+        "pending_stages": (None,), "operation": ("none",)},
+        {
+        "sources": ("V2_MIGRATION_INTENT",), "target": "V3_PRISTINE",
+        "fields": ("/version", "/migration", "/guard/generation",
+                   "/current_generation", "/accepted_baseline", "/rollback_target"),
+        "projection": ("version", "migration", "guard/generation",
+                       "current_generation", "accepted_baseline", "rollback_target"),
+        "site": None, "modes": ("WRITE_BLOCKED",), "pending_kinds": (None,),
+        "pending_stages": (None,), "operation": ("none",)},
     ],
     WriteIntent.V2_ROLLOUT_WRITER_SUPPRESSION: [{
 
@@ -2130,6 +2258,11 @@ def classify_control_record(record):
     """
     if record is None:
         return "ABSENT"
+    # The transitional subtype must be validated BEFORE the legacy V2 mode
+    # branches; WRITE_BLOCKED alone would otherwise misclassify it as V2_BLOCKED.
+    if "migration" in record:
+        validate_control_record_structure(record)
+        return "V2_MIGRATION_INTENT"
     version = record.get("version")
     if version == VERSION_V3:
         current = record.get("current_generation")
@@ -2186,7 +2319,7 @@ _ABSENT_LEAF = _AbsentLeaf()
 #: rows declare.  Branch SELECTION speaks exactly these atoms, so a path outside the vocabulary
 #: can never select a branch.
 _C4_FIELD_ATOMS = frozenset((
-    "owner_sid", "version", "current", "pending", "release_floor",
+    "owner_sid", "version", "current", "pending", "release_floor", "/migration",
     "/guard/mode", "/guard/revision", "/guard/operation", "/guard/generation",
     "/guard/production", "/guard/controller",
     "/pending/stage", "/pending/kind", "/pending/target", "/pending/retirement",
@@ -2195,7 +2328,7 @@ _C4_FIELD_ATOMS = frozenset((
 #: whole-subtree replacement (current re-pointed, pending.target swapped) and an array
 #: length change single fields rather than a list of leaves.
 _C4_CONTAINER_ATOMS = frozenset((
-    "current", "release_floor",
+    "current", "release_floor", "/migration",
     "/guard/operation", "/guard/generation", "/guard/production", "/guard/controller",
     "/pending/target", "/pending/retirement",
 ))
@@ -2519,7 +2652,7 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
     elif intent in (WriteIntent.V1_TO_V2_GUARD_ESTABLISH, WriteIntent.V2_ROLLOUT_PREPARE):
         if next_version != VERSION_V2 or current_version != VERSION:
             raise InstallationError("WRITE_INTENT_ILLEGAL_VERSION_EDGE")
-    elif intent == WriteIntent.V2_TO_PRISTINE_V3_MIGRATION:
+    elif intent == WriteIntent.V2_MIGRATION_INTENT_COMMIT_TO_V3:
         if next_version != VERSION_V3 or current_version != VERSION_V2:
             raise InstallationError("WRITE_INTENT_ILLEGAL_VERSION_EDGE")
     else:
@@ -2723,7 +2856,7 @@ class Installation:
         return self.root / "external-dependencies"
 
     def _rollout(self, operation_id, expected_revision=None):
-        record = self.read()
+        record = require_no_migration_intent(self.read())
         if (not record or record["version"] != VERSION_V2 or not record["pending"]
                 or record["pending"]["kind"] != "rollout" or record["pending"]["id"] != operation_id):
             raise InstallationError("ROLLOUT_OPERATION_IDENTITY_CONFLICT")
@@ -2763,6 +2896,7 @@ class Installation:
                 or manifest.get("source", {}).get("tree") != card["tree"]):
             raise InstallationError("REVIEWED_ARTIFACT_SOURCE_MISMATCH")
         with self.locked(create=True):
+            require_no_migration_claim_on_disk(self.root)
             parent = self.root / "artifacts"
             if not parent.exists():
                 windows.protect_new_directory(parent)
@@ -3729,6 +3863,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         required = {"version", "owner_sid", "current", "pending", "release_floor"}
         if record["version"] == VERSION_V2:
             required.add("guard")
+            if "migration" in record:
+                required.add("migration")
         if record["version"] == VERSION_V3:
             # V3 is a superset of the V2 authority shape: the legacy control
             # fields stay authoritative and the generation band is additive.
@@ -3802,6 +3938,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     raise InstallationError("CONTROL_RETIREMENT_INVALID")
         # the shared structural rule set -- the writer applies exactly this before it persists
         validate_control_record_structure(record)
+        if "migration" in record:
+            validate_migration_intent(record, control_root=self.root)
         if (record["version"] == VERSION and record["current"] is not None and pending is None
                 and record["release_floor"] != record["current"]["release_order"]):
             raise InstallationError("CONTROL_RELEASE_FLOOR_CONFLICT")
@@ -3915,11 +4053,21 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
         # Authoritative pre-state: read the record from disk, not from the caller.
         authoritative = read_record(path)
+        if intent == WriteIntent.V2_MIGRATION_INTENT_OPEN:
+            proposed_migration = value.get("migration")
+            if (not isinstance(proposed_migration, dict)
+                    or proposed_migration.get("source_control_sha256")
+                    != artifacts.digest_file(path)):
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
         authorize_control_write(intent, authoritative, value)
         # VALIDATE -- target-side, after authorization and before the durable commit.
         if authoritative is not None:
             validate_control_record_structure(authoritative)
+            if "migration" in authoritative:
+                validate_migration_intent(authoritative, control_root=self.root)
         validate_control_record_structure(value)
+        if "migration" in value:
+            validate_migration_intent(value, control_root=self.root)
         # Exact bytes this write must produce: the same recipe atomic_record uses.
         intended = json.dumps(value, ensure_ascii=False, sort_keys=True,
                               separators=(",", ":")).encode("utf-8") + b"\n"
@@ -3937,97 +4085,134 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         carries its own mandatory intent rather than inheriting one."""
         return self.save(value, intent=intent, expected_control_sha256=expected_control_sha256)
 
+    def _migration_application_stopped(self, record):
+        """Observe the selected task, owner and listener before either migration edge."""
+        task = self.scheduler.observe(record["current"]["task_name"])
+        if task and task.get("identity") != record["current"]["task_identity"]:
+            raise InstallationError("MIGRATION_TASK_IDENTITY_CONFLICT")
+        if (task and (task.get("instances") or task.get("state") in (2, 4))
+                or windows.listener_pids(record["current"]["port"])):
+            raise InstallationError("MIGRATION_APPLICATION_RUNNING")
+        self._assert_no_runtime_owner()
+        for name in (LAUNCH_INTENT, RUNTIME_RECORD, RUNTIME_RECORD_V2):
+            if read_record(self.root / name) is not None:
+                raise InstallationError("MIGRATION_RUNTIME_RESIDUE")
+
     def migrate_v3_state(self, *, expected_control_sha256, operation_id=None):
-        """Explicit one-shot V2 -> pristine V3 control-schema migration.
-
-        Precedent: `establish_guard` performs the V1 -> V2 schema migration as a
-        lock-bound, idempotent, in-memory transform published by ONE atomic
-        record write, with no persisted migration-intent record.  V3 follows the
-        same shape, so there is nothing to resume: the authoritative record is
-        either the old complete V2 image or the new complete V3 image.
-
-        Scope boundary -- this is a SCHEMA migration and nothing else:
-
-        * V1 input is refused (`MIGRATE_TO_V2_FIRST_REQUIRED`).  V1 must first go
-          through the existing `establish_guard()` V1 -> blocked V2 migration.
-        * `guard.mode` must ALREADY be WRITE_BLOCKED.  Writer drain / mode
-          blocking belongs to the existing V2 guard lifecycle, so this transform
-          never changes the mode and never carries writer-quiescence duty.
-        * mode, revision, current, release_floor and owner_sid are all preserved
-          byte-for-byte in value, which is what lets P6-B0 claim that the schema
-          migration does not alter execution authority.
-
-        Safety authority for this transform is the exclusive installation lock
-        plus the exact raw-byte pre-state digest plus the validated version and
-        preconditions.  `operation_id` is an AUDIT CORRELATION ID ONLY: it has no
-        durable carrier and therefore binds nothing.
-        """
-        if operation_id is not None and not _identifier(operation_id):
-            raise InstallationError("MIGRATION_OPERATION_ID_INVALID")
+        """Publish exactly one durable V2 migration intent; never write V3 here."""
+        if not artifacts.valid_digest(expected_control_sha256):
+            raise InstallationError("EXACT_CONTROL_BINDING_REQUIRED")
         with self.locked():
             path = self.root / RECORD
             try:
                 raw = path.read_bytes()
-            except FileNotFoundError as exc:
-                raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE") from exc
-            if (not artifacts.valid_digest(expected_control_sha256)
-                    or artifacts.digest_bytes(raw) != expected_control_sha256):
-                # Stale pre-state: refuse with zero writes.
-                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+            except OSError as exc:
+                raise InstallationError("MIGRATION_CONTROL_STORAGE_UNAVAILABLE") from exc
             record = self.read()
             if record is None:
-                raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE")
+                raise InstallationError("MIGRATION_CONTROL_STORAGE_UNAVAILABLE")
             if record["version"] == VERSION_V3:
-                # Idempotent re-entry for a pristine V3.  A non-pristine V3 is
-                # already refused by read() with V3_GENERATION_AUTHORITY_NOT_ENABLED.
-                return {"status": "V3_ALREADY_PERSISTED", "operation_id": operation_id,
-                        "control_sha256": artifacts.digest_bytes(raw),
-                        "version": record["version"], "written": False,
-                        "rollback_enabled": False}
+                return {"status": "V3_ALREADY_PERSISTED", "control_sha256": artifacts.digest_bytes(raw),
+                        "version": VERSION_V3, "written": False, "rollback_enabled": False}
+            if operation_id is not None:
+                raise InstallationError("MIGRATION_CALLER_OPERATION_ID_FORBIDDEN")
+            if "migration" in record:
+                raise InstallationError("MIGRATION_OPERATION_ALREADY_ACTIVE")
+            if artifacts.digest_bytes(raw) != expected_control_sha256:
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
             if record["version"] != VERSION_V2:
-                # No direct V1 -> V3.  V1 is a different, older authority shape
-                # with no guard at all; it must pass through establish_guard().
                 raise InstallationError("MIGRATE_TO_V2_FIRST_REQUIRED")
             if record["pending"] is not None:
                 raise InstallationError("MIGRATION_REQUIRES_NO_PENDING_OPERATION")
             if record["current"] is None:
                 raise InstallationError("MIGRATION_REQUIRES_COMMITTED_SELECTION")
-            if record["owner_sid"] != windows.current_sid():
-                raise InstallationError("CONTROL_RECORD_INVALID")
             guard = record["guard"]
-            if guard.get("mode") != "WRITE_BLOCKED" or guard.get("operation") is not None:
-                # Writer drain is the existing V2 guard lifecycle's job.
+            if guard["operation"] is not None or guard["mode"] != "WRITE_BLOCKED":
                 raise InstallationError("MIGRATION_REQUIRES_WRITE_BLOCKED")
-            migrated = {key: value for key, value in record.items() if key != "guard"}
+            self._migration_application_stopped(record)
+            with self.store_exclusive(record):
+                # The installation -> Candidate admission order drains an earlier
+                # admitted writer before intent publication and readback.
+                if path.read_bytes() != raw:
+                    raise InstallationError("CONTROL_DIGEST_CONFLICT")
+                intent = copy.deepcopy(record)
+                intent["guard"]["revision"] += 1
+                intent["migration"] = {
+                    "schema": MIGRATION_INTENT_SCHEMA,
+                    "operation_id": uuid.uuid4().hex,
+                    "source_control_sha256": artifacts.digest_bytes(raw),
+                    "source_format": 2, "target_format": 3,
+                    "selection_identity": {
+                        "current_selection_id": record["current"]["selection_id"],
+                        "controller_selection_id": guard["controller"]["selection_id"],
+                        "current_artifact_sha256": record["current"]["artifact"]["archive_sha256"],
+                        "controller_artifact_sha256": guard["controller"]["artifact"]["archive_sha256"],
+                    },
+                    "installation_identity": {"control_root": str(self.root),
+                                              "owner_sid": record["owner_sid"]},
+                }
+                validate_migration_intent(intent, control_root=self.root)
+                written = self.save_binding(intent, intent=WriteIntent.V2_MIGRATION_INTENT_OPEN,
+                                            expected_control_sha256=expected_control_sha256)
+                if path.read_bytes() != written or self.read() != intent:
+                    raise InstallationError("MIGRATION_INTENT_READBACK_INVALID")
+                return {"status": "MIGRATION_INTENT_PERSISTED", "version": VERSION_V2,
+                        "operation_id": intent["migration"]["operation_id"],
+                        "control_sha256": artifacts.digest_bytes(written),
+                        "source_control_sha256": intent["migration"]["source_control_sha256"],
+                        "recovery_required": True, "written": True}
+
+    def recover_v3_migration(self, *, expected_operation_id, expected_control_sha256):
+        """Commit the one durable operation, comparing caller ID without accepting it as authority."""
+        if not artifacts.valid_digest(expected_control_sha256):
+            raise InstallationError("EXACT_CONTROL_BINDING_REQUIRED")
+        with self.locked():
+            path = self.root / RECORD
+            try:
+                raw = path.read_bytes()
+            except OSError as exc:
+                raise InstallationError("MIGRATION_CONTROL_STORAGE_UNAVAILABLE") from exc
+            record = self.read()
+            if record is None:
+                raise InstallationError("MIGRATION_CONTROL_STORAGE_UNAVAILABLE")
+            if record["version"] == VERSION_V3:
+                return {"status": "V3_ALREADY_PERSISTED", "control_sha256": artifacts.digest_bytes(raw),
+                        "version": VERSION_V3, "written": False, "rollback_enabled": False}
+            if "migration" not in record:
+                raise InstallationError("MIGRATION_INTENT_REQUIRED")
+            validate_migration_intent(record, control_root=self.root)
+            if (not _identifier(expected_operation_id)
+                    or record["migration"]["operation_id"] != expected_operation_id):
+                raise InstallationError("MIGRATION_OPERATION_IDENTITY_CONFLICT")
+            if artifacts.digest_bytes(raw) != expected_control_sha256:
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+            self._migration_application_stopped(record)
+            migrated = {key: copy.deepcopy(value) for key, value in record.items()
+                        if key not in ("guard", "migration")}
             migrated["version"] = VERSION_V3
             migrated["current_generation"] = {"installed_generation_id": None,
                                               "active_generation_id": None}
             migrated["accepted_baseline"] = None
             migrated["rollback_target"] = None
-            # guard.mode / revision are carried across unchanged: this transform
-            # adds schema, it does not grant or revoke execution authority.
-            migrated_guard = copy.deepcopy(guard)
+            migrated_guard = copy.deepcopy(record["guard"])
             migrated_guard["generation"] = None
             migrated_guard["operation"] = None
             migrated["guard"] = migrated_guard
             validate_pristine_v3_control_record(migrated)
-            new_bytes = self.save_binding(
-                migrated, intent=WriteIntent.V2_TO_PRISTINE_V3_MIGRATION,
+            written = self.save_binding(
+                migrated, intent=WriteIntent.V2_MIGRATION_INTENT_COMMIT_TO_V3,
                 expected_control_sha256=expected_control_sha256)
-            reread = self.read()
-            if reread is None or reread["version"] != VERSION_V3:
+            if path.read_bytes() != written or self.read() != migrated:
                 raise InstallationError("MIGRATION_READBACK_INVALID")
-            return {"status": "V3_PERSISTED_VALID", "operation_id": operation_id,
-                    "previous_version": record["version"],
-                    "control_sha256": artifacts.digest_bytes(new_bytes),
-                    "version": VERSION_V3, "written": True,
-                    "rollback_enabled": False,
+            return {"status": "V3_PERSISTED_VALID", "previous_version": VERSION_V2,
+                    "control_sha256": artifacts.digest_bytes(written), "version": VERSION_V3,
+                    "written": True, "rollback_enabled": False,
                     "generation_facts_created": False}
 
     def establish_guard(self):
         """V1 migration publishes a blocked V2 record under the operation lock."""
         with self.locked():
-            record = self.read()
+            record = require_no_migration_intent(self.read())
             if not record or not record["current"] or record["pending"]:
                 raise InstallationError("GUARD_REQUIRES_COMMITTED_SELECTION")
             if record["version"] == VERSION_V2:
@@ -4082,7 +4267,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
 
     def _publish_writer_suppression(self, *, durable_begin=None):
         """Publish the durable WRITE_BLOCKED refusal; caller owns the control lock."""
-        record = self.read()
+        record = require_no_migration_intent(self.read())
         if not record or record["version"] != VERSION_V2:
             raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
         record["guard"]["mode"] = "WRITE_BLOCKED"
@@ -4361,7 +4546,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
     def recover_control(self, *, expected_operation_id, expected_revision=None, expected_control_sha256=None):
         """Control-only recovery cannot borrow another controller's ownership."""
         with self.locked():
-            record = self.read()
+            record = require_no_migration_intent(self.read())
             pending = record and record["pending"]
             if (not record or record["version"] != VERSION_V2 or not pending
                     or pending["id"] != expected_operation_id):
@@ -4596,7 +4781,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
 
     def verify_setup_target(self, roots):
         with windows.path_guard(self.root):
-            record = self.read()
+            record = require_no_migration_intent(self.read())
             pending = record and record["pending"]
             selection = (pending["target"] if pending and pending["kind"] == "transfer"
                          else record and record["current"])
@@ -4665,6 +4850,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     "pending": None, "rollback_policy": old_b_rollback_policy()}
         with windows.path_guard(self.root):
             record = self.read()
+            if record is not None and "migration" in record:
+                return {"status": "RECOVERY_REQUIRED", "recovery": "V2_MIGRATION_INTENT",
+                        "operation_id": record["migration"]["operation_id"],
+                        "pending": None, "rollback_policy": old_b_rollback_policy()}
             if record is None:
                 return {"status": "UNMANAGED_OWNER" if self.scheduler.observe(TASK) else "NOT_INSTALLED",
                         "pending": None, "rollback_policy": old_b_rollback_policy()}
@@ -4689,7 +4878,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         Select calls this inside its operation lock, before materialization. The
         optional source fingerprint is only a compare-and-reject condition.
         """
-        original = self.read()
+        original = require_no_migration_intent(self.read())
         record = original or {"version": VERSION, "owner_sid": windows.current_sid(),
                                      "current": None, "pending": None, "release_floor": 0}
         if record["pending"] is not None:
@@ -5047,6 +5236,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 if windows.writer_lock_active(self.root / 'writer.lock'):
                     raise InstallationError('INSTALLATION_OPERATION_ACTIVE')
                 record = self.read()
+                if record is not None and "migration" in record:
+                    if (expected_operation_id is not None and
+                            expected_operation_id != record["migration"]["operation_id"]):
+                        raise InstallationError("MIGRATION_OPERATION_IDENTITY_CONFLICT")
+                    return {"status": "RECOVERY_REQUIRED", "recovery": "V2_MIGRATION_INTENT",
+                            "operation_id": record["migration"]["operation_id"],
+                            "steps": ["RECOVER_V3_MIGRATION"]}
                 if record and record["pending"] and record["pending"]["kind"] == "rollout":
                     if expected_operation_id is not None and record["pending"]["id"] != expected_operation_id:
                         raise InstallationError("ROLLOUT_OPERATION_IDENTITY_CONFLICT")
@@ -5142,7 +5338,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
 
     def _resume_v2(self, *, timeout, expected_operation_id):
         with self.locked():
-            record = self.read()
+            record = require_no_migration_intent(self.read())
             pending = record["pending"]
             if expected_operation_id is not None and (not pending or pending["id"] != expected_operation_id):
                 raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
@@ -5419,6 +5615,7 @@ def application_write_mode(selection):
 
 def run_controller(manager, record):
     """Retain one controller and at most one child; switches require exact intent."""
+    require_no_migration_intent(record)
     controller = record["guard"]["controller"]
     manager._retained_owner(manager._runtime_owner, manager._controller_identity)
     if windows.path_key(sys.executable) != windows.path_key(_roots(controller).install_root / "pythonw.exe"):
@@ -5648,7 +5845,8 @@ def run_controller(manager, record):
             # ... and the PHASE condition: this operation must have begun a durable mutation, or
             # the record must already be in the recovery lifecycle.  A preflight/admission refusal
             # publishes nothing and the original failure propagates through the `raise` below.
-            recoverable = (isinstance(failed, dict) and "guard" in failed
+            recoverable = (isinstance(failed, dict) and "migration" not in failed
+                           and "guard" in failed
                            and (failed["guard"]["mode"] == "RECOVERY_REQUIRED"
                                 or committed and (failed["pending"] is None
                                                   or failed["pending"]["id"] == operation_id)))
@@ -5687,10 +5885,15 @@ def run_controller(manager, record):
 def run_selected(control_root, selection_id):
     installation = Installation(control_root)
     with windows.path_guard(installation.root):
+        require_no_migration_intent(installation.read())
         lock = WriterLock(str(installation.root / "runtime-owner"))
         lock.acquire()
         try:
-            record = installation.read()
+            # A migration opener holds the installation lock through intent
+            # publication.  The post-owner recheck must share that lock or it
+            # could observe old V2 between the opener's owner probe and write.
+            with installation.locked():
+                record = require_no_migration_intent(installation.read())
             selection = record and record["current"]
             pending = record and record["pending"]
             if record and record["version"] == VERSION_V2:
@@ -5738,10 +5941,10 @@ def run_selected(control_root, selection_id):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-installation")
     parser.add_argument("action", choices=("status", "plan", "plan-transfer", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy",
-        "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout", "migrate-v3-state"))
+        "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout", "migrate-v3-state", "recover-v3-migration"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
-    parser.add_argument("--operation-id", help="Expected existing pending operation for resume")
+    parser.add_argument("--operation-id", help="Expected existing operation; never creates migration authority")
     parser.add_argument("--execution-card", help="External identity binding JSON; never a self-approval flag")
     parser.add_argument("--phase", choices=("suppress-writers", "recover-cold", "recover-control", "migrate-controller-task",
         "activate", "admit-first-write", "contain", "rollback", "rollback-prepare"))
@@ -5783,14 +5986,17 @@ def main(argv=None):
                 expected_revision=args.expected_revision, expected_control_sha256=args.expected_control_sha256,
                 request_fingerprint=args.request_fingerprint)
         elif args.action == "migrate-v3-state":
-            # Explicit operator entry. Never reachable from read/status/setup.
-            # operation_id here is an audit correlation id only; the authority
-            # is the lock + exact pre-state digest + validated preconditions.
             if not artifacts.valid_digest(args.expected_control_sha256):
                 raise InstallationError("EXACT_CONTROL_BINDING_REQUIRED")
             result = installation.migrate_v3_state(
                 expected_control_sha256=args.expected_control_sha256,
                 operation_id=args.operation_id)
+        elif args.action == "recover-v3-migration":
+            if not artifacts.valid_digest(args.expected_control_sha256):
+                raise InstallationError("EXACT_CONTROL_BINDING_REQUIRED")
+            result = installation.recover_v3_migration(
+                expected_operation_id=args.operation_id,
+                expected_control_sha256=args.expected_control_sha256)
         elif args.action in ("select", "plan-transfer"):
             if args.operation_id or args.selection_id:
                 raise InstallationError('PROPOSED_AND_EXISTING_OPERATION_INPUT_CONFLICT')

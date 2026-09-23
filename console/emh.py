@@ -92,6 +92,24 @@ def _requires_cli_generation_admission(args):
     return False
 
 
+def _migration_read_only_cli(args):
+    """Closed installed-CLI read surface while a V3 migration intent is active."""
+    if args.command in ("status", "projects", "rooms", "bootstrap", "search",
+                        "context", "validate-receipt"):
+        return True
+    if args.command == "candidate":
+        return args.candidate_action in ("list", "show")
+    if args.command == "actor":
+        return args.actor_action in ("list", "show")
+    if args.command == "project":
+        return args.project_action == "list-actors"
+    if args.command == "transport-principal":
+        return args.transport_principal_action in ("list", "inspect")
+    if args.command == "local-connector":
+        return args.local_connector_action == "status"
+    return False
+
+
 def _require_cli_generation_admission():
     from console_runtime import generation_convergence as generations
     from console_runtime import installation
@@ -1305,9 +1323,11 @@ def main(argv=None):
         "EMH_DISCOVERY_LOCATOR")}
     try:
         if args.command not in ("setup", "preflight", "discover", "gateway-lifecycle"):
-            from console_runtime.installation import selected_cli_routes, InstallationError
+            from console_runtime.installation import (
+                selected_cli_routes, selected_cli_migration_mode, InstallationError)
             try:
-                _SELECTED_ROOT_ROUTES = selected_cli_routes(Path(__file__).resolve().parents[1])
+                with selected_cli_migration_mode(_migration_read_only_cli(args)):
+                    _SELECTED_ROOT_ROUTES = selected_cli_routes(Path(__file__).resolve().parents[1])
             except InstallationError as exc:
                 print(json.dumps({"status": "BLOCKED", "reason_code": exc.code}))
                 return 2

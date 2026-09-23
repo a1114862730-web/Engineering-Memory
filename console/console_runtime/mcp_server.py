@@ -1694,6 +1694,14 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             original = invoke
 
             def invoke(*args):
+                from .installation import (Installation, InstallationError, VERSION_V2,
+                                           require_no_migration_intent)
+                manager = Installation()
+                record = manager.read()
+                try:
+                    require_no_migration_intent(record)
+                except InstallationError as exc:
+                    raise GatewayError(exc.code, "migration operation is active") from exc
                 active = generations.runtime_contract()
                 if active is None:
                     raise GatewayError(
@@ -1705,9 +1713,6 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                 "RUNTIME_GENERATION_CONTRACT_UNAVAILABLE",
                         })
                 else:
-                    from .installation import Installation, VERSION_V2
-                    manager = Installation()
-                    record = manager.read()
                     if (not record or record.get("version") != VERSION_V2
                             or not isinstance(record.get("guard"), dict)
                             or record["guard"].get("generation") is None):

@@ -148,14 +148,14 @@ def real_cli_world():
             shutil.rmtree(path, ignore_errors=True)
 
 
-def _cli(control, *args):
+def _cli(control, *args, action="migrate-v3-state"):
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(ROOT / "console")])
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("EMH_CONTROL_ROOT", None)
     return subprocess.run(
         [sys.executable, "-m", "console_runtime.installation",
-         "migrate-v3-state", "--control-root", str(control), *args],
+         action, "--control-root", str(control), *args],
         capture_output=True, text=True, env=env, cwd=str(ROOT), timeout=300)
 
 
@@ -178,28 +178,10 @@ def test_real_cli_name_is_absent_from_the_baseline_module():
 def test_real_cli_stale_digest_is_refused_with_zero_writes(real_cli_world):
     record_path = real_cli_world["record"]
     stale = _digest(record_path)
-    # Another writer changes the record's BYTES.  C2B finding: the previous form of this
-    # setup mutated `release_floor` directly to obtain "same guard.revision, different
-    # bytes".  That state is no longer constructible through any sanctioned writer at all
-    # -- which is a strictly stronger property than the test asserted -- so the superseding
-    # write is now a REAL product transition (a V2_BLOCKED -> pristine V3 migration).
-    #
-    # What this test still proves is the premise that matters: CAS is decided on the raw
-    # digest, so a digest captured from different bytes must be refused with zero writes.
-    #
-    # So this setup takes the superseding write DOWN TO THE BYTES: it appends a byte to
-    # the authoritative file.  That is a reader-boundary fixture technique (the same one
-    # the plant() helper uses), it is performed by the TEST rather than by the product,
-    # and the record still parses to the identical control dict -- only its raw image
-    # differs.  It is done at the END of the test so the module-scoped fixture is not
-    # leaked into the sibling migration test.
-    manager = install.Installation(real_cli_world["control"], scheduler=object())
-    baseline = manager.read()
-    # A REAL product transition supersedes the bytes: the fixture world is per-test now,
-    # so this cannot leak into a sibling test, and no test needs a downgrade edge.
-    manager.migrate_v3_state(expected_control_sha256=stale, )
+    # Reader-boundary attack: the parsed V2 value is unchanged while its raw
+    # image differs.  The product must compare bytes and refuse to open intent.
+    record_path.write_bytes(record_path.read_bytes() + b"\n")
     assert _digest(record_path) != stale
-    after = record_path.read_bytes()
     before = record_path.read_bytes()
     proc = _cli(real_cli_world["control"], "--expected-control-sha256", stale)
     assert proc.returncode == 2, proc.stdout
@@ -208,8 +190,8 @@ def test_real_cli_stale_digest_is_refused_with_zero_writes(real_cli_world):
     proc = _cli(real_cli_world["control"], "--expected-control-sha256", stale)
     assert proc.returncode == 2, proc.stdout
     assert "CONTROL_DIGEST_CONFLICT" in proc.stdout
-    assert record_path.read_bytes() == after, "stale CAS must write nothing"
-    assert manager.read()["version"] == install.VERSION_V3
+    assert record_path.read_bytes() == before, "stale CAS must write nothing"
+    assert install.Installation(real_cli_world["control"], scheduler=object()).read()["version"] == install.VERSION_V2
 
 
 def test_real_cli_requires_exact_control_binding(real_cli_world):
@@ -222,7 +204,7 @@ def test_real_cli_requires_exact_control_binding(real_cli_world):
 
 
 def test_real_cli_migrates_blocked_v2_to_pristine_v3(real_cli_world):
-    """The load-bearing end-to-end evidence: real ACL + real CLI + real CAS."""
+    """Real ACL + CLI + CAS across both durable migration edges."""
     record_path = real_cli_world["record"]
     manager = install.Installation(real_cli_world["control"], scheduler=object())
     pre = manager.read()
@@ -230,8 +212,28 @@ def test_real_cli_migrates_blocked_v2_to_pristine_v3(real_cli_world):
     assert pre["guard"]["mode"] == "WRITE_BLOCKED"
     digest = _digest(record_path)
     proc = _cli(real_cli_world["control"],
-                "--expected-control-sha256", digest,
-                "--operation-id", "0" * 32)
+                "--expected-control-sha256", digest)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    opened = json.loads(proc.stdout)
+    assert opened["status"] == "MIGRATION_INTENT_PERSISTED"
+    intent_record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert intent_record["migration"]["operation_id"] == opened["operation_id"]
+    assert opened["control_sha256"] == _digest(record_path)
+    status_proc = _cli(real_cli_world["control"], action="status")
+    assert status_proc.returncode == 0, status_proc.stdout + status_proc.stderr
+    status = json.loads(status_proc.stdout)
+    assert status["status"] == "RECOVERY_REQUIRED"
+    assert status["operation_id"] == opened["operation_id"]
+    intent_bytes = record_path.read_bytes()
+    wrong = _cli(real_cli_world["control"],
+                 "--expected-control-sha256", _digest(record_path),
+                 "--operation-id", uuid.uuid4().hex, action="recover-v3-migration")
+    assert wrong.returncode == 2, wrong.stdout
+    assert "MIGRATION_OPERATION_IDENTITY_CONFLICT" in wrong.stdout
+    assert record_path.read_bytes() == intent_bytes
+    proc = _cli(real_cli_world["control"],
+                "--expected-control-sha256", _digest(record_path),
+                "--operation-id", opened["operation_id"], action="recover-v3-migration")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     envelope = json.loads(proc.stdout)
     assert envelope["status"] == "V3_PERSISTED_VALID"
@@ -255,7 +257,8 @@ def test_real_cli_migrates_blocked_v2_to_pristine_v3(real_cli_world):
     assert persisted["owner_sid"] == pre["owner_sid"]
     assert persisted["release_floor"] == pre["release_floor"]
     assert persisted["current"] == pre["current"]
-    assert persisted["guard"]["revision"] == pre["guard"]["revision"]
+    assert persisted["guard"]["revision"] == pre["guard"]["revision"] + 1
+    assert "migration" not in persisted
     # the real reader accepts it, and it grants nothing
     reread = install.Installation(real_cli_world["control"], scheduler=object()).read()
     assert reread["version"] == install.VERSION_V3
@@ -263,7 +266,8 @@ def test_real_cli_migrates_blocked_v2_to_pristine_v3(real_cli_world):
 
     # idempotent re-run: no second write
     settled = record_path.read_bytes()
-    proc2 = _cli(real_cli_world["control"], "--expected-control-sha256", _digest(record_path))
+    proc2 = _cli(real_cli_world["control"], "--expected-control-sha256", _digest(record_path),
+                 "--operation-id", opened["operation_id"], action="recover-v3-migration")
     assert proc2.returncode == 0, proc2.stdout
     assert json.loads(proc2.stdout)["status"] == "V3_ALREADY_PERSISTED"
     assert json.loads(proc2.stdout)["written"] is False

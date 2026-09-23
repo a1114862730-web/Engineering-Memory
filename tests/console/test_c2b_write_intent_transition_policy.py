@@ -9,7 +9,7 @@ the expectations here are re-derived from the frozen C4 artifacts:
     signature (`fields`), an authoritative-class set (`sources`), a target class (`target`), the
     authoritative discriminator pins (`modes`, `pending_kinds`, `pending_stages`, `operation`)
     and the leaf paths it may write (`projection`).
-  * the taxonomy is 32 runtime members: 29 production + 1 bootstrap + 2 reserved-denied.
+  * the owner migration adds one net member: 30 production + 1 bootstrap + 2 reserved-denied.
     `V2_ROLLOUT_TASK_SELECT` is RETIRED (its 4149 write is the V2 arm of `V2_TRANSFER_RESUME`);
     `V2_CONTROLLER_STORE_FLATTEN_BIND` and `V2_NONROLLOUT_LAUNCH_COMPLETE` are ADDED.
   * every decision is made on the EXACT BRANCH: field authority belongs to
@@ -38,8 +38,8 @@ CLASS_ORDER = ["V1", "V1_UNINSTALLED", "V2_ROLLOUT", "V2_COMMITTED", "V2_LEGACY_
                "V2_BLOCKED", "V2_RECOVERY", "V2_LEGACY_ACTIVE", "V2_UNINSTALLED",
                "V2_UNREACHABLE_GUARD", "V3_PRISTINE", "V3_AUTHORITY_BEARING"]
 
-RUNTIME_MEMBER_COUNT = 32
-PRODUCTION_COUNT = 29
+RUNTIME_MEMBER_COUNT = 33
+PRODUCTION_COUNT = 30
 BOOTSTRAP_COUNT = 1
 RESERVED_COUNT = 2
 #: Intents that produce no matrix cell by construction.
@@ -58,7 +58,8 @@ RETIRED_CELLS = (("V2_TRANSFER_RESUME", "V2_LEGACY_PENDING", "V2_BLOCKED"),)
 #: The member names the taxonomy must contain, as literals (not read from the policy).
 RUNTIME_MEMBER_NAMES = frozenset((
     "CONTROL_RECORD_INITIAL_ESTABLISH", "V1_TO_V2_GUARD_ESTABLISH",
-    "V2_TO_PRISTINE_V3_MIGRATION", "V2_ROLLOUT_PREPARE", "V2_ROLLOUT_WRITER_SUPPRESSION",
+    "V2_MIGRATION_INTENT_OPEN", "V2_MIGRATION_INTENT_COMMIT_TO_V3",
+    "V2_ROLLOUT_PREPARE", "V2_ROLLOUT_WRITER_SUPPRESSION",
     "V2_WRITER_CHECKPOINT", "V2_ROLLOUT_COLD_RECOVERED", "V2_ROLLOUT_TASK_MIGRATED",
     "V2_ROLLOUT_ACTIVATE", "V2_ROLLOUT_FIRST_WRITE_ADMISSION", "V2_FIRST_WRITE_ATTEMPT_BIND",
     "V2_ROLLOUT_CONTAIN", "V2_CONTROL_RECOVERY", "V2_ROLLOUT_LAUNCH_READY",
@@ -241,7 +242,7 @@ def _declared_triples(intent_name):
 
 # --------------------------------------------------------------------------- taxonomy
 def test_runtime_taxonomy_is_the_c4_split():
-    """32 runtime members = 29 production + 1 bootstrap + 2 reserved; the retired one is gone."""
+    """33 runtime members = 30 production + 1 bootstrap + 2 reserved."""
     classes = install.WRITE_INTENT_CLASSES
     assert len(install.RUNTIME_WRITE_INTENTS) == RUNTIME_MEMBER_COUNT
     assert len(set(install.RUNTIME_WRITE_INTENTS)) == RUNTIME_MEMBER_COUNT

@@ -13,6 +13,7 @@ import hashlib
 import json
 import pathlib
 import sys
+import uuid
 
 import pytest
 
@@ -335,7 +336,22 @@ def test_a_migration_intent_may_not_smuggle_current(attack_root):
               "guard": {"controller": _selection(attack_root, "e"),
                         "production": install.production_binding(_selection(attack_root)),
                         "mode": "WRITE_BLOCKED", "revision": 1, "operation": None}}
+    before["migration"] = {
+        "schema": install.MIGRATION_INTENT_SCHEMA,
+        "operation_id": uuid.uuid4().hex,
+        "source_control_sha256": "a" * 64,
+        "source_format": 2, "target_format": 3,
+        "selection_identity": {
+            "current_selection_id": before["current"]["selection_id"],
+            "controller_selection_id": before["guard"]["controller"]["selection_id"],
+            "current_artifact_sha256": before["current"]["artifact"]["archive_sha256"],
+            "controller_artifact_sha256": before["guard"]["controller"]["artifact"]["archive_sha256"],
+        },
+        "installation_identity": {"control_root": str(attack_root),
+                                  "owner_sid": before["owner_sid"]},
+    }
     after = copy.deepcopy(before)
+    del after["migration"]
     after["version"] = install.VERSION_V3
     after["current_generation"] = {"installed_generation_id": None, "active_generation_id": None}
     after["accepted_baseline"] = None
@@ -344,9 +360,8 @@ def test_a_migration_intent_may_not_smuggle_current(attack_root):
     after["current"]["selection_id"] = "f" * 32
     with pytest.raises(install.InstallationError) as failure:
         install.authorize_control_write(
-            install.WriteIntent.V2_TO_PRISTINE_V3_MIGRATION, before, after)
-    assert _refused(failure) in ("WRITE_INTENT_MUTATION_OUTSIDE_AUTHORITY",
-                                 "WRITE_INTENT_MUTATION_OUTSIDE_AUTHORITY_FIELD")
+            install.WriteIntent.V2_MIGRATION_INTENT_COMMIT_TO_V3, before, after)
+    assert _refused(failure) == "WRITE_INTENT_STATE_PRECONDITION_UNSATISFIED"
 
 
 def test_the_release_floor_grant_is_bounded_to_the_committed_target(attack_root):

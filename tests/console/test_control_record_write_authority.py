@@ -879,10 +879,10 @@ TRANSITIVELY_LOCKED_SAVE_SCOPES = {
     "_writer_checkpoint": 1,
     "save_binding": 1,
 }
-LEXICALLY_LOCKED_SAVE_SITES = 23
+LEXICALLY_LOCKED_SAVE_SITES = 24  # two migration edges replace one direct V2-to-V3 site
 
 
-def test_production_save_census_is_unchanged():
+def test_production_save_census_includes_both_locked_migration_edges():
     """CHANGE DETECTOR ONLY.
 
     The safety property is the runtime assertion, proved by
@@ -917,4 +917,6 @@ def test_production_save_census_is_unchanged():
                 name = scope(node.lineno)
                 outside[name] = outside.get(name, 0) + 1
     assert len(inside) == LEXICALLY_LOCKED_SAVE_SITES, sorted(inside)
+    assert sum(scope(line) in ("migrate_v3_state", "recover_v3_migration")
+               for line in inside) == 2
     assert outside == TRANSITIVELY_LOCKED_SAVE_SCOPES, outside
