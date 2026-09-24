@@ -1,38 +1,166 @@
 """Read-only Goal family projection derived from Goal Ledger locators."""
 from copy import deepcopy
+from .canonical import CanonicalSession
 
 
-_PENDING_CANDIDATE_STATUSES = frozenset({
-    "DETECTED", "PREPARED", "READY_FOR_REVIEW",
-})
-_READY_RESULTS = frozenset({"PASS", "PARTIAL", "NO_CHANGE"})
-_CLOSEOUT_CANDIDATE_TYPES = frozenset({
-    "TASK_CLOSEOUT",
-    # Compatibility for Receipt Gateway records created before GOAL_CLOSEOUT
-    # took precedence over a non-empty decisions section.  Exact Receipt
-    # source binding remains mandatory below.
-    "DECISION",
-})
+CORRECTION_SCHEMA = "EMH_GOAL_LIFECYCLE_CORRECTION_V1"
+CORRECTION_ACTION = "INVALIDATE_ERRONEOUS_CLOSEOUT"
+MACHINE_APPROVER = "EMH_MACHINE_CONTRACT"
+_CLOSEOUT_TYPES = frozenset({"TASK_CLOSEOUT", "DECISION"})
+
+
+def canonical_sequences(data_dir):
+    """Verified checkpoint revision -> Journal sequence, read-only."""
+    with CanonicalSession(data_dir) as canon:
+        canon.require_current_projection()
+        return {
+            "journal:" + item["checkpoint_digest"]: item["last_event_sequence"]
+            for item in canon.engine.checkpoints.all_checkpoints
+        }
 
 
 def approved_closeout_candidate(receipt, candidates):
-    """Match the exact Canonical-bound closeout evidence used by Goal Tree."""
+    """Preserve the pre-existing exact closeout admission contract."""
     if receipt.get("receipt_type") != "GOAL_CLOSEOUT":
         return False
     receipt_id = receipt.get("receipt_id")
     if not receipt_id:
         return False
     return any(
-        candidate.get("candidate_type") in _CLOSEOUT_CANDIDATE_TYPES
+        candidate.get("candidate_type") in _CLOSEOUT_TYPES
         and candidate.get("status") == "APPROVED"
-        and (candidate.get("canonical_refs") or {}).get(
-            "canonical_revision")
+        and (candidate.get("canonical_refs") or {}).get("canonical_revision")
         and (candidate.get("evidence") or {}).get("source_revision")
             == receipt_id
         for candidate in candidates
     )
 
 
+def correction_token(receipt):
+    if receipt.get("receipt_type") != "POLICY_RECONCILIATION":
+        return None
+    return (receipt.get("extensions") or {}).get("goal_lifecycle_correction")
+
+
+def approved_correction_candidate(receipt, candidate):
+    """Only an explicit local HIGH approval can activate a correction."""
+    token = correction_token(receipt)
+    if (not isinstance(token, dict)
+            or set(token) != {"schema", "action", "target",
+                                  "expected_state_before", "resulting_state"}
+            or token.get("schema") != CORRECTION_SCHEMA
+            or token.get("action") != CORRECTION_ACTION
+            or token.get("expected_state_before") != "CLOSED"
+            or token.get("resulting_state") != "ACTIVE"
+            or not isinstance(token.get("target"), dict)
+            or set(token["target"]) != {"receipt_id", "candidate_id",
+                                         "canonical_revision"}):
+        return False
+    refs = candidate.get("canonical_refs") or {}
+    approval = (candidate.get("commit_report") or {}).get("approval") or {}
+    return bool(
+        candidate.get("status") == "APPROVED"
+        and refs.get("canonical_revision")
+        and (candidate.get("evidence") or {}).get("source_revision")
+            == receipt.get("receipt_id")
+        and (candidate.get("normalize_params") or {}).get("authority_level")
+            == "AUTHORITATIVE_RULING"
+        and approval.get("status") == "APPROVED"
+        and approval.get("approved_by") not in (None, MACHINE_APPROVER)
+    )
+
+
+class CorrectionTargetError(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+def validate_correction_target(receipt, records, sequence_by_revision):
+    """Check exact canonical target and current effective state."""
+    target = correction_token(receipt)["target"]
+    matches = [record for record in records
+               if record[0].get("receipt_id") == target["receipt_id"]]
+    if len(matches) != 1:
+        raise CorrectionTargetError("CORRECTION_TARGET_NOT_FOUND")
+    previous, candidate = matches[0]
+    if (previous.get("project_id") != receipt["project_id"]
+            or previous.get("goal_id") != receipt["goal_id"]):
+        raise CorrectionTargetError("CORRECTION_TARGET_IDENTITY_MISMATCH")
+    if (not approved_closeout_candidate(previous, (candidate,))
+            or candidate.get("candidate_id") != target["candidate_id"]
+            or (candidate.get("canonical_refs") or {}).get(
+                "canonical_revision") != target["canonical_revision"]):
+        raise CorrectionTargetError("CORRECTION_TARGET_NOT_CANONICAL_CLOSEOUT")
+    effective = effective_goal_lifecycle_state(
+        receipt["project_id"], receipt["goal_id"], records,
+        sequence_by_revision)
+    if effective["state"] != "CLOSED" or {
+            key: (effective["effective_closeout"] or {}).get(key)
+            for key in target} != target:
+        raise CorrectionTargetError("TARGET_NOT_CURRENT_EFFECTIVE_CLOSEOUT")
+
+
+def effective_goal_lifecycle_state(project_id, goal_id, records,
+                                   sequence_by_revision):
+    """Fold canonical facts for one Goal in Journal order, failing closed.
+
+    ``records`` contains (receipt, candidate) pairs. Missing sequence proof
+    on an otherwise approved closeout/correction yields UNKNOWN, never ACTIVE.
+    """
+    ordered = []
+    for receipt, candidate in records:
+        if (receipt.get("project_id") != project_id
+                or receipt.get("goal_id") != goal_id):
+            continue
+        closeout = approved_closeout_candidate(receipt, (candidate,))
+        correction = approved_correction_candidate(receipt, candidate)
+        if not closeout and not correction:
+            continue
+        revision = (candidate.get("canonical_refs") or {}).get(
+            "canonical_revision")
+        sequence = sequence_by_revision.get(revision)
+        if not isinstance(sequence, int) or isinstance(sequence, bool):
+            return {"state": "UNKNOWN", "effective_closeout": None,
+                    "reason_code": "CANONICAL_SEQUENCE_NOT_PROVEN"}
+        ordered.append((sequence, receipt, candidate, closeout))
+    sequences = [item[0] for item in ordered]
+    if len(sequences) != len(set(sequences)):
+        return {"state": "UNKNOWN", "effective_closeout": None,
+                "reason_code": "CANONICAL_SEQUENCE_CONFLICT"}
+    state = "ACTIVE"
+    effective = None
+    corrected = False
+    for sequence, receipt, candidate, closeout in sorted(
+            ordered, key=lambda item: item[0]):
+        if closeout:
+            state = "CLOSED"
+            corrected = False
+            effective = {
+                "receipt_id": receipt["receipt_id"],
+                "candidate_id": candidate["candidate_id"],
+                "canonical_revision": candidate["canonical_refs"]["canonical_revision"],
+                "sequence": sequence,
+            }
+            continue
+        token = correction_token(receipt)
+        if (state == "CLOSED" and token.get("expected_state_before") == "CLOSED"
+                and token.get("resulting_state") == "ACTIVE"
+                and token.get("target") == {
+                    key: effective[key]
+                    for key in ("receipt_id", "candidate_id", "canonical_revision")
+                }):
+            state = "ACTIVE"
+            effective = None
+            corrected = True
+    return {"state": state, "effective_closeout": effective,
+            "corrected": corrected, "reason_code": None}
+
+
+_PENDING_CANDIDATE_STATUSES = frozenset({
+    "DETECTED", "PREPARED", "READY_FOR_REVIEW",
+})
+_READY_RESULTS = frozenset({"PASS", "PARTIAL", "NO_CHANGE"})
 def _empty_node(goal_id, project_id):
     return {
         "goal_id": goal_id,
@@ -50,6 +178,7 @@ def _empty_node(goal_id, project_id):
         "provenance_refs": set(),
         "_receipts": {},
         "_candidates": {},
+        "_lifecycle_records": {},
         "_structure": None,
         "_latest_at": "",
     }
@@ -250,6 +379,20 @@ class GoalTreeProjection:
 
     def _forest(self, project_id):
         records = self.goal_ledger.projection_inputs(project_id)
+        sequence_by_revision = getattr(
+            self.goal_ledger, "sequence_by_revision", None)
+        if sequence_by_revision is None:
+            needs_sequence = any(
+                record.get("receipt") is not None
+                and record.get("candidate") is not None
+                and (approved_closeout_candidate(
+                    record["receipt"], (record["candidate"],))
+                    or approved_correction_candidate(
+                        record["receipt"], record["candidate"]))
+                for record in records)
+            sequence_by_revision = (
+                canonical_sequences(self.goal_ledger.canonical_root)
+                if needs_sequence else {})
         nodes = {}
         gaps = []
         errors = []
@@ -295,6 +438,9 @@ class GoalTreeProjection:
                     % (event["goal_id"], event["event_id"]))
                 continue
             receipt_ref = "receipt:%s" % receipt["receipt_id"]
+            if candidate is not None and candidate.get("candidate_id"):
+                node["_lifecycle_records"][candidate["candidate_id"]] = (
+                    receipt, candidate)
             node["receipt_refs"].add(receipt_ref)
             current = node["_receipts"].get(receipt_ref)
             if current is None or event["timestamp"] < current[0]:
@@ -321,7 +467,8 @@ class GoalTreeProjection:
             if receipt is not None:
                 node["result_status"] = (receipt.get("outcome") or {}).get(
                     "result") or "UNKNOWN"
-            node["lifecycle_status"] = self._node_lifecycle(node)
+            node["lifecycle_status"] = self._node_lifecycle(
+                node, sequence_by_revision)
 
         self._validate_structure(nodes, errors)
         return {"nodes": nodes, "evidence_gaps": gaps, "errors": errors}
@@ -334,17 +481,20 @@ class GoalTreeProjection:
             node["_receipts"].values(),
             key=lambda item: (item[0], item[1]["receipt_id"]))[-1][1]
 
-    def _node_lifecycle(self, node):
+    def _node_lifecycle(self, node, sequence_by_revision):
         receipt = self._latest_receipt(node)
         result = ((receipt.get("outcome") or {}).get("result")
                   if receipt is not None else None)
         candidates = list(node["_candidates"].values())
-        closeout_approved = any(
-            approved_closeout_candidate(closeout, candidates)
-            for _timestamp, closeout in node["_receipts"].values()
-        )
-        if closeout_approved:
+        effective = effective_goal_lifecycle_state(
+            node["project_id"], node["goal_id"],
+            node["_lifecycle_records"].values(), sequence_by_revision)
+        if effective["state"] == "CLOSED":
             return "CLOSED"
+        if effective["state"] == "UNKNOWN":
+            return "UNKNOWN"
+        if effective.get("corrected"):
+            return "ACTIVE"
         if result == "BLOCKED":
             return "BLOCKED"
         if any(candidate.get("status") in _PENDING_CANDIDATE_STATUSES

@@ -849,6 +849,30 @@ class WriteLoop:
         if envelope is None:
             raise WriteLoopError("candidate %s 无 envelope（请先 prepare）"
                                  % candidate_id)
+        # A delayed local approval cannot promote a correction whose exact
+        # closeout target has ceased to be the effective one.
+        from .goal_projection import (CorrectionTargetError,
+                                     canonical_sequences, correction_token,
+                                     validate_correction_target)
+        from .goal_ledger import GoalLedgerStore
+        ledger = GoalLedgerStore(
+            self.run_dir, canonical_root_dir=self.data_dir,
+            candidates_path=self.store._path)
+        bound_receipt = ledger._resolve_receipt(candidate)
+        if bound_receipt is not None and correction_token(bound_receipt):
+            if approved_by == "EMH_MACHINE_CONTRACT":
+                raise WriteLoopError("CORRECTION_REQUIRES_HIGH_APPROVAL")
+            if (candidate.get("normalize_params") or {}).get(
+                    "authority_level") != "AUTHORITATIVE_RULING":
+                raise WriteLoopError("CORRECTION_REQUIRES_HIGH_APPROVAL")
+            try:
+                validate_correction_target(
+                    bound_receipt,
+                    [(item["receipt"], item["candidate"])
+                     for item in ledger.receipt_inputs(candidate["project_id"])],
+                    canonical_sequences(self.data_dir))
+            except CorrectionTargetError as exc:
+                raise WriteLoopError(exc.code) from exc
         np = candidate.get("normalize_params") or {}
         pipeline = self._pipeline_for_candidate(candidate)
         attachment_envelopes = []

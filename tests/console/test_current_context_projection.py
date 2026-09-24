@@ -49,9 +49,16 @@ def _candidate(status="APPROVED", **overrides):
 
 
 def _build(candidates, receipts, canonical_decision=None):
+    sequences = {
+        (candidate.get("canonical_refs") or {}).get("canonical_revision"):
+            index + 1
+        for index, candidate in enumerate(candidates)
+        if (candidate.get("canonical_refs") or {}).get("canonical_revision")
+    }
     return build_current_context_projection(
         recall={}, project_id=PROJECT, canonical_revision=REVISION,
         candidates=candidates, canonical_decision=canonical_decision,
+        sequence_by_revision=sequences,
         receipt_loader=lambda _data_dir, candidate: receipts[
             candidate["candidate_id"]],
     )

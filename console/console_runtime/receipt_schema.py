@@ -201,6 +201,36 @@ def _extensions(value, receipt_goal_id):
     return normalized
 
 
+def _validate_goal_lifecycle_correction(receipt):
+    """Validate the versioned token inside the existing extensions surface."""
+    if "goal_lifecycle_correction" not in receipt["extensions"]:
+        return
+    token = receipt["extensions"]["goal_lifecycle_correction"]
+    required = {"schema", "action", "target", "expected_state_before",
+                "resulting_state"}
+    if (receipt["receipt_type"] != "POLICY_RECONCILIATION"
+            or not receipt["goal_id"] or not isinstance(token, dict)
+            or set(token) != required
+            or token.get("schema") != "EMH_GOAL_LIFECYCLE_CORRECTION_V1"
+            or token.get("action") != "INVALIDATE_ERRONEOUS_CLOSEOUT"
+            or token.get("expected_state_before") != "CLOSED"
+            or token.get("resulting_state") != "ACTIVE"):
+        raise ReceiptValidationError(
+            "INVALID_GOAL_LIFECYCLE_CORRECTION", "invalid correction token")
+    target = token["target"]
+    if (not isinstance(target, dict)
+            or set(target) != {"receipt_id", "candidate_id",
+                                   "canonical_revision"}
+            or not isinstance(target["receipt_id"], str)
+            or not _RECEIPT_ID.fullmatch(target["receipt_id"])
+            or not isinstance(target["candidate_id"], str)
+            or not target["candidate_id"].startswith("CAND-")
+            or not isinstance(target["canonical_revision"], str)
+            or not target["canonical_revision"].startswith("journal:")):
+        raise ReceiptValidationError(
+            "INVALID_GOAL_LIFECYCLE_CORRECTION", "invalid correction target")
+
+
 def normalize_receipt(value):
     """Validate and return a normalized, content-addressed receipt."""
     if not isinstance(value, dict):
@@ -252,6 +282,7 @@ def normalize_receipt(value):
         normalized[section] = _json_value(item, section)
     normalized["git"] = _git_block(value.get("git"), actor_role)
     normalized["extensions"] = _extensions(value.get("extensions"), goal_id)
+    _validate_goal_lifecycle_correction(normalized)
 
     encoded = canonical_json(normalized).encode("utf-8")
     if len(encoded) > MAX_RECEIPT_BYTES:

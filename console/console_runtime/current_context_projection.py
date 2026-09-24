@@ -17,7 +17,10 @@ from .contracts import (
     CURRENT_CONTEXT_LANE_STATES, MAINLINE_NAVIGATION_REQUIRED_FIELDS,
     receipt_semantic_profile,
 )
-from .goal_projection import approved_closeout_candidate
+from .goal_projection import (approved_closeout_candidate,
+                             approved_correction_candidate,
+                             canonical_sequences,
+                             effective_goal_lifecycle_state)
 from .receipt_schema import normalize_receipt
 
 
@@ -56,6 +59,7 @@ def empty_projection(reason="DATA_MISSING"):
             for field in FIELD_NAMES
         },
         "parallel_lanes": [],
+        "inert_navigation": [],
     }
 
 
@@ -344,7 +348,8 @@ def _currentness(candidate, *, field=None, value=None):
 
 
 def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
-                       evidence_gaps):
+                       evidence_gaps, sequence_by_revision,
+                       inert_navigation):
     records = []
     for candidate in candidates:
         if candidate.get("project_id") != project_id:
@@ -370,12 +375,27 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
             receipt.get("receipt_type"))
         records.append((candidate, receipt, semantic_profile))
 
-    closed_goal_ids = set()
+    by_goal = {}
     for candidate, receipt, _semantic_profile in records:
-        goal_id = receipt.get("goal_id")
-        if (goal_id
-                and approved_closeout_candidate(receipt, (candidate,))):
+        if receipt.get("goal_id"):
+            by_goal.setdefault(receipt["goal_id"], []).append(
+                (receipt, candidate))
+    closed_goal_ids = set()
+    unknown_goal_ids = set()
+    if callable(sequence_by_revision):
+        needs_sequence = any(
+            approved_closeout_candidate(receipt, (candidate,))
+            or approved_correction_candidate(receipt, candidate)
+            for candidate, receipt, _profile in records)
+        sequence_by_revision = sequence_by_revision() if needs_sequence else {}
+    for goal_id, facts in by_goal.items():
+        effective = effective_goal_lifecycle_state(
+            project_id, goal_id, facts, sequence_by_revision)
+        if effective["state"] == "CLOSED":
             closed_goal_ids.add(goal_id)
+        elif effective["state"] == "UNKNOWN":
+            evidence_gaps.append("GOAL_LIFECYCLE_SEQUENCE_GAP:%s" % goal_id)
+            unknown_goal_ids.add(goal_id)
 
     sources = []
     for candidate, receipt, semantic_profile in records:
@@ -386,15 +406,31 @@ def _candidate_sources(candidates, project_id, data_dir, receipt_loader,
             # denies direct use as live working-state fields.
             continue
         if receipt.get("goal_id") in closed_goal_ids:
-            # Goal Tree treats an exact, approved, Canonical-bound closeout as
-            # terminal for the complete same-Goal chain.  No reopen semantic
-            # exists, so later operational Receipts cannot revive that Goal.
+            if (receipt.get("receipt_type") == _MAINLINE_NAVIGATION_RECEIPT_TYPE
+                    and status == "APPROVED" and _checkpoint_bound(candidate)):
+                inert_navigation.append({
+                    "receipt_id": receipt["receipt_id"],
+                    "navigation_effective": False,
+                    "reason_code": "NAVIGATION_INERT:GOAL_EFFECTIVELY_CLOSED",
+                })
+            continue
+        if receipt.get("goal_id") in unknown_goal_ids:
             continue
         receipt_type = _action_name(receipt.get("receipt_type"))
         state, _state_prefix = _exact_goal_state(receipt)
         if (receipt_type == _MAINLINE_NAVIGATION_RECEIPT_TYPE
                 and isinstance(state.get("active_goal"), str)
                 and state.get("active_goal") in closed_goal_ids):
+            if status == "APPROVED" and _checkpoint_bound(candidate):
+                inert_navigation.append({
+                    "receipt_id": receipt["receipt_id"],
+                    "navigation_effective": False,
+                    "reason_code": "NAVIGATION_INERT:GOAL_EFFECTIVELY_CLOSED",
+                })
+            continue
+        if (receipt_type == _MAINLINE_NAVIGATION_RECEIPT_TYPE
+                and isinstance(state.get("active_goal"), str)
+                and state.get("active_goal") in unknown_goal_ids):
             continue
         conditional = eligibility == "CONDITIONAL"
 
@@ -660,14 +696,18 @@ def _select_navigation_blockers(navigation_source, sources, evidence_gaps):
 def build_current_context_projection(*, recall, project_id,
                                      canonical_revision, candidates=(),
                                      data_dir=None, receipt_loader=None,
-                                     canonical_decision=None):
+                                     canonical_decision=None,
+                                     sequence_by_revision=None):
     """Build the minimum working-context projection without side effects."""
     evidence_gaps = []
     projection = empty_projection()
+    inert_navigation = []
 
     sources = _candidate_sources(
         list(candidates), project_id, data_dir,
-        receipt_loader or _load_candidate_receipt, evidence_gaps)
+        receipt_loader or _load_candidate_receipt, evidence_gaps,
+        sequence_by_revision or {}, inert_navigation)
+    projection["inert_navigation"] = inert_navigation
     active_goal, active_source, explicit_anchor_present = \
         _explicit_mainline_source(sources, evidence_gaps)
     if not explicit_anchor_present:
@@ -776,4 +816,5 @@ def project_from_gateway(gateway, *, recall, project_id,
     return build_current_context_projection(
         recall=recall, project_id=project_id,
         canonical_revision=canonical_revision, candidates=candidates,
-        data_dir=data_dir, canonical_decision=canonical_decision)
+        data_dir=data_dir, canonical_decision=canonical_decision,
+        sequence_by_revision=lambda: canonical_sequences(data_dir))

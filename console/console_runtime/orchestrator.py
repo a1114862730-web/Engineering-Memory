@@ -13,6 +13,7 @@ from .candidate_store import CandidateStore
 from .canonical import CanonicalProjectionStaleError, CanonicalSession
 from .goal_ledger import GoalLedgerStore
 from .goal_projection import GoalTreeProjection
+from .goal_projection import canonical_sequences
 from .contracts import DEFAULT_RECALL_BUDGET
 from .gateway_contracts import (
     ACTOR, GatewayError, MAX_INLINE_EVIDENCE_BYTES, public_candidate,
@@ -78,8 +79,9 @@ _EXACT_LOOKUP_DEEP_HISTORY_GUIDANCE = (
 class _ProjectionInputSnapshot:
     """Expose one already-materialized Goal Ledger snapshot to a projection."""
 
-    def __init__(self, records):
+    def __init__(self, records, sequence_by_revision=None):
         self.records = records
+        self.sequence_by_revision = sequence_by_revision or {}
 
     def projection_inputs(self, _project_id=None):
         return self.records
@@ -669,7 +671,8 @@ class OrchestratorGateway:
         if identifier.startswith("GOAL-"):
             records = self.goal_ledger.projection_inputs(project_id)
             evidence = GoalTreeProjection(
-                _ProjectionInputSnapshot(records)).goal_evidence(
+                _ProjectionInputSnapshot(
+                    records, canonical_sequences(self.data_dir))).goal_evidence(
                     project_id, identifier)
             return self._exact_goal_lookup_result(
                 identifier, evidence, limit=limit)

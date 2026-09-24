@@ -21,6 +21,8 @@ from .actor_project_bindings import ActorProjectBindings
 from .actor_registry import ActorRegistry, ENABLED
 from .contracts import receipt_candidate_type, receipt_semantic_profile
 from .goal_ledger import GoalLedgerStore
+from .goal_projection import (CorrectionTargetError, canonical_sequences,
+                             correction_token, validate_correction_target)
 from .handoff_snapshot import HandoffSnapshotStore
 from .projects import (SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
                        SUBMISSION_SCOPE_PROJECT, SUBMISSION_SCOPES,
@@ -474,6 +476,15 @@ class ReceiptGateway:
             }
             return body
 
+        if correction_token(receipt) is not None:
+            try:
+                self._validate_correction_target(receipt)
+            except (ReceiptValidationError, CorrectionTargetError) as exc:
+                return self._audited_no_write(
+                    receipt, digest, project, scope, before,
+                    INGESTION_REJECTED, exc.code, transport,
+                    transport_actor=transport_actor)
+
         stage_started = time.perf_counter()
         if telemetry is not None:
             telemetry["_active_detail"] = ("git_validation_ms", stage_started)
@@ -546,6 +557,8 @@ class ReceiptGateway:
                 project_id=receipt["project_id"],
                 source_revision=receipt["receipt_id"],
                 source_filename=receipt["receipt_id"] + ".json",
+                authority_level=("AUTHORITATIVE_RULING"
+                                 if correction_token(receipt) else None),
                 note="ENGINEERING_FACT_RECEIPT_V1",
                 observed_at=(None if observation is None else
                              observation["observed_at"]),
@@ -595,7 +608,8 @@ class ReceiptGateway:
                     self.policy.evaluate(
                         "candidate.approve",
                         scope={"authority_scope": scope["authority_scope"]},
-                        authority_impact="ROUTINE",
+                        authority_impact=("HIGH" if correction_token(receipt)
+                                          else "ROUTINE"),
                         evidence_complete=git_verification.get("status") in (
                             "VERIFIED", "NOT_APPLICABLE")),
                     transport_actor)
@@ -1069,6 +1083,14 @@ class ReceiptGateway:
     def _candidate_type(receipt):
         return receipt_candidate_type(receipt)
 
+    def _validate_correction_target(self, receipt):
+        """Refuse a correction unless its exact target is the live closeout."""
+        records = self.goal_ledger.receipt_inputs(receipt["project_id"])
+        validate_correction_target(
+            receipt,
+            [(item["receipt"], item["candidate"]) for item in records],
+            canonical_sequences(self.data_dir))
+
     def _validate_registered_actor(self, receipt):
         partner = self.actor_registry.show(receipt.get("actor"))
         if partner["onboarding_status"] != ENABLED:
@@ -1218,6 +1240,9 @@ class ReceiptGateway:
                 receipt["outcome"].get("resulting_state")),
             "git_verification_status=%s" % git_verification["status"],
         ]
+        if correction_token(receipt) is not None:
+            head.append("goal_lifecycle_correction=%s" % canonical_json(
+                correction_token(receipt)))
         observation = (receipt.get("extensions") or {}).get("observation")
         if observation is not None:
             head.extend([
