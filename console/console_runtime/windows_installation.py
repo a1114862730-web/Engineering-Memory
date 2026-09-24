@@ -189,7 +189,6 @@ def monotonic_file_identity(path, *, directory=False):
     A missing or unsupported USN is not replaced with mtime: W1 then has no
     proof that an in-place same-byte rewrite did not occur.
     """
-    import struct
     import win32file
     handle = None
     try:
@@ -198,19 +197,7 @@ def monotonic_file_identity(path, *, directory=False):
         info = win32file.GetFileInformationByHandle(handle)
         if bool(info[0] & 0x10) != directory or info[0] & 0x400:
             raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
-        raw = win32file.DeviceIoControl(
-            handle, 0x000900eb, struct.pack("<HH", 2, 3), 4096)
-        if len(raw) < 48:
-            raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
-        length, major, minor = struct.unpack_from("<IHH", raw)
-        if length > len(raw) or minor != 0 or major not in (2, 3):
-            raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
-        offset = 24 if major == 2 else 40
-        if length < offset + 8:
-            raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
-        return {"volume": info[4],
-                "file_index": (info[8] << 32) | info[9],
-                "usn": struct.unpack_from("<q", raw, offset)[0]}
+        return _handle_monotonic_identity(handle, info)
     except WindowsInstallationError:
         raise
     except Exception as exc:
@@ -218,6 +205,125 @@ def monotonic_file_identity(path, *, directory=False):
     finally:
         if handle is not None:
             handle.Close()
+
+
+def _handle_monotonic_identity(handle, info):
+    """NTFS file identity and USN from the *same* already-open object."""
+    import struct
+    import win32file
+    raw = win32file.DeviceIoControl(handle, 0x000900eb,
+                                    struct.pack("<HH", 2, 3), 4096)
+    if len(raw) < 48:
+        raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+    length, major, minor = struct.unpack_from("<IHH", raw)
+    if length > len(raw) or minor != 0 or major not in (2, 3):
+        raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+    offset = 24 if major == 2 else 40
+    if length < offset + 8:
+        raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+    return {"volume": info[4], "file_index": (info[8] << 32) | info[9],
+            "usn": struct.unpack_from("<q", raw, offset)[0]}
+
+
+def _handle_no_alternate_streams(handle, *, allow_empty=False):
+    """Fail closed unless the NTFS object has only its unnamed data stream."""
+    import struct
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    query = kernel.GetFileInformationByHandleEx
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    query.restype = wintypes.BOOL
+    buffer = ctypes.create_string_buffer(64 * 1024)
+    if not query(int(handle), 7, buffer, len(buffer)):  # FileStreamInfo
+        if allow_empty and ctypes.get_last_error() == 38:  # directory with no streams
+            return
+        raise WindowsInstallationError("RECOVERY_STREAM_CENSUS_UNAVAILABLE")
+    offset = 0
+    names = []
+    while True:
+        if offset + 24 > len(buffer):
+            raise WindowsInstallationError("RECOVERY_STREAM_CENSUS_INVALID")
+        next_offset, name_bytes = struct.unpack_from("<II", buffer.raw, offset)
+        if name_bytes < 2 or name_bytes % 2 or offset + 24 + name_bytes > len(buffer):
+            raise WindowsInstallationError("RECOVERY_STREAM_CENSUS_INVALID")
+        names.append(buffer.raw[offset + 24:offset + 24 + name_bytes].decode("utf-16-le"))
+        if next_offset == 0:
+            break
+        if next_offset < 24 + name_bytes or offset + next_offset <= offset:
+            raise WindowsInstallationError("RECOVERY_STREAM_CENSUS_INVALID")
+        offset += next_offset
+    if names != ["::$DATA"]:
+        raise WindowsInstallationError("RECOVERY_ALTERNATE_DATA_STREAM_REJECTED")
+
+
+def assert_no_alternate_streams(path):
+    """Read-only stream census for every selected artifact member/directory."""
+    import win32file
+    handle = win32file.CreateFile(str(path), 0, 7, None, 3, 0x02000000, None)
+    try:
+        _handle_no_alternate_streams(handle, allow_empty=Path(path).is_dir())
+    finally:
+        handle.Close()
+
+
+def recovery_extra_file(path, *, expected=None, delete=False):
+    """Observe or unlink one exact .pyc by a single restrictive Windows handle.
+
+    This is deliberately limited to the selected-artifact recovery extra class;
+    the caller derives its root from the live selection and holds path guards.
+    No path-based unlink follows the checked handle.
+    """
+    import hashlib
+    import win32file
+    path = Path(path)
+    if (path.suffix.lower() != ".pyc" or "__pycache__" not in path.parts):
+        raise WindowsInstallationError("RECOVERY_EXTRA_PATH_INVALID")
+    access = 0x80000000 | (0x10000 if delete else 0)
+    try:
+        handle = win32file.CreateFile(str(path), access, 0 if delete else 1,
+                                      None, 3, 0x00200000, None)
+    except Exception as exc:
+        if getattr(exc, "winerror", None) in (32, 33):
+            raise WindowsInstallationError("RECOVERY_FILE_SHARING_BLOCKED") from exc
+        raise
+    try:
+        info = win32file.GetFileInformationByHandle(handle)
+        if info[0] & (0x10 | 0x400) or info[7] != 1:
+            raise WindowsInstallationError("RECOVERY_EXTRA_NONREGULAR_OR_LINKED")
+        _handle_no_alternate_streams(handle)
+        identity_before = _handle_monotonic_identity(handle, info)
+        size = win32file.GetFileSize(handle)
+        if size > 64 * 1024 * 1024:
+            raise WindowsInstallationError("RECOVERY_EXTRA_TOO_LARGE")
+        value = hashlib.sha256()
+        remaining = size
+        while remaining:
+            _code, chunk = win32file.ReadFile(handle, min(remaining, 1024 * 1024))
+            if not chunk:
+                raise WindowsInstallationError("RECOVERY_EXTRA_SHORT_READ")
+            value.update(chunk)
+            remaining -= len(chunk)
+        identity_after = _handle_monotonic_identity(handle, win32file.GetFileInformationByHandle(handle))
+        if identity_after != identity_before:
+            raise WindowsInstallationError("RECOVERY_EXTRA_CHANGED_DURING_READ")
+        observed = {"size": size, "sha256": value.hexdigest(),
+                    "identity": {key: str(identity_after[key]) for key in (
+                        "volume", "file_index", "usn")}}
+        if expected is not None and observed != expected:
+            raise WindowsInstallationError("RECOVERY_EXTRA_CHANGED")
+        if delete:
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            function = kernel.SetFileInformationByHandle
+            function.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            function.restype = wintypes.BOOL
+            disposition = ctypes.c_ubyte(1)
+            if not function(int(handle), 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
+                error = ctypes.get_last_error()
+                if error in (32, 33):
+                    raise WindowsInstallationError("RECOVERY_FILE_SHARING_BLOCKED")
+                raise WindowsInstallationError("RECOVERY_HANDLE_DELETE_FAILED")
+        return observed
+    finally:
+        handle.Close()
 
 
 def current_sid():

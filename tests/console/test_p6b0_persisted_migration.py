@@ -510,8 +510,7 @@ def test_artifact_materialization_fence_precedes_directory_mutation(
     outputs = {("branch", "--show-current"): "master",
                ("rev-parse", "HEAD"): commit,
                ("rev-parse", "HEAD^{tree}"): tree,
-               ("diff", "--name-only", "HEAD"): "",
-               ("diff", "--cached", "--name-only"): ""}
+               ("status", "--porcelain=v1", "--untracked-files=all"): ""}
     monkeypatch.setattr(subprocess, "run", lambda args, **kwargs:
                         types.SimpleNamespace(stdout=outputs[tuple(args[3:])]))
     monkeypatch.setattr(install.artifacts, "verify_archive", lambda *args, **kwargs:

@@ -38,8 +38,8 @@ CLASS_ORDER = ["V1", "V1_UNINSTALLED", "V2_ROLLOUT", "V2_COMMITTED", "V2_LEGACY_
                "V2_BLOCKED", "V2_RECOVERY", "V2_LEGACY_ACTIVE", "V2_UNINSTALLED",
                "V2_UNREACHABLE_GUARD", "V3_PRISTINE", "V3_AUTHORITY_BEARING"]
 
-RUNTIME_MEMBER_COUNT = 35
-PRODUCTION_COUNT = 32
+RUNTIME_MEMBER_COUNT = 38
+PRODUCTION_COUNT = 35
 BOOTSTRAP_COUNT = 1
 RESERVED_COUNT = 2
 #: Intents that produce no matrix cell by construction.
@@ -69,7 +69,9 @@ RUNTIME_MEMBER_NAMES = frozenset((
     "V2_WRITER_SUPPRESSION_PUBLISH", "V2_TASK_FLATTEN_BIND", "V2_TASK_FLATTEN_RELEASE",
     "V2_TASK_FLATTEN_RECOVERY", "V2_GUARD_MODE_UPDATE", "V2_TRANSFER_REQUEST",
     "V2_TRANSFER_SELECT", "V2_TRANSFER_RESUME", "V2_TRANSFER_ABORT", "V2_TRANSFER_UNINSTALL",
-    "V2_TRANSFER_STOP", "V2_APPLICATION_SELECT", "V2_ROLLBACK_PREPARE", "V2_ROLLBACK_EXECUTE",
+    "V2_TRANSFER_STOP", "V2_APPLICATION_SELECT",
+    "V1_SELECTED_ARTIFACT_RECOVERY_OPEN", "V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE",
+    "V1_SELECTED_ARTIFACT_RECOVERY_CLEAR", "V2_ROLLBACK_PREPARE", "V2_ROLLBACK_EXECUTE",
 ))
 
 #: (intent, source class, target class) triples the C4 branch table must authorize.  Every one
@@ -243,7 +245,7 @@ def _declared_triples(intent_name):
 
 # --------------------------------------------------------------------------- taxonomy
 def test_runtime_taxonomy_is_the_c4_split():
-    """The C4 members remain closed beside two new W2-only intents."""
+    """The historical C4/W2 members and three recovery members stay closed."""
     classes = install.WRITE_INTENT_CLASSES
     assert len(install.RUNTIME_WRITE_INTENTS) == RUNTIME_MEMBER_COUNT
     assert len(set(install.RUNTIME_WRITE_INTENTS)) == RUNTIME_MEMBER_COUNT

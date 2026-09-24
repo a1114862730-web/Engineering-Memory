@@ -254,13 +254,19 @@ def test_the_runtime_taxonomy_retains_c4_and_adds_owner_migration_edges(overlay)
     assert final["anti_intent_runtime_members"] == 0
     forward = _load("p6_b1_w1_w2_taxonomy_forward_amendment.json")
     members = install.RUNTIME_WRITE_INTENTS
+    recovery = _load("selected_artifact_recovery_taxonomy_forward_amendment.json")
+    new_names = recovery["forward_delta"]["added_members"]
+    historical_names = [member.name for member in members if member.name not in new_names]
     _assert_p6_b1_forward_taxonomy(
-        forward, final, install.RUNTIME_TAXONOMY_TARGET,
-        [member.name for member in members])
+        forward, final, forward["forward_P6_B1_target"], historical_names)
+    assert recovery["predecessor"]["taxonomy_target"] == forward["forward_P6_B1_target"]
+    assert recovery["forward_target"] == install.RUNTIME_TAXONOMY_TARGET
+    assert [member.name for member in members] == (historical_names[:-2] + new_names
+                                                    + historical_names[-2:])
     reserved = [member for member in members
                 if not install._WRITE_INTENT_POLICY[member][0]["sources"]]
     assert len(reserved) == final["reserved_denied"]
-    assert len(install.WRITE_INTENT_CLASSES["RUNTIME_PRODUCTION_INTENT"]) == 32
+    assert len(install.WRITE_INTENT_CLASSES["RUNTIME_PRODUCTION_INTENT"]) == 35
     names = {member.name for member in members}
     assert "V2_TO_PRISTINE_V3_MIGRATION" not in names
     assert {"V2_MIGRATION_INTENT_OPEN", "V2_MIGRATION_INTENT_COMMIT_TO_V3"} <= names
@@ -278,8 +284,11 @@ def test_the_runtime_taxonomy_retains_c4_and_adds_owner_migration_edges(overlay)
 def test_p6_b1_forward_taxonomy_rejects_count_name_and_history_attacks(
         overlay, attack):
     forward = _load("p6_b1_w1_w2_taxonomy_forward_amendment.json")
-    target = dict(install.RUNTIME_TAXONOMY_TARGET)
-    names = [member.name for member in install.RUNTIME_WRITE_INTENTS]
+    target = dict(forward["forward_P6_B1_target"])
+    recovery_names = set(_load("selected_artifact_recovery_taxonomy_forward_amendment.json")[
+        "forward_delta"]["added_members"])
+    names = [member.name for member in install.RUNTIME_WRITE_INTENTS
+             if member.name not in recovery_names]
     if attack == "TA-1-one-W2-missing":
         names.remove("W2_ACCEPTED_CONTROL_REFRESH")
     elif attack == "TA-2-third-intent":

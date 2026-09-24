@@ -22,6 +22,7 @@ import threading
 from runtime.writer_lock import WriterLock, WriterAlreadyActiveError
 from . import artifact_verification as artifacts
 from . import generation_convergence as generations
+from . import selected_artifact_recovery as recovery
 from . import windows_installation as windows
 from . import writer_cohort as writers
 from .distribution import DistributionRoots, standard_discovery_locator_path
@@ -30,6 +31,7 @@ from .distribution import DistributionRoots, standard_discovery_locator_path
 VERSION = "EMH_INSTALLATION_SELECTION_V1"
 VERSION_V2 = "EMH_INSTALLATION_SELECTION_V2"
 VERSION_V3 = "EMH_INSTALLATION_SELECTION_V3"
+SELECTED_ARTIFACT_RECOVERY_KIND = "SELECTED_ARTIFACT_EXTRA_CLOSURE_RECOVERY_V1"
 GENERAL_GENERATION_ROLLBACK_LIFECYCLE_NOT_ENABLED = \
     "GENERAL_GENERATION_ROLLBACK_LIFECYCLE_NOT_ENABLED"
 V3_ACCEPTED_CONTROL_OPERATION_NOT_ENABLED = \
@@ -1077,6 +1079,11 @@ def validate_control_record_structure(record):
                 or pending["stage"] not in ROLLOUT_STAGES
                 or not isinstance(pending["retirement"], dict)):
             raise InstallationError("CONTROL_ROLLOUT_INVALID")
+    elif isinstance(pending, dict) and pending.get("kind") == SELECTED_ARTIFACT_RECOVERY_KIND:
+        try:
+            recovery.validate_pending(pending, record)
+        except recovery.RecoveryContractError as exc:
+            raise InstallationError(exc.code) from exc
     elif pending is not None:
         if (not isinstance(pending, dict) or set(pending) != {
                 "id", "kind", "before", "target", "retirement", "stage"}
@@ -1304,6 +1311,10 @@ def recovery_decision(record, facts):
     gates. Unknown observations have no mutation plan.
     """
     pending = record and record['pending']
+    if pending and pending.get('kind') not in ('start', 'stop', 'uninstall', 'transfer'):
+        raise InstallationError('RECOVERY_PENDING_ACTIVE' if pending.get('kind')
+                                == SELECTED_ARTIFACT_RECOVERY_KIND
+                                else 'CONTROL_PENDING_INVALID')
     target = pending and pending['target']
     result = {'status': 'BLOCKED', 'reason_code': None,
         'operation_id': pending and pending['id'],
@@ -1690,6 +1701,12 @@ class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
     # --- application ------------------------------------------------------
     V2_APPLICATION_SELECT = None
 
+    # Selected-artifact extra-closure recovery.  These three members are the
+    # entire forward authority delta; legacy transfer intents cannot serve it.
+    V1_SELECTED_ARTIFACT_RECOVERY_OPEN = None
+    V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE = None
+    V1_SELECTED_ARTIFACT_RECOVERY_CLEAR = None
+
     # --- reserved-denied: present so the frozen rollback writers are
     #     explicitly annotated, but the policy ALWAYS denies them.  C2B does
     #     not enable the rollback lifecycle.
@@ -1735,6 +1752,9 @@ _WRITE_INTENT_DECLARATION = (
     "V2_TRANSFER_UNINSTALL",
     "V2_TRANSFER_STOP",
     "V2_APPLICATION_SELECT",
+    "V1_SELECTED_ARTIFACT_RECOVERY_OPEN",
+    "V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE",
+    "V1_SELECTED_ARTIFACT_RECOVERY_CLEAR",
     "V2_ROLLBACK_PREPARE",
     "V2_ROLLBACK_EXECUTE",
 )
@@ -1758,10 +1778,10 @@ WRITE_INTENT_CLASSES = {
 }
 #: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 32,
+    "production": 35,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 35,
+    "enum_members": 38,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -2288,7 +2308,66 @@ _WRITE_INTENT_POLICY = {
              "operation": ['none']
 },
     ],
+    WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN: [{
+        "site": "selected_artifact_recovery.open", "fields": ["/pending"],
+        "projection": ("pending",), "sources": ("V1",), "target": ("V1",),
+        "pending_kinds": (None,),
+        "proposed_pending_kinds": (SELECTED_ARTIFACT_RECOVERY_KIND,),
+    }],
+    WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE: [{
+        "site": "selected_artifact_recovery.advance", "fields": ["/pending"],
+        "projection": ("pending",), "sources": ("V1",), "target": ("V1",),
+        "pending_kinds": (SELECTED_ARTIFACT_RECOVERY_KIND,),
+        "proposed_pending_kinds": (SELECTED_ARTIFACT_RECOVERY_KIND,),
+    }],
+    WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_CLEAR: [{
+        "site": "selected_artifact_recovery.clear", "fields": ["/pending"],
+        "projection": ("pending",), "sources": ("V1",), "target": ("V1",),
+        "pending_kinds": (SELECTED_ARTIFACT_RECOVERY_KIND,),
+        "proposed_pending_kinds": (None,),
+    }],
 }
+
+RECOVERY_WRITE_INTENTS = frozenset((
+    WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN,
+    WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE,
+    WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_CLEAR,
+))
+_LEGACY_PENDING_KINDS = (None, "transfer", "start", "stop", "uninstall", "rollout")
+# Frozen C4 branch identities: this forward amendment narrows, never rewrites,
+# each historical branch able to project /pending or a child of it.
+_LEGACY_PENDING_BRANCHES = frozenset((
+    ("CONTROL_RECORD_INITIAL_ESTABLISH", 0), ("V2_ROLLOUT_PREPARE", 0),
+    ("V2_TRANSFER_SELECT", 0), ("V2_TRANSFER_ABORT", 0),
+    ("V2_TRANSFER_REQUEST", 0), ("V2_TRANSFER_STOP", 0),
+    ("V2_TRANSFER_UNINSTALL", 0), ("V2_APPLICATION_SELECT", 0),
+    ("V2_ROLLOUT_WRITER_SUPPRESSION", 0), ("V2_WRITER_CHECKPOINT", 0),
+    ("V2_ROLLOUT_COLD_RECOVERED", 0), ("V2_ROLLOUT_TASK_MIGRATED", 0),
+    ("V2_ROLLOUT_ACTIVATE", 0), ("V2_ROLLOUT_FIRST_WRITE_ADMISSION", 0),
+    ("V2_FIRST_WRITE_ATTEMPT_BIND", 0), ("V2_ROLLOUT_CONTAIN", 0),
+    ("V2_CONTROL_RECOVERY", 2), ("V2_ROLLOUT_LAUNCH_READY", 0),
+    ("V2_TRANSFER_RESUME", 0), ("V2_TRANSFER_RESUME", 1),
+    ("V2_TRANSFER_RESUME", 2), ("V2_TRANSFER_RESUME", 3),
+    ("V2_NONROLLOUT_LAUNCH_COMPLETE", 0),
+))
+_observed_pending_branches = frozenset(
+    (intent.name, index)
+    for intent, branches in _WRITE_INTENT_POLICY.items()
+    if intent not in RECOVERY_WRITE_INTENTS
+    for index, branch in enumerate(branches)
+    if any(path.lstrip("/") == "pending" or path.lstrip("/").startswith("pending/")
+           for path in (branch.get("projection") or branch.get("fields") or ())))
+if _observed_pending_branches != _LEGACY_PENDING_BRANCHES:
+    raise AssertionError("RECOVERY_LEGACY_PENDING_BRANCH_CENSUS_DRIFT")
+for _intent, _branches in _WRITE_INTENT_POLICY.items():
+    if _intent in RECOVERY_WRITE_INTENTS:
+        continue
+    for _index, _branch in enumerate(_branches):
+        if (_intent.name, _index) in _LEGACY_PENDING_BRANCHES:
+            if _branch.get("pending_kinds") is None:
+                _branch["pending_kinds"] = _LEGACY_PENDING_KINDS
+            _branch["proposed_pending_kinds"] = _LEGACY_PENDING_KINDS
+del _intent, _branches, _index, _branch
 
 #: `continue_v2_rollout` reaches one save site from several writing phases, so the
 #: intent is resolved from the phase the caller declared -- never from the guard
@@ -2655,6 +2734,19 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
         # annotated, but C2B never authorizes the rollback lifecycle.
         raise InstallationError("WRITE_INTENT_RESERVED_DENIED")
 
+    # Forward authority fence, deliberately before classification and proposal
+    # validation.  Old transfer branches once accepted null -> recovery here.
+    before_pending = (authoritative_record or {}).get("pending")
+    after_pending = (proposed_record or {}).get("pending")
+    before_kind = before_pending.get("kind") if isinstance(before_pending, dict) else None
+    after_kind = after_pending.get("kind") if isinstance(after_pending, dict) else None
+    if after_kind not in _LEGACY_PENDING_KINDS + (SELECTED_ARTIFACT_RECOVERY_KIND,):
+        raise InstallationError("WRITE_INTENT_PENDING_KIND_UNKNOWN")
+    if intent not in RECOVERY_WRITE_INTENTS and (
+            before_kind == SELECTED_ARTIFACT_RECOVERY_KIND
+            or after_kind == SELECTED_ARTIFACT_RECOVERY_KIND):
+        raise InstallationError("WRITE_INTENT_RECOVERY_KIND_REQUIRES_RECOVERY_INTENT")
+
     current_class = classify_control_record(authoritative_record)
     next_class = classify_control_record(proposed_record)
 
@@ -2738,6 +2830,15 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
     if len(matched) > 1:
         raise InstallationError("WRITE_INTENT_BRANCH_AMBIGUOUS")
     branch = matched[0]
+
+    if intent in RECOVERY_WRITE_INTENTS:
+        try:
+            if authoritative_record is not None:
+                validate_control_record_structure(authoritative_record)
+            validate_control_record_structure(proposed_record)
+            recovery.validate_transition(intent.name, before_pending, after_pending)
+        except recovery.RecoveryContractError as exc:
+            raise InstallationError(exc.code) from exc
 
     # P4/P5 -- the target version is DERIVED from the branch table, never read out of a
     # caller-chosen proposal, and only declared migration edges may move it.
@@ -2878,6 +2979,12 @@ def _branch_matches(branch, authoritative_record, proposed_record, current_class
         return False
     if branch.get("pending_kinds") is not None and kind not in branch["pending_kinds"]:
         return False
+    proposed_pending = (proposed_record or {}).get("pending")
+    proposed_kind = (proposed_pending.get("kind")
+                     if isinstance(proposed_pending, dict) else None)
+    if (branch.get("proposed_pending_kinds") is not None
+            and proposed_kind not in branch["proposed_pending_kinds"]):
+        return False
     if branch.get("pending_stages") is not None and stage not in branch["pending_stages"]:
         return False
     if branch.get("operation") is not None:
@@ -2995,7 +3102,7 @@ class Installation:
                 capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
         if (git("branch", "--show-current") != "master"
                 or git("rev-parse", "HEAD") != card["commit"] or git("rev-parse", "HEAD^{tree}") != card["tree"]
-                or git("diff", "--name-only", "HEAD") or git("diff", "--cached", "--name-only")):
+                or git("status", "--porcelain=v1", "--untracked-files=all")):
             raise InstallationError("REVIEWED_SOURCE_CARRIER_DIRTY_OR_CHANGED")
         manifest = artifacts.verify_archive(archive, archive_sha256=archive_sha256, manifest_sha256=manifest_sha256)
         if (manifest.get("source", {}).get("commit") != card["commit"]
@@ -3987,6 +4094,11 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if record["version"] != VERSION_V2:
                 raise InstallationError("CONTROL_ROLLOUT_REQUIRES_V2")
             validate_rollout(pending)
+        elif isinstance(pending, dict) and pending.get("kind") == SELECTED_ARTIFACT_RECOVERY_KIND:
+            try:
+                recovery.validate_pending(pending, record)
+            except recovery.RecoveryContractError as exc:
+                raise InstallationError(exc.code) from exc
         elif pending is not None:
             if (not isinstance(pending, dict) or set(pending) != {
                     "id", "kind", "before", "target", "retirement", "stage"}
@@ -4049,7 +4161,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if (record["version"] == VERSION and record["current"] is not None and pending is None
                 and record["release_floor"] != record["current"]["release_order"]):
             raise InstallationError("CONTROL_RELEASE_FLOOR_CONFLICT")
-        for selection in (record["current"], pending and pending["target"], pending and pending["before"]):
+        legacy_pending = (pending if isinstance(pending, dict) and pending.get("kind")
+                          in ("transfer", "start", "stop", "uninstall", "rollout") else None)
+        for selection in (record["current"], legacy_pending and legacy_pending["target"],
+                          legacy_pending and legacy_pending["before"]):
             if selection is not None and windows.path_key(selection["roots"]["install_root"]) != windows.path_key(
                     self.root / "artifacts" / selection["artifact"]["archive_sha256"]):
                 raise InstallationError("ARTIFACT_OUTSIDE_PROTECTED_INSTALLATION")
@@ -4144,6 +4259,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         """
         if _owned_control_lock(self.root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
+        if intent in RECOVERY_WRITE_INTENTS and expected_control_sha256 is None:
+            raise InstallationError("CONTROL_DIGEST_CONFLICT")
+        if intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN:
+            pending = value.get("pending")
+            if (not isinstance(pending, dict) or not isinstance(pending.get("plan"), dict)
+                    or pending["plan"].get("control_sha256") != expected_control_sha256):
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
         path = self.root / RECORD
         if expected_control_sha256 is not None:
             try:
@@ -4170,9 +4292,50 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         validate_control_record_structure(value)
         if "migration" in value:
             validate_migration_intent(value, control_root=self.root)
+        if intent in RECOVERY_WRITE_INTENTS:
+            # The policy atom is /pending, but a forged audit or copied HIGH
+            # Candidate must never turn that atom into deletion/clear authority.
+            before_pending = (authoritative or {}).get("pending")
+            after_pending = value.get("pending")
+            if intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN:
+                approved = recovery.approved_candidate(
+                    self, authoritative["current"],
+                    after_pending["approval"]["candidate_id"],
+                    after_pending["plan"], for_new_operation=True)
+                if approved != after_pending["approval"]:
+                    raise InstallationError("RECOVERY_APPROVAL_BINDING_CHANGED")
+            elif intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE:
+                if before_pending.get("audit") != after_pending.get("audit"):
+                    proven = recovery.verified_audit_receipt(
+                        self, authoritative["current"], before_pending,
+                        after_pending["audit"]["receipt"])
+                    if proven != after_pending["audit"]:
+                        raise InstallationError("RECOVERY_AUDIT_BINDING_CHANGED")
+                if (before_pending.get("closure") is None
+                        and after_pending.get("closure") is not None):
+                    root = recovery.selected_root(self, authoritative["current"])
+                    with windows.path_guard(root):
+                        artifacts.verify_directory(
+                            root, manifest_sha256=before_pending["plan"]["selected"]["manifest_sha256"],
+                            require_application_identity=recovery.scan_application_identity_required(
+                                root, before_pending["plan"]["selected"]["manifest_sha256"]))
+            elif intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_CLEAR:
+                proven = recovery.verified_audit_receipt(
+                    self, authoritative["current"], before_pending,
+                    before_pending["audit"]["receipt"])
+                if proven != before_pending["audit"]:
+                    raise InstallationError("RECOVERY_AUDIT_BINDING_CHANGED")
+                root = recovery.selected_root(self, authoritative["current"])
+                with windows.path_guard(root):
+                    artifacts.verify_directory(
+                        root, manifest_sha256=before_pending["plan"]["selected"]["manifest_sha256"],
+                        require_application_identity=recovery.scan_application_identity_required(
+                            root, before_pending["plan"]["selected"]["manifest_sha256"]))
         # Exact bytes this write must produce: the same recipe atomic_record uses.
         intended = json.dumps(value, ensure_ascii=False, sort_keys=True,
                               separators=(",", ":")).encode("utf-8") + b"\n"
+        if len(intended) > 128 * 1024:
+            raise InstallationError("CONTROL_RECORD_TOO_LARGE")
         intended_sha = artifacts.digest_bytes(intended)
         atomic_record(path, value, record_root=self.root,
                       control_write_capability=_CONTROL_RECORD_WRITE_CAPABILITY)
@@ -5095,6 +5258,17 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                         "pending": None, "rollback_policy": old_b_rollback_policy()}
             if record["pending"] and record["pending"]["kind"] == "rollout":
                 return self.rollout_report(record)
+            if (isinstance(record["pending"], dict)
+                    and record["pending"].get("kind") == SELECTED_ARTIFACT_RECOVERY_KIND):
+                pending = record["pending"]
+                return {"status": "SELECTED_ARTIFACT_RECOVERY_PENDING",
+                        "operation_id": pending["id"], "recovery_state": pending["state"],
+                        "completed_entries": sum(row["state"] == "DELETED"
+                                                 for row in pending["progress"]),
+                        "total_entries": len(pending["progress"]),
+                        "gateway_status": self.observe(record["current"])["status"],
+                        "artifact_closure": "NOT_YET_PROVEN",
+                        "rollback_policy": old_b_rollback_policy()}
             if record["current"]:
                 self._verify(record["current"])
             result = self.observe(record["current"])
@@ -5360,6 +5534,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             return {"status": "ABORTED_BEFORE_RETIREMENT", "software_rollback": False}
 
     def _retire(self, pending, timeout):
+        if pending.get("kind") not in ("transfer", "start", "stop", "uninstall"):
+            raise InstallationError("RECOVERY_PENDING_ACTIVE")
         before = pending["before"]
         if before is None:
             if pending["retirement"].get("legacy"):
@@ -5409,6 +5585,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError('PENDING_OPERATION_IDENTITY_CONFLICT')
         if not pending:
             return {}
+        if pending.get("kind") not in ("transfer", "start", "stop", "uninstall"):
+            raise InstallationError("RECOVERY_PENDING_ACTIVE")
         target = pending['target']
         self._verify(target)
         if pending['kind'] in ('start', 'transfer'):
@@ -5483,6 +5661,12 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     if expected_operation_id is not None and record["pending"]["id"] != expected_operation_id:
                         raise InstallationError("ROLLOUT_OPERATION_IDENTITY_CONFLICT")
                     return self.rollout_report(record)
+                if (record and record["pending"] and record["pending"]["kind"]
+                        == SELECTED_ARTIFACT_RECOVERY_KIND):
+                    return {"status": "RECOVERY_PENDING_ACTIVE",
+                            "operation_id": record["pending"]["id"],
+                            "next_action": "recovery-status",
+                            "plan_is_authorization": False}
                 return self._decide_recovery(record, expected_operation_id=expected_operation_id)
         except (InstallationError, windows.WindowsInstallationError, artifacts.ArtifactVerificationError) as exc:
             return recovery_decision(record, {'error': exc.code})
@@ -5491,6 +5675,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
 
     def resume(self, *, timeout=30, expected_operation_id=None):
         initial = require_v1_or_v2_control(self.read())
+        if (initial and initial["pending"] and initial["pending"]["kind"]
+                == SELECTED_ARTIFACT_RECOVERY_KIND):
+            raise InstallationError("USE_DEDICATED_SELECTED_ARTIFACT_RECOVERY")
         if initial and initial["pending"] and initial["pending"]["kind"] == "rollout":
             raise InstallationError("USE_CONTINUE_V2_ROLLOUT")
         if initial and initial["version"] == VERSION_V2:
@@ -6141,8 +6328,8 @@ def run_selected(control_root, selection_id):
                     installation._controller_identity = process.identity()
                 return run_controller(installation, record)
             if (not selection or selection["selection_id"] != selection_id
-                    or pending and (pending["kind"] in ("stop", "uninstall")
-                                    or pending["kind"] == "transfer" and pending["stage"] != "selected")):
+                    or pending and not (pending["kind"] == "transfer"
+                                        and pending["stage"] == "selected")):
                 raise InstallationError("RUNTIME_NOT_SELECTED_OR_FENCED")
             roots = _roots(selection)
             if windows.path_key(sys.executable) != windows.path_key(roots.install_root / "pythonw.exe"):
@@ -6177,11 +6364,19 @@ def run_selected(control_root, selection_id):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-installation")
     parser.add_argument("action", choices=("status", "plan", "plan-transfer", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy",
-        "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout", "migrate-v3-state", "recover-v3-migration"))
+        "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout", "migrate-v3-state", "recover-v3-migration",
+        "launch-selected-artifact-recovery", "recovery-plan", "recovery-approve",
+        "recovery-execute", "recovery-resume", "recovery-status"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
     parser.add_argument("--operation-id", help="Expected existing operation; never creates migration authority")
     parser.add_argument("--execution-card", help="External identity binding JSON; never a self-approval flag")
+    parser.add_argument("--card-sha256", help="Source-launch pinned exact card bytes")
+    parser.add_argument("--recovery-action", choices=("recovery-plan", "recovery-approve",
+        "recovery-execute", "recovery-resume", "recovery-status"))
+    parser.add_argument("--plan-file", help="Exact canonical plan bytes; operational input only")
+    parser.add_argument("--candidate-id", help="Existing HIGH Decision Candidate to verify")
+    parser.add_argument("--audit-receipt-id", help="Existing canonical engineering audit to verify")
     parser.add_argument("--phase", choices=("suppress-writers", "recover-cold", "recover-control", "migrate-controller-task",
         "activate", "admit-first-write", "contain", "rollback", "rollback-prepare"))
     parser.add_argument("--expected-revision", type=int)
@@ -6206,6 +6401,26 @@ def main(argv=None):
             run_selected(args.control_root, args.selection_id)
             return 0
         installation = Installation(args.control_root)
+        if args.action == "launch-selected-artifact-recovery":
+            if not args.execution_card or not args.recovery_action:
+                raise InstallationError("RECOVERY_LAUNCH_BINDING_REQUIRED")
+            return recovery.launch_from_source(
+                installation, args.execution_card, args.recovery_action,
+                plan_file=args.plan_file, candidate_id=args.candidate_id,
+                operation_id=args.operation_id, audit_receipt_id=args.audit_receipt_id)
+        if args.action in ("recovery-plan", "recovery-approve", "recovery-execute",
+                           "recovery-resume", "recovery-status"):
+            if not args.execution_card or not args.card_sha256:
+                raise InstallationError("RECOVERY_CARRIER_CARD_REQUIRED")
+            result = recovery.child_action(
+                installation, args.execution_card, args.card_sha256, args.action,
+                plan_file=args.plan_file, candidate_id=args.candidate_id,
+                operation_id=args.operation_id, audit_receipt_id=args.audit_receipt_id)
+            if isinstance(result, bytes):
+                sys.stdout.buffer.write(result)
+                return 0
+            print(json.dumps(result, ensure_ascii=True))
+            return 0 if result["status"] != "BLOCKED" else 2
         if args.action == "materialize-reviewed-artifact":
             result = installation.materialize_reviewed_artifact(archive=args.archive,
                 archive_sha256=args.archive_sha256, manifest_sha256=args.manifest_sha256,
@@ -6265,7 +6480,8 @@ def main(argv=None):
             result = actions[args.action]()
         print(json.dumps(result, ensure_ascii=True))
         return 0 if result["status"] not in ("OWNERSHIP_CONFLICT", "BLOCKED") else 2
-    except (InstallationError, artifacts.ArtifactVerificationError,
+    except (InstallationError, recovery.RecoveryContractError,
+            artifacts.ArtifactVerificationError,
             windows.WindowsInstallationError) as exc:
         result = {"status": "BLOCKED", "reason_code": exc.code}
         if getattr(exc, "security_side_effect", None):

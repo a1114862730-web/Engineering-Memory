@@ -225,7 +225,7 @@ ENTITY_ID_FIELD = {
 # 世界构建
 # ---------------------------------------------------------------------------
 
-def build_world(root):
+def build_world(root, *, active_project_id="project:sandbox-alpha"):
     """构造完整世界：Journal 事件序列 -> Checkpoint -> bound SQLite Projection。
 
     返回 World dict：{root, data_dir, eng, events, checkpoint, proj, ids}。
@@ -250,7 +250,7 @@ def build_world(root):
                             default_detail_search=True, authority_scope="GLOBAL",
                             description="EMH v0.1 global cross-project facts")
     room_active = make_room("ROOM-" + ulid(), "PROJECT", "Sandbox Alpha", "ACTIVE",
-                            project_id="project:sandbox-alpha",
+                            project_id=active_project_id,
                             default_detail_search=True,
                             description="sandbox-alpha 当前工作空间")
     room_closed = make_room("ROOM-" + ulid(), "PROJECT", "Sandbox Beta", "CLOSED",
