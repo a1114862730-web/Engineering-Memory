@@ -276,3 +276,57 @@ def test_original_acl_predicate_distinguishes_inherit_only(monkeypatch, flags, r
             legacy.windows.assert_acl(Path('synthetic'), ancestor=True)
     else:
         legacy.windows.assert_acl(Path('synthetic'), ancestor=True)
+
+
+def protected_contract():
+    root = Path.home() / '.emh-legacy-transport'
+    c = dict.fromkeys(legacy.FIELDS | legacy.PROTECTED_FIELDS, None)
+    c.update(version=legacy.PROTECTED_VERSION, owner_authorization_ref='synthetic-owner',
+             deployment_root=str(root), actor_credential_target='EMH/WEB_CHATGPT',
+             profile='emh-managed')
+    for key, rel in {'runtime_key_file':'secrets/openai-tunnel-runtime.key',
+                     'profile_path':'config/emh-managed.yaml', 'source_root':'app',
+                     'run_dir':'state','pythonw':'runtime/pythonw.exe',
+                     'tunnel_client':'client/tunnel-client.exe','launcher_path':'app/launcher.py',
+                     'deployment_manifest':'deployment-manifest.json'}.items():
+        c[key] = str(root / rel)
+    c['bound_files'] = [{'path':c[k], 'sha256':'a'*64} for k in ['pythonw','tunnel_client']]
+    c['trusted_release'] = {'repository':'openai/tunnel-client','tag':'v0.0.11',
+                            'archive_sha256':'b'*64,'executable_sha256':'a'*64}
+    return c
+
+
+def test_protected_contract_explicitly_binds_new_paths(tmp_path):
+    c = protected_contract()
+    p = tmp_path / 'contract.json'; p.write_text(json.dumps(c))
+    assert legacy.load_contract(p, legacy.digest(p)) == c
+
+
+@pytest.mark.parametrize('key', ['deployment_root','runtime_key_file','profile_path','run_dir',
+                               'pythonw','source_root','tunnel_client','launcher_path'])
+def test_protected_contract_never_falls_back_to_external_paths(tmp_path, key):
+    c = protected_contract(); c[key] = str(tmp_path / 'outside')
+    p = tmp_path / 'contract.json'; p.write_text(json.dumps(c))
+    with pytest.raises(legacy.CompatibilityError):
+        legacy.load_contract(p, legacy.digest(p))
+
+
+def test_protected_manifest_closure_rejects_extra_code(tmp_path, monkeypatch):
+    root = tmp_path
+    for name in ['runtime','app','client']:
+        (root/name).mkdir()
+    module = root/'app/console/console_runtime/legacy_tunnel_transport.py'
+    module.parent.mkdir(parents=True);module.write_text('synthetic')
+    c = {'version':legacy.PROTECTED_VERSION,'source_root':str(root/'app'),
+         'source_commit':'1'*40,'deployment_root':str(root),'pythonw':str(root/'runtime/pythonw.exe'),
+         'deployment_manifest':str(root/'manifest.json'),
+         'bound_files':[{'path':str(module),'sha256':legacy.digest(module)}]}
+    Path(c['deployment_manifest']).write_text(json.dumps({'version':legacy.PROTECTED_VERSION,
+        'source_commit':c['source_commit'],'files':c['bound_files']}))
+    c['deployment_manifest_sha256']=legacy.digest(c['deployment_manifest'])
+    monkeypatch.setattr(legacy,'__file__',str(module))
+    monkeypatch.setattr(legacy.sys,'executable',str(root/'runtime/python.exe'))
+    legacy.verify_source(c)
+    (root/'app/extra.py').write_text('unlisted')
+    with pytest.raises(legacy.CompatibilityError,match='DEPLOYMENT_CLOSURE_CHANGED'):
+        legacy.verify_source(c)
