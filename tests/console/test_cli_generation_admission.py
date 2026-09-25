@@ -267,7 +267,7 @@ def _force_selected_old_source_new(monkeypatch, tmp_path):
     }
 
     class SyntheticInstallation:
-        def __init__(self, control_root):
+        def __init__(self, control_root, *, scheduler=None):
             self.root = Path(control_root)
 
         def read(self):

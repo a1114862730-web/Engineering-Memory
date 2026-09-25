@@ -24,6 +24,7 @@ from . import artifact_verification as artifacts
 from . import generation_convergence as generations
 from . import projects
 from . import selected_artifact_recovery as recovery
+from . import rollout_finalization as finalization
 from . import windows_installation as windows
 from . import writer_cohort as writers
 from .distribution import DistributionRoots, standard_discovery_locator_path
@@ -477,6 +478,25 @@ def validate_rollout(pending):
 
 @contextmanager
 def gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
+    root = Path(os.environ.get("EMH_CONTROL_ROOT") or default_control_root())
+    if root.exists():
+        manager = Installation(root, scheduler=object())
+        with windows.path_guard(root):
+            record = manager.read()
+        pending = record and record.get("pending")
+        if (pending and pending.get("kind") == "rollout"
+                and (windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
+                     or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True)):
+            with finalization.lifetime(manager):
+                with _gateway_attempt_scope(path, attempt, fingerprint, receipt_id) as context:
+                    yield context
+            return
+    with _gateway_attempt_scope(path, attempt, fingerprint, receipt_id) as context:
+        yield context
+
+
+@contextmanager
+def _gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
     """Bind the existing Gateway audit intent exactly once, before business writes.
 
     No public Receipt field or environment variable supplies the attempt. The
@@ -499,6 +519,7 @@ def gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
                 or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True):
             pending = record["pending"]
             if pending and pending["kind"] == "rollout":
+                finalization.require_lease(manager)
                 with manager.locked(timeout=10):
                     record = manager.read()
                     pending = record["pending"]
@@ -1063,6 +1084,9 @@ def validate_control_record_structure(record):
             required.add("migration")
     if record["version"] == VERSION_V3:
         required.update(("guard", "current_generation", "accepted_baseline", "rollback_target"))
+    if "rollout_completion" in record and record["version"] == VERSION_V2:
+        required.add("rollout_completion")
+        finalization.validate(record["rollout_completion"])
     if set(record) != required:
         raise InstallationError("CONTROL_RECORD_INVALID")
     if "migration" in record:
@@ -1458,14 +1482,34 @@ def selected_cli_routes(carrier_root, *, control_root=None, migration_read_only=
 
 def require_local_cli_write_generation(path, *, carrier_root, executable,
                                        launcher, module_origins,
-                                       require_cli_launcher=True):
+                                       require_cli_launcher=True, request_preflight=False):
     """Require exact selected-generation binding for a production CLI write.
 
     Isolated TEMP stores remain outside the production Selection contract.  A
     real production Candidate path must first pass the existing writable guard,
     then the same live convergence contract used by resident production writes.
     """
-    context = candidate_mutation_context(path)
+    context = None
+    # Receipt ingress precedes binding its first attempt. At this point perform
+    # generation verification only; no Candidate mutation capability is issued.
+    # The exact request fingerprint is still checked by gateway_attempt_scope.
+    if request_preflight:
+        root = Path(os.environ.get("EMH_CONTROL_ROOT") or default_control_root())
+        if root.exists():
+            with windows.path_guard(root):
+                observed = Installation(root, scheduler=object()).read()
+            pending = observed and observed.get("pending")
+            if (observed and observed.get("version") == VERSION_V2
+                    and pending and pending.get("kind") == "rollout"
+                    and pending.get("stage") == "first_write_admission_open"
+                    and observed["guard"]["mode"] == "V2_WRITABLE"
+                    and not pending["retirement"]["first_write"]["bound_attempt_id"]
+                    and windows.path_key(path) == windows.path_key(observed["guard"]["production"]["path"])):
+                context = {"control_root": str(root),
+                    "selection_id": observed["current"]["selection_id"],
+                    "revision": observed["guard"]["revision"]}
+    if context is None:
+        context = candidate_mutation_context(path)
     if context is None:
         return {"production_write_ingress_allowed": True,
                 "scope": "NON_PRODUCTION_STORE", "reason_code": None}
@@ -1672,6 +1716,7 @@ class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
     V2_ROLLOUT_ACTIVATE = None
     V2_ROLLOUT_FIRST_WRITE_ADMISSION = None
     V2_FIRST_WRITE_ATTEMPT_BIND = None
+    V2_ROLLOUT_SUCCESS_FINALIZE = None
     V2_ROLLOUT_CONTAIN = None
     V2_CONTROL_RECOVERY = None
     V2_ROLLOUT_LAUNCH_READY = None
@@ -1756,6 +1801,7 @@ _WRITE_INTENT_DECLARATION = (
     "V1_SELECTED_ARTIFACT_RECOVERY_OPEN",
     "V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE",
     "V1_SELECTED_ARTIFACT_RECOVERY_CLEAR",
+    "V2_ROLLOUT_SUCCESS_FINALIZE",
     "V2_ROLLBACK_PREPARE",
     "V2_ROLLBACK_EXECUTE",
 )
@@ -1779,10 +1825,10 @@ WRITE_INTENT_CLASSES = {
 }
 #: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 35,
+    "production": 36,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 38,
+    "enum_members": 39,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -1990,6 +2036,13 @@ _WRITE_INTENT_POLICY = {
      "site": None, "fields": None, "modes": None, "pending_kinds": None,
      "pending_stages": None, "operation": None},
     ],
+    WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE: [{
+        "sources": ("V2_ROLLOUT",), "target": "V2_COMMITTED",
+        "projection": ("pending", "guard/mode", "guard/revision", "rollout_completion"),
+        "site": "finalize-rollout", "fields": None, "modes": ("WRITE_BLOCKED",),
+        "pending_kinds": ("rollout",), "pending_stages": ("first_write_attempt_bound",),
+        "proposed_pending_kinds": (None,), "operation": ("none",),
+    }],
     WriteIntent.V2_ROLLOUT_CONTAIN: [{
 
             "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
@@ -2354,7 +2407,7 @@ _LEGACY_PENDING_BRANCHES = frozenset((
 _observed_pending_branches = frozenset(
     (intent.name, index)
     for intent, branches in _WRITE_INTENT_POLICY.items()
-    if intent not in RECOVERY_WRITE_INTENTS
+    if intent not in RECOVERY_WRITE_INTENTS and intent != WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE
     for index, branch in enumerate(branches)
     if any(path.lstrip("/") == "pending" or path.lstrip("/").startswith("pending/")
            for path in (branch.get("projection") or branch.get("fields") or ())))
@@ -2840,6 +2893,9 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
             recovery.validate_transition(intent.name, before_pending, after_pending)
         except recovery.RecoveryContractError as exc:
             raise InstallationError(exc.code) from exc
+
+    if intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE:
+        finalization.transition(authoritative_record, proposed_record)
 
     # P4/P5 -- the target version is DERIVED from the branch table, never read out of a
     # caller-chosen proposal, and only declared migration edges may move it.
@@ -3901,6 +3957,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("UNKNOWN_RESIDUE")
         return boot, legacy
 
+    def finalize_rollout(self, *, operation_id, expected_revision, expected_control_sha256):
+        return finalization.finalize(self, operation_id, expected_revision, expected_control_sha256)
+
     def continue_v2_rollout(self, *, operation_id, phase, expected_revision,
                             expected_control_sha256, request_fingerprint=None):
         phases = {"suppress-writers", "recover-cold", "recover-control", "migrate-controller-task", "activate",
@@ -4101,6 +4160,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             # fields stay authoritative and the generation band is additive.
             required.update(("guard", "current_generation", "accepted_baseline",
                              "rollback_target"))
+        if "rollout_completion" in record and record["version"] == VERSION_V2:
+            required.add("rollout_completion")
+            finalization.validate(record["rollout_completion"])
         if (set(record) != required
                 or record["owner_sid"] != windows.current_sid()
                 or type(record["release_floor"]) is not int or record["release_floor"] < 0):
@@ -4277,7 +4339,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         """
         if _owned_control_lock(self.root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
-        if intent in RECOVERY_WRITE_INTENTS and expected_control_sha256 is None:
+        if (intent in RECOVERY_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE) and expected_control_sha256 is None:
             raise InstallationError("CONTROL_DIGEST_CONFLICT")
         if intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN:
             pending = value.get("pending")
@@ -4302,6 +4364,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     != artifacts.digest_file(path)):
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
         authorize_control_write(intent, authoritative, value)
+        if intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE:
+            proof = finalization.prove(self, authoritative, expected_control_sha256)
+            if value.get("rollout_completion") != proof:
+                raise InstallationError("ROLLOUT_COMPLETION_PROOF_CHANGED")
         # VALIDATE -- target-side, after authorization and before the durable commit.
         if authoritative is not None:
             validate_control_record_structure(authoritative)
@@ -6382,7 +6448,7 @@ def run_selected(control_root, selection_id):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-installation")
     parser.add_argument("action", choices=("status", "plan", "plan-transfer", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy",
-        "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout", "migrate-v3-state", "recover-v3-migration",
+        "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout", "finalize-rollout", "migrate-v3-state", "recover-v3-migration",
         "launch-selected-artifact-recovery", "recovery-plan", "recovery-approve",
         "recovery-execute", "recovery-resume", "recovery-status"))
     parser.add_argument("--control-root", default=None)
@@ -6448,6 +6514,11 @@ def main(argv=None):
             if not isinstance(bindings, dict) or "operation_id" in bindings:
                 raise InstallationError("ROLLOUT_BINDINGS_INVALID")
             result = installation.prepare_v2_rollout(operation_id=args.operation_id, **bindings)
+        elif args.action == "finalize-rollout":
+            if args.expected_revision is None or not artifacts.valid_digest(args.expected_control_sha256):
+                raise InstallationError("EXACT_CONTROL_BINDING_REQUIRED")
+            result = installation.finalize_rollout(operation_id=args.operation_id,
+                expected_revision=args.expected_revision, expected_control_sha256=args.expected_control_sha256)
         elif args.action == "continue-v2-rollout":
             if args.expected_revision is None or not artifacts.valid_digest(args.expected_control_sha256):
                 raise InstallationError("EXACT_CONTROL_BINDING_REQUIRED")

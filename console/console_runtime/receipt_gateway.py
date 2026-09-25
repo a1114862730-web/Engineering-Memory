@@ -288,7 +288,8 @@ class ReceiptGateway:
                     "console/console_runtime/receipt_producer.py":
                         receipt_producer.__file__,
                 },
-                require_cli_launcher=str(transport).upper() == "CLI")
+                require_cli_launcher=str(transport).upper() == "CLI",
+                request_preflight=True)
         except InstallationError as exc:
             body = self._base(
                 transport_status=TRANSPORT_OK,

@@ -69,8 +69,8 @@ def _deny(intent, before, after, code):
 
 def test_exact_three_member_forward_taxonomy_and_23_fences():
     assert install.RUNTIME_TAXONOMY_TARGET == {
-        "production": 35, "bootstrap": 1, "reserved_denied": 2,
-        "enum_members": 38, "anti_intent_runtime_members": 0}
+        "production": 36, "bootstrap": 1, "reserved_denied": 2,
+        "enum_members": 39, "anti_intent_runtime_members": 0}
     assert {member.name for member in install.RECOVERY_WRITE_INTENTS} == {
         "V1_SELECTED_ARTIFACT_RECOVERY_OPEN",
         "V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE",
