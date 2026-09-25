@@ -97,6 +97,8 @@ def real_recovery(tmp_path, monkeypatch):
                "executable_sha256": "7" * 64, "incarnation": "incarnation"}
     monkeypatch.setattr(recovery, "qualify_carrier", lambda *_a, **_kw: carrier)
     monkeypatch.setattr(recovery, "gateway_binding", lambda *_a, **_kw: gateway)
+    monkeypatch.setattr(recovery, "_authoritative_project_id",
+                        lambda _selection, _plan: "project:engineering-memory")
     plan = {"schema": recovery.PLAN_SCHEMA,
             "control_sha256": artifacts.digest_file(control / "selection.json"),
             "selection_id": selection["selection_id"], "selected": scan["selected"],

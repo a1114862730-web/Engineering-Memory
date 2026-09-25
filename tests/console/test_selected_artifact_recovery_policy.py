@@ -255,10 +255,19 @@ def test_high_candidate_exact_payload_and_human_boundary(monkeypatch):
         def get_entity(self, entity_id):
             return {"id": entity_id}
     monkeypatch.setattr(recovery, "_candidate_loop", lambda *_args: Loop())
+    monkeypatch.setattr(recovery, "_authoritative_project_id",
+                        lambda _selection, _plan: "project:engineering-memory")
     import console_runtime.canonical as canonical_module
     monkeypatch.setattr(canonical_module, "CanonicalSession", Canonical)
     assert recovery.approved_candidate(None, {}, "CAND-FIXTURE", plan,
                                        for_new_operation=True)["payload_digest"] == recovery.digest(raw)
+    monkeypatch.setattr(recovery, "_authoritative_project_id",
+                        lambda _selection, _plan: "project:fixture-b")
+    with pytest.raises(recovery.RecoveryContractError,
+                       match="RECOVERY_HIGH_APPROVAL_NOT_PROVEN"):
+        recovery.approved_candidate(None, {}, "CAND-FIXTURE", plan)
+    monkeypatch.setattr(recovery, "_authoritative_project_id",
+                        lambda _selection, _plan: "project:engineering-memory")
     envelope["payload"] = payload_from_bytes(b"{}", "approval.json")
     with pytest.raises(recovery.RecoveryContractError,
                        match="RECOVERY_HIGH_PAYLOAD_CHANGED"):
@@ -276,6 +285,77 @@ def test_high_candidate_exact_payload_and_human_boundary(monkeypatch):
                        match="RECOVERY_HIGH_APPROVAL_EXPIRED"):
         recovery.approved_candidate(None, {}, "CAND-FIXTURE", plan,
                                     for_new_operation=True)
+
+
+def test_recovery_project_identity_uses_registered_source_not_caller(tmp_path, monkeypatch):
+    from console_runtime import canonical as canonical_module
+    from console_runtime import projects as project_module
+
+    config = tmp_path / "config"
+    config.mkdir()
+    source_a = tmp_path / "source-a"
+    source_b = tmp_path / "source-b"
+    source_a.mkdir()
+    source_b.mkdir()
+    projects = {
+        "project:fixture-a": {"project_id": "project:fixture-a",
+                              "title": "Fixture A", "directories": [str(source_a)]},
+        "project:fixture-b": {"project_id": "project:fixture-b",
+                              "title": "Fixture B", "directories": [str(source_b)]},
+    }
+    (config / "project-registry.json").write_text(json.dumps({
+        "registry_version": "EMH_PROJECT_REGISTRY_V1", "projects": projects,
+    }), encoding="utf-8")
+
+    class Canonical:
+        def __init__(self, *_args):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            pass
+        def active_project_room(self, project_id):
+            return {"room_id": project_id} if project_id in projects else None
+
+    class Loop:
+        data_dir = tmp_path / "canonical"
+        project_registry_root = config
+
+    monkeypatch.setattr(canonical_module, "CanonicalSession", Canonical)
+    monkeypatch.setattr(recovery, "_candidate_loop", lambda _selection: Loop())
+    commits = {str(source_a): "1" * 40, str(source_b): "2" * 40}
+    def clean_source(card):
+        if commits.get(card["source_root"]) != card["source_commit"]:
+            raise recovery.RecoveryContractError("RECOVERY_SOURCE_CARRIER_DIRTY_OR_CHANGED")
+        return Path(card["source_root"])
+    def registered_worktree(project_id, *, working_dir, run_dir_path):
+        if working_dir not in projects[project_id]["directories"]:
+            raise project_module.ProjectResolutionError("unregistered")
+        return {"project_id": project_id}
+    monkeypatch.setattr(recovery, "_clean_source", clean_source)
+    monkeypatch.setattr(project_module, "validate_project_worktree", registered_worktree)
+    for commit, expected in (("1" * 40, "project:fixture-a"),
+                             ("2" * 40, "project:fixture-b")):
+        plan = _plan()
+        plan["carrier"]["source_commit"] = commit
+        plan["carrier"]["exact_artifact_identity"] = recovery.carrier_identity(
+            plan["carrier"])
+        assert recovery._authoritative_project_id({}, plan) == expected
+    plan["carrier"]["source_commit"] = "3" * 40
+    plan["carrier"]["exact_artifact_identity"] = recovery.carrier_identity(
+        plan["carrier"])
+    with pytest.raises(recovery.RecoveryContractError,
+                       match="RECOVERY_PROJECT_IDENTITY_UNBOUND"):
+        recovery._authoritative_project_id({}, plan)
+    plan["project_id"] = "project:forged"
+    with pytest.raises(recovery.RecoveryContractError,
+                       match="RECOVERY_PLAN_INVALID"):
+        recovery._authoritative_project_id({}, plan)
+
+
+def test_recovery_runtime_has_no_production_project_literal():
+    assert "project:engineering-memory" not in Path(recovery.__file__).read_text(
+        encoding="utf-8")
 
 
 def test_ordinary_status_reports_recovery_without_claiming_closure(tmp_path, monkeypatch):

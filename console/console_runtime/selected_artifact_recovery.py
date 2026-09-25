@@ -819,6 +819,42 @@ def _candidate_loop(selection):
         project_registry_root=roots.config_root)
 
 
+def _authoritative_project_id(selection, plan):
+    """Bind the plan's carrier commit to one registered clean source project."""
+    validate_plan(plan)
+    loop = _candidate_loop(selection)
+    from .canonical import CanonicalSession, ProjectRoomBindingError
+    from .projects import (ProjectResolutionError, load_registry,
+                           project_directories, validate_project_worktree)
+    registry_root = str(loop.project_registry_root)
+    matches = set()
+    for project_id in sorted(load_registry(registry_root)):
+        for directory in project_directories(project_id, registry_root):
+            try:
+                source = _clean_source({
+                    "source_root": directory,
+                    "source_commit": plan["carrier"]["source_commit"],
+                    "source_tree": plan["carrier"]["source_tree"],
+                })
+                validate_project_worktree(
+                    project_id, working_dir=str(source),
+                    run_dir_path=registry_root)
+            except (RecoveryContractError, ProjectResolutionError):
+                continue
+            matches.add(project_id)
+    if len(matches) != 1:
+        raise RecoveryContractError("RECOVERY_PROJECT_IDENTITY_UNBOUND")
+    project_id = matches.pop()
+    try:
+        with CanonicalSession(loop.data_dir) as session:
+            room = session.active_project_room(project_id)
+    except ProjectRoomBindingError as exc:
+        raise RecoveryContractError("RECOVERY_PROJECT_IDENTITY_UNBOUND") from exc
+    if room is None:
+        raise RecoveryContractError("RECOVERY_PROJECT_IDENTITY_UNBOUND")
+    return project_id
+
+
 def prepare_approval(installation, card, raw_plan):
     """Create a HIGH DECISION review Candidate; never auto-approve it."""
     plan = parse_canonical(raw_plan)
@@ -829,6 +865,7 @@ def prepare_approval(installation, card, raw_plan):
     payload = approval_payload(plan, plan_sha)
     payload_bytes = canonical_bytes(payload)
     record = installation.read()
+    project_id = _authoritative_project_id(record["current"], plan)
     loop = _candidate_loop(record["current"])
     candidate = loop.intake_agent_report(
         payload_bytes, agent_name="LOCAL_RECOVERY_CARRIER",
@@ -836,7 +873,7 @@ def prepare_approval(installation, card, raw_plan):
         candidate_type="DECISION",
         claim=("Approve exact selected-artifact extra closure plan " + plan_sha
                + "; execution expires 3600 seconds after human approval"),
-        claim_domain="POLICY", project_id="project:engineering-memory",
+        claim_domain="POLICY", project_id=project_id,
         sensitivity_hint="INTERNAL", authority_level="AUTHORITATIVE_RULING")
     prepared = loop.prepare(candidate["candidate_id"])
     if prepared.get("status") != "READY_FOR_REVIEW":
@@ -856,12 +893,13 @@ def prepare_approval(installation, card, raw_plan):
 def approved_candidate(installation, selection, candidate_id, plan, *, for_new_operation=False):
     """An exact approved human HIGH Candidate *and* Canonical effect are required."""
     loop = _candidate_loop(selection)
+    project_id = _authoritative_project_id(selection, plan)
     candidate = loop.store.get(candidate_id)
     payload_sha = digest(canonical_bytes(approval_payload(plan, plan_digest(plan))))
     from .candidate_store import candidate_digest
     if (not candidate or candidate.get("status") != "APPROVED"
             or candidate.get("candidate_type") != "DECISION"
-            or candidate.get("project_id") != "project:engineering-memory"
+            or candidate.get("project_id") != project_id
             or candidate.get("claim_domain") != "POLICY"
             or candidate.get("claim") != (
                 "Approve exact selected-artifact extra closure plan " + plan_digest(plan)
@@ -1179,6 +1217,7 @@ def verified_audit_receipt(installation, selection, pending, receipt_id):
     from .installation import _roots
     from .canonical import CanonicalSession
     roots = _roots(selection)
+    project_id = _authoritative_project_id(selection, pending["plan"])
     loop = _candidate_loop(selection)
     routes = _selected_routes(selection)
     ledger = GoalLedgerStore(roots.runtime_root,
@@ -1186,7 +1225,7 @@ def verified_audit_receipt(installation, selection, pending, receipt_id):
         candidates_path=loop.store._path,
         path=None if routes is None else routes.goal_ledger_path,
         lock_root=None if routes is None else routes.lock_path("goal-ledger"))
-    matches = [row for row in ledger.receipt_inputs("project:engineering-memory")
+    matches = [row for row in ledger.receipt_inputs(project_id)
                if row["receipt"].get("receipt_id") == receipt_id]
     if len(matches) != 1:
         raise RecoveryContractError("RECOVERY_AUDIT_RECEIPT_NOT_FOUND")
