@@ -5,8 +5,8 @@ import json
 import pathlib
 import subprocess
 import sys
-import types
 import uuid
+import zipfile
 
 import pytest
 
@@ -481,6 +481,99 @@ def test_dedicated_recovery_does_not_invoke_c2b_c4_suppression(world, monkeypatc
     assert result["status"] == "V3_PERSISTED_VALID"
 
 
+def _reviewed_materialization_fixture(world, tmp_path, monkeypatch, *, register_source):
+    manager, _, _ = world
+    source = tmp_path / "reviewed-source"
+    module = source / "console" / "console_runtime" / "installation.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("reviewed source\n", encoding="utf-8")
+    python = source / ".venv" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"fixture interpreter")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(source), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    git("init", "-b", "codex/reviewed")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "add", "console/console_runtime/installation.py", ".venv/Scripts/python.exe")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-m", "reviewed source")
+    commit, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+    assert git("branch", "--show-current") == "codex/reviewed"
+    assert git("status", "--porcelain=v1", "--untracked-files=all") == ""
+
+    config = pathlib.Path(manager.read()["current"]["roots"]["config_root"])
+    if register_source:
+        (config / install.projects.REGISTRY_FILENAME).write_text(json.dumps({
+            "registry_version": install.projects.PROJECT_REGISTRY_VERSION,
+            "projects": {"project:fixture": {"directories": [str(source)]}},
+        }), encoding="utf-8")
+        binding = install.projects.validate_project_worktree(
+            "project:fixture", working_dir=str(source), run_dir_path=config)
+        assert binding["root"] == source.resolve()
+
+    members = {name: b"not executable test bytes" for name in (
+        "python.exe", "pythonw.exe", "console/emh.py",
+        "console/console_runtime/gateway_lifecycle.py",
+        "console/console_runtime/installation.py")}
+    manifest = {"runtime_manifest_version": "EMH_PRIVATE_RUNTIME_MATERIALIZED_V1",
+        "source": {"commit": commit, "tree": tree},
+        "files": [{"path": name, "size": len(data),
+                   "sha256": install.artifacts.digest_bytes(data)}
+                  for name, data in members.items()]}
+    manifest_bytes = json.dumps(manifest).encode("utf-8")
+    archive = tmp_path / "reviewed.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        for name, data in members.items():
+            bundle.writestr(name, data)
+        bundle.writestr("runtime-manifest.json", manifest_bytes)
+    archive_sha256 = install.artifacts.digest_file(archive)
+    manifest_sha256 = install.artifacts.digest_bytes(manifest_bytes)
+    verified = install.artifacts.verify_archive(
+        archive, archive_sha256=archive_sha256, manifest_sha256=manifest_sha256)
+    assert verified["source"] == {"commit": commit, "tree": tree}
+
+    monkeypatch.setattr(install, "__file__", str(module))
+    monkeypatch.setattr(sys, "executable", str(python))
+    operation = uuid.uuid4().hex
+    return dict(archive=archive, archive_sha256=archive_sha256,
+                manifest_sha256=manifest_sha256, operation_id=operation,
+                execution_card={"operation_id": operation,
+                                "action": "materialize-reviewed-artifact",
+                                "source_root": str(source), "commit": commit, "tree": tree})
+
+
+def _assert_materialization_refusal_without_mutation(world, monkeypatch, kwargs, reason):
+    manager, path, _ = world
+    before = path.read_bytes()
+    artifact_root = manager.root / "artifacts"
+    before_artifacts = sorted(str(item.relative_to(artifact_root))
+                              for item in artifact_root.rglob("*"))
+    mutation_calls = []
+
+    def poison(*args, **kwargs):
+        mutation_calls.append((args, kwargs))
+        raise AssertionError("artifact filesystem mutation reached")
+
+    monkeypatch.setattr(install.windows, "protect_new_directory", poison)
+    monkeypatch.setattr(install.artifacts, "materialize", poison)
+    refusal(reason, lambda: manager.materialize_reviewed_artifact(**kwargs))
+    assert mutation_calls == []
+    assert path.read_bytes() == before
+    assert sorted(str(item.relative_to(artifact_root))
+                  for item in artifact_root.rglob("*")) == before_artifacts
+
+
+def test_unregistered_materialization_source_refused_before_directory_mutation(
+        world, tmp_path, monkeypatch):
+    kwargs = _reviewed_materialization_fixture(
+        world, tmp_path, monkeypatch, register_source=False)
+    _assert_materialization_refusal_without_mutation(
+        world, monkeypatch, kwargs, "REVIEWED_SOURCE_PROJECT_IDENTITY_UNBOUND")
+
+
 @pytest.mark.parametrize("migration_claim,reason", [
     ("valid", "MIGRATION_OPERATION_ACTIVE"),
     ("malformed", "CONTROL_RECORD_INVALID"),
@@ -488,46 +581,14 @@ def test_dedicated_recovery_does_not_invoke_c2b_c4_suppression(world, monkeypatc
 def test_artifact_materialization_fence_precedes_directory_mutation(
         world, tmp_path, monkeypatch, migration_claim, reason):
     manager, path, _ = world
+    kwargs = _reviewed_materialization_fixture(
+        world, tmp_path, monkeypatch, register_source=True)
     open_intent(world)
     if migration_claim == "malformed":
         record = json.loads(path.read_bytes())
         record["migration"]["unexpected_authority"] = True
         path.write_bytes(json.dumps(record, sort_keys=True).encode("utf-8"))
-    before = path.read_bytes()
-    artifact_root = manager.root / "artifacts"
-    before_artifacts = sorted(str(item.relative_to(artifact_root))
-                              for item in artifact_root.rglob("*"))
-    source = tmp_path / "reviewed-source"
-    module = source / "console" / "console_runtime" / "installation.py"
-    module.parent.mkdir(parents=True)
-    module.touch()
-    python = source / ".venv" / "Scripts" / "python.exe"
-    python.parent.mkdir(parents=True)
-    python.touch()
-    monkeypatch.setattr(install, "__file__", str(module))
-    monkeypatch.setattr(sys, "executable", str(python))
-    commit, tree = "a" * 40, "b" * 40
-    outputs = {("branch", "--show-current"): "master",
-               ("rev-parse", "HEAD"): commit,
-               ("rev-parse", "HEAD^{tree}"): tree,
-               ("status", "--porcelain=v1", "--untracked-files=all"): ""}
-    monkeypatch.setattr(subprocess, "run", lambda args, **kwargs:
-                        types.SimpleNamespace(stdout=outputs[tuple(args[3:])]))
-    monkeypatch.setattr(install.artifacts, "verify_archive", lambda *args, **kwargs:
-                        {"source": {"commit": commit, "tree": tree}})
-    def poison(*args, **kwargs):
-        raise AssertionError("artifact filesystem mutation reached")
-    monkeypatch.setattr(install.windows, "protect_new_directory", poison)
-    monkeypatch.setattr(install.artifacts, "materialize", poison)
-    operation = uuid.uuid4().hex
-    refusal(reason, lambda: manager.materialize_reviewed_artifact(
-        archive=tmp_path / "archive.zip", archive_sha256="c" * 64,
-        manifest_sha256="d" * 64, operation_id=operation,
-        execution_card={"operation_id": operation, "action": "materialize-reviewed-artifact",
-                        "source_root": str(source), "commit": commit, "tree": tree}))
-    assert path.read_bytes() == before
-    assert sorted(str(item.relative_to(artifact_root))
-                  for item in artifact_root.rglob("*")) == before_artifacts
+    _assert_materialization_refusal_without_mutation(world, monkeypatch, kwargs, reason)
 
 
 @pytest.mark.parametrize("record_shape", ["v2", "v3", "absent", "unsupported"])

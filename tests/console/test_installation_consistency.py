@@ -1227,7 +1227,7 @@ def test_m7_cli_has_no_arbitrary_method_dispatch():
     with pytest.raises(SystemExit): install.main(["establish_guard"])
 
 
-@pytest.mark.parametrize("attack", [None, "archive", "manifest", "existing", "partial", "dirty", "head", "reparse"])
+@pytest.mark.parametrize("attack", [None, "archive", "manifest", "existing", "partial", "dirty", "head", "tree", "unregistered", "reparse"])
 def test_m7_materialize_only_carrier(tmp_path, monkeypatch, attack):
     import subprocess
     source = tmp_path / "reviewed-source"
@@ -1243,15 +1243,26 @@ def test_m7_materialize_only_carrier(tmp_path, monkeypatch, attack):
     def run(argv, **kwargs):
         assert argv[:3] == ["git", "-C", str(source)]  # No child/controller process action.
         args = argv[3:]
-        result = "master" if args[0] == "branch" else (
-            ("wrong" if attack == "head" else card["commit"]) if args[-1] == "HEAD" and args[0] == "rev-parse"
-            else card["tree"] if args[-1] == "HEAD^{tree}" else "dirty.py" if attack == "dirty" else "")
+        assert args[0] != "branch"  # A branch label cannot authorize materialization.
+        result = (("wrong" if attack == "head" else card["commit"])
+            if args[-1] == "HEAD" and args[0] == "rev-parse"
+            else ("wrong" if attack == "tree" else card["tree"])
+            if args[-1] == "HEAD^{tree}" else "dirty.py" if attack == "dirty" else "")
         return SimpleNamespace(stdout=result)
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(install.windows, "path_guard", lambda path: nullcontext())
     monkeypatch.setattr(install.windows, "assert_acl", lambda *a, **kw: None)
     monkeypatch.setattr(install.windows, "protect_new_directory", lambda path: Path(path).mkdir())
     manager = install.Installation(root, scheduler=object())
+    monkeypatch.setattr(manager, "read", lambda: {
+        "current": {"roots": {"config_root": str(tmp_path / "config")}}})
+    monkeypatch.setattr(install.projects, "load_registry", lambda _root: {
+        "project:fixture": {"project_id": "project:fixture"}})
+    def project_worktree(_project_id, *, working_dir, run_dir_path):
+        if attack == "unregistered":
+            raise install.projects.ProjectResolutionError("PROJECT_GIT_ROOT_UNAVAILABLE")
+        return {"root": source.resolve()}
+    monkeypatch.setattr(install.projects, "validate_project_worktree", project_worktree)
     selection_bytes = b'{"sentinel":"unchanged"}'
     (root / install.RECORD).write_bytes(selection_bytes)
     if attack in ("existing", "partial"):
@@ -1272,6 +1283,89 @@ def test_m7_materialize_only_carrier(tmp_path, monkeypatch, attack):
         assert manager.materialize_reviewed_artifact(**kwargs)["closure"] == "PASS"
         assert (parent / digest / "python.exe").is_file()
     assert (root / install.RECORD).read_bytes() == selection_bytes
+
+
+def test_m7_materialize_real_git_registry_source_gate(tmp_path, monkeypatch):
+    import subprocess
+
+    source = tmp_path / "reviewed-source"
+    implementation = source / "console" / "console_runtime" / "installation.py"
+    python = source / ".venv" / "Scripts" / "python.exe"
+    implementation.parent.mkdir(parents=True)
+    python.parent.mkdir(parents=True)
+    implementation.write_text("reviewed source\n", encoding="utf-8")
+    python.write_bytes(b"fixture interpreter")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(source), *args], check=True,
+            capture_output=True, text=True).stdout.strip()
+
+    git("init", "-b", "codex/reviewed")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "add", "console/console_runtime/installation.py", ".venv/Scripts/python.exe")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-m", "reviewed source")
+    commit, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+    config = tmp_path / "config"
+    config.mkdir()
+    registry = config / "project-registry.json"
+    registry.write_text(json.dumps({"registry_version": install.projects.PROJECT_REGISTRY_VERSION,
+        "projects": {"project:fixture": {"directories": [str(source)]}}}), encoding="utf-8")
+
+    monkeypatch.setattr(install, "__file__", str(implementation))
+    monkeypatch.setattr(install.sys, "executable", str(python))
+    monkeypatch.setattr(install.windows, "path_guard", lambda path: nullcontext())
+    monkeypatch.setattr(install.windows, "assert_acl", lambda *a, **kw: None)
+    root = tmp_path / "control"
+    root.mkdir()
+    (root / "artifacts").mkdir()
+    manager = install.Installation(root, scheduler=object())
+    monkeypatch.setattr(manager, "read", lambda: {
+        "current": {"roots": {"config_root": str(config)}}})
+    monkeypatch.setattr(manager, "locked", lambda **kw: nullcontext())
+    monkeypatch.setattr(install, "require_no_migration_claim_on_disk", lambda path: None)
+    manifest_source = {"commit": commit, "tree": tree}
+    monkeypatch.setattr(install.artifacts, "verify_archive", lambda *a, **kw: {
+        "source": manifest_source})
+    monkeypatch.setattr(install.artifacts, "materialize", lambda *a, **kw: root / "artifacts" / "fixture")
+    card = {"operation_id": "e" * 32, "action": "materialize-reviewed-artifact",
+        "source_root": str(source), "commit": commit, "tree": tree}
+    kwargs = dict(archive=str(tmp_path / "reviewed.zip"), archive_sha256="1" * 64,
+        manifest_sha256="2" * 64, operation_id="e" * 32, execution_card=card)
+
+    assert manager.materialize_reviewed_artifact(**kwargs)["closure"] == "PASS"
+    git("branch", "-m", "master")
+    assert manager.materialize_reviewed_artifact(**kwargs)["closure"] == "PASS"
+    git("branch", "-m", "codex/reviewed-renamed")
+    assert manager.materialize_reviewed_artifact(**kwargs)["closure"] == "PASS"
+
+    implementation.write_text("dirty source\n", encoding="utf-8")
+    with pytest.raises(install.InstallationError, match="DIRTY_OR_CHANGED"):
+        manager.materialize_reviewed_artifact(**kwargs)
+    implementation.write_text("reviewed source\n", encoding="utf-8")
+
+    spoofed = dict(card, source_root=str(tmp_path / "other-source"))
+    with pytest.raises(install.InstallationError, match="CARRIER_MISMATCH"):
+        manager.materialize_reviewed_artifact(**dict(kwargs, execution_card=spoofed))
+
+    manifest_source = {"commit": "f" * 40, "tree": tree}
+    with pytest.raises(install.InstallationError, match="ARTIFACT_SOURCE_MISMATCH"):
+        manager.materialize_reviewed_artifact(**kwargs)
+    manifest_source = {"commit": commit, "tree": tree}
+
+    registry.write_text(json.dumps({"registry_version": install.projects.PROJECT_REGISTRY_VERSION,
+        "projects": {}}), encoding="utf-8")
+    with pytest.raises(install.InstallationError, match="PROJECT_IDENTITY_UNBOUND"):
+        manager.materialize_reviewed_artifact(**kwargs)
+    registry.write_text(json.dumps({"registry_version": install.projects.PROJECT_REGISTRY_VERSION,
+        "projects": {"project:fixture": {"directories": [str(source)]}}}), encoding="utf-8")
+
+    git("branch", "-m", "master")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-m", "new head")
+    with pytest.raises(install.InstallationError, match="DIRTY_OR_CHANGED"):
+        manager.materialize_reviewed_artifact(**kwargs)
+    assert git("rev-parse", "HEAD^{tree}") == tree
 
 
 @pytest.mark.parametrize("physical", ["legacy", "v2", "partial", "corrupt", "old-gate-fail", "probe-mutation"])

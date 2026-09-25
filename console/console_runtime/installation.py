@@ -22,6 +22,7 @@ import threading
 from runtime.writer_lock import WriterLock, WriterAlreadyActiveError
 from . import artifact_verification as artifacts
 from . import generation_convergence as generations
+from . import projects
 from . import selected_artifact_recovery as recovery
 from . import windows_installation as windows
 from . import writer_cohort as writers
@@ -3100,10 +3101,27 @@ class Installation:
         def git(*args):
             return subprocess.run(["git", "-C", str(source), *args], check=True,
                 capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
-        if (git("branch", "--show-current") != "master"
-                or git("rev-parse", "HEAD") != card["commit"] or git("rev-parse", "HEAD^{tree}") != card["tree"]
+        if (git("rev-parse", "HEAD") != card["commit"] or git("rev-parse", "HEAD^{tree}") != card["tree"]
                 or git("status", "--porcelain=v1", "--untracked-files=all")):
             raise InstallationError("REVIEWED_SOURCE_CARRIER_DIRTY_OR_CHANGED")
+        record = self.read()
+        current = record.get("current") if isinstance(record, dict) else None
+        roots = current.get("roots") if isinstance(current, dict) else None
+        registry_root = roots.get("config_root") if isinstance(roots, dict) else None
+        if not registry_root:
+            raise InstallationError("REVIEWED_SOURCE_PROJECT_IDENTITY_UNBOUND")
+        matches = []
+        for project_id in sorted(project_id for project_id in projects.load_registry(registry_root)
+                                 if isinstance(project_id, str) and project_id.startswith("project:")):
+            try:
+                binding = projects.validate_project_worktree(
+                    project_id, working_dir=str(source), run_dir_path=registry_root)
+            except projects.ProjectResolutionError:
+                continue
+            if binding["root"] == source.resolve():
+                matches.append(project_id)
+        if len(matches) != 1:
+            raise InstallationError("REVIEWED_SOURCE_PROJECT_IDENTITY_UNBOUND")
         manifest = artifacts.verify_archive(archive, archive_sha256=archive_sha256, manifest_sha256=manifest_sha256)
         if (manifest.get("source", {}).get("commit") != card["commit"]
                 or manifest.get("source", {}).get("tree") != card["tree"]):
