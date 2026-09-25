@@ -7,6 +7,7 @@ cannot be decoded, normalized, or base64-expanded before storage.
 
 import hashlib
 import json
+import mmap
 import os
 import tempfile
 import unittest
@@ -635,41 +636,127 @@ class TestEvidenceStoreFileIntake(unittest.TestCase):
                 self.assertFalse(self._object_dir(digest).exists())
                 self._assert_no_temporary_objects()
 
-    def test_source_mutation_during_stream_is_rejected_without_object(self):
+    def test_source_mutations_at_read_boundary_are_rejected_without_object(self):
+        # The injected handle deliberately omits the Windows share guard. The
+        # writer runs synchronously after the first read, without sleeps or a
+        # scheduler race, so the byte/path recheck is independently tested.
         raw = b"0123456789abcdef"
-        source = self.sources / "mutated-during-stream.bin"
+        mutations = {
+            "same-size": lambda source: source.write_bytes(b"0123456789abcdeZ"),
+            "truncate-rewrite": lambda source: source.write_bytes(b"short"),
+            "replace-by-rename": lambda source: os.replace(
+                self._replacement_file(source), source),
+            "delete-recreate": self._delete_and_recreate_source,
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                source = self.sources / (label + ".bin")
+                source.write_bytes(raw)
+                digest = _sha256(raw)
+                reached = {"read": False, "write_attempted": False,
+                           "mutated": False}
+
+                def at_first_read(path):
+                    handle = open(path, "rb", buffering=0)
+                    reached["read"] = True
+                    def run_writer():
+                        reached["write_attempted"] = True
+                        mutate(source)
+                        reached["mutated"] = True
+                    return _MutatingReadHandle(handle, run_writer)
+
+                with mock.patch("ingestion.evidence_store._CHUNK_BYTES", 4), \
+                     mock.patch("ingestion.evidence_store._open_source_for_ingest",
+                                side_effect=at_first_read, create=True):
+                    with self.assertRaisesRegex(
+                            EvidenceError, "SOURCE_CHANGED_DURING_INGEST"):
+                        self.store.store_file(
+                            source, expected_sha256=digest,
+                            metadata=_metadata(label + ".bin"),
+                            stored_at=STORED_AT)
+
+                self.assertTrue(reached["read"])
+                self.assertTrue(reached["write_attempted"])
+                if label in ("same-size", "truncate-rewrite") or os.name != "nt":
+                    self.assertTrue(reached["mutated"])
+                else:
+                    # Windows denies rename/unlink against the still-open
+                    # handle; refusal is required even when the attack fails.
+                    self.assertFalse(reached["mutated"])
+                self.assertFalse(self._object_dir(digest).exists())
+                self._assert_no_temporary_objects()
+
+    def _replacement_file(self, source):
+        replacement = source.with_suffix(".replacement")
+        replacement.write_bytes(b"replacement object")
+        return replacement
+
+    @staticmethod
+    def _delete_and_recreate_source(source):
+        source.unlink()
+        source.write_bytes(b"new object")
+
+    def test_path_rebinding_before_open_is_rejected(self):
+        for label in ("replace-by-rename", "delete-recreate"):
+            with self.subTest(label=label):
+                source = self.sources / ("before-open-" + label + ".bin")
+                raw = b"source version A"
+                source.write_bytes(raw)
+                digest = _sha256(raw)
+                from ingestion import evidence_store
+                real_open_source = evidence_store._open_source_for_ingest
+                called = {"done": False}
+
+                def rebind_then_open(path):
+                    called["done"] = True
+                    if label == "replace-by-rename":
+                        os.replace(self._replacement_file(source), source)
+                    else:
+                        self._delete_and_recreate_source(source)
+                    return real_open_source(path)
+
+                with mock.patch("ingestion.evidence_store._open_source_for_ingest",
+                                side_effect=rebind_then_open):
+                    with self.assertRaisesRegex(
+                            EvidenceError, "SOURCE_CHANGED_DURING_INGEST"):
+                        self.store.store_file(
+                            source, expected_sha256=digest,
+                            metadata=_metadata(source.name), stored_at=STORED_AT)
+                self.assertTrue(called["done"])
+                self.assertFalse(self._object_dir(digest).exists())
+                self._assert_no_temporary_objects()
+
+    @unittest.skipUnless(os.name == "nt", "Windows mandatory sharing contract")
+    def test_existing_writer_blocks_source_admission(self):
+        source = self.sources / "held-writer.bin"
+        raw = b"stable bytes"
         source.write_bytes(raw)
         digest = _sha256(raw)
-        real_open = open
-        wrapped = {"done": False}
-
-        def mutate_unread_tail():
-            with real_open(source, "r+b") as fh:
-                fh.seek(-1, os.SEEK_END)
-                fh.write(b"Z")
-                fh.flush()
-                os.fsync(fh.fileno())
-
-        def controlled_open(path, mode="r", *args, **kwargs):
-            handle = real_open(path, mode, *args, **kwargs)
-            if (not wrapped["done"] and mode == "rb"
-                    and os.path.normcase(os.fspath(path))
-                    == os.path.normcase(str(source))):
-                wrapped["done"] = True
-                return _MutatingReadHandle(handle, mutate_unread_tail)
-            return handle
-
-        with mock.patch("ingestion.evidence_store._CHUNK_BYTES", 4), \
-             mock.patch("ingestion.evidence_store.open",
-                        side_effect=controlled_open, create=True):
+        with open(source, "r+b"):
             with self.assertRaises(EvidenceError):
                 self.store.store_file(
-                    source,
-                    expected_sha256=digest,
-                    metadata=_metadata("mutated-during-stream.bin"),
-                    stored_at=STORED_AT,
-                )
+                    source, expected_sha256=digest,
+                    metadata=_metadata("held-writer.bin"),
+                    stored_at=STORED_AT)
+        self.assertFalse(self._object_dir(digest).exists())
+        self._assert_no_temporary_objects()
 
+    @unittest.skipUnless(os.name == "nt", "Windows mandatory sharing contract")
+    def test_existing_writable_mapping_blocks_source_admission(self):
+        source = self.sources / "held-mapping.bin"
+        raw = b"mapping source bytes"
+        source.write_bytes(raw)
+        digest = _sha256(raw)
+        with open(source, "r+b") as writer:
+            view = mmap.mmap(writer.fileno(), 0, access=mmap.ACCESS_WRITE)
+        try:
+            with self.assertRaises(EvidenceError):
+                self.store.store_file(
+                    source, expected_sha256=digest,
+                    metadata=_metadata("held-mapping.bin"),
+                    stored_at=STORED_AT)
+        finally:
+            view.close()
         self.assertFalse(self._object_dir(digest).exists())
         self._assert_no_temporary_objects()
 
