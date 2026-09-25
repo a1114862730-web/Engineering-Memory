@@ -166,6 +166,9 @@ def test_local_cli_is_the_production_confirmation_entry(
     gateway = gateway_world["gateway"]
     operation = _prepare(gateway_world)["result"]
     monkeypatch.setattr(emh_cli, "_relations", lambda: gateway.relations)
+    # The synthetic gateway exercises CLI confirmation routing; production
+    # generation admission is covered by test_cli_generation_admission.py.
+    monkeypatch.setattr(emh_cli, "_require_cli_generation_admission", lambda: None)
 
     exit_code = emh_cli.main([
         "relation", "confirm-local", operation["operation_id"],

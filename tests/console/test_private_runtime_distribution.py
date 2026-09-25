@@ -186,13 +186,15 @@ def test_manifest_is_exact_windows_cp311_binary_input_contract():
     assert manifest["python"]["version"] == "3.11.9"
     assert manifest["python"]["sha256"] == (
         "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b")
-    assert len(manifest["application_files"]) == 92
+    assert len(manifest["application_files"]) == 94
     assert {"console/console_runtime/installation.py",
             "console/console_runtime/candidate_store_maintenance.py",
             "console/console_runtime/windows_installation.py",
             "console/console_runtime/artifact_verification.py",
             "console/console_runtime/generation_convergence.py",
-            "console/console_runtime/tunnel_resident.py"}.issubset(
+            "console/console_runtime/tunnel_resident.py",
+            "console/console_runtime/legacy_tunnel_transport.py",
+            "console/legacy_tunnel_launcher.py"}.issubset(
                 {item["path"] for item in manifest["application_files"]})
     assert len(manifest["dependencies"]) == 33
     assert all(item["artifact_filename"].endswith(".whl")
