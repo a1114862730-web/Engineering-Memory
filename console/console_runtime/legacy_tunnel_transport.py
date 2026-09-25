@@ -5,7 +5,7 @@ and child lifetime follow tunnel_resident at 502a751f300bfa45fca57ceec825e96eaa5
 This entry has no Candidate, Canonical, approval or installation mutation API.
 """
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -30,6 +30,12 @@ FIELDS = {"version", "owner_authorization_ref", "selection_path", "selection_sha
 
 class CompatibilityError(RuntimeError):
     pass
+
+
+class StartupAdmissionError(CompatibilityError):
+    def __init__(self, report):
+        super().__init__("STARTUP_ADMISSION_REFUSED")
+        self.report = report
 
 
 def require(value, code):
@@ -142,6 +148,61 @@ def verify(c):
                 "GATEWAY_PROCESS_CHANGED")
 
 
+def startup_paths(c, contract_path=None):
+    """Inventory actual input/output paths without consuming secret contents."""
+    paths = [Path(c[key]) for key in ("selection_path", "profile_path", "runtime_key_file")]
+    paths.extend(Path(item["path"]) for item in c["bound_files"])
+    paths.extend([Path(c["selection_path"]).parent / "incarnation.json",
+                  Path(c["run_dir"]), Path(c["run_dir"]) / resident.LOG_FILE])
+    if contract_path is not None:
+        paths.append(Path(contract_path))
+    # The interpreter's imported libraries are executable input too. Resolve the
+    # base interpreter alias; no live filesystem redirect is accepted by guards.
+    for directory in (Path(sys.base_prefix).resolve() / "Lib",
+                      Path(sys.base_prefix).resolve() / "DLLs",
+                      Path(sys.prefix) / "Lib" / "site-packages"):
+        if directory.exists():
+            paths.append(directory)
+    # This reads configuration only, never the referenced credential file.
+    require(digest(c["profile_path"]) == c["profile_sha256"], "PROFILE_CHANGED")
+    profile = json.loads(Path(c["profile_path"]).read_bytes())
+    for section, field in (("health", "url_file"), ("health", "unix_socket"),
+                           ("pid", "file"), ("log", "file")):
+        value = profile.get(section, {}).get(field)
+        if value and value not in ("stdout", "stderr"):
+            path = Path(value)
+            require(path.is_absolute(), "ABSOLUTE_RUNTIME_PATH_REQUIRED")
+            paths.append(path)
+    return list(dict.fromkeys(paths))
+
+
+@contextmanager
+def startup_admission(c, contract_path=None):
+    """Same fresh, read-only admission for inspect/register/run; hold on use."""
+    report = {"paths": [], "identity": "NOT_CHECKED", "runtime_mutation": False}
+    with ExitStack() as stack:
+        for path in startup_paths(c, contract_path):
+            row = {"path": str(path), "status": "PASS"}
+            try:
+                # Missing output leaves are not created by preflight. Their
+                # complete existing ancestry must qualify before later creation.
+                guarded = path
+                while not guarded.exists():
+                    require(guarded.parent != guarded, "PATH_ANCESTRY_UNAVAILABLE")
+                    guarded = guarded.parent
+                stack.enter_context(windows.path_guard(guarded))
+                row["guarded_path"] = str(guarded)
+            except Exception as exc:
+                row.update(status="REFUSED", error_code=(str(exc) if isinstance(
+                    exc, windows.WindowsInstallationError) else type(exc).__name__))
+            report["paths"].append(row)
+        if any(row["status"] != "PASS" for row in report["paths"]):
+            raise StartupAdmissionError(report)
+        verify(c)
+        report["identity"] = "PASS"
+        yield report
+
+
 def task_xml(original_xml, c, contract_path, contract_digest):
     ns = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
     tree = ET.fromstring(original_xml)
@@ -162,7 +223,11 @@ def task_xml(original_xml, c, contract_path, contract_digest):
 
 
 def register(c, path, contract_digest, expected_identity, backup):
-    verify(c)
+    with startup_admission(c, path):
+        return _register_admitted(c, path, contract_digest, expected_identity, backup)
+
+
+def _register_admitted(c, path, contract_digest, expected_identity, backup):
     scheduler = windows.Scheduler()
     before = scheduler.observe(TASK)
     require(before and before["identity"] == expected_identity and not before["instances"],
@@ -197,13 +262,9 @@ def child_environment(credential):
     return environment
 
 
-def run(c):
-    # Retain the exact files and paths across validation and child lifetime.
-    with ExitStack() as stack:
-        for path in [c["selection_path"], c["profile_path"], c["runtime_key_file"],
-                     *[x["path"] for x in c["bound_files"]]]:
-            stack.enter_context(windows.path_guard(Path(path)))
-        verify(c)
+def run(c, contract_path=None):
+    # Never inherit a previous inspect/register PASS; retain fresh guards.
+    with startup_admission(c, contract_path):
         credential = resident.read_generic_credential(c["actor_credential_target"])
         environment = child_environment(credential)
         command = [c["tunnel_client"], "run", "--profile", c["profile"],
@@ -241,22 +302,26 @@ def main(argv=None):
     try:
         c = load_contract(args.contract, args.contract_sha256)
         if args.action == "run":
-            return run(c)
+            return run(c, args.contract)
         if args.action == "register":
             require(args.expected_task_identity and args.backup, "REGISTRATION_BINDING_REQUIRED")
             result = register(c, args.contract, args.contract_sha256,
                               args.expected_task_identity, args.backup)
         else:
-            verify(c)
-            result = {"status": "PASS", "scope": VERSION, "target": TARGET}
+            with startup_admission(c, args.contract) as report:
+                result = {"status": "PASS", "scope": VERSION, "target": TARGET,
+                          "admission": report}
         print(json.dumps(result))
         return 0
     except Exception as exc:
         # Never serialize credentials, config values, raw child output or exceptions.
         code = str(exc) if isinstance(exc, CompatibilityError) else type(exc).__name__
-        if c is not None:
-            resident._log(c["run_dir"], "EXPLICIT_LEGACY_FAILED", error_code=code)
-        print(json.dumps({"status": "REFUSED", "error_code": code}))
+        # A failed preflight must not create/append runtime state, especially on
+        # a path just refused by admission. Report only to the caller's stream.
+        result = {"status": "REFUSED", "error_code": code}
+        if isinstance(exc, StartupAdmissionError):
+            result["admission"] = exc.report
+        print(json.dumps(result))
         return 2
 
 

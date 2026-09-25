@@ -146,3 +146,133 @@ def test_environment_cannot_override_identity_or_inject_another_credential(monke
     environment = legacy.child_environment("synthetic-only")
     assert environment[legacy.resident.ACTOR_BEARER_ENV] == "Bearer synthetic-only"
     assert not any(value == "untrusted" for value in environment.values())
+
+
+@pytest.fixture
+def admission_world(fixture, monkeypatch):
+    """In-memory Windows ACLs; never change real path ACLs or task definitions."""
+    from contextlib import contextmanager
+    import win32security as security
+    c, _, _ = fixture
+    c.update(bound_files=[], runtime_key_file=c['profile_path'])
+    paths = [Path(c['profile_path']), Path(c['run_dir']) / 'second-input']
+    paths[1].write_text('synthetic')
+    owner = legacy.windows.current_sid()
+    good = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        'O:%sD:P(A;;FA;;;%s)' % (owner, owner), 1)
+    bad = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        'O:%sD:P(A;;FA;;;%s)(A;;FA;;;AU)' % (owner, owner), 1)
+    descriptors = {str(p): good for p in paths}
+    monkeypatch.setattr(security, 'GetNamedSecurityInfo', lambda path, *a: descriptors[path])
+    entered = []
+    @contextmanager
+    def guard(path):
+        entered.append(str(path))
+        legacy.windows.assert_acl(path)
+        yield
+    monkeypatch.setattr(legacy.windows, 'path_guard', guard)
+    monkeypatch.setattr(legacy, 'startup_paths', lambda c, p=None: paths)
+    monkeypatch.setattr(legacy, 'verify', lambda c: legacy.verify_profile(c))
+    return c, paths, descriptors, good, bad, entered
+
+
+def test_inspect_collects_all_refusals_without_state_write(admission_world, monkeypatch, capsys):
+    c, paths, descriptors, _, bad, _ = admission_world
+    for path in paths:
+        descriptors[str(path)] = bad
+    monkeypatch.setattr(legacy, 'load_contract', lambda *a: c)
+    monkeypatch.setattr(legacy.resident, '_log', lambda *a, **k: pytest.fail('runtime write'))
+    assert legacy.main(['inspect', '--contract', 'synthetic', '--contract-sha256', 'a'*64]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert len(result['admission']['paths']) == 2
+    assert all(x['error_code'] == 'CROSS_USER_WRITABLE_PATH' for x in result['admission']['paths'])
+    assert result['admission']['runtime_mutation'] is False
+
+
+def test_qualified_paths_pass_original_guard(admission_world):
+    c, paths, _, _, _, entered = admission_world
+    with legacy.startup_admission(c) as report:
+        assert report['identity'] == 'PASS'
+        assert all(x['status'] == 'PASS' for x in report['paths'])
+    assert entered == [str(p) for p in paths]
+
+
+def test_bad_path_refuses_registration_before_backup_or_task_access(admission_world, monkeypatch, tmp_path):
+    c, paths, descriptors, _, bad, _ = admission_world
+    descriptors[str(paths[0])] = bad
+    monkeypatch.setattr(legacy.windows, 'Scheduler', lambda: pytest.fail('task access before admission'))
+    backup = tmp_path / 'must-not-exist.json'
+    with pytest.raises(legacy.StartupAdmissionError):
+        legacy.register(c, 'synthetic', 'a'*64, 'old', backup)
+    assert not backup.exists()
+
+
+@pytest.mark.parametrize('drift', ['path_acl', 'profile_bytes', 'identity'])
+def test_run_rechecks_after_successful_registration(admission_world, monkeypatch, drift):
+    c, paths, descriptors, _, bad, _ = admission_world
+    # Isolate scheduler mutation but run the real shared registration admission.
+    monkeypatch.setattr(legacy, '_register_admitted', lambda *a: {'registered': True})
+    assert legacy.register(c, 'synthetic', 'a'*64, 'old', 'unused')['registered']
+    if drift == 'path_acl':
+        descriptors[str(paths[0])] = bad
+    elif drift == 'profile_bytes':
+        Path(c['profile_path']).write_text('{}')
+    else:
+        monkeypatch.setattr(legacy, 'verify', lambda c: (_ for _ in ()).throw(
+            legacy.CompatibilityError('GATEWAY_PROCESS_CHANGED')))
+    def forbidden(*a, **k):
+        pytest.fail('credential/spawn/log reached after drift')
+    monkeypatch.setattr(legacy.resident, 'read_generic_credential', forbidden)
+    monkeypatch.setattr(legacy.resident, '_log', forbidden)
+    monkeypatch.setattr(legacy.subprocess, 'Popen', forbidden)
+    with pytest.raises(legacy.CompatibilityError):
+        legacy.run(c)
+
+
+def test_real_inventory_includes_outputs_contract_and_missing_leaf(fixture, tmp_path):
+    c, _, config = fixture
+    config['health']['url_file'] = str(tmp_path / 'absent-health.url')
+    config['pid'] = {'file': str(tmp_path / 'absent.pid')}
+    Path(c['profile_path']).write_text(json.dumps(config))
+    c.update(profile_sha256=legacy.digest(c['profile_path']),
+             runtime_key_file=str(tmp_path / 'key'), bound_files=[])
+    paths = legacy.startup_paths(c, tmp_path / 'contract.json')
+    for name in ['absent-health.url', 'absent.pid', 'contract.json', 'incarnation.json', legacy.resident.LOG_FILE]:
+        assert tmp_path / name in paths
+    assert not (tmp_path / 'absent-health.url').exists()
+
+
+def test_missing_output_guard_uses_existing_parent_without_creation(fixture, monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    c, _, _ = fixture
+    leaf = tmp_path / 'not-created' / 'health.url'
+    observed = []
+    @contextmanager
+    def guard(path):
+        observed.append(path)
+        yield
+    monkeypatch.setattr(legacy, 'startup_paths', lambda *a: [leaf])
+    monkeypatch.setattr(legacy.windows, 'path_guard', guard)
+    monkeypatch.setattr(legacy, 'verify', lambda c: None)
+    with legacy.startup_admission(c):
+        pass
+    assert observed == [tmp_path]
+    assert not leaf.parent.exists()
+
+
+@pytest.mark.parametrize('flags,rejected', [(0, True), (3, True), (11, False), (19, True)])
+def test_original_acl_predicate_distinguishes_inherit_only(monkeypatch, flags, rejected):
+    import win32security as security
+    owner = legacy.windows.current_sid()
+    descriptor = security.SECURITY_DESCRIPTOR()
+    descriptor.SetSecurityDescriptorOwner(security.ConvertStringSidToSid(owner), False)
+    acl = security.ACL()
+    acl.AddAccessAllowedAceEx(security.ACL_REVISION, flags, 0x1f01ff,
+                             security.ConvertStringSidToSid('S-1-5-11'))
+    descriptor.SetSecurityDescriptorDacl(True, acl, False)
+    monkeypatch.setattr(security, 'GetNamedSecurityInfo', lambda *a: descriptor)
+    if rejected:
+        with pytest.raises(legacy.windows.WindowsInstallationError, match='CROSS_USER_WRITABLE_PATH'):
+            legacy.windows.assert_acl(Path('synthetic'), ancestor=True)
+    else:
+        legacy.windows.assert_acl(Path('synthetic'), ancestor=True)
