@@ -23,6 +23,32 @@ class WindowsInstallationError(RuntimeError):
         super().__init__(code)
 
 
+@contextmanager
+def com_thread_scope():
+    """Own one COM initialization on the calling worker, including S_FALSE.
+
+    Initialize before importing pywin32 (whose first import can itself initialize
+    a thread). Never swallow apartment conflicts or balance a failed call.
+    COM objects must be created, used and released inside this scope.
+    """
+    if os.name != "nt":
+        yield
+        return
+    ole = ctypes.OleDLL("ole32")
+    initialize = ole.CoInitializeEx
+    initialize.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    initialize.restype = ctypes.c_long
+    uninitialize = ole.CoUninitialize
+    uninitialize.argtypes = []
+    uninitialize.restype = None
+    # OleDLL raises on failing HRESULTs, including RPC_E_CHANGED_MODE.
+    initialize(None, 2)  # COINIT_APARTMENTTHREADED
+    try:
+        yield
+    finally:
+        uninitialize()
+
+
 class ProcessNotRunning(WindowsInstallationError):
     def __init__(self):
         super().__init__("PROCESS_NOT_RUNNING")

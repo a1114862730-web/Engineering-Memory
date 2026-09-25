@@ -65,6 +65,7 @@
     {"path": "console/console_runtime/resident.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/security.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/rollout_finalization.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/rollout_handoff.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/selected_artifact_recovery.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/server.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/setup.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},

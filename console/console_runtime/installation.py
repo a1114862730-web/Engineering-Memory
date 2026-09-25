@@ -25,6 +25,7 @@ from . import generation_convergence as generations
 from . import projects
 from . import selected_artifact_recovery as recovery
 from . import rollout_finalization as finalization
+from . import rollout_handoff as handoff
 from . import windows_installation as windows
 from . import writer_cohort as writers
 from .distribution import DistributionRoots, standard_discovery_locator_path
@@ -518,6 +519,10 @@ def _gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
                 windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
                 or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True):
             pending = record["pending"]
+            revoked = record.get("rollout_handoff")
+            if revoked and (fingerprint == revoked["proof"]["request_fingerprint"]
+                            or receipt_id == revoked["proof"]["receipt_id"]):
+                raise InstallationError("HANDOFF_OLD_REQUEST_REVOKED")
             if pending and pending["kind"] == "rollout":
                 finalization.require_lease(manager)
                 with manager.locked(timeout=10):
@@ -551,7 +556,8 @@ def _gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
         if context is not None:
             # Publication closes admission before drain. A crashed request leaves
             # its one-shot binding durable; another attempt cannot take it over.
-            manager.block_writes(lock_timeout=10)
+            manager.block_writes(lock_timeout=10,
+                expected_rollout_operation_id=context["rollout_operation_id"])
 
 
 class InstallationError(RuntimeError):
@@ -1087,6 +1093,9 @@ def validate_control_record_structure(record):
     if "rollout_completion" in record and record["version"] == VERSION_V2:
         required.add("rollout_completion")
         finalization.validate(record["rollout_completion"])
+    if "rollout_handoff" in record and record["version"] == VERSION_V2:
+        required.add("rollout_handoff")
+        handoff.validate(record["rollout_handoff"])
     if set(record) != required:
         raise InstallationError("CONTROL_RECORD_INVALID")
     if "migration" in record:
@@ -1717,6 +1726,8 @@ class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
     V2_ROLLOUT_FIRST_WRITE_ADMISSION = None
     V2_FIRST_WRITE_ATTEMPT_BIND = None
     V2_ROLLOUT_SUCCESS_FINALIZE = None
+    V2_NO_EFFECT_HANDOFF_FENCE = None
+    V2_NO_EFFECT_HANDOFF_PREPARE = None
     V2_ROLLOUT_CONTAIN = None
     V2_CONTROL_RECOVERY = None
     V2_ROLLOUT_LAUNCH_READY = None
@@ -1802,6 +1813,8 @@ _WRITE_INTENT_DECLARATION = (
     "V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE",
     "V1_SELECTED_ARTIFACT_RECOVERY_CLEAR",
     "V2_ROLLOUT_SUCCESS_FINALIZE",
+    "V2_NO_EFFECT_HANDOFF_FENCE",
+    "V2_NO_EFFECT_HANDOFF_PREPARE",
     "V2_ROLLBACK_PREPARE",
     "V2_ROLLBACK_EXECUTE",
 )
@@ -1825,10 +1838,10 @@ WRITE_INTENT_CLASSES = {
 }
 #: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 36,
+    "production": 38,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 39,
+    "enum_members": 41,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -2036,6 +2049,20 @@ _WRITE_INTENT_POLICY = {
      "site": None, "fields": None, "modes": None, "pending_kinds": None,
      "pending_stages": None, "operation": None},
     ],
+    WriteIntent.V2_NO_EFFECT_HANDOFF_FENCE: [{
+        "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+        "projection": ("pending/stage", "guard/mode", "guard/revision", "rollout_handoff"),
+        "site": "no-effect-rollout-handoff", "fields": None, "modes": ("V2_WRITABLE",),
+        "pending_kinds": ("rollout",), "pending_stages": ("first_write_admission_open",),
+        "operation": ("none",),
+    }],
+    WriteIntent.V2_NO_EFFECT_HANDOFF_PREPARE: [{
+        "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+        "projection": ("pending", "guard/controller", "guard/generation", "guard/revision", "rollout_handoff/status"),
+        "site": "no-effect-rollout-handoff", "fields": None, "modes": ("WRITE_BLOCKED",),
+        "pending_kinds": ("rollout",), "pending_stages": ("containment",),
+        "operation": ("none",),
+    }],
     WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE: [{
         "sources": ("V2_ROLLOUT",), "target": "V2_COMMITTED",
         "projection": ("pending", "guard/mode", "guard/revision", "rollout_completion"),
@@ -2387,6 +2414,8 @@ RECOVERY_WRITE_INTENTS = frozenset((
     WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE,
     WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_CLEAR,
 ))
+HANDOFF_WRITE_INTENTS = frozenset((WriteIntent.V2_NO_EFFECT_HANDOFF_FENCE,
+                                 WriteIntent.V2_NO_EFFECT_HANDOFF_PREPARE))
 _LEGACY_PENDING_KINDS = (None, "transfer", "start", "stop", "uninstall", "rollout")
 # Frozen C4 branch identities: this forward amendment narrows, never rewrites,
 # each historical branch able to project /pending or a child of it.
@@ -2407,7 +2436,7 @@ _LEGACY_PENDING_BRANCHES = frozenset((
 _observed_pending_branches = frozenset(
     (intent.name, index)
     for intent, branches in _WRITE_INTENT_POLICY.items()
-    if intent not in RECOVERY_WRITE_INTENTS and intent != WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE
+    if intent not in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS and intent != WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE
     for index, branch in enumerate(branches)
     if any(path.lstrip("/") == "pending" or path.lstrip("/").startswith("pending/")
            for path in (branch.get("projection") or branch.get("fields") or ())))
@@ -2896,6 +2925,8 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
 
     if intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE:
         finalization.transition(authoritative_record, proposed_record)
+    if intent in HANDOFF_WRITE_INTENTS:
+        handoff.transition(intent.name, authoritative_record, proposed_record)
 
     # P4/P5 -- the target version is DERIVED from the branch table, never read out of a
     # caller-chosen proposal, and only declared migration edges may move it.
@@ -4037,6 +4068,18 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     if self.scheduler.plan(target_xml)["identity"] != expected:
                         raise InstallationError("GENERATION_TASK_TARGET_CHANGED")
                     existing = self.scheduler.observe(name)
+                    handoff_state = record.get("rollout_handoff")
+                    predecessor = ((handoff_state or {}).get("old_guard", {}).get("generation", {})
+                                   .get("tasks", {}).get(successor_roles[name], {}))
+                    if (existing and existing["identity"] != expected
+                            and handoff_state and handoff_state["status"] == "PREPARED"
+                            and handoff_state["new_operation_id"] == pending["id"]
+                            and existing["identity"] == predecessor.get("identity")
+                            and not existing["enabled"] and not existing["instances"]
+                            and existing["state"] not in (2, 4)):
+                        self.scheduler.register(name, target_xml,
+                                                expected_identity=predecessor["identity"])
+                        existing = self.scheduler.observe(name)
                     if existing is None:
                         self.scheduler.register(name, target_xml,
                                                 expected_identity=None)
@@ -4088,6 +4131,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     guard["revision"] += 1
                     self.save(record, intent=_rollout_intent(phase))
             elif phase == "admit-first-write":
+                handoff_state = record.get("rollout_handoff")
+                if (handoff_state and handoff_state["new_operation_id"] == operation_id
+                        and handoff_state["new_request_fingerprint"] != request_fingerprint):
+                    raise InstallationError("HANDOFF_NEW_REQUEST_BINDING_CHANGED")
                 if (not artifacts.valid_digest(request_fingerprint)
                         or self.observe_v2(record)["status"] != "RUNNING"
                         or self.production_generation_status(record)["status"]
@@ -4163,6 +4210,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if "rollout_completion" in record and record["version"] == VERSION_V2:
             required.add("rollout_completion")
             finalization.validate(record["rollout_completion"])
+        if "rollout_handoff" in record and record["version"] == VERSION_V2:
+            required.add("rollout_handoff")
+            handoff.validate(record["rollout_handoff"])
         if (set(record) != required
                 or record["owner_sid"] != windows.current_sid()
                 or type(record["release_floor"]) is not int or record["release_floor"] < 0):
@@ -4339,7 +4389,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         """
         if _owned_control_lock(self.root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
-        if (intent in RECOVERY_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE) and expected_control_sha256 is None:
+        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE) and expected_control_sha256 is None:
             raise InstallationError("CONTROL_DIGEST_CONFLICT")
         if intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN:
             pending = value.get("pending")
@@ -4364,6 +4414,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     != artifacts.digest_file(path)):
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
         authorize_control_write(intent, authoritative, value)
+        if intent in HANDOFF_WRITE_INTENTS:
+            handoff.writer_proof(self, authoritative, value, intent)
         if intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE:
             proof = finalization.prove(self, authoritative, expected_control_sha256)
             if value.get("rollout_completion") != proof:
@@ -4760,8 +4812,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         self.save(record, intent=WriteIntent.V2_WRITER_SUPPRESSION_PUBLISH)
         return record
 
-    def block_writes(self, *, lock_timeout=0, durable_begin=None):
+    def block_writes(self, *, lock_timeout=0, durable_begin=None, expected_rollout_operation_id=None):
         with self.locked(timeout=lock_timeout):
+            if expected_rollout_operation_id is not None:
+                observed = self.read()
+                pending = (observed or {}).get("pending") or {}
+                if pending.get("id") != expected_rollout_operation_id:
+                    return {"status": "STALE_REQUEST_SCOPE", "mutation_performed": False}
             record = self._publish_writer_suppression(durable_begin=durable_begin)
         # Publication alone does not prove drain; admission owns this same lock.
         #
@@ -4930,11 +4987,16 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         except (InstallationError, KeyError, OSError, ValueError, TypeError):
             pass
         observations = {}
+        observation_errors = []
+        def observation_error(role, exc):
+            observation_errors.append({"role": role, "exception_type": type(exc).__name__,
+                "code": getattr(exc, "code", None), "hresult": getattr(exc, "hresult", None)})
         for role in ("gateway", "console", "tunnel"):
             expected = contract["tasks"][role]
             try:
                 task = self.scheduler.observe(expected["name"])
-            except Exception:
+            except Exception as exc:
+                observation_error(role, exc)
                 task = None
             exact = bool(task and task.get("identity") == expected["identity"])
             disk_exact = (application_on_disk and
@@ -4958,7 +5020,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             }
         try:
             gateway_running = self.observe_v2(record)["status"] == "RUNNING"
-        except Exception:
+        except Exception as exc:
+            observation_error("gateway_process", exc)
             gateway_running = False
         if not gateway_running:
             observations["gateway"].update(
@@ -5003,7 +5066,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     or task.get("state") in (2, 4))):
                 legacy_disabled = False
         observations["legacy_lifecycle_disabled"] = legacy_disabled
-        return generations.evaluate_convergence(contract, observations)
+        return {**generations.evaluate_convergence(contract, observations),
+                "observation_errors": observation_errors}
 
     def _quiesce_successor_carriers(self, record):
         contract = record["guard"].get("generation")
@@ -5053,9 +5117,14 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 if pending["kind"] == "rollout":
                     details = pending["retirement"]
                     for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart",
-                                 "EMH-MCP-Tunnel"):
+                                 "EMH-MCP-Tunnel", *([CONSOLE_TASK] if record.get("rollout_handoff") else [])):
                         observed = self.scheduler.observe(name)
                         expected = details["suppressed"].get(name)
+                        if record.get("rollout_handoff"):
+                            old_tasks = record["rollout_handoff"]["old_guard"]["generation"]["tasks"]
+                            matching = [item["identity"] for item in old_tasks.values() if item["name"] == name]
+                            if matching:
+                                expected = matching[0]
                         if ((expected is None and observed is not None) or expected is not None and (
                                 not observed or observed["identity"] != expected or observed["enabled"]
                                 or observed["instances"] or observed["state"] in (2, 4))):
@@ -6449,6 +6518,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-installation")
     parser.add_argument("action", choices=("status", "plan", "plan-transfer", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy",
         "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout", "finalize-rollout", "migrate-v3-state", "recover-v3-migration",
+        "launch-rollout-handoff", "no-effect-rollout-handoff",
         "launch-selected-artifact-recovery", "recovery-plan", "recovery-approve",
         "recovery-execute", "recovery-resume", "recovery-status"))
     parser.add_argument("--control-root", default=None)
@@ -6485,6 +6555,16 @@ def main(argv=None):
             run_selected(args.control_root, args.selection_id)
             return 0
         installation = Installation(args.control_root)
+        if args.action == "launch-rollout-handoff":
+            if not args.execution_card:
+                raise InstallationError("HANDOFF_CARD_REQUIRED")
+            return handoff.launch(installation, args.execution_card)
+        if args.action == "no-effect-rollout-handoff":
+            if not args.execution_card or not artifacts.valid_digest(args.card_sha256):
+                raise InstallationError("HANDOFF_CARD_REQUIRED")
+            result = handoff.child_action(installation, args.execution_card, args.card_sha256)
+            print(json.dumps(result, ensure_ascii=True))
+            return 0
         if args.action == "launch-selected-artifact-recovery":
             if not args.execution_card or not args.recovery_action:
                 raise InstallationError("RECOVERY_LAUNCH_BINDING_REQUIRED")

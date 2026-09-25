@@ -1,0 +1,25 @@
+{
+  "forward_delta": {
+    "removed_members": [],
+    "renamed_members": [],
+    "added_members": [
+      "V2_NO_EFFECT_HANDOFF_FENCE",
+      "V2_NO_EFFECT_HANDOFF_PREPARE"
+    ]
+  },
+  "authority_task": "EMH-RESIDENT-PREFLIGHT-AND-NO-EFFECT-ROLLOUT-HANDOFF-REPAIR-1",
+  "forward_target": {
+    "anti_intent_runtime_members": 0,
+    "bootstrap": 1,
+    "production": 38,
+    "enum_members": 41,
+    "reserved_denied": 2
+  },
+  "schema": "EMH_NO_EFFECT_ROLLOUT_HANDOFF_TAXONOMY_FORWARD_AMENDMENT_V1",
+  "authority_status": "OWNER_DEVELOPMENT_RULING_NOT_CANONICAL",
+  "predecessor": {
+    "file": "rollout_success_finalization_taxonomy_forward_amendment.json",
+    "historical_pass_reopened": false,
+    "sha256": "c4532f6218b5a0a61486f6e1867306174f2b34b0038d1ae7657896eb63ffe0ee"
+  }
+}

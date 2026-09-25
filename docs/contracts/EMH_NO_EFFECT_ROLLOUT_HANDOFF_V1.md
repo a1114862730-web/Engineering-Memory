@@ -1,0 +1,84 @@
+# No-effect rollout handoff V1
+
+Authority: Owner development ruling
+`EMH-RESIDENT-PREFLIGHT-AND-NO-EFFECT-ROLLOUT-HANDOFF-REPAIR-1`.
+This development contract is not a production cutover approval or Canonical fact.
+
+## Scope and entry
+
+`emh installation launch-rollout-handoff --control-root ROOT --execution-card CARD`
+is the source launcher. The exact clean, registered source worktree and its
+existing `.venv` interpreter launch the exact, qualified, unselected embedded
+interpreter with `-I -B`. The child uses `no-effect-rollout-handoff` with the
+SHA-256 of the card bytes. Both qualification and the control CAS are repeated
+in the child. This entry cannot submit business Receipts or approve Candidates.
+
+The card has the closed schema `EMH_NO_EFFECT_ROLLOUT_HANDOFF_CARD_V1`: `carrier`
+(the existing eight-field source/archive/manifest/descriptor binding),
+`project_id`, `authorization_ref`, `old_control_sha256`, `old_revision`,
+`old_operation_id`, `old_receipt`, `new_receipt`, `new_operation_id`, and
+`canonical_revision`. A reference does not create Human HIGH authority.
+
+Only an active V2 rollout at `first_write_admission_open` with an unused exact
+permit is eligible. The new operation, request and artifact are distinct.
+Source/target artifact identities are fixed by the card and qualification; the
+old operation target is never edited into a different artifact.
+
+## Durable transitions
+
+Lock order is request lifetime lease → installation control → CandidateStore
+admission lock → read-only Canonical. Task retirement occurs without holding
+the control or CandidateStore lock. The lifetime lease is retained throughout.
+
+1. `V2_NO_EFFECT_HANDOFF_FENCE`: recompute stable absence of effects, require the
+   exact original raw control hash, preserve old selection/guard/pending/proof
+   in versioned `rollout_handoff`, change the old pending stage to containment
+   and the mode to `WRITE_BLOCKED`. Nothing clears pending.
+2. Disable and stop only exact owned task instances. Reuse control recovery to
+   prove process/listener/runtime-owner retirement and retire exact runtime
+   records. Any unrecognized residue fails closed.
+3. `V2_NO_EFFECT_HANDOFF_PREPARE`: repeat the absence proof under locks, verify
+   same boot and absence of writers, derive a fresh generation contract for
+   the qualified target, and prepare a distinct `cold_recovered` rollout with
+   no first-write permission. Current application remains the old selection.
+   The marker becomes `PREPARED`; mode remains `WRITE_BLOCKED`.
+
+Both new writer intents require raw-byte CAS and a retained, execution-bound
+proof scope. Neither accepts a caller-supplied boolean as evidence. Existing
+control writer and atomic replacement are used; there is no other state store.
+
+The proof binds old operation, current selection, generation, boot, full request
+fingerprint/Receipt ID, before-store token including physical identity, exact
+current store, absence of a matching Candidate, verified Canonical journal and
+checkpoint, and audit prefix digest. Known pre-submit rejection audits are
+retained. An audit intent, bound attempt, Candidate, changed store, corresponding
+Canonical effect, unknown audit, or checkpoint drift excludes this narrow path.
+
+## Recovery and revocation
+
+Before fence persistence, the original permit is unchanged. After fence
+persistence, writes are blocked even if the process dies or task retirement
+fails. An exact card may resume the fenced operation; changed cards are refused.
+After prepare persistence, exact replay is a no-op. It never re-enables writes,
+including after later containment. A selected carrier cannot re-enter the
+unselected carrier entry; that refusal also has no mutation.
+
+Old request fingerprint/Receipt ID are rejected at the Gateway attempt boundary
+even after the replacement operation finalizes. Cached old product readers
+fail closed on the new versioned record member. Late finally is bound to its
+own rollout operation and cannot close another operation. Old finalize cannot
+complete a distinct pending operation.
+
+The replacement follows the existing migrate-task → activate → generation
+convergence → admit exact first request → real Canonical effect → finalize
+path. An exact disabled predecessor Console/Tunnel task may be replaced only
+when bound by this marker and the new pending operation. Source/target task
+identities and all generation checks remain mandatory.
+
+## Evidence limits
+
+Unit tests with OS/manifest fixtures prove only their declared boundaries.
+Production readiness additionally requires the task card's qualified management
+carrier and packaged resident MCP end-to-end experiment, official full tests,
+exact build qualification and independent delta review. No test result or this
+document authorizes production activation or an additional machine reboot.

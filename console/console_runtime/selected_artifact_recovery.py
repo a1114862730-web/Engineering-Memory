@@ -524,7 +524,7 @@ def scan_selected(installation, record, *, allowed_empty_directories=()):
         }
 
 
-def _clean_source(card):
+def _clean_source(card, *, require_master=True):
     """Use the official builder's exact tracked/staged/untracked cleanliness rule."""
     source = Path(card["source_root"])
     def git(*args):
@@ -533,7 +533,7 @@ def _clean_source(card):
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return result.stdout.strip()
     try:
-        if (git("branch", "--show-current") != "master"
+        if (require_master and git("branch", "--show-current") != "master"
                 or git("rev-parse", "HEAD") != card["source_commit"]
                 or git("rev-parse", "HEAD^{tree}") != card["source_tree"]
                 or git("status", "--porcelain=v1", "--untracked-files=all")):
@@ -616,7 +616,7 @@ def _loaded_origin_gate(root, selected):
         raise RecoveryContractError("RECOVERY_IMAGE_ORIGIN_INVALID")
 
 
-def qualify_carrier(installation, record, card, *, child=True):
+def qualify_carrier(installation, record, card, *, child=True, allow_registered_worktree=False):
     """Externally pinned unselected carrier, strict application identity."""
     _exact(card, ("source_root", "source_commit", "source_tree", "archive_path",
                   "archive_sha256", "manifest_sha256", "descriptor_path",
@@ -626,7 +626,7 @@ def qualify_carrier(installation, record, card, *, child=True):
     for key in ("source_commit", "source_tree"):
         if not isinstance(card[key], str) or not re.fullmatch(r"[0-9a-f]{40}", card[key]):
             raise RecoveryContractError("RECOVERY_CARRIER_CARD_INVALID")
-    source = _clean_source(card)
+    source = _clean_source(card, require_master=not allow_registered_worktree)
     if child:
         root = Path(__file__).resolve().parents[2]
     else:
