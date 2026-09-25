@@ -19,6 +19,9 @@ from . import tunnel_resident as resident
 from . import windows_installation as windows
 
 VERSION = "EMH_EXPLICIT_LEGACY_HOST_TRANSPORT_V1"
+PROTECTED_VERSION = "EMH_PROTECTED_LEGACY_HOST_TRANSPORT_V1"
+PROTECTED_FIELDS = {"deployment_root", "deployment_manifest", "deployment_manifest_sha256",
+                    "gateway_runtime_root", "launcher_path"}
 TASK = "EMH-MCP-Tunnel"
 TARGET = "http://127.0.0.1:8790/mcp"
 FIELDS = {"version", "owner_authorization_ref", "selection_path", "selection_sha256",
@@ -55,17 +58,31 @@ def load_contract(path, expected_digest):
     require(artifacts.valid_digest(expected_digest), "CONTRACT_DIGEST_REQUIRED")
     require(digest(path) == expected_digest, "CONTRACT_CHANGED")
     c = json.loads(Path(path).read_bytes())
-    require(isinstance(c, dict) and set(c) == FIELDS and c["version"] == VERSION,
+    protected = c.get("version") == PROTECTED_VERSION if isinstance(c, dict) else False
+    require(isinstance(c, dict) and set(c) == (FIELDS | PROTECTED_FIELDS if protected else FIELDS)
+            and c["version"] in (VERSION, PROTECTED_VERSION),
             "CONTRACT_SHAPE_INVALID")
     require(isinstance(c["owner_authorization_ref"], str) and c["owner_authorization_ref"],
             "OWNER_AUTHORIZATION_REFERENCE_REQUIRED")
     require(c["actor_credential_target"] == "EMH/WEB_CHATGPT", "ACTOR_SOURCE_CHANGED")
     require(resident.PROFILE_PATTERN.fullmatch(c["profile"] or ""), "PROFILE_INVALID")
-    require(Path(c["runtime_key_file"]).resolve() == resident.DEFAULT_RUNTIME_KEY_FILE.resolve(),
-            "CREDENTIAL_SOURCE_CHANGED")
-    require(Path(c["profile_path"]).resolve() ==
-            Path.home() / "AppData/Roaming/tunnel-client" / (c["profile"] + ".yaml"),
-            "PROFILE_LOCATION_CHANGED")
+    if protected:
+        root = Path(c["deployment_root"])
+        require(root == Path.home() / ".emh-legacy-transport", "DEPLOYMENT_ROOT_CHANGED")
+        for key, relative in {"runtime_key_file": "secrets/openai-tunnel-runtime.key",
+                              "profile_path": "config/emh-managed.yaml",
+                              "source_root": "app", "run_dir": "state",
+                              "pythonw": "runtime/pythonw.exe",
+                              "tunnel_client": "client/tunnel-client.exe",
+                              "launcher_path": "app/launcher.py",
+                              "deployment_manifest": "deployment-manifest.json"}.items():
+            require(Path(c[key]) == root / relative, "DEPLOYMENT_PATH_CHANGED")
+    else:
+        require(Path(c["runtime_key_file"]).resolve() == resident.DEFAULT_RUNTIME_KEY_FILE.resolve(),
+                "CREDENTIAL_SOURCE_CHANGED")
+        require(Path(c["profile_path"]).resolve() ==
+                Path.home() / "AppData/Roaming/tunnel-client" / (c["profile"] + ".yaml"),
+                "PROFILE_LOCATION_CHANGED")
     require(isinstance(c["bound_files"], list) and c["bound_files"], "FILE_BINDINGS_REQUIRED")
     paths = [item.get("path") for item in c["bound_files"]]
     require(len(set(paths)) == len(paths), "DUPLICATE_FILE_BINDING")
@@ -92,7 +109,8 @@ def verify_selection(c):
     require(current.get("artifact") == {"archive_sha256": c["archive_sha256"],
                                         "manifest_sha256": c["manifest_sha256"]},
             "ARTIFACT_ANCHOR_CHANGED")
-    require(current["roots"]["runtime_root"] == c["run_dir"], "RUNTIME_ROOT_CHANGED")
+    require(current["roots"]["runtime_root"] == c.get("gateway_runtime_root", c["run_dir"]),
+            "RUNTIME_ROOT_CHANGED")
     root = Path(current["roots"]["install_root"])
     manifest = artifacts.verify_directory(root, manifest_sha256=c["manifest_sha256"])
     require("production_generation_contract" not in manifest, "MODERN_CARRIER_NOT_LEGACY")
@@ -109,11 +127,30 @@ def verify_profile(c):
             "FORWARD_TARGET_CHANGED")
     health = p.get("health", {}).get("listen_addr", "")
     require(health.startswith("127.0.0.1:"), "NON_LOOPBACK_HEALTH_FORBIDDEN")
+    if c.get("version") == PROTECTED_VERSION:
+        require(p["control_plane"].get("api_key") == "file:" + c["runtime_key_file"],
+                "CREDENTIAL_REFERENCE_CHANGED")
+        require(p["health"].get("url_file") == str(Path(c["run_dir"]) / "health.url"),
+                "HEALTH_PATH_CHANGED")
 
 
 def verify_source(c):
     root = Path(c["source_root"]).resolve()
     require(root == Path(__file__).resolve().parents[2], "SOURCE_ROOT_CHANGED")
+    if c.get("version") == PROTECTED_VERSION:
+        require(digest(c["deployment_manifest"]) == c["deployment_manifest_sha256"],
+                "DEPLOYMENT_MANIFEST_CHANGED")
+        manifest = json.loads(Path(c["deployment_manifest"]).read_bytes())
+        require(manifest == {"version": PROTECTED_VERSION, "source_commit": c["source_commit"],
+                             "files": c["bound_files"]}, "DEPLOYMENT_MANIFEST_BINDING_CHANGED")
+        require(Path(sys.executable).parent == Path(c["pythonw"]).parent,
+                "INTERPRETER_ORIGIN_CHANGED")
+        expected = {Path(item["path"]) for item in c["bound_files"]}
+        actual = set()
+        for name in ("runtime", "app", "client"):
+            actual.update(p for p in (Path(c["deployment_root"]) / name).rglob("*") if p.is_file())
+        require(actual == expected, "DEPLOYMENT_CLOSURE_CHANGED")
+        return
     def git(*args):
         p = subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args],
                            capture_output=True, text=True, timeout=15, check=True)
@@ -156,6 +193,9 @@ def startup_paths(c, contract_path=None):
                   Path(c["run_dir"]), Path(c["run_dir"]) / resident.LOG_FILE])
     if contract_path is not None:
         paths.append(Path(contract_path))
+    if c.get("version") == PROTECTED_VERSION:
+        paths.extend([Path(c["deployment_manifest"]), Path(c["run_dir"]) / "tmp",
+                      Path(c["run_dir"]) / "com-cache"])
     # The interpreter's imported libraries are executable input too. Resolve the
     # base interpreter alias; no live filesystem redirect is accepted by guards.
     for directory in (Path(sys.base_prefix).resolve() / "Lib",
@@ -213,6 +253,9 @@ def task_xml(original_xml, c, contract_path, contract_digest):
     args = ["-E", "-s", "-B", "-m", "console_runtime.legacy_tunnel_transport", "run",
             "--contract", str(Path(contract_path).resolve()),
             "--contract-sha256", contract_digest]
+    if c.get("version") == PROTECTED_VERSION:
+        args = ["-E", "-s", "-B", c["launcher_path"], "run", "--contract",
+                str(Path(contract_path).resolve()), "--contract-sha256", contract_digest]
     for name, value in (("Command", c["pythonw"]), ("Arguments", subprocess.list2cmdline(args)),
                         ("WorkingDirectory", str(Path(c["source_root"]) / "console"))):
         node = action.find(ns + name)
@@ -271,6 +314,11 @@ def run(c, contract_path=None):
                    "--control-plane.api-key", "file:" + c["runtime_key_file"],
                    "--mcp.extra-headers", "Authorization: env:" + resident.ACTOR_BEARER_ENV,
                    "--mcp.discovery-extra-headers", "Authorization: env:" + resident.ACTOR_BEARER_ENV]
+        if c.get("version") == PROTECTED_VERSION:
+            command[2:4] = ["--config", c["profile_path"]]
+            environment["TEMP"] = environment["TMP"] = str(Path(c["run_dir"]) / "tmp")
+            environment["PATH"] = os.pathsep.join([str(Path(c["pythonw"]).parent),
+                str(Path(c["tunnel_client"]).parent), str(Path(os.environ["SystemRoot"]) / "System32")])
         resident._log(c["run_dir"], "EXPLICIT_LEGACY_STARTING", profile=c["profile"])
         resident._bind_current_process_to_kill_on_close_job()
         try:
