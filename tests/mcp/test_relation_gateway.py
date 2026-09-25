@@ -166,6 +166,9 @@ def test_local_cli_is_the_production_confirmation_entry(
     gateway = gateway_world["gateway"]
     operation = _prepare(gateway_world)["result"]
     monkeypatch.setattr(emh_cli, "_relations", lambda: gateway.relations)
+    # The synthetic gateway exercises CLI confirmation routing; production
+    # generation admission is covered by test_cli_generation_admission.py.
+    monkeypatch.setattr(emh_cli, "_require_cli_generation_admission", lambda: None)
 
     # Bind the CLI's own route roots to this test's synthetic world. Without
     # this, `emh_cli.main` builds a root_routes-less gateway from `paths.run_dir()`
