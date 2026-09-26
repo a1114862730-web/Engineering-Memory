@@ -1489,6 +1489,19 @@ def selected_cli_routes(carrier_root, *, control_root=None, migration_read_only=
             data_root=roots.data_root, run_root=roots.runtime_root, config_root=roots.config_root)
 
 
+def _require_resident_process_binding(manager, record, executable):
+    # observe_v2 proves the complete task/controller/child/launch-intent and
+    # incarnation binding. A transport label or an interpreter name is not proof.
+    observed = manager.observe_v2(record)
+    with windows.ProcessHandle(os.getpid()) as process:
+        identity = process.identity()
+        if (process.exited() or observed.get("status") != "RUNNING"
+                or observed.get("process") != identity
+                or windows.path_key(identity["executable"]) != windows.path_key(executable)
+                or manager.read() != record):
+            raise InstallationError("RESIDENT_PROCESS_BINDING_MISMATCH")
+
+
 def require_local_cli_write_generation(path, *, carrier_root, executable,
                                        launcher, module_origins,
                                        require_cli_launcher=True, request_preflight=False):
@@ -1534,6 +1547,10 @@ def require_local_cli_write_generation(path, *, carrier_root, executable,
         selected_manifest = selected["artifact"]["manifest_sha256"]
         status = manager.production_generation_status(record)
         active = generations.runtime_contract(carrier_root)
+        resident = (not require_cli_launcher and windows.path_key(executable)
+                    == windows.path_key(_roots(selected).install_root / "pythonw.exe"))
+        if resident:
+            _require_resident_process_binding(manager, record, executable)
         admission = generations.classify_local_cli_ingress(
             host_contract=record["guard"]["generation"],
             selected_manifest_sha256=selected_manifest,
@@ -1544,7 +1561,7 @@ def require_local_cli_write_generation(path, *, carrier_root, executable,
             executable=executable,
             launcher=launcher,
             module_origins=module_origins,
-            require_cli_launcher=require_cli_launcher)
+            require_cli_launcher=require_cli_launcher, resident_process_proven=resident)
     if not admission["production_write_ingress_allowed"]:
         raise InstallationError(admission["reason_code"])
     return {**admission, "scope": "SELECTED_PRODUCTION_STORE",

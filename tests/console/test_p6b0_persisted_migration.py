@@ -626,7 +626,7 @@ def test_mcp_production_write_refuses_intent_before_generation_admission(
     original_installation = install.Installation
 
     def selected_installation(*args, **kwargs):
-        if not args and not kwargs:
+        if not kwargs and (not args or args in ((None,), (str(manager.root),))):
             return manager
         return original_installation(*args, **kwargs)
 

@@ -1214,7 +1214,7 @@ def classify_local_cli_ingress(*, host_contract, selected_manifest_sha256,
                                convergence_status, selected_install_root,
                                runtime_contract_value, carrier_root, executable,
                                launcher, module_origins,
-                               require_cli_launcher=True):
+                               require_cli_launcher=True, resident_process_proven=False):
     """Bind a first-party local CLI request to the exact selected runtime.
 
     This is deliberately not the external six-header attestation.  The local
@@ -1250,8 +1250,11 @@ def classify_local_cli_ingress(*, host_contract, selected_manifest_sha256,
         return {"production_write_ingress_allowed": False,
                 "reason_code": "CLI_RUNTIME_ROOT_MISMATCH",
                 "generation_status": "NOT_READY"}
-    expected_executable = _path_key(
-        Path(selected_install_root) / contract["local_cli"]["interpreter"])
+    # The installation boundary separately proves the current PID is the
+    # selected controller-owned resident. This fact is never a request field.
+    interpreter = ("pythonw.exe" if resident_process_proven is True and not require_cli_launcher
+                   else contract["local_cli"]["interpreter"])
+    expected_executable = _path_key(Path(selected_install_root) / interpreter)
     if _path_key(executable) != expected_executable:
         return {"production_write_ingress_allowed": False,
                 "reason_code": "CLI_EXECUTABLE_IDENTITY_MISMATCH",
