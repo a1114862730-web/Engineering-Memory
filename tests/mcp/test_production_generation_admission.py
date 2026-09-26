@@ -273,3 +273,38 @@ def test_read_only_mcp_call_does_not_require_runtime_generation_contract(
         mcp, "emh_health", {"project_id": PROJECT})
 
     assert call.structuredContent["status"] == "OK"
+
+
+def test_resident_preflight_uses_controller_explicit_root(tmp_path, monkeypatch):
+    mcp, gateway = _server(tmp_path / "world")
+    explicit = tmp_path / "controller-root"
+    explicit.mkdir()
+    monkeypatch.setenv("EMH_CONTROL_ROOT", str(explicit))
+    observed = []
+
+    class ReadOnlyRootProbe:
+        def __init__(self, root=None):
+            observed.append(root)
+        def read(self):
+            return None
+
+    monkeypatch.setattr(installation, "Installation", ReadOnlyRootProbe)
+    monkeypatch.setattr(generations, "runtime_contract", lambda: None)
+    call = _call_tool(mcp, "emh_submit_engineering_receipt",
+                      {"receipt": _receipt("EXPLICIT-ROOT-PROBE")})
+    assert observed == [str(explicit)]
+    assert call.structuredContent["status"] == "PRODUCTION_GENERATION_NOT_CONVERGED"
+    assert gateway.write_loop.store.all() == []
+
+
+@pytest.mark.parametrize("bad_root", ["", "relative-root", "missing-absolute"])
+def test_invalid_explicit_root_cannot_fall_back(tmp_path, monkeypatch, bad_root):
+    mcp, gateway = _server(tmp_path / "world")
+    monkeypatch.setenv("EMH_CONTROL_ROOT", str(tmp_path / "absent")
+                       if bad_root == "missing-absolute" else bad_root)
+    before = _canonical_snapshot(tmp_path / "world")
+    call = _call_tool(mcp, "emh_submit_engineering_receipt",
+                      {"receipt": _receipt("INVALID-ROOT-PROBE")})
+    assert call.structuredContent["status"] == "CONTROL_ROOT_INVALID"
+    assert gateway.write_loop.store.all() == []
+    assert _canonical_snapshot(tmp_path / "world") == before

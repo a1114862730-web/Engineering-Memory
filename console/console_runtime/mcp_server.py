@@ -1697,7 +1697,16 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             def invoke(*args):
                 from .installation import (Installation, InstallationError, VERSION_V2,
                                            require_no_migration_intent)
-                manager = Installation()
+                # The controller and store admission already carry this exact
+                # root. Never compare the resident to a different default
+                # installation, or fall back from an invalid explicit root.
+                explicit_root = os.environ.get("EMH_CONTROL_ROOT")
+                if explicit_root is not None and (not explicit_root
+                        or not Path(explicit_root).is_absolute()
+                        or not Path(explicit_root).is_dir()):
+                    raise GatewayError("CONTROL_ROOT_INVALID",
+                                       "explicit resident control root is invalid")
+                manager = Installation(explicit_root)
                 record = manager.read()
                 try:
                     require_no_migration_intent(record)
