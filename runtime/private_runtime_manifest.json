@@ -50,6 +50,7 @@
     {"path": "console/console_runtime/legacy_tunnel_transport.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/local_connector_profiles.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/material_mainline.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/management_system_images.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/mcp_server.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/orchestrator.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/paths.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},

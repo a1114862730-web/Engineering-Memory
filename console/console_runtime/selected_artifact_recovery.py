@@ -569,7 +569,7 @@ def _builder_pth(root, listed):
         raise RecoveryContractError("RECOVERY_PRIVATE_LOADER_HOOK_REJECTED")
 
 
-def _loaded_origin_gate(root, selected):
+def _loaded_origin_gate(root, selected, *, management_manifest=None):
     """Child-only check of interpreter, Python modules and Windows images."""
     if (sys.flags.isolated != 1 or not sys.flags.dont_write_bytecode
             or Path(sys.executable).resolve() != root / "python.exe"
@@ -584,6 +584,10 @@ def _loaded_origin_gate(root, selected):
         origin = getattr(module, "__file__", None)
         if origin and not _inside(origin, root):
             raise RecoveryContractError("RECOVERY_MODULE_ORIGIN_INVALID")
+    if management_manifest is not None:
+        from .management_system_images import Admission
+        with Admission(root, management_manifest):
+            return
     try:
         import win32api
         import win32process
@@ -616,7 +620,8 @@ def _loaded_origin_gate(root, selected):
         raise RecoveryContractError("RECOVERY_IMAGE_ORIGIN_INVALID")
 
 
-def qualify_carrier(installation, record, card, *, child=True, allow_registered_worktree=False):
+def qualify_carrier(installation, record, card, *, child=True, allow_registered_worktree=False,
+                    management_images=False):
     """Externally pinned unselected carrier, strict application identity."""
     _exact(card, ("source_root", "source_commit", "source_tree", "archive_path",
                   "archive_sha256", "manifest_sha256", "descriptor_path",
@@ -666,7 +671,8 @@ def qualify_carrier(installation, record, card, *, child=True, allow_registered_
             (root / "runtime-manifest.json").read_bytes(), card["manifest_sha256"])
         _builder_pth(root, listed)
         if child:
-            _loaded_origin_gate(root, selected_root(installation, record["current"]))
+            _loaded_origin_gate(root, selected_root(installation, record["current"]),
+                management_manifest=card["manifest_sha256"] if management_images else None)
         identity = {
             "archive_sha256": card["archive_sha256"],
             "manifest_sha256": card["manifest_sha256"],

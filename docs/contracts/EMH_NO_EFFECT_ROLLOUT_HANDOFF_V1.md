@@ -82,3 +82,41 @@ Production readiness additionally requires the task card's qualified management
 carrier and packaged resident MCP end-to-end experiment, official full tests,
 exact build qualification and independent delta review. No test result or this
 document authorizes production activation or an additional machine reboot.
+
+## Management Windows image admission V1
+
+Forward Owner authority: `EMH-MANAGEMENT-CARRIER-SYSTEM-IMAGE-ADMISSION-AND-E2E-COMPLETION-1`.
+Only the verified no-effect management entry opts into
+`EMH_HANDOFF_WINDOWS_X64_IMAGES_V1`. Existing selected-artifact recovery callers
+retain their original loader gate; no request field or environment selects a
+profile. The private interpreter isolation, exact module origin, manifest and
+artifact closure remain prerequisites.
+
+The internal dependency description separates Python/Win32 support, Scheduler
+COM, host/network/security observations, WMI observations and native Windows
+signature verification. Each admitted module requires all of: its described
+purpose; an API-derived native x64 system location; no reparse or unsafe ACL;
+the final path and file identity observed through a retained read-only handle;
+AMD64 PE bytes; and successful native Windows Authenticode trust with a verified
+Microsoft Windows leaf signer. Only the five named WMI components use the exact
+`wbem` subdirectory. Other Windows paths and other signed Microsoft products do
+not qualify. Names alone never authorize an image.
+
+Signature verification consumes the pinned file handle. WinVerifyTrust success
+is exactly zero. When no embedded signature is available, native catalog lookup
+and member verification use that same handle and SHA256/SHA1 catalog algorithms;
+a failed or unknown verification is not replaced with a trust default. A bad
+embedded signature cannot fall through to catalog acceptance. There is no
+cross-operation signature cache, host trust store change or installed service.
+
+The admission scope pins OS file/ancestry handles until management ends. A
+bounded census fixed point includes the verifier's own native dependencies.
+Before every control write in that scope, repeat the complete image census,
+application closure verification and retained OS identity checks. Unknown new
+images fail before the atomic control writer. These are operation-admission
+checks after loading; they do not claim that rejected code never executed.
+
+Measured dependency provenance belongs to the execution evidence: actual import
+stages, PE import/delay-import edges, COM/WMI dynamic observation, exact file
+identities and native trust results. OS file hashes describe one host observation
+and are not added to the application's immutable manifest.

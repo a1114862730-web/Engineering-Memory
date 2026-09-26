@@ -4473,6 +4473,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if len(intended) > 128 * 1024:
             raise InstallationError("CONTROL_RECORD_TOO_LARGE")
         intended_sha = artifacts.digest_bytes(intended)
+        handoff.verify_execution_images()
         atomic_record(path, value, record_root=self.root,
                       control_write_capability=_CONTROL_RECORD_WRITE_CAPABILITY)
         written = path.read_bytes()

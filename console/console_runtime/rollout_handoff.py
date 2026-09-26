@@ -23,6 +23,7 @@ from . import windows_installation as windows
 VERSION = "EMH_NO_EFFECT_ROLLOUT_HANDOFF_V1"
 CARD_VERSION = "EMH_NO_EFFECT_ROLLOUT_HANDOFF_CARD_V1"
 _AUTHORITY = ContextVar("no_effect_handoff_authority", default=None)
+_IMAGES = ContextVar("no_effect_management_images", default=None)
 FIELDS = frozenset(("version", "status", "card_digest", "old_control_sha256",
     "old_revision", "old_current", "old_guard", "old_pending", "proof",
     "new_operation_id", "new_request_fingerprint", "target_artifact", "authorization_ref"))
@@ -110,7 +111,7 @@ def qualify(manager, record, card, *, child):
     from . import installation as i
     validate_card(card)
     identity = carrier.qualify_carrier(manager, record, card["carrier"],
-                                      child=child, allow_registered_worktree=True)
+                                      child=child, allow_registered_worktree=True, management_images=True)
     registry = i._roots(record["current"]).config_root
     binding = i.projects.validate_project_worktree(card["project_id"],
         working_dir=card["carrier"]["source_root"], run_dir_path=registry)
@@ -223,6 +224,11 @@ def transition(intent, before, after):
         expected = scope["prepared"]
     if expected != after:
         error("HANDOFF_MUTATION_OUTSIDE_AUTHORITY")
+
+
+def verify_execution_images():
+    if _IMAGES.get() is not None:
+        _IMAGES.get().check()
 
 
 def writer_proof(manager, before, after, intent):
@@ -370,7 +376,16 @@ def child_action(manager, path, digest):
     raw = Path(path).read_bytes()
     if artifacts.digest_bytes(raw) != digest:
         error("HANDOFF_CARD_CHANGED")
-    return execute(manager, json.loads(raw), digest)
+    card = json.loads(raw)
+    qualify(manager, manager.read(), card, child=True)
+    from .management_system_images import Admission
+    root = manager.root / "artifacts" / card["carrier"]["archive_sha256"]
+    with Admission(root, card["carrier"]["manifest_sha256"]) as admission:
+        scope = _IMAGES.set(admission)
+        try:
+            return execute(manager, card, digest)
+        finally:
+            _IMAGES.reset(scope)
 
 
 def launch(manager, path):
