@@ -1994,7 +1994,7 @@ def test_scheduler_suppression_identity_change_is_not_adopted(guard_control):
     assert calls == [("ISOLATED", "a" * 64, False)]
 
 
-@pytest.mark.parametrize("attack", ["none", "rollout", "stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout", "job-failure",
+@pytest.mark.parametrize("attack", ["none", "stop-lock-contention", "rollout", "stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout", "job-failure",
     "CRASH_BEFORE_SPAWN", "CRASH_AFTER_SPAWN_BEFORE_RUNTIME_RECORD",
     "CRASH_AFTER_RUNTIME_RECORD_BEFORE_RESUME", "CRASH_AFTER_RESUME_BEFORE_READY"])
 def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkeypatch, attack):
@@ -2054,6 +2054,13 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
                     "target": {**selected, "selection_id": "e" * 32} if attack == "real-timeout" else selected,
                     "stage": "intent", "retirement": {}}
                 plant(manager, pending)
+                if attack == "stop-lock-contention":
+                    # The request/resume process briefly owns this real lock after
+                    # publishing stop. The controller must wait, never force it.
+                    import threading
+                    held = install.WriterLock(str(manager.root))
+                    held.acquire()
+                    threading.Timer(0.25, held.release).start()
                 return False
             if timeout == 30000:
                 request = install.read_record(request_path)
@@ -2151,7 +2158,7 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
                 install.run_controller(manager, manager.read())
             assert events.count("spawn") == (0 if attack == "CRASH_BEFORE_SPAWN" else 1)
             return
-        if attack in ("none", "rollout"):
+        if attack in ("none", "stop-lock-contention", "rollout"):
             assert install.run_controller(manager, record) == 0
             assert not (manager.root / install.RUNTIME_RECORD_V2).exists()
             assert not (manager.root / install.LAUNCH_INTENT).exists()
@@ -2168,7 +2175,7 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
                     assert child_exited
                     assert manager.read()["current"] == selected
         assert events.count("spawn") == (0 if attack == "job-failure" else 1)
-        assert ("resume" in events) == (attack in ("none", "rollout", "stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout"))
+        assert ("resume" in events) == (attack in ("none", "stop-lock-contention", "rollout", "stop-consumed-still-alive", "abort-cleanup-unknown", "real-timeout"))
     finally:
         manager._runtime_owner.release()
 

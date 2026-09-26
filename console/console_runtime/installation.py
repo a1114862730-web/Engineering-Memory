@@ -6378,7 +6378,9 @@ def run_controller(manager, record):
             manager._retained_owner(manager._runtime_owner, manager._controller_identity)
             if manager.observe_v2(fresh)["status"] != "RUNNING":
                 raise InstallationError("CHILD_OWNERSHIP_NOT_PROVEN")
-            manager.block_writes(durable_begin=mark_durable_begin)
+            # request/resume may still hold the control lock after publishing this
+            # exact stop. Wait boundedly for its normal release; never break it.
+            manager.block_writes(lock_timeout=5, durable_begin=mark_durable_begin)
             request = {**identity, "operation_id": pending["id"], "request": "GRACEFUL_STOP"}
             validate_stop_request(request)
             atomic_record(_roots(application).runtime_root / "gateway-stop.request", request)
