@@ -19,7 +19,7 @@ from . import artifact_verification as artifacts
 VERSION = "EMH_HANDOFF_WINDOWS_X64_IMAGES_V1"
 # Product-maintained purposes, not generated from the current process census.
 GROUPS = {
-    "python_win32_core": "ntdll kernel32 kernelbase ucrtbase vcruntime140 vcruntime140_1 msvcrt msvcp140 msvcp_win advapi32 sechost bcrypt bcryptprimitives version user32 win32u gdi32 gdi32full imm32 shell32 shlwapi normaliz kernel.appcore userenv profapi powrprof wintypes setupapi cfgmgr32 ntmarta",
+    "python_win32_core": "ntdll kernel32 kernelbase ucrtbase vcruntime140 vcruntime140_1 msvcrt msvcp_win advapi32 sechost bcrypt bcryptprimitives version user32 win32u gdi32 gdi32full imm32 shell32 shlwapi kernel.appcore userenv profapi powrprof setupapi cfgmgr32 ntmarta",
     "scheduler_com": "ole32 oleaut32 combase clbcatq taskschd oleacc urlmon iertutil windows.storage uxtheme sxs rpcrt4",
     "host_network_security_observation": "ws2_32 iphlpapi mswsock secur32 sspicli ntdsapi netapi32 logoncli netutils srvcli sfc sfc_os",
     "wmi_process_observation": "xmllite shcore wbemcomn amsi",
@@ -258,14 +258,16 @@ class Admission:
     def check(self):
         manifest = artifacts.verify_directory(self.carrier,
             manifest_sha256=self.manifest_sha256, require_application_identity=True)
-        listed = {row["path"] for row in manifest["files"]}
+        # The closure verifier rejects case-colliding members. Windows module
+        # enumeration may capitalize an exact manifest member's DLL suffix.
+        listed = {row["path"].casefold() for row in manifest["files"]}
         # Verification itself may load native providers. Reach a bounded fixed
         # point before admission; new unknown modules deny, never self-enrol.
         for _ in range(4):
             before = loaded_images()
             for path in before:
                 if path.is_relative_to(self.carrier):
-                    if path.relative_to(self.carrier).as_posix() not in listed:
+                    if path.relative_to(self.carrier).as_posix().casefold() not in listed:
                         fail("MANAGEMENT_UNLISTED_APPLICATION_IMAGE")
                     continue
                 key = windows.path_key(path)

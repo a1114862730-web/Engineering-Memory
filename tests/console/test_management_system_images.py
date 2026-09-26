@@ -137,3 +137,15 @@ def test_unknown_census_refused(monkeypatch, tmp_path):
     with pytest.raises(w.WindowsInstallationError, match="CENSUS_UNKNOWN"):
         with a:
             pytest.fail("unknown census entered")
+
+
+def test_windows_module_casing_matches_verified_manifest(monkeypatch, tmp_path):
+    monkeypatch.setattr(m.artifacts, "verify_directory", lambda *_a, **_k:
+                        {"files": [{"path": "python3.dll"}]})
+    monkeypatch.setattr(m, "loaded_images", lambda: (tmp_path / "python3.DLL",))
+    with m.Admission(tmp_path, "a" * 64) as admission:
+        assert admission.check()["profile"] == m.VERSION
+
+
+def test_unproven_dependencies_are_not_enrolled():
+    assert not {"msvcp140.dll", "normaliz.dll", "wintypes.dll"} & set(m.DEPENDENCIES)
