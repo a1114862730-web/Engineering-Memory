@@ -5153,7 +5153,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 runtime = read_record(self.root / RUNTIME_RECORD_V2)
                 legacy = read_record(self.root / RUNTIME_RECORD)
                 intent = read_record(self.root / LAUNCH_INTENT)
-                if intent is not None and (runtime is None or not launch_matches(intent, runtime, record, self.root)):
+                retired_boot = handoff.cross_boot_retirement_proven(self, record)
+                if not retired_boot and intent is not None and (runtime is None or not launch_matches(intent, runtime, record, self.root)):
                     raise InstallationError("UNKNOWN_RESIDUE")
                 if runtime:
                     if (runtime.get("selection_id") != record["current"]["selection_id"]
@@ -5162,6 +5163,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                         raise InstallationError("RUNTIME_RECORD_INVALID")
                     for identity in (runtime["controller"], runtime["application"]):
                         validate_process(identity)
+                        if retired_boot:
+                            # FENCE binds these exact records to processes created
+                            # in an ended boot. Never inspect/retire a reused PID.
+                            continue
                         try:
                             with windows.ProcessHandle(identity["pid"]) as process:
                                 if process.identity() != identity or not process.exited():
@@ -5171,7 +5176,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     if legacy and legacy != {"version": VERSION, "selection_id": runtime["selection_id"],
                             "incarnation": runtime["incarnation"], "process": runtime["application"]}:
                         raise InstallationError("RUNTIME_RECORD_INVALID")
-                elif legacy:
+                elif legacy and not retired_boot:
                     raise InstallationError("LEGACY_RUNTIME_RETIREMENT_REQUIRED")
                 if record["guard"]["operation"] is not None:
                     from .candidate_store_maintenance import observe_store, replacement_effect

@@ -203,3 +203,186 @@ def test_unknown_audit_intent_refused(handoff_world):
     with pytest.raises(i.InstallationError,match='HANDOFF_EFFECT_UNKNOWN'):
         h.execute(manager,card,'b'*64)
     assert (manager.root/i.RECORD).read_bytes()==before
+
+
+OLD_BOOT = '20260926052347.500000+480'
+NEW_BOOT = '20260926113114.500000+480'
+
+
+@pytest.fixture
+def reboot_world(handoff_world, monkeypatch):
+    world,card = handoff_world
+    manager,*_ = world
+    record = manager.read()
+    record['pending']['retirement']['boot_after'] = OLD_BOOT
+    plant(manager, record)
+    card['old_control_sha256'] = i.artifacts.digest_file(manager.root/i.RECORD)
+    monkeypatch.setattr(i.windows, 'boot_identity', lambda: NEW_BOOT)
+    observe = manager.scheduler.observe
+    gateway = record['guard']['generation']['tasks']['gateway']
+    def stopped(name):
+        row = observe(name)
+        if name == gateway['name']:
+            row = dict(row, identity=gateway['identity'], state=3, instances=[])
+        return row
+    monkeypatch.setattr(manager.scheduler, 'observe', stopped)
+    target_manifest(manager, monkeypatch)
+    return world,card
+
+
+def stale_runtime(manager):
+    record = manager.read()
+    inc = 'a'*32
+    from datetime import datetime, timezone
+    delta = h.boot_time(OLD_BOOT) - datetime(1601,1,1,tzinfo=timezone.utc)
+    stamp = (delta.days*86400+delta.seconds)*10000000+delta.microseconds*10+10000000
+    def process(pid, selection):
+        return dict(pid=pid, creation_time=stamp, owner_sid=record['owner_sid'],
+                    executable=str(Path(selection['roots']['install_root'])/'pythonw.exe'))
+    owner = process(9999001, record['guard']['controller'])
+    child = process(9999002, record['current'])
+    runtime = dict(version=i.VERSION_V2, controller=owner, application=child, incarnation=inc,
+        control_root=str(manager.root), selection_id=record['current']['selection_id'],
+        launch_control_revision=record['guard']['revision'],
+        controller_artifact=record['guard']['controller']['artifact'],
+        application_artifact=record['current']['artifact'])
+    intent = dict(operation_id=record['pending']['id'], selection_id=runtime['selection_id'],
+        application_artifact=runtime['application_artifact'], launch_incarnation=inc,
+        expected_child_spec=i.child_launch_spec(record['current'],manager.root,inc),
+        controller_identity=owner,control_revision=runtime['launch_control_revision'],status='LAUNCH_COMPLETE')
+    values = {i.RUNTIME_RECORD_V2:runtime, i.LAUNCH_INTENT:intent,
+        i.RUNTIME_RECORD:dict(version=i.VERSION,selection_id=runtime['selection_id'],incarnation=inc,process=child)}
+    for name,value in values.items():i.atomic_record(manager.root/name,value)
+    return values
+
+
+def test_cross_boot_absence_is_durable_not_success(reboot_world):
+    world,card = reboot_world;manager,path,*_=world
+    assert h.execute(manager,card,'b'*64)['status']=='HANDOFF_PREPARED'
+    record=manager.read(); marker=record['rollout_handoff']
+    assert marker['version']==h.CROSS_BOOT_VERSION
+    assert marker['proof']['old_boot']==OLD_BOOT
+    assert marker['proof']['boot']==NEW_BOOT
+    assert marker['proof']['termination']=='OLD_BOOT_ENDED_WITH_NO_EFFECT'
+    assert marker['old_pending']['retirement']['first_write']['bound_attempt_id'] is None
+    assert record['guard']['mode']=='WRITE_BLOCKED'
+    assert record['pending']['id']!=marker['old_pending']['id']
+    assert path.read_bytes()==b''
+    with pytest.raises(i.InstallationError):i.candidate_mutation_context(path)
+    assert h.execute(manager,card,'b'*64)['mutation_performed'] is False
+
+
+@pytest.mark.parametrize('attack', ['unknown_boot','earlier_boot','active_task','listener',
+    'owner_lock','attempt','store','unknown_audit','stale_owner','stale_executable','new_boot_process'])
+def test_cross_boot_never_substitutes_for_absence(reboot_world,monkeypatch,attack):
+    world,card=reboot_world;manager,path,*_=world
+    lock=None
+    if attack=='unknown_boot':monkeypatch.setattr(i.windows,'boot_identity',lambda:'unknown')
+    elif attack=='earlier_boot':monkeypatch.setattr(i.windows,'boot_identity',lambda:'20260925000000.000000+480')
+    elif attack=='active_task':
+        original=manager.scheduler.observe
+        monkeypatch.setattr(manager.scheduler,'observe',lambda name:dict(original(name),state=4))
+    elif attack=='listener':monkeypatch.setattr(i.windows,'listener_pids',lambda p:[9876])
+    elif attack=='owner_lock':
+        lock=i.WriterLock(str(manager.root/'runtime-owner'));lock.acquire()
+    elif attack=='attempt':
+        r=manager.read();r['pending']['retirement']['first_write']['bound_attempt_id']='started'
+        plant(manager,r);card['old_control_sha256']=i.artifacts.digest_file(manager.root/i.RECORD)
+    elif attack=='store':path.write_bytes(b'unknown effect')
+    elif attack=='unknown_audit':
+        from console_runtime.audit import GatewayAudit
+        old,_=h.receipt_binding(card['old_receipt'])
+        GatewayAudit(i._roots(manager.read()['current']).runtime_root).begin(action='receipt.submit',
+            project={},scope={},input_reference='receipt:'+old['receipt_id'],policy={},canonical_before={})
+    else:
+        values=stale_runtime(manager); runtime=values[i.RUNTIME_RECORD_V2]
+        if attack=='stale_owner':runtime['application']['owner_sid']='unbound-owner'
+        elif attack=='stale_executable':runtime['application']['executable']=str(manager.root/'wrong.exe')
+        else:runtime['application']['creation_time']+=86400*10000000
+        # Keep the relationship coherent so the identity/time check is attacked.
+        values[i.RUNTIME_RECORD]['process']=runtime['application']
+        for name,value in values.items():i.atomic_record(manager.root/name,value)
+    before=(manager.root/i.RECORD).read_bytes()
+    try:
+        with pytest.raises(i.InstallationError):h.execute(manager,card,'b'*64)
+    finally:
+        if lock:lock.release()
+    assert (manager.root/i.RECORD).read_bytes()==before
+
+
+@pytest.mark.parametrize('edge',['before_fence','after_fence','before_prepare','after_prepare'])
+def test_cross_boot_interruption_is_resumable(reboot_world,monkeypatch,edge):
+    world,card=reboot_world;manager,*_=world
+    original=manager.save
+    def interrupted(value,*,intent,**kwargs):
+        boundary='fence' if intent==i.WriteIntent.V2_NO_EFFECT_HANDOFF_FENCE else 'prepare'
+        if edge=='before_'+boundary:raise RuntimeError('INTERRUPT')
+        result=original(value,intent=intent,**kwargs)
+        if edge=='after_'+boundary:raise RuntimeError('INTERRUPT')
+        return result
+    monkeypatch.setattr(manager,'save',interrupted)
+    with pytest.raises(RuntimeError,match='INTERRUPT'):h.execute(manager,card,'b'*64)
+    monkeypatch.setattr(manager,'save',original)
+    assert h.execute(manager,card,'b'*64)['status'] in ('HANDOFF_PREPARED','HANDOFF_ALREADY_PREPARED')
+    assert manager.read()['guard']['mode']=='WRITE_BLOCKED'
+
+
+def test_fenced_stale_records_allow_partial_retirement_not_replacement(reboot_world,monkeypatch):
+    world,card=reboot_world;manager,*_=world
+    values=stale_runtime(manager)
+    monkeypatch.setattr(h,'retire_old',lambda *a:(_ for _ in ()).throw(RuntimeError('AFTER_FENCE')))
+    with pytest.raises(RuntimeError,match='AFTER_FENCE'):h.execute(manager,card,'b'*64)
+    record=manager.read()
+    # Reused PIDs are never queried by the ended-boot proof.
+    monkeypatch.setattr(i.windows,'ProcessHandle',lambda *a,**k:pytest.fail('PID reuse queried'))
+    assert h.cross_boot_retirement_proven(manager,record)
+    (manager.root/i.RUNTIME_RECORD).unlink()
+    assert h.cross_boot_retirement_proven(manager,record)
+    (manager.root/i.RUNTIME_RECORD_V2).unlink()
+    assert h.cross_boot_retirement_proven(manager,record)
+    values[i.LAUNCH_INTENT]['operation_id']='c'*32
+    i.atomic_record(manager.root/i.LAUNCH_INTENT,values[i.LAUNCH_INTENT])
+    with pytest.raises(i.InstallationError,match='IDENTITY_CHANGED'):
+        h.cross_boot_retirement_proven(manager,record)
+
+
+def test_second_boot_during_fenced_resume_refused(reboot_world,monkeypatch):
+    world,card=reboot_world;manager,*_=world
+    monkeypatch.setattr(h,'retire_old',lambda *a:(_ for _ in ()).throw(RuntimeError('AFTER_FENCE')))
+    with pytest.raises(RuntimeError):h.execute(manager,card,'b'*64)
+    monkeypatch.setattr(h,'retire_old',lambda *a:None)
+    monkeypatch.setattr(i.windows,'boot_identity',lambda:'20260927000000.000000+480')
+    before=(manager.root/i.RECORD).read_bytes()
+    with pytest.raises(i.InstallationError,match='HANDOFF_BOOT_CHANGED'):h.execute(manager,card,'b'*64)
+    assert (manager.root/i.RECORD).read_bytes()==before
+
+@pytest.mark.parametrize('spelling', ['SYSTEMROOT','SystemRoot','systemroot'])
+def test_launcher_native_system_path_not_environment_claim(tmp_path,monkeypatch,spelling):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from console_runtime import management_system_images as images
+    source=ROOT
+    monkeypatch.setattr(h.carrier,'_clean_source',lambda *a,**kw:source)
+    monkeypatch.setattr(h.sys,'executable',str(source/'.venv/Scripts/python.exe'))
+    monkeypatch.setattr(h,'qualify',lambda *a,**kw:None)
+    monkeypatch.setattr(h.shutil,'which',lambda name:str(tmp_path/'trusted-git/git.exe'))
+    monkeypatch.setattr(h.windows,'path_guard',lambda p:nullcontext())
+    monkeypatch.setattr(h.windows,'dependency_file_guard',lambda p:nullcontext())
+    native=tmp_path/'native-system'
+    monkeypatch.setattr(images,'system_directory',lambda:native)
+    monkeypatch.setattr(h.os,'environ',{spelling:'UNTRUSTED_CALLER_VALUE','REAL_HOST_FIELD':'preserve',
+                                      'PYTHONPATH':'must-not-inherit','PATH':'untrusted'})
+    card=tmp_path/'card.json';card.write_text(json.dumps({'carrier':{'archive_sha256':'d'*64}}))
+    manager=SimpleNamespace(root=tmp_path,read=lambda:{})
+    seen={}
+    def child(argv,**kwargs):
+        seen.update(argv=argv,**kwargs)
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(h.subprocess,'run',child)
+    assert h.launch(manager,card)==0
+    assert seen['env'][spelling]=='UNTRUSTED_CALLER_VALUE'
+    assert seen['env']['REAL_HOST_FIELD']=='preserve'
+    assert seen['env']['PATH']==str(tmp_path/'trusted-git')+h.os.pathsep+str(native)
+    assert 'PYTHONPATH' not in seen['env']
+    assert seen['argv'][1:3]==['-I','-B']
+    assert seen['argv'][-1]==i.artifacts.digest_file(card)

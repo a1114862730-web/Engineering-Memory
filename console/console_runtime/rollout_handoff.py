@@ -7,6 +7,9 @@ Host retirement is outside control/store locks. Neither edge grants data writes.
 import copy
 import json
 import os
+import re
+from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,14 +24,17 @@ from . import selected_artifact_recovery as carrier
 from . import windows_installation as windows
 
 VERSION = "EMH_NO_EFFECT_ROLLOUT_HANDOFF_V1"
+CROSS_BOOT_VERSION = "EMH_NO_EFFECT_ROLLOUT_HANDOFF_V2"
 CARD_VERSION = "EMH_NO_EFFECT_ROLLOUT_HANDOFF_CARD_V1"
 _AUTHORITY = ContextVar("no_effect_handoff_authority", default=None)
 _IMAGES = ContextVar("no_effect_management_images", default=None)
+_BOOT_OWNER = ContextVar("no_effect_retired_boot_owner", default=None)
 FIELDS = frozenset(("version", "status", "card_digest", "old_control_sha256",
     "old_revision", "old_current", "old_guard", "old_pending", "proof",
     "new_operation_id", "new_request_fingerprint", "target_artifact", "authorization_ref"))
 PROOF_FIELDS = frozenset(("status", "store_token", "canonical_revision", "receipt_id",
     "request_fingerprint", "audit_sha256", "audit_bytes", "boot", "generation_id"))
+CROSS_BOOT_FIELDS = PROOF_FIELDS | {"old_boot", "termination", "runtime_records"}
 
 
 def error(code):
@@ -48,7 +54,8 @@ def validate(value):
             or not isinstance(value["old_pending"], dict)
             or not isinstance(value["old_guard"], dict)
             or not isinstance(value["proof"], dict)
-            or value["version"] != VERSION or value["status"] not in ("FENCED", "PREPARED")
+            or value["version"] not in (VERSION, CROSS_BOOT_VERSION)
+            or value["status"] not in ("FENCED", "PREPARED")
             or not artifacts.valid_digest(value["card_digest"])
             or not artifacts.valid_digest(value["old_control_sha256"])
             or not artifacts.valid_digest(value["new_request_fingerprint"])
@@ -63,14 +70,16 @@ def validate(value):
                       "guard":value["old_guard"]})
     proof = value["proof"]
     permit = value["old_pending"]["retirement"]["first_write"]
-    if (set(proof) != PROOF_FIELDS or type(proof["audit_bytes"]) is not int
+    cross_boot = value["version"] == CROSS_BOOT_VERSION
+    if (set(proof) != (CROSS_BOOT_FIELDS if cross_boot else PROOF_FIELDS)
+            or type(proof["audit_bytes"]) is not int
             or proof["audit_bytes"] < 0
             or any(not artifacts.valid_digest(proof[key]) for key in
                    ("audit_sha256","request_fingerprint","generation_id"))
             or proof["store_token"] != permit["before_store_token"]
             or proof["request_fingerprint"] != permit["expected_request_fingerprint"]
             or proof["generation_id"] != value["old_guard"]["generation"]["generation_id"]
-            or proof["boot"] != value["old_pending"]["retirement"]["boot_after"]
+            or (not cross_boot and proof["boot"] != value["old_pending"]["retirement"]["boot_after"])
             or not isinstance(proof["receipt_id"], str) or not proof["receipt_id"].startswith("EFR-")
             or not isinstance(proof["canonical_revision"], str)
             or not proof["canonical_revision"].startswith("journal:")
@@ -78,6 +87,15 @@ def validate(value):
             or set(value["target_artifact"]) != {"archive_sha256","manifest_sha256"}
             or not all(artifacts.valid_digest(item) for item in value["target_artifact"].values())):
         error("HANDOFF_RECORD_INVALID")
+    if cross_boot:
+        if (proof["old_boot"] != value["old_pending"]["retirement"]["boot_after"]
+                or proof["termination"] != "OLD_BOOT_ENDED_WITH_NO_EFFECT"
+                or not isinstance(proof["runtime_records"], dict)
+                or set(proof["runtime_records"]) != {i.RUNTIME_RECORD, i.RUNTIME_RECORD_V2, i.LAUNCH_INTENT}
+                or any(x is not None and not artifacts.valid_digest(x)
+                       for x in proof["runtime_records"].values())):
+            error("HANDOFF_RECORD_INVALID")
+        require_later_boot(proof["old_boot"], proof["boot"])
     if (value["old_revision"] != value["old_guard"]["revision"]
             or value["old_pending"]["stage"] != "first_write_admission_open"
             or value["old_pending"]["retirement"]["first_write"]["bound_attempt_id"] is not None
@@ -120,6 +138,124 @@ def qualify(manager, record, card, *, child):
     return identity
 
 
+def boot_time(value):
+    """Parse the exact Windows CIM boot identity; unknown formats fail closed."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d{14}\.\d{6}[+-]\d{3}", value):
+        error("HANDOFF_BOOT_IDENTITY_UNKNOWN")
+    try:
+        offset = int(value[22:]) * (1 if value[21] == "+" else -1)
+        return datetime.strptime(value[:21], "%Y%m%d%H%M%S.%f").replace(
+            tzinfo=timezone(timedelta(minutes=offset))).astimezone(timezone.utc)
+    except ValueError:
+        error("HANDOFF_BOOT_IDENTITY_UNKNOWN")
+
+
+def require_later_boot(old, current):
+    if boot_time(current) <= boot_time(old):
+        error("HANDOFF_OLD_BOOT_TERMINATION_UNPROVEN")
+
+
+@contextmanager
+def boot_owner_exclusion(manager, record):
+    """Hold the existing runtime-owner lock across a cross-boot control write."""
+    from . import installation as i
+    h = record.get("rollout_handoff")
+    pending = h["old_pending"] if h else record["pending"]
+    old = pending["retirement"].get("boot_after")
+    current = windows.boot_identity()
+    if old == current:
+        yield
+        return
+    require_later_boot(old, current)
+    lock = i.WriterLock(str(manager.root / "runtime-owner"))
+    try:
+        lock.acquire()
+    except i.WriterAlreadyActiveError as exc:
+        raise i.InstallationError("RUNTIME_OWNER_STILL_ACTIVE") from exc
+    token = _BOOT_OWNER.set(manager)
+    try:
+        yield
+    finally:
+        _BOOT_OWNER.reset(token)
+        lock.release()
+
+
+def retired_runtime_records(manager, record, old_boot, current_boot):
+    """Bind stale records to the old selection and prove their processes predate boot.
+
+    PID reuse never authorizes touching the new process. Runtime records are only
+    removed later by recover_control under its existing ownership/identity gates.
+    """
+    from . import installation as i
+    require_later_boot(old_boot, current_boot)
+    task_binding = record["guard"]["generation"]["tasks"]["gateway"]
+    task = manager.scheduler.observe(task_binding["name"])
+    if (not task or task["identity"] != task_binding["identity"]
+            or task.get("instances") or task.get("state") in (2, 4)
+            or windows.listener_pids(record["current"]["port"])):
+        error("HANDOFF_CURRENT_BOOT_RUNTIME_PRESENT")
+    values = {name:i.read_record(manager.root/name)
+              for name in (i.RUNTIME_RECORD, i.RUNTIME_RECORD_V2, i.LAUNCH_INTENT)}
+    # Host FILETIME integers exceed the Canonical JCS safe-number domain.
+    # Use the existing host-contract encoding; never round process identities.
+    digests = {name:None if value is None else i.generations.contract_sha256(value)
+               for name,value in values.items()}
+    sealed = record.get("rollout_handoff")
+    if sealed and sealed["version"] == CROSS_BOOT_VERSION:
+        # Recovery can be interrupted between exact file removals. Every
+        # surviving file must still match the coherent set sealed before FENCE.
+        expected = sealed["proof"]["runtime_records"]
+        if any(value is not None and value != expected[name] for name,value in digests.items()):
+            error("HANDOFF_STALE_RUNTIME_IDENTITY_CHANGED")
+        return digests
+    runtime, legacy, intent = values[i.RUNTIME_RECORD_V2], values[i.RUNTIME_RECORD], values[i.LAUNCH_INTENT]
+    if any(v is not None for v in values.values()):
+        if (not isinstance(runtime, dict) or not isinstance(legacy, dict) or not isinstance(intent, dict)
+                or set(runtime) != {"version", "controller", "application", "incarnation", "control_root",
+                    "selection_id", "launch_control_revision", "controller_artifact", "application_artifact"}
+                or runtime.get("version") != i.VERSION_V2
+                or not i._identifier(runtime.get("incarnation"))
+                or runtime.get("control_root") != str(manager.root)
+                or runtime.get("selection_id") != record["current"]["selection_id"]
+                or runtime.get("controller_artifact") != record["guard"]["controller"]["artifact"]
+                or runtime.get("application_artifact") != record["current"]["artifact"]
+                or not i.launch_matches(intent, runtime, record, manager.root)):
+            error("HANDOFF_STALE_RUNTIME_IDENTITY_UNKNOWN")
+        i.validate_runtime(legacy)
+        if legacy != {"version":i.VERSION,"selection_id":runtime["selection_id"],
+                      "incarnation":runtime["incarnation"],"process":runtime["application"]}:
+            error("HANDOFF_STALE_RUNTIME_IDENTITY_UNKNOWN")
+        epoch = datetime(1601, 1, 1, tzinfo=timezone.utc)
+        def filetime(boot):
+            delta = boot_time(boot) - epoch
+            return (delta.days * 86400 + delta.seconds) * 10000000 + delta.microseconds * 10
+        lower, upper = filetime(old_boot), filetime(current_boot)
+        for process, selection in ((runtime["controller"], record["guard"]["controller"]),
+                                   (runtime["application"], record["current"])):
+            i.validate_process(process)
+            if (process["owner_sid"] != record["owner_sid"]
+                    or windows.path_key(process["executable"]) != windows.path_key(
+                        Path(selection["roots"]["install_root"]) / "pythonw.exe")):
+                error("HANDOFF_STALE_RUNTIME_IDENTITY_UNKNOWN")
+            if not lower <= process["creation_time"] < upper:
+                error("HANDOFF_STALE_PROCESS_BOOT_UNPROVEN")
+    return digests
+
+
+def cross_boot_retirement_proven(manager, record):
+    """recover_control may retire only the exact stale records sealed by FENCE."""
+    h = record.get("rollout_handoff")
+    if (not h or h["version"] != CROSS_BOOT_VERSION or h["status"] != "FENCED"
+            or not record.get("pending") or record["pending"]["id"] != h["old_pending"]["id"]):
+        return False
+    validate(h)
+    proof = h["proof"]
+    if windows.boot_identity() != proof["boot"]:
+        error("HANDOFF_BOOT_CHANGED")
+    retired_runtime_records(manager, record, proof["old_boot"], proof["boot"])
+    return True
+
+
 def prove_no_effect(manager, record, card):
     """No boolean alone proves absence; require stable physical and journal facts."""
     from . import installation as i
@@ -147,8 +283,20 @@ def prove_no_effect(manager, record, card):
     if candidates.by_receipt_id(old["receipt_id"]):
         error("HANDOFF_EFFECT_PRESENT")
     roots = i._roots(record["current"])
-    if windows.boot_identity() != pending["retirement"].get("boot_after"):
+    boot = windows.boot_identity()
+    old_boot = pending["retirement"].get("boot_after")
+    cross = {}
+    if historical and boot != historical["proof"]["boot"]:
         error("HANDOFF_BOOT_CHANGED")
+    if boot != old_boot:
+        if _BOOT_OWNER.get() is not manager:
+            error("HANDOFF_RETIRED_BOOT_OWNER_LEASE_REQUIRED")
+        records = retired_runtime_records(manager, record, old_boot, boot)
+        if historical:
+            previous_records = historical["proof"].get("runtime_records")
+            records = previous_records
+        cross = {"old_boot":old_boot, "termination":"OLD_BOOT_ENDED_WITH_NO_EFFECT",
+                 "runtime_records":records}
     canonical = roots.data_root / "canonical-main"
     with CanonicalSession(str(canonical)) as session:
         session.require_current_projection()
@@ -187,12 +335,14 @@ def prove_no_effect(manager, record, card):
                 error("HANDOFF_EFFECT_UNKNOWN")
     if i.first_write_token(path) != token:
         error("HANDOFF_EFFECT_UNKNOWN")
+    if windows.boot_identity() != boot:
+        error("HANDOFF_BOOT_CHANGED")
     return {"status": "NO_EFFECT_PROVEN", "store_token": token,
         "canonical_revision": revision, "receipt_id": old["receipt_id"],
         "request_fingerprint": fingerprint,
         "audit_sha256": historical["proof"]["audit_sha256"] if historical else artifacts.digest_bytes(raw_audit),
         "audit_bytes": historical["proof"]["audit_bytes"] if historical else len(raw_audit),
-        "boot": windows.boot_identity(), "generation_id": record["guard"]["generation"]["generation_id"]}
+        "boot": boot, "generation_id": record["guard"]["generation"]["generation_id"], **cross}
 
 
 def transition(intent, before, after):
@@ -270,7 +420,8 @@ def prepared_image(manager, record, card):
     h = record["rollout_handoff"]
     if windows.boot_identity() != h["proof"]["boot"]:
         error("HANDOFF_BOOT_CHANGED")
-    manager._assert_no_runtime_owner()
+    if _BOOT_OWNER.get() is not manager:
+        manager._assert_no_runtime_owner()
     if any(i.read_record(manager.root / n) is not None for n in (i.RUNTIME_RECORD, i.RUNTIME_RECORD_V2, i.LAUNCH_INTENT)):
         error("HANDOFF_RUNTIME_RESIDUE")
     if any(windows.listener_pids(p) for p in (8787, record["current"]["port"])):
@@ -328,16 +479,18 @@ def execute(manager, card, card_digest):
                 if (record["guard"]["revision"] != card["old_revision"]
                         or artifacts.digest_file(manager.root/i.RECORD) != card["old_control_sha256"]
                         or record["guard"]["mode"] != "V2_WRITABLE"
-                        or record["pending"]["id"] != card["old_operation_id"]
-                        or manager.observe_v2(record)["status"] != "RUNNING"):
+                        or record["pending"]["id"] != card["old_operation_id"]):
                     error("HANDOFF_OLD_BINDING_CHANGED")
-                with manager.store_exclusive(record, first_write=True) as lock:
+                if (windows.boot_identity() == record["pending"]["retirement"].get("boot_after")
+                        and manager.observe_v2(record)["status"] != "RUNNING"):
+                    error("HANDOFF_OLD_BINDING_CHANGED")
+                with boot_owner_exclusion(manager, record), manager.store_exclusive(record, first_write=True) as lock:
                     token = finalization._STORE.set(lock)
                     auth = _AUTHORITY.set({"manager":manager,"card":card,"prepared":None})
                     try:
                         proof = prove_no_effect(manager, record, card)
                         proposed = copy.deepcopy(record)
-                        proposed["rollout_handoff"] = {"version": VERSION, "status":"FENCED",
+                        proposed["rollout_handoff"] = {"version": CROSS_BOOT_VERSION if "old_boot" in proof else VERSION, "status":"FENCED",
                             "card_digest":card_digest,"old_control_sha256":card["old_control_sha256"],
                             "old_revision":card["old_revision"],"old_current":copy.deepcopy(record["current"]),
                             "old_guard":copy.deepcopy(record["guard"]),"old_pending":copy.deepcopy(record["pending"]),
@@ -357,7 +510,7 @@ def execute(manager, card, card_digest):
             record = manager.read()
             if record["rollout_handoff"]["card_digest"] != card_digest:
                 error("HANDOFF_REPLAY_BINDING_CHANGED")
-            with manager.store_exclusive(record) as lock:
+            with boot_owner_exclusion(manager, record), manager.store_exclusive(record) as lock:
                 token = finalization._STORE.set(lock)
                 try:
                     proposed = prepared_image(manager, record, card)
@@ -389,6 +542,7 @@ def child_action(manager, path, digest):
 
 
 def launch(manager, path):
+    from .management_system_images import system_directory
     raw = Path(path).read_bytes(); card = json.loads(raw)
     source = carrier._clean_source(card["carrier"], require_master=False)
     if (Path(__file__).resolve() != source/"console"/"console_runtime"/"rollout_handoff.py"
@@ -404,7 +558,9 @@ def launch(manager, path):
     # to repeat source qualification. Do not inherit arbitrary PATH entries.
     with windows.path_guard(root), windows.dependency_file_guard(Path(git_command).resolve()):
         env = {k:v for k,v in os.environ.items() if not k.upper().startswith("PYTHON")}
-        env["PATH"] = str(git_root) + os.pathsep + str(Path(env["SystemRoot"])/"System32")
+        # Native Windows identity, never a case-sensitive copied environment key
+        # or a caller-supplied system-root value.
+        env["PATH"] = str(git_root) + os.pathsep + str(system_directory())
         return subprocess.run([str(root/"python.exe"),"-I","-B",str(root/"console"/"emh.py"),
             "installation","no-effect-rollout-handoff","--control-root",str(manager.root),
             "--execution-card",str(Path(path).resolve()),"--card-sha256",artifacts.digest_bytes(raw)],

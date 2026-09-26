@@ -511,18 +511,20 @@ def dependency_file_guard(path):
     handle = None
     with path_guard(path.parent):
         try:
-            handle = win32file.CreateFile(
-                str(path), 0x80000000, 0x1, None, 3,
-                0x80 | 0x00200000, None)
-            assert_regular(path)
-            for item in path_chain(path):
-                assert_acl(item, ancestor=item != path)
+            try:
+                handle = win32file.CreateFile(
+                    str(path), 0x80000000, 0x1, None, 3,
+                    0x80 | 0x00200000, None)
+                assert_regular(path)
+                for item in path_chain(path):
+                    assert_acl(item, ancestor=item != path)
+            except WindowsInstallationError:
+                raise
+            except Exception as exc:
+                raise WindowsInstallationError(
+                    "DEPENDENCY_FILE_GUARD_UNAVAILABLE") from exc
+            # Exceptions from the guarded caller are not guard setup failures.
             yield handle
-        except WindowsInstallationError:
-            raise
-        except Exception as exc:
-            raise WindowsInstallationError(
-                "DEPENDENCY_FILE_GUARD_UNAVAILABLE") from exc
         finally:
             if handle is not None:
                 handle.Close()

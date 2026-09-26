@@ -83,6 +83,47 @@ carrier and packaged resident MCP end-to-end experiment, official full tests,
 exact build qualification and independent delta review. No test result or this
 document authorizes production activation or an additional machine reboot.
 
+## Ended-boot no-effect extension V2
+
+Forward development authority:
+`EMH-LAUNCHER-AND-FORCED-REBOOT-NO-EFFECT-HANDOFF-CORRECTION-1`.
+This adds an ended-boot case to the existing two transitions, not another writer
+or a success state. Same-boot handoffs retain V1. Cross-boot handoffs persist
+`EMH_NO_EFFECT_ROLLOUT_HANDOFF_V2` in the existing control record. The proof adds
+`old_boot`, `termination=OLD_BOOT_ENDED_WITH_NO_EFFECT`, and `runtime_records`.
+The last member binds the three runtime-record digests (or explicit absence)
+using the existing host-contract encoding, preserving integer FILETIME values.
+
+Both boot identities must be complete Windows CIM timestamps; the observed boot
+must be strictly later. Unknown, equal-on-the-cross-boot-path or reversed times
+do not establish termination. No reported reboot reason participates in admission.
+The runtime-owner lock is held under the control lock through FENCE and PREPARE,
+before CandidateStore admission. An active owner, current gateway task instance
+or listener refuses FENCE. A stale runtime set must be internally consistent,
+bound to the old control/selection/artifacts, exact owner and executable paths,
+with both process creation times inside the ended boot interval. No old PID is
+used to stop or claim a current process; this prevents PID reuse confusion.
+
+All original durable absence checks still run under the request lifetime and
+store locks. Boot change does not substitute for the unused permit, physical
+store token, absent Candidate, unchanged Canonical/checkpoint or safe audit.
+The proof is recomputed by the official control writer before each transition.
+Task retirement and control recovery still use their existing identity checks.
+
+After FENCE, control recovery may remove only runtime records matching the sealed
+set. An interrupted partial removal can resume with matching surviving records;
+new or changed records refuse. A second boot during this operation refuses the
+existing card. PREPARED does not grant permission, alter the old operation history
+or reuse its request. Once PREPARED, the ended-boot exception cannot be borrowed
+for later control recovery of the replacement operation. Old permit, request,
+finally and finalization evidence remain revoked by the existing operation gates.
+
+The source launcher retains real host environment entries but obtains its narrow
+system PATH from the native Windows system-directory API. Environment key casing
+and caller-supplied SystemRoot values cannot choose a trusted system location.
+Dependency-file guard setup exceptions remain guard failures; caller exceptions
+after successful guard entry propagate unchanged while the file handle closes.
+
 ## Management Windows image admission V1
 
 Forward Owner authority: `EMH-MANAGEMENT-CARRIER-SYSTEM-IMAGE-ADMISSION-AND-E2E-COMPLETION-1`.
