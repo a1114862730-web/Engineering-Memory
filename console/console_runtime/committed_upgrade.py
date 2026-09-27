@@ -932,21 +932,26 @@ def status(manager, card):
 
 def resume(manager, card):
     from . import installation as i
+    mutation_performed = False
     record = manager.read()
     if bridge(record, card):
         retire_and_bind(manager, card)
+        mutation_performed = True
     record = manager.read()
     u = validate(record)
     if u["card"] != card:
         error("UPGRADE_CARD_CHANGED")
     if u["stage"] == "TARGET_BOUND":
         migrate_tasks(manager, card)
+        mutation_performed = True
     record = manager.read()
     u = record["upgrade"]
     if u["stage"] == "REVOKED" or (u["stage"] == "COMPLETE" and (
             record.get("restart_policy") is not None or record["guard"]["mode"] != "V2_WRITABLE"
             or record["pending"] is not None or manager.observe_v2(record)["status"] == "RUNNING")):
-        return status(manager, card)
+        result = status(manager, card)
+        result["mutation_performed"] = mutation_performed
+        return result
     with authority(manager, card), manager.locked(timeout=10):
         record = manager.read()
         u = validate(record)
@@ -1003,7 +1008,10 @@ def resume(manager, card):
                 after["pending"] = pending_for(after["upgrade"])
                 after["guard"]["mode"] = "V2_WRITABLE"
                 commit(manager, after, INTENTS[13])
-    return status(manager, card)
+    result = status(manager, card)
+    # The active path has invoked the Scheduler/control transition writers.
+    result["mutation_performed"] = True
+    return result
 
 
 def qualify(manager, card, *, child):
@@ -1068,11 +1076,15 @@ def child_action(manager, path, raw_digest, action):
                 return status(manager, card)
             if action == "upgrade-finalize":
                 return finalize(manager, card)
+            reserved = False
             if action == "upgrade-apply":
                 record = manager.read()
                 if not bridge(record, card) and not record.get("upgrade"):
                     reserve(manager, card)
-            return resume(manager, card)
+                    reserved = True
+            result = resume(manager, card)
+            result["mutation_performed"] = reserved or result["mutation_performed"]
+            return result
         finally:
             handoff._IMAGES.reset(token)
 

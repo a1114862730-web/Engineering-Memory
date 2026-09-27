@@ -404,7 +404,7 @@ def test_zero_effect_request_resumes_same_operation_and_real_receipt(upgrade_rea
     # This fixture supplies synthetic tasks; native task XML/identity is covered
     # by the separate private-artifact chain. Keep receipt and control writers real.
     monkeypatch.setattr(u, "assert_target_tasks", lambda *args, **kwargs: None)
-    u.resume(manager, card)
+    assert u.resume(manager, card)["mutation_performed"] is True
     ready = manager.read()
     assert ready["pending"]["id"] == operation_id
     assert ready["upgrade"]["first_write"]["bound_attempt_id"] is None
@@ -414,5 +414,8 @@ def test_zero_effect_request_resumes_same_operation_and_real_receipt(upgrade_rea
     assert result["ingestion_status"] == "ACCEPTED", result
     assert manager.read()["upgrade"]["first_write"]["bound_attempt_id"] != old_attempt
     assert u.finalize(manager, card)["status"] == "UPGRADE_FINALIZED"
+    terminal_bytes = (manager.root / i.RECORD).read_bytes()
+    assert u.resume(manager, card)["mutation_performed"] is False
+    assert (manager.root / i.RECORD).read_bytes() == terminal_bytes
     from test_rollout_finalization import exact
     exact(gateway, result, canonical)
