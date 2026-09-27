@@ -110,6 +110,7 @@ def test_image_failure_precedes_fence(handoff_world, monkeypatch, tmp_path, faul
     path = tmp_path / "card.json"
     path.write_text(json.dumps(card))
     monkeypatch.setattr(h, "qualify", lambda *_a, **_k: {})  # isolate image gate, not its positive proof
+    monkeypatch.setattr(h, "host_observations", lambda *_: {"fixture": "host observations"})
     monkeypatch.setattr(m.Admission, "check", lambda *_: m.fail("MANAGEMENT_" + fault.upper()))
     with pytest.raises(w.WindowsInstallationError, match="MANAGEMENT_"):
         h.child_action(manager, path, hashlib.sha256(path.read_bytes()).hexdigest())
@@ -149,3 +150,112 @@ def test_windows_module_casing_matches_verified_manifest(monkeypatch, tmp_path):
 
 def test_unproven_dependencies_are_not_enrolled():
     assert not {"msvcp140.dll", "normaliz.dll", "wintypes.dll"} & set(m.DEPENDENCIES)
+
+
+def test_compatibility_helper_uses_full_native_trust_not_name_only():
+    a = m.Admission(Path(sys.executable).parent)
+    try:
+        row, _ = a._pin(a.system / "apphelp.dll")
+        assert row["purpose"] == "windows_host_compatibility"
+        assert row["machine"] == "AMD64" and len(row["signer_certificate_sha256"]) == 64
+        assert row["final_path"] == w.path_key(a.system / "apphelp.dll")
+        assert not {"shimeng.dll", "aclayers.dll", "acgenral.dll", "psapi.dll"} & set(m.DEPENDENCIES)
+    finally:
+        a.stack.close()
+
+
+def test_all_refusals_reported_in_one_census(monkeypatch, tmp_path):
+    monkeypatch.setattr(m.artifacts, "verify_directory", lambda *_a, **_k: {"files": []})
+    paths = [tmp_path / "bad-app.dll", tmp_path.parent / "bad-system.dll"]
+    monkeypatch.setattr(m, "loaded_images", lambda: paths)
+    a = m.Admission(tmp_path)
+    with pytest.raises(m.AdmissionError) as caught:
+        with a:
+            pytest.fail("failed census admitted")
+    report = caught.value.management_admission
+    assert report["census_complete"] and report["refused_count"] == 2
+    assert {x["name"] for x in report["images"]} == {x.name for x in paths}
+    assert all(x["status"] == "REFUSE" for x in report["images"])
+    assert not report["reusable_authority"]
+
+
+def test_signature_failure_does_not_hide_later_unknown_image(monkeypatch, tmp_path):
+    a = m.Admission(tmp_path)
+    monkeypatch.setattr(m.artifacts, "verify_directory", lambda *_a, **_k: {"files": []})
+    monkeypatch.setattr(m, "loaded_images", lambda: [a.system / "apphelp.dll", a.system / "unknown.dll"])
+    monkeypatch.setattr(a.trust, "verify", lambda *_: m.fail("MANAGEMENT_SIGNATURE_REJECTED"))
+    with pytest.raises(m.AdmissionError) as caught:
+        with a:
+            pytest.fail("signature failure admitted")
+    codes = {r["reason_code"] for r in caught.value.management_admission["images"]}
+    assert codes == {"MANAGEMENT_SIGNATURE_REJECTED", "MANAGEMENT_SYSTEM_IMAGE_NOT_ADMITTED"}
+
+
+@pytest.mark.parametrize("folder", ["user", "development", "cwd"])
+def test_compatibility_helper_signed_copy_outside_system_refused(tmp_path, folder):
+    a = m.Admission(tmp_path)
+    path = tmp_path / folder / "apphelp.dll"
+    path.parent.mkdir()
+    shutil.copyfile(a.system / "apphelp.dll", path)
+    try:
+        with pytest.raises(w.WindowsInstallationError, match="SYSTEM_IMAGE_NOT_ADMITTED"):
+            a._pin(path)
+    finally:
+        a.stack.close()
+
+
+def test_later_identity_drift_refuses_after_previous_pass(monkeypatch, tmp_path):
+    monkeypatch.setattr(m.artifacts, "verify_directory", lambda *_a, **_k: {"files": []})
+    a = m.Admission(tmp_path)
+    monkeypatch.setattr(m, "loaded_images", lambda: [a.system / "apphelp.dll"])
+    with a:
+        assert a.check()["status"] == "PASS"
+        actual = m._identity
+        monkeypatch.setattr(m, "_identity", lambda handle: {**actual(handle), "file_index": -1})
+        with pytest.raises(m.AdmissionError, match="IDENTITY_CHANGED"):
+            a.check()
+
+
+def test_diagnostic_exception_chain_does_not_disclose_messages():
+    try:
+        try:
+            raise ValueError("credential-like-private-value")
+        except ValueError as cause:
+            raise RuntimeError("private absolute caller path") from cause
+    except RuntimeError as exc:
+        chain = m.exception_chain(exc)
+    assert [r["type"] for r in chain] == ["RuntimeError", "ValueError"]
+    assert "private" not in json.dumps(chain)
+
+
+def test_preflight_never_enters_writer_and_run_rechecks(handoff_world, monkeypatch, tmp_path):
+    world, card = handoff_world
+    manager, store, *_ = world
+    monkeypatch.setattr(h, "host_observations", lambda *_: {"fixture": "OS"})
+    monkeypatch.setattr(m.Admission, "check", lambda *_: {"status": "PASS", "images": []})
+    path = tmp_path / "preflight.json"; path.write_text(json.dumps(card))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    before = (manager.root / "selection.json").read_bytes(), store.read_bytes()
+    calls = []
+    monkeypatch.setattr(h, "execute", lambda *_: calls.append("WRITER") or {"status": "TEST_SENTINEL"})
+    result = h.child_action(manager, path, digest, preflight=True)
+    assert result["status"] == "HANDOFF_PREFLIGHT_PASS"
+    assert calls == [] and result["fence_performed"] is False
+    assert before == ((manager.root / "selection.json").read_bytes(), store.read_bytes())
+    monkeypatch.setattr(m.Admission, "check", lambda *_: m.fail("NEW_UNKNOWN_IMAGE"))
+    with pytest.raises(w.WindowsInstallationError, match="NEW_UNKNOWN_IMAGE") as caught:
+        h.child_action(manager, path, digest)
+    assert calls == [] and caught.value.management_diagnostics["fence_execution_entered"] is False
+    assert before == ((manager.root / "selection.json").read_bytes(), store.read_bytes())
+
+
+def test_preflight_refuses_concurrent_state_change(handoff_world, monkeypatch, tmp_path):
+    world, card = handoff_world; manager, *_ = world
+    monkeypatch.setattr(h, "host_observations", lambda *_: {})
+    monkeypatch.setattr(m.Admission, "check", lambda *_: {"status": "PASS"})
+    samples = iter([{"control_sha256": "a"}, {"control_sha256": "b"}, {"control_sha256": "b"}])
+    monkeypatch.setattr(h, "observation_snapshot", lambda *_: next(samples))
+    monkeypatch.setattr(h, "execute", lambda *_: pytest.fail("preflight invoked writer"))
+    p = tmp_path / "card.json"; p.write_text(json.dumps(card))
+    with pytest.raises(Exception, match="PREFLIGHT_STATE_CHANGED"):
+        h.child_action(manager, p, hashlib.sha256(p.read_bytes()).hexdigest(), preflight=True)

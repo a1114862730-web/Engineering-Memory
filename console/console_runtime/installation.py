@@ -6544,6 +6544,7 @@ def main(argv=None):
     parser.add_argument("action", choices=("status", "plan", "plan-transfer", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy",
         "materialize-reviewed-artifact", "prepare-v2-rollout", "continue-v2-rollout", "finalize-rollout", "migrate-v3-state", "recover-v3-migration",
         "launch-rollout-handoff", "no-effect-rollout-handoff",
+        "launch-rollout-handoff-preflight", "no-effect-rollout-handoff-preflight",
         "launch-selected-artifact-recovery", "recovery-plan", "recovery-approve",
         "recovery-execute", "recovery-resume", "recovery-status"))
     parser.add_argument("--control-root", default=None)
@@ -6580,14 +6581,16 @@ def main(argv=None):
             run_selected(args.control_root, args.selection_id)
             return 0
         installation = Installation(args.control_root)
-        if args.action == "launch-rollout-handoff":
+        if args.action in ("launch-rollout-handoff", "launch-rollout-handoff-preflight"):
             if not args.execution_card:
                 raise InstallationError("HANDOFF_CARD_REQUIRED")
-            return handoff.launch(installation, args.execution_card)
-        if args.action == "no-effect-rollout-handoff":
+            return handoff.launch(installation, args.execution_card,
+                                  preflight=args.action.endswith("-preflight"))
+        if args.action in ("no-effect-rollout-handoff", "no-effect-rollout-handoff-preflight"):
             if not args.execution_card or not artifacts.valid_digest(args.card_sha256):
                 raise InstallationError("HANDOFF_CARD_REQUIRED")
-            result = handoff.child_action(installation, args.execution_card, args.card_sha256)
+            result = handoff.child_action(installation, args.execution_card, args.card_sha256,
+                                         preflight=args.action.endswith("-preflight"))
             print(json.dumps(result, ensure_ascii=True))
             return 0
         if args.action == "launch-selected-artifact-recovery":
@@ -6678,14 +6681,19 @@ def main(argv=None):
             artifacts.ArtifactVerificationError,
             windows.WindowsInstallationError) as exc:
         result = {"status": "BLOCKED", "reason_code": exc.code}
+        if getattr(exc, "management_diagnostics", None) is not None:
+            result["management_diagnostics"] = exc.management_diagnostics
         if getattr(exc, "security_side_effect", None):
             result.update(activation_allowed=False, security_side_effect=exc.security_side_effect,
                           automatic_restore_descriptor=False)
         print(json.dumps(result))
         return 2
     except Exception as exc:
-        print(json.dumps({"status": "BLOCKED", "reason_code": "PLATFORM_OR_IO_FAILURE",
-                          "error_type": type(exc).__name__}))
+        result = {"status": "BLOCKED", "reason_code": "PLATFORM_OR_IO_FAILURE",
+                  "error_type": type(exc).__name__}
+        if getattr(exc, "management_diagnostics", None) is not None:
+            result["management_diagnostics"] = exc.management_diagnostics
+        print(json.dumps(result))
         return 2
 
 

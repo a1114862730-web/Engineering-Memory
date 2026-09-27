@@ -461,6 +461,24 @@ def prepared_image(manager, record, card):
     return result
 
 
+def check_start_binding(manager, record, card, card_digest):
+    """Shared observational binding check; never a locked zero-effect proof."""
+    from . import installation as i
+    marker = record.get("rollout_handoff")
+    if marker:
+        if marker["card_digest"] != card_digest:
+            error("HANDOFF_REPLAY_BINDING_CHANGED")
+    else:
+        if (record["guard"]["revision"] != card["old_revision"]
+                or artifacts.digest_file(manager.root/i.RECORD) != card["old_control_sha256"]
+                or record["guard"]["mode"] != "V2_WRITABLE"
+                or (record.get("pending") or {}).get("id") != card["old_operation_id"]):
+            error("HANDOFF_OLD_BINDING_CHANGED")
+        if (windows.boot_identity() == record["pending"]["retirement"].get("boot_after")
+                and manager.observe_v2(record)["status"] != "RUNNING"):
+            error("HANDOFF_OLD_BINDING_CHANGED")
+
+
 def execute(manager, card, card_digest):
     from . import installation as i
     _, _, _, new_fp = validate_card(card)
@@ -468,22 +486,13 @@ def execute(manager, card, card_digest):
         with manager.locked(timeout=10):
             record = manager.read()
             qualify(manager, record, card, child=True)
+            check_start_binding(manager, record, card, card_digest)
             h = record.get("rollout_handoff")
             if h:
-                if h["card_digest"] != card_digest:
-                    error("HANDOFF_REPLAY_BINDING_CHANGED")
                 if h["status"] == "PREPARED":
                     return {"status": "HANDOFF_ALREADY_PREPARED", "mutation_performed": False,
                         "current_write_mode": record["guard"]["mode"]}
             else:
-                if (record["guard"]["revision"] != card["old_revision"]
-                        or artifacts.digest_file(manager.root/i.RECORD) != card["old_control_sha256"]
-                        or record["guard"]["mode"] != "V2_WRITABLE"
-                        or record["pending"]["id"] != card["old_operation_id"]):
-                    error("HANDOFF_OLD_BINDING_CHANGED")
-                if (windows.boot_identity() == record["pending"]["retirement"].get("boot_after")
-                        and manager.observe_v2(record)["status"] != "RUNNING"):
-                    error("HANDOFF_OLD_BINDING_CHANGED")
                 with boot_owner_exclusion(manager, record), manager.store_exclusive(record, first_write=True) as lock:
                     token = finalization._STORE.set(lock)
                     auth = _AUTHORITY.set({"manager":manager,"card":card,"prepared":None})
@@ -525,23 +534,84 @@ def execute(manager, card, card_digest):
                 "first_write_admitted":False,"normal_writes_allowed":False}
 
 
-def child_action(manager, path, digest):
+def host_observations(manager, record):
+    """Read only; exercise the same Scheduler/WMI/process providers before FENCE."""
+    tasks = {}
+    for role, binding in record["guard"]["generation"]["tasks"].items():
+        value = manager.scheduler.observe(binding["name"])
+        tasks[role] = None if value is None else {
+            key: value[key] for key in ("identity", "enabled", "state", "instances") if key in value}
+    with windows.ProcessHandle(os.getpid()) as process:
+        identity = process.identity()
+    with windows.ProcessHandle(os.getppid()) as process:
+        parent_identity = process.identity()
+    return {"tasks": tasks, "boot": windows.boot_identity(),
+            "listener_pids": windows.listener_pids(record["current"]["port"]),
+            "process": identity, "parent_process": parent_identity,
+            "isolated": sys.flags.isolated, "dont_write_bytecode": sys.dont_write_bytecode,
+            "cwd": str(Path.cwd())}
+
+
+def observation_snapshot(manager):
+    from . import installation as i
+    record = manager.read()
+    return {"control_sha256": artifacts.digest_file(manager.root / i.RECORD),
+            "store_token": i.first_write_token(Path(record["guard"]["production"]["path"])),
+            "first_write": copy.deepcopy((record.get("pending") or {}).get("retirement", {}).get("first_write"))}
+
+
+def child_action(manager, path, digest, *, preflight=False):
     raw = Path(path).read_bytes()
     if artifacts.digest_bytes(raw) != digest:
         error("HANDOFF_CARD_CHANGED")
     card = json.loads(raw)
-    qualify(manager, manager.read(), card, child=True)
-    from .management_system_images import Admission
-    root = manager.root / "artifacts" / card["carrier"]["archive_sha256"]
-    with Admission(root, card["carrier"]["manifest_sha256"]) as admission:
-        scope = _IMAGES.set(admission)
+    validate_card(card)
+    from .management_system_images import Admission, exception_chain
+    before = observation_snapshot(manager)
+    stage = "HOST_OBSERVATION"
+    observations = None
+    try:
+        # These are observations, not admission. Even when module admission
+        # fails, all actual read-provider imports have been exercised. Neither
+        # this block nor preflight takes a writer lease or calls a writer.
+        observations = host_observations(manager, manager.read())
+        stage = "CARRIER_AND_IMAGE_QUALIFICATION"
+        identity = qualify(manager, manager.read(), card, child=True)
+        root = manager.root / "artifacts" / card["carrier"]["archive_sha256"]
+        with Admission(root, card["carrier"]["manifest_sha256"]) as admission:
+            report = admission.check()
+            after = observation_snapshot(manager)
+            if after != before:
+                error("HANDOFF_PREFLIGHT_STATE_CHANGED")
+            if preflight:
+                check_start_binding(manager, manager.read(), card, digest)
+                return {"status": "HANDOFF_PREFLIGHT_PASS", "mode": "READ_ONLY",
+                    "carrier": identity, "observations": observations, "admission": report,
+                    "before": before, "after": after, "control_store_permit_unchanged": True,
+                    "fence_performed": False, "permit_revoked": False, "new_pending_created": False,
+                    "reusable_authority": False, "execution_requires_fresh_checks": True}
+            stage = "HANDOFF_EXECUTION"
+            scope = _IMAGES.set(admission)
+            try:
+                return execute(manager, card, digest)
+            finally:
+                _IMAGES.reset(scope)
+    except Exception as exc:
+        diagnostic = {"checkpoint": stage, "preflight": preflight,
+                      "observations": observations, "exception_chain": exception_chain(exc),
+                      "admission": getattr(exc, "management_admission", None), "before": before}
         try:
-            return execute(manager, card, digest)
-        finally:
-            _IMAGES.reset(scope)
+            diagnostic["after"] = observation_snapshot(manager)
+            diagnostic["control_store_permit_unchanged"] = diagnostic["after"] == before
+        except Exception as read_error:
+            diagnostic["readback_exception_chain"] = exception_chain(read_error)
+            diagnostic["control_store_permit_unchanged"] = None
+        diagnostic["fence_execution_entered"] = stage == "HANDOFF_EXECUTION"
+        exc.management_diagnostics = diagnostic
+        raise
 
 
-def launch(manager, path):
+def launch(manager, path, *, preflight=False):
     from .management_system_images import system_directory
     raw = Path(path).read_bytes(); card = json.loads(raw)
     source = carrier._clean_source(card["carrier"], require_master=False)
@@ -561,8 +631,24 @@ def launch(manager, path):
         # Native Windows identity, never a case-sensitive copied environment key
         # or a caller-supplied system-root value.
         env["PATH"] = str(git_root) + os.pathsep + str(system_directory())
-        return subprocess.run([str(root/"python.exe"),"-I","-B",str(root/"console"/"emh.py"),
-            "installation","no-effect-rollout-handoff","--control-root",str(manager.root),
+        action = "no-effect-rollout-handoff-preflight" if preflight else "no-effect-rollout-handoff"
+        result = subprocess.run([str(root/"python.exe"),"-I","-B",str(root/"console"/"emh.py"),
+            "installation",action,"--control-root",str(manager.root),
             "--execution-card",str(Path(path).resolve()),"--card-sha256",artifacts.digest_bytes(raw)],
             env=env,cwd=tempfile.gettempdir(),check=False,
-            creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)).returncode
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        # Forward only a structured product result, never raw stderr/traceback
+        # which could contain caller input. Preserve the child's failure code.
+        try:
+            output = json.loads(result.stdout)
+            if not isinstance(output, dict) or "status" not in output:
+                raise ValueError("not a product result")
+        except (ValueError, TypeError):
+            output = {"status": "BLOCKED", "reason_code": "HANDOFF_CHILD_DIAGNOSTIC_UNAVAILABLE",
+                      "child_exit": result.returncode,
+                      "stderr_sha256": artifacts.digest_bytes((result.stderr or "").encode())}
+            print(json.dumps(output))
+            return result.returncode or 2
+        print(json.dumps(output))
+        return result.returncode

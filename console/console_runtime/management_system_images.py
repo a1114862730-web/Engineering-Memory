@@ -16,9 +16,13 @@ import uuid
 from . import windows_installation as windows
 from . import artifact_verification as artifacts
 
-VERSION = "EMH_HANDOFF_WINDOWS_X64_IMAGES_V1"
+VERSION = "EMH_HANDOFF_WINDOWS_X64_IMAGES_V2"
 # Product-maintained purposes, not generated from the current process census.
 GROUPS = {
+    # Native Windows application-compatibility helper observed before EMH
+    # imports in the supported x64 launcher. This does NOT admit shim engines,
+    # custom SDB payloads, other AppCompat modules or caller-selected profiles.
+    "windows_host_compatibility": "apphelp",
     "python_win32_core": "ntdll kernel32 kernelbase ucrtbase vcruntime140 vcruntime140_1 msvcrt msvcp_win advapi32 sechost bcrypt bcryptprimitives version user32 win32u gdi32 gdi32full imm32 shell32 shlwapi kernel.appcore userenv profapi powrprof setupapi cfgmgr32 ntmarta",
     "scheduler_com": "ole32 oleaut32 combase clbcatq taskschd oleacc urlmon iertutil windows.storage uxtheme sxs rpcrt4",
     "host_network_security_observation": "ws2_32 iphlpapi mswsock secur32 sspicli ntdsapi netapi32 logoncli netutils srvcli sfc sfc_os",
@@ -33,6 +37,22 @@ DEPENDENCIES.update({name: "wmi_process_observation" for name in WBEM})
 
 def fail(code):
     raise windows.WindowsInstallationError(code)
+
+
+def exception_chain(exc):
+    """Bounded codes/types only: exception messages can contain private inputs."""
+    rows, seen = [], set()
+    while exc is not None and id(exc) not in seen and len(rows) < 8:
+        seen.add(id(exc))
+        rows.append({"type": type(exc).__name__, "code": getattr(exc, "code", None)})
+        exc = exc.__cause__ or exc.__context__
+    return rows
+
+
+class AdmissionError(windows.WindowsInstallationError):
+    def __init__(self, code, report):
+        super().__init__(code)
+        self.management_admission = report
 
 
 def system_directory():
@@ -263,20 +283,46 @@ class Admission:
         listed = {row["path"].casefold() for row in manifest["files"]}
         # Verification itself may load native providers. Reach a bounded fixed
         # point before admission; new unknown modules deny, never self-enrol.
-        for _ in range(4):
+        rows = {}
+        for round_number in range(1, 5):
             before = loaded_images()
+            if len(before) > 512:
+                fail("MANAGEMENT_IMAGE_CENSUS_BOUND_EXCEEDED")
             for path in before:
-                if path.is_relative_to(self.carrier):
-                    if path.relative_to(self.carrier).as_posix().casefold() not in listed:
-                        fail("MANAGEMENT_UNLISTED_APPLICATION_IMAGE")
-                    continue
                 key = windows.path_key(path)
-                if key not in self.verified:
-                    self.verified[key] = self._pin(path)
-                elif _identity(self.verified[key][1]) != {
-                        k: self.verified[key][0][k] for k in ("final_path", "volume", "file_index", "size")}:
-                    fail("MANAGEMENT_IMAGE_IDENTITY_CHANGED")
+                # Unknown paths remain diagnostic hashes, never material content.
+                row = {"name": path.name, "path_sha256": hashlib.sha256(key.encode()).hexdigest()}
+                try:
+                    if path.is_relative_to(self.carrier):
+                        member = path.relative_to(self.carrier).as_posix().casefold()
+                        row.update(origin="EXACT_APPLICATION_MANIFEST", member=member)
+                        if member not in listed:
+                            fail("MANAGEMENT_UNLISTED_APPLICATION_IMAGE")
+                    else:
+                        row["origin"] = "WINDOWS_SYSTEM_CANDIDATE"
+                        if key not in self.verified:
+                            self.verified[key] = self._pin(path)
+                        elif _identity(self.verified[key][1]) != {
+                                k: self.verified[key][0][k] for k in ("final_path", "volume", "file_index", "size")}:
+                            fail("MANAGEMENT_IMAGE_IDENTITY_CHANGED")
+                        row.update(self.verified[key][0])
+                    row["status"] = "PASS"
+                except Exception as exc:
+                    row.update(status="REFUSE", reason_code=getattr(exc, "code", "MANAGEMENT_IMAGE_VERIFICATION_UNKNOWN"),
+                               exception_chain=exception_chain(exc))
+                # A refusal cannot disappear if its image unloads during census.
+                if rows.get(key, {}).get("status") != "REFUSE":
+                    rows[key] = row
             after = loaded_images()
             if {windows.path_key(p) for p in before} == {windows.path_key(p) for p in after}:
-                return {"profile": VERSION, "images": [row for row, _ in self.verified.values()]}
-        fail("MANAGEMENT_IMAGE_CENSUS_UNSTABLE")
+                report = {"profile": VERSION, "images": list(rows.values()),
+                          "rounds": round_number, "census_complete": True,
+                          "process_bound": True, "reusable_authority": False}
+                refused = [row for row in rows.values() if row["status"] == "REFUSE"]
+                if refused:
+                    report.update(status="REFUSE", refused_count=len(refused))
+                    raise AdmissionError(refused[0]["reason_code"], report)
+                return {**report, "status": "PASS", "refused_count": 0}
+        raise AdmissionError("MANAGEMENT_IMAGE_CENSUS_UNSTABLE",
+            {"profile": VERSION, "images": list(rows.values()), "census_complete": False,
+             "status": "REFUSE", "reusable_authority": False})

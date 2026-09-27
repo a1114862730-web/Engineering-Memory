@@ -161,3 +161,39 @@ Measured dependency provenance belongs to the execution evidence: actual import
 stages, PE import/delay-import edges, COM/WMI dynamic observation, exact file
 identities and native trust results. OS file hashes describe one host observation
 and are not added to the application's immutable manifest.
+
+## Host compatibility and pre-FENCE qualification
+
+Forward development authority:
+`EMH-MANAGEMENT-HOST-COMPATIBILITY-ADMISSION-AND-PREFLIGHT-1`.
+The `EMH_HANDOFF_WINDOWS_X64_IMAGES_V2` management-only profile includes the native x64 `apphelp.dll` helper for
+Windows host application-compatibility startup. Evidence observed this helper
+before EMH imports at both materialized and isolated locations, with pinned
+system identity and Windows native trust. This is a bounded supported-host
+role, not proof of one historical shim trigger. No shim engines, custom SDB
+payloads, all-Microsoft rule or caller-selectable profile are admitted. The
+original system-path, ACL, physical identity, AMD64 and Windows signer gates
+apply unchanged. Compatibility settings are neither changed nor bypassed.
+
+`launch-rollout-handoff-preflight` uses the same clean source launcher,
+qualified unselected interpreter, `-I -B`, constrained PATH and exact card as
+execution. Its child `no-effect-rollout-handoff-preflight` exercises real
+Scheduler, WMI, process and listener observations, then the shared carrier and
+image checks. The image census includes trust-provider loads and reaches the
+same bounded fixed point as execution. All observed refused images are reported
+together; failures never auto-enrol a dependency or disappear upon unloading.
+Exception diagnostics contain bounded type/code chains, not raw input messages.
+
+Preflight has no path to `execute`, FENCE, PREPARE, task mutation or a control
+writer. It compares raw control, full CandidateStore token and permit snapshots
+before/after; concurrent change refuses. A PASS describes that process only and
+does not prove locked zero-effect or grant a reusable permit. Actual handoff
+repeats qualification and admission, then retains all existing lifetime, lock,
+raw CAS, zero-effect and per-control-write image checks. New modules or changed
+identities invalidate admission even following a successful preflight.
+
+The source launcher captures and forwards structured child results. Malformed
+output fails closed with an output-error code and stderr digest; it does not
+print arbitrary stderr that might contain private caller input. Diagnostic
+stages distinguish pre-FENCE qualification from entered handoff execution.
+Reports are operational observations, never Canonical facts or approval tokens.

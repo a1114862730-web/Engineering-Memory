@@ -357,7 +357,8 @@ def test_second_boot_during_fenced_resume_refused(reboot_world,monkeypatch):
     assert (manager.root/i.RECORD).read_bytes()==before
 
 @pytest.mark.parametrize('spelling', ['SYSTEMROOT','SystemRoot','systemroot'])
-def test_launcher_native_system_path_not_environment_claim(tmp_path,monkeypatch,spelling):
+@pytest.mark.parametrize('preflight', [False, True])
+def test_launcher_native_system_path_not_environment_claim(tmp_path,monkeypatch,spelling,preflight):
     from contextlib import nullcontext
     from types import SimpleNamespace
     from console_runtime import management_system_images as images
@@ -377,12 +378,14 @@ def test_launcher_native_system_path_not_environment_claim(tmp_path,monkeypatch,
     seen={}
     def child(argv,**kwargs):
         seen.update(argv=argv,**kwargs)
-        return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0, stdout='{"status":"HANDOFF_PREPARED"}', stderr='')
     monkeypatch.setattr(h.subprocess,'run',child)
-    assert h.launch(manager,card)==0
+    assert h.launch(manager,card,preflight=preflight)==0
     assert seen['env'][spelling]=='UNTRUSTED_CALLER_VALUE'
     assert seen['env']['REAL_HOST_FIELD']=='preserve'
     assert seen['env']['PATH']==str(tmp_path/'trusted-git')+h.os.pathsep+str(native)
     assert 'PYTHONPATH' not in seen['env']
     assert seen['argv'][1:3]==['-I','-B']
+    assert seen['argv'][5] == ('no-effect-rollout-handoff-preflight' if preflight else 'no-effect-rollout-handoff')
     assert seen['argv'][-1]==i.artifacts.digest_file(card)
+    assert seen['stdout'] == h.subprocess.PIPE and seen['stderr'] == h.subprocess.PIPE
