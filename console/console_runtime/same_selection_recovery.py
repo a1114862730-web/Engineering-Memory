@@ -97,7 +97,7 @@ def require_runtime(manager, record):
 
 
 def edge(manager, expected, name, stage=None, failure=None):
-    with manager.locked():
+    with manager.locked(timeout=5):
         before = manager.read()
         policy = p.require_policy(before, manager.root)
         a = policy["attempt"]
@@ -120,7 +120,7 @@ def edge(manager, expected, name, stage=None, failure=None):
 
 
 def begin(manager, cause):
-    with manager.locked():
+    with manager.locked(timeout=5):
         before = manager.read()
         policy = p.require_policy(before, manager.root)
         if p.own_pending(before):
@@ -171,7 +171,7 @@ def run(manager, record, *, cause="LOGON"):
         stability_token = None
         try:
             if a["stage"] == "PREPARED":
-                with manager.locked():
+                with manager.locked(timeout=5):
                     fresh = manager.read()
                     p.require_attempt(fresh, expected)
                     residues = require_dead_child(manager, fresh)
@@ -188,7 +188,7 @@ def run(manager, record, *, cause="LOGON"):
                 "application_artifact": application["artifact"], "launch_incarnation": a["incarnation"],
                 "expected_child_spec": argv, "controller_identity": manager._controller_identity,
                 "control_revision": record["guard"]["revision"], "status": "LAUNCH_PENDING"}
-            with manager.locked():
+            with manager.locked(timeout=5):
                 fresh = manager.read()
                 if fresh != record:
                     p.error("CONTROL_DIGEST_CONFLICT")
@@ -215,7 +215,7 @@ def run(manager, record, *, cause="LOGON"):
                 child.resume(identity)
             wait_ready(manager, expected,
                 lambda fresh: manager.observe_v2(fresh, launch_readiness=True)["status"] == "RUNNING", 30)
-            with manager.locked():
+            with manager.locked(timeout=5):
                 fresh = manager.read()
                 p.require_attempt(fresh, expected)
                 require_runtime(manager, fresh)
@@ -237,7 +237,7 @@ def run(manager, record, *, cause="LOGON"):
                 if policy["epoch"] != expected[1] or fresh["pending"] is not None:
                     p.error("RESTART_REVOKED")
                 if policy["attempt"] and time.monotonic() - stable_since >= p.STABLE_SECONDS:
-                    with manager.locked():
+                    with manager.locked(timeout=5):
                         before = manager.read()
                         p.require_policy(before, manager.root)
                         after = copy.deepcopy(before)
@@ -248,7 +248,7 @@ def run(manager, record, *, cause="LOGON"):
                 edge(manager, expected, p.INTENTS[5], failure="RECOVERY_INTERRUPTED")
             cause = "SAME_SELECTION_PROCESS_EXIT"
         except Exception:
-            with manager.locked():
+            with manager.locked(timeout=5):
                 fresh = manager.read()
                 if p.own_pending(fresh) and (fresh["restart_policy"]["attempt"]["id"],
                         fresh["restart_policy"]["epoch"]) == expected:
@@ -325,7 +325,7 @@ class EntryPermit:
     def seal(self):
         # Waiting can span BEGIN or retirement of an interrupted attempt. Only
         # a ready, exact instance is bound; sealed permits never switch instance.
-        with self.manager.locked():
+        with self.manager.locked(timeout=5):
             record = self.check()
             runtime, intent = self._runtime(record)
             self.operation = intent["operation_id"]
@@ -337,7 +337,7 @@ class EntryPermit:
 
     @contextmanager
     def guarded(self):
-        with self.manager.locked():
+        with self.manager.locked(timeout=5):
             yield self.check()
 
 

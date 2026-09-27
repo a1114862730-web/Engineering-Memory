@@ -117,6 +117,7 @@ W = Path(__file__).resolve().parents[2]
 @pytest.fixture
 def world(monkeypatch):
     observe_api = i.Installation.observe_v2
+    lock_api = i.Installation.locked
     record=enrolled();record['current']['roots'].update(install_root=str(W),resource_root=str(W))
     run=record['current']['roots']['runtime_root']
     record['guard']['generation']={'tasks':{'console':{'name':'CONSOLE','identity':'c'*64}},'tunnel_restart':{'runtime_attestation_locator':str(Path(run)/'tunnel-generation.json')}}
@@ -129,7 +130,7 @@ def world(monkeypatch):
             self.scheduler=SimpleNamespace(observe=lambda name:{'enabled':True,'identity':'c'*64,'state':4,'instances':[{'engine_pid':2}]})
         def read(self):return self.record
         @contextmanager
-        def locked(self):
+        def locked(self, *, timeout=0):
             self.depth+=1
             try:yield
             finally:self.depth-=1
@@ -147,6 +148,7 @@ def world(monkeypatch):
             intent={'operation_id':a['id'],'selection_id':runtime['selection_id'],'application_artifact':runtime['application_artifact'],'launch_incarnation':inc,'controller_identity':runtime['controller'],'control_revision':runtime['launch_control_revision'],'status':'LAUNCH_COMPLETE','expected_child_spec':i.child_launch_spec(self.record['current'],self.root,inc)}
             return runtime,intent
     manager=Manager()
+    manager.real_locked = lambda **kwargs: lock_api(manager, **kwargs)
     def sleep(_):
         assert manager.depth==0
         if manager.on_wait:manager.on_wait()
@@ -229,3 +231,70 @@ def test_sealed_entry_never_rebinds(world,attack):
         manager.record['pending']['id']='d'*32
     with pytest.raises(i.InstallationError,match='RESTART_REVOKED|RESTART_ENTRY_CONTEXT_CHANGED'):
         with permit.guarded():pytest.fail('LATE_ENTRY_EFFECT')
+
+
+@pytest.mark.parametrize('outcome', ['release', 'revoke', 'timeout'])
+def test_real_control_lock_contention_rechecks_before_effect(world, tmp_path, monkeypatch, outcome):
+    import os
+    import uuid
+    import threading
+    import time
+    from runtime.writer_lock import WriterLock, WriterAlreadyActiveError
+    manager, _ = world
+    if os.name != 'nt' or not os.environ.get('EMH_G1_TEST_ROOT'):
+        pytest.skip('requires the qualified Windows G1 root')
+    root = Path(os.environ['EMH_G1_TEST_ROOT']) / ('b4a-entry-lock-' + uuid.uuid4().hex)
+    i.windows.protect_new_directory(root)
+    manager.root = root
+    manager.record['restart_policy']['binding'] = p.binding(manager.record, root)
+    manager.start()
+    manager.locked = manager.real_locked
+    permit = r.EntryPermit(manager, manager.record, 'console', False, waiting=True)
+    holder = WriterLock(str(root))
+    holder.acquire()
+    contested = threading.Event()
+    done = threading.Event()
+    result = []
+    acquire = WriterLock.acquire
+    def observed_acquire(self, *args, **kwargs):
+        try:
+            return acquire(self, *args, **kwargs)
+        except WriterAlreadyActiveError:
+            contested.set()
+            raise
+    monkeypatch.setattr(WriterLock, 'acquire', observed_acquire)
+    # Restore real sleeping: this test exercises the existing physical lock wait.
+    real_sleep = threading.Event().wait
+    monkeypatch.setattr(i.time, 'sleep', real_sleep)
+    def worker():
+        try:
+            permit.seal()
+            with permit.guarded():
+                result.append('EFFECT')
+        except Exception as exc:
+            result.append(exc)
+        finally:
+            done.set()
+    thread = threading.Thread(target=worker)
+    started = time.monotonic()
+    thread.start()
+    try:
+        assert contested.wait(2), 'real contention was not reached'
+        assert not done.is_set() and result == []
+        if outcome == 'revoke':
+            manager.record['restart_policy'].update(enabled=False, epoch=2, revocation_reason='STOP')
+        if outcome != 'timeout':
+            holder.release()
+        assert done.wait(7)
+    finally:
+        holder.release()
+        thread.join(7)
+    assert not thread.is_alive()
+    if outcome == 'release':
+        assert result == ['EFFECT'] and permit.runtime_bound
+    elif outcome == 'revoke':
+        assert len(result) == 1 and isinstance(result[0], i.InstallationError)
+        assert result[0].code == 'RESTART_REVOKED' and not permit.runtime_bound
+    else:
+        assert len(result) == 1 and isinstance(result[0], WriterAlreadyActiveError)
+        assert 4.5 <= time.monotonic() - started < 8 and not permit.runtime_bound
