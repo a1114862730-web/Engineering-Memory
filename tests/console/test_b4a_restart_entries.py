@@ -108,3 +108,118 @@ def test_entry_permit_rejects_epoch_root_and_operation(monkeypatch):
     original["restart_policy"]["revocation_reason"] = "STOP"
     with pytest.raises(i.InstallationError, match="RESTART_REVOKED"):
         permit.check()
+
+
+# Actual entry waiting and seal; Scheduler/process observations are synthetic.
+from console_runtime import restart_policy as p
+W = Path(__file__).resolve().parents[2]
+
+@pytest.fixture
+def world(monkeypatch):
+    record=enrolled();record['current']['roots'].update(install_root=str(W),resource_root=str(W))
+    run=record['current']['roots']['runtime_root']
+    record['guard']['generation']={'tasks':{'console':{'name':'CONSOLE','identity':'c'*64}},'tunnel_restart':{'runtime_attestation_locator':str(Path(run)/'tunnel-generation.json')}}
+    record['restart_policy']['binding']=p.binding(record,'D:/isolated-b4a')
+    class Manager:
+        root=Path('D:/isolated-b4a')
+        depth=0;polls=0;ready=False;changed=False;runtime_missing=False;seal_race=False
+        def __init__(self):
+            self.record=record;self.on_wait=None
+            self.scheduler=SimpleNamespace(observe=lambda name:{'enabled':True,'identity':'c'*64,'state':4,'instances':[{'engine_pid':2}]})
+        def read(self):return self.record
+        @contextmanager
+        def locked(self):
+            self.depth+=1
+            try:yield
+            finally:self.depth-=1
+        def observe_v2(self,fresh,launch_readiness=False):
+            self.polls+=1
+            if self.seal_race and self.depth:return {'status':'INSTALLED_STOPPED'}
+            return {'status':'RUNNING' if self.ready else 'INSTALLED_STOPPED'}
+        def start(self):
+            self.record=start(self.record);self.record['restart_policy']['attempt']['stage']='SPAWN_RESERVED';self.ready=True
+        def runtime(self):
+            a=self.record['restart_policy']['attempt'];inc=a['incarnation']
+            runtime={'selection_id':self.record['current']['selection_id'],'application_artifact':self.record['current']['artifact'],'incarnation':inc,'controller':{'pid':1},'launch_control_revision':self.record['guard']['revision']}
+            intent={'operation_id':a['id'],'selection_id':runtime['selection_id'],'application_artifact':runtime['application_artifact'],'launch_incarnation':inc,'controller_identity':runtime['controller'],'control_revision':runtime['launch_control_revision'],'status':'LAUNCH_PENDING' if self.record['pending'] else 'LAUNCH_COMPLETE','expected_child_spec':i.child_launch_spec(self.record['current'],self.root,inc)}
+            return runtime,intent
+    manager=Manager()
+    def sleep(_):
+        assert manager.depth==0
+        if manager.on_wait:manager.on_wait()
+    def role_identity(*args):
+        if manager.changed:raise i.InstallationError('RESTART_ENTRY_TASK_IDENTITY_INVALID')
+    def read_record(path):
+        if manager.runtime_missing:return None
+        runtime,intent=manager.runtime()
+        return runtime if Path(path).name==i.RUNTIME_RECORD_V2 else intent
+    monkeypatch.setattr(i,'Installation',lambda *a,**kw:manager)
+    monkeypatch.setattr(i,'read_record',read_record)
+    monkeypatch.setattr(r,'role_identity',role_identity)
+    monkeypatch.setattr(r.time,'sleep',sleep)
+    def admit(role='console',timeout=60):
+        return r.admit_entry(role,control_root=manager.root,run_root=run,canonical_root=Path(record['current']['roots']['data_root'])/'canonical-main',selected_runtime_root=W,timeout=timeout)
+    return manager,admit
+
+@pytest.mark.parametrize('role',['console','tunnel'])
+@pytest.mark.parametrize('previous',['none','complete','interrupted'])
+def test_role_before_new_attempt_binds_only_when_gateway_ready(world,role,previous):
+    manager,admit=world
+    if previous!='none':
+        manager.record=start(manager.record);a=manager.record['restart_policy']['attempt'];a['incarnation']='b'*32
+        if previous=='complete':
+            a['stage']='COMPLETE';manager.record['pending']=None;manager.record['guard']['mode']='V2_WRITABLE'
+        else:a['stage']='SPAWN_RESERVED'
+    def progress():
+        if previous=='interrupted':
+            manager.record['pending']=None;manager.record['restart_policy']['attempt'].update(stage='FAILED',failure='RECOVERY_INTERRUPTED')
+        manager.start()
+    manager.on_wait=progress
+    permit=admit(role)
+    assert permit.operation==manager.record['pending']['id'] and permit.incarnation=='c'*32
+    assert manager.polls>=2 and manager.depth==0
+    assert permit.check() is manager.record
+    with permit.guarded():pass
+
+@pytest.mark.parametrize('attack,code',[
+    ('revoke','RESTART_REVOKED'),('generation','RESTART_ENTRY_BINDING_CHANGED'),
+    ('selection','RESTART_ENTRY_BINDING_CHANGED'),('task','RESTART_ENTRY_TASK_IDENTITY_INVALID'),
+    ('other_pending','RESTART_ENTRY_CONTEXT_CHANGED')])
+def test_wait_rejects_authority_changes(world,attack,code):
+    manager,admit=world
+    def change():
+        if attack=='revoke':manager.record['restart_policy'].update(enabled=False,epoch=2,revocation_reason='STOP')
+        elif attack=='generation':manager.record['guard']['generation']['extra']='changed'
+        elif attack=='selection':manager.record['current']['selection_id']='z'*32
+        elif attack=='task':manager.changed=True
+        else:manager.record['pending']={'kind':'transfer','id':'x'*32}
+    manager.on_wait=change
+    with pytest.raises(i.InstallationError,match=code):admit()
+
+def test_wait_is_bounded_without_full_generation(world):
+    manager,admit=world
+    with pytest.raises(i.InstallationError,match='RESTART_ENTRY_TIMEOUT'):admit(timeout=0)
+    assert manager.polls==1
+
+@pytest.mark.parametrize('attack',['missing','readiness_race','wrong_incarnation'])
+def test_seal_requires_fresh_exact_runtime(world,attack):
+    manager,admit=world;manager.start()
+    if attack=='missing':manager.runtime_missing=True
+    elif attack=='readiness_race':manager.seal_race=True
+    else:
+        real=manager.runtime
+        def wrong():
+            runtime,intent=real();runtime['incarnation']='d'*32
+            return runtime,intent
+        manager.runtime=wrong
+    with pytest.raises(i.InstallationError,match='RESTART_ENTRY_RUNTIME_INVALID'):admit(timeout=0)
+
+@pytest.mark.parametrize('attack',['next_attempt','revocation'])
+def test_sealed_entry_never_rebinds(world,attack):
+    manager,admit=world;manager.start();permit=admit()
+    if attack=='revocation':manager.record['restart_policy'].update(enabled=False,epoch=2,revocation_reason='STOP')
+    else:
+        manager.record['restart_policy']['attempt'].update(id='d'*32,incarnation='e'*32)
+        manager.record['pending']['id']='d'*32
+    with pytest.raises(i.InstallationError,match='RESTART_REVOKED|RESTART_ENTRY_CONTEXT_CHANGED'):
+        with permit.guarded():pytest.fail('LATE_ENTRY_EFFECT')

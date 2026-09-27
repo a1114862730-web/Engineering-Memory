@@ -153,11 +153,10 @@ def wait_ready(manager, expected, predicate, seconds):
         time.sleep(0.1)
 
 
-def run(manager, record):
+def run(manager, record, *, cause="LOGON"):
     """Invoked after original run_selected acquired its lifetime owner lock."""
     from . import installation as i
     controller_identity(manager, record)
-    cause = "LOGON"
     while True:
         record = begin(manager, cause)
         a = record["restart_policy"]["attempt"]
@@ -269,8 +268,10 @@ def run(manager, record):
 
 
 class EntryPermit:
-    def __init__(self, manager, record, role, initial):
+    def __init__(self, manager, record, role, initial, *, waiting=False):
         self.manager, self.role, self.initial = manager, role, initial
+        self.waiting = waiting and not initial
+        self.runtime_bound = False
         self.binding = p.binding(record, manager.root)
         policy = record.get("restart_policy")
         self.epoch = policy["epoch"] if policy else None
@@ -288,19 +289,50 @@ class EntryPermit:
             policy = p.require_policy(record, self.manager.root)
             if policy["epoch"] != self.epoch:
                 p.error("RESTART_REVOKED")
-            if self.incarnation:
+            if not self.waiting and self.incarnation:
                 from . import installation as i
                 active = policy.get("attempt")
                 observed = (active or {}).get("incarnation")
                 if active is None:
                     observed = (i.read_record(self.manager.root / i.RUNTIME_RECORD_V2) or {}).get("incarnation")
-                if observed != self.incarnation:
+                if observed != self.incarnation or active and active["stage"] == "FAILED":
                     p.error("RESTART_ENTRY_CONTEXT_CHANGED")
             if record["pending"] is not None and (not p.own_pending(record)
-                    or record["pending"]["id"] != self.operation):
+                    or not self.waiting and record["pending"]["id"] != self.operation):
                 p.error("RESTART_ENTRY_CONTEXT_CHANGED")
         role_identity(self.manager, record, self.role)
+        if self.runtime_bound:
+            self._runtime(record)
         return record
+
+    def _runtime(self, record):
+        from . import installation as i
+        runtime = i.read_record(self.manager.root / i.RUNTIME_RECORD_V2)
+        intent = i.read_record(self.manager.root / i.LAUNCH_INTENT)
+        a = record["restart_policy"]["attempt"]
+        if (not runtime or not intent
+                or not i.launch_matches(intent, runtime, record, self.manager.root)
+                or self.manager.observe_v2(record, launch_readiness=True)["status"] != "RUNNING"
+                or a and (a["incarnation"] != runtime["incarnation"]
+                    or a["id"] != intent["operation_id"]
+                    or a["stage"] not in ("SPAWN_RESERVED", "CHILD_READ_READY", "COMPLETE"))
+                or self.runtime_bound and (runtime["incarnation"] != self.incarnation
+                    or intent["operation_id"] != self.operation)):
+            p.error("RESTART_ENTRY_RUNTIME_INVALID")
+        return runtime, intent
+
+    def seal(self):
+        # Waiting can span BEGIN or retirement of an interrupted attempt. Only
+        # a ready, exact instance is bound; sealed permits never switch instance.
+        with self.manager.locked():
+            record = self.check()
+            runtime, intent = self._runtime(record)
+            self.operation = intent["operation_id"]
+            self.incarnation = runtime["incarnation"]
+            self.waiting = False
+            self.runtime_bound = True
+            self.check()
+        return self
 
     @contextmanager
     def guarded(self):
@@ -357,7 +389,7 @@ def admit_entry(role, *, control_root=None, run_root=None, canonical_root=None,
         p.require_policy(record, manager.root)
         if record["pending"] is not None and not p.own_pending(record):
             p.error("RESTART_OTHER_PENDING")
-    permit = EntryPermit(manager, record, role, initial)
+    permit = EntryPermit(manager, record, role, initial, waiting=True)
     deadline = time.monotonic() + min(max(timeout, 0), 60)
     while True:
         fresh = permit.check()
@@ -368,7 +400,7 @@ def admit_entry(role, *, control_root=None, run_root=None, canonical_root=None,
             ready = bool(task and task["enabled"] and task["identity"] == expected["identity"]
                          and task["state"] == 4 and len(task["instances"]) == 1)
         if ready:
-            return permit
+            return permit if initial else permit.seal()
         if time.monotonic() >= deadline:
             p.error("RESTART_ENTRY_TIMEOUT")
         time.sleep(0.1)

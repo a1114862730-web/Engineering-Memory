@@ -289,3 +289,59 @@ def test_real_successor_marker_and_real_completion_proof(fenced, monkeypatch):
     with pytest.raises(i.InstallationError) as exc:
         p.terminal_history(manager, bad)
     assert exc.value.code in ("RESTART_TERMINAL_MARKER_CONFLICT", "HANDOFF_RECORD_INVALID", "SUCCESSOR_RECORD_INVALID")
+
+
+@pytest.mark.parametrize("event", ["child_exit", "runner_denial", "owner_revoke"])
+def test_initial_controller_enrol_bridge_preserves_new_runner_authority(tmp_path, monkeypatch, event):
+    """Drive the real old loop with an explicit concurrent-enrol fixture.
+
+    Real enrol proof is covered above. This isolates dispatch, owned cleanup,
+    and exclusion of the legacy recovery publisher after delegation.
+    """
+    from test_c2b_c4_4156_recovery_reachability import _controller
+    from test_installation_consistency import plant
+    from test_b4a_restart_policy import completed
+    manager, record, _ = _controller(tmp_path, monkeypatch, fail_at="after_completion")
+    monkeypatch.setattr(i, "application_write_mode", lambda selection: "V2_WRITABLE")
+    monkeypatch.setattr(i, "validate_selection", lambda selection: None)
+    real_save = manager.save
+    writes, dispatch = [], []
+    def save(value, *, intent, **kwargs):
+        writes.append(intent.name)
+        result = real_save(value, intent=intent, **kwargs)
+        if intent == i.WriteIntent.V2_NONROLLOUT_LAUNCH_COMPLETE:
+            fresh = manager.read()
+            fresh["rollout_completion"] = completed()["rollout_completion"]
+            fresh["restart_policy"] = {"version": p.VERSION, "policy_id": "f" * 32,
+                "enabled": event != "owner_revoke", "epoch": 1 if event != "owner_revoke" else 2,
+                "binding": p.binding(fresh, manager.root), "causes": p.CAUSES[:],
+                "max_attempts": 3, "used_attempts": 0, "attempt": None,
+                "revocation_reason": "OWNER_REVOKED" if event == "owner_revoke" else None}
+            if event == "owner_revoke": fresh["guard"]["mode"] = "WRITE_BLOCKED"
+            plant(manager, fresh)
+        return result
+    monkeypatch.setattr(manager, "save", save)
+    def runner(actual, fresh, *, cause):
+        dispatch.append((actual is manager, cause, fresh["pending"]))
+        p.require_policy(fresh, actual.root)
+        if event == "runner_denial": raise i.InstallationError("RESTART_BUDGET_EXHAUSTED")
+        return 17
+    monkeypatch.setattr(r, "run", runner)
+    if event == "owner_revoke":
+        real_child = i.windows.SuspendedApplicationChild
+        def child(*args, **kwargs):
+            value = real_child(*args, **kwargs)
+            value.observer.exited = lambda timeout=0: False
+            return value
+        monkeypatch.setattr(i.windows, "SuspendedApplicationChild", child)
+    try:
+        if event == "runner_denial":
+            with pytest.raises(i.InstallationError, match="RESTART_BUDGET_EXHAUSTED"):
+                i.run_controller(manager, record)
+        else:
+            assert i.run_controller(manager, record) == (0 if event == "owner_revoke" else 17)
+    finally:
+        manager._runtime_owner.release()
+    assert "V2_CONTROL_RECOVERY_REQUIRED" not in writes
+    assert dispatch == ([] if event == "owner_revoke" else [(True, "SAME_SELECTION_PROCESS_EXIT", None)])
+    assert manager.read()["guard"]["mode"] == ("WRITE_BLOCKED" if event == "owner_revoke" else "V2_WRITABLE")

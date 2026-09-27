@@ -6327,6 +6327,7 @@ def run_controller(manager, record):
     # correct semantics for a recovery domain.
     committed = False
     operation_id = None
+    delegated_restart = False
 
     def mark_durable_begin():
         nonlocal committed
@@ -6449,11 +6450,26 @@ def run_controller(manager, record):
             while not child.observer.exited(100):
                 fresh = manager.read()
                 pending = fresh["pending"]
+                if (pending is None and fresh.get("restart_policy") is not None
+                        and not fresh["restart_policy"]["enabled"]):
+                    return 0  # Retire only this invocation's Job; preserve fence.
                 if pending and not (pending["kind"] == "rollout" and pending["stage"] in (
                         "waiting_g3", "first_write_admission_open", "first_write_attempt_bound",
                         "first_write_resolved", "legacy_ready")):
                     break
             else:
+                fresh = manager.read()
+                if fresh.get("restart_policy") is not None and fresh["pending"] is None:
+                    # Enrol may have occurred while this original rollout
+                    # controller was already monitoring its retained child.
+                    delegated_restart = True
+                    restart.require_policy(fresh, manager.root)
+                    from .same_selection_recovery import run as run_restart
+                    child.close()
+                    child = None
+                    job.close()
+                    job = None
+                    return run_restart(manager, fresh, cause="SAME_SELECTION_PROCESS_EXIT")
                 raise InstallationError("UNEXPECTED_CHILD_EXIT_NO_RESTART")
             if pending["id"] != operation_id:
                 # The child just observed a separate request while this controller invocation
@@ -6499,6 +6515,8 @@ def run_controller(manager, record):
                 manager.save(fresh, intent=WriteIntent.V2_TRANSFER_RESUME)
             # Exactly one next child for this explicit operation, never failure restart.
     except Exception as exc:
+        if delegated_restart:
+            raise  # The new runner owns its narrow failure fence and budget.
         # RECOVERY DOMAIN -- the pre-states this handler may lawfully publish recovery for are the
         # ones the FROZEN 4156 table actually serves.  The recovery intent is not a universal
         # cleanup: each branch carries its own class, mode, pending and operation pins, and a
