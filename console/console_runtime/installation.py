@@ -523,6 +523,8 @@ def _gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
             if revoked and (fingerprint == revoked["proof"]["request_fingerprint"]
                             or receipt_id == revoked["proof"]["receipt_id"]):
                 raise InstallationError("HANDOFF_OLD_REQUEST_REVOKED")
+            if revoked and revoked.get("predecessor") and fingerprint == revoked["predecessor"]["new_request_fingerprint"]:
+                raise InstallationError("HANDOFF_OLD_REQUEST_REVOKED")
             if pending and pending["kind"] == "rollout":
                 finalization.require_lease(manager)
                 with manager.locked(timeout=10):
@@ -1745,6 +1747,7 @@ class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
     V2_ROLLOUT_SUCCESS_FINALIZE = None
     V2_NO_EFFECT_HANDOFF_FENCE = None
     V2_NO_EFFECT_HANDOFF_PREPARE = None
+    V2_FENCED_HANDOFF_SUCCESSOR = None
     V2_ROLLOUT_CONTAIN = None
     V2_CONTROL_RECOVERY = None
     V2_ROLLOUT_LAUNCH_READY = None
@@ -1832,6 +1835,7 @@ _WRITE_INTENT_DECLARATION = (
     "V2_ROLLOUT_SUCCESS_FINALIZE",
     "V2_NO_EFFECT_HANDOFF_FENCE",
     "V2_NO_EFFECT_HANDOFF_PREPARE",
+    "V2_FENCED_HANDOFF_SUCCESSOR",
     "V2_ROLLBACK_PREPARE",
     "V2_ROLLBACK_EXECUTE",
 )
@@ -1855,10 +1859,10 @@ WRITE_INTENT_CLASSES = {
 }
 #: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 38,
+    "production": 39,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 41,
+    "enum_members": 42,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -2071,6 +2075,13 @@ _WRITE_INTENT_POLICY = {
         "projection": ("pending/stage", "guard/mode", "guard/revision", "rollout_handoff"),
         "site": "no-effect-rollout-handoff", "fields": None, "modes": ("V2_WRITABLE",),
         "pending_kinds": ("rollout",), "pending_stages": ("first_write_admission_open",),
+        "operation": ("none",),
+    }],
+    WriteIntent.V2_FENCED_HANDOFF_SUCCESSOR: [{
+        "sources": ("V2_ROLLOUT",), "target": "V2_ROLLOUT",
+        "projection": ("guard/revision", "rollout_handoff"),
+        "site": "no-effect-rollout-handoff", "fields": None, "modes": ("WRITE_BLOCKED",),
+        "pending_kinds": ("rollout",), "pending_stages": ("containment",),
         "operation": ("none",),
     }],
     WriteIntent.V2_NO_EFFECT_HANDOFF_PREPARE: [{
@@ -2432,7 +2443,8 @@ RECOVERY_WRITE_INTENTS = frozenset((
     WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_CLEAR,
 ))
 HANDOFF_WRITE_INTENTS = frozenset((WriteIntent.V2_NO_EFFECT_HANDOFF_FENCE,
-                                 WriteIntent.V2_NO_EFFECT_HANDOFF_PREPARE))
+                                 WriteIntent.V2_NO_EFFECT_HANDOFF_PREPARE,
+                                 WriteIntent.V2_FENCED_HANDOFF_SUCCESSOR))
 _LEGACY_PENDING_KINDS = (None, "transfer", "start", "stop", "uninstall", "rollout")
 # Frozen C4 branch identities: this forward amendment narrows, never rewrites,
 # each historical branch able to project /pending or a child of it.
@@ -5143,6 +5155,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                             matching = [item["identity"] for item in old_tasks.values() if item["name"] == name]
                             if matching:
                                 expected = matching[0]
+                            expected = handoff.task_compat.stable_expected(self, record, name, expected)
                         if ((expected is None and observed is not None) or expected is not None and (
                                 not observed or observed["identity"] != expected or observed["enabled"]
                                 or observed["instances"] or observed["state"] in (2, 4))):

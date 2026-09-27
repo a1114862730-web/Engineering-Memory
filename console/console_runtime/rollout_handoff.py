@@ -22,6 +22,8 @@ from . import artifact_verification as artifacts
 from . import rollout_finalization as finalization
 from . import selected_artifact_recovery as carrier
 from . import windows_installation as windows
+from . import fenced_successor as successor
+from . import task_identity_compat as task_compat
 
 VERSION = "EMH_NO_EFFECT_ROLLOUT_HANDOFF_V1"
 CROSS_BOOT_VERSION = "EMH_NO_EFFECT_ROLLOUT_HANDOFF_V2"
@@ -50,11 +52,12 @@ def receipt_binding(value):
 
 def validate(value):
     from . import installation as i
-    if (not isinstance(value, dict) or set(value) != FIELDS
+    is_successor = isinstance(value, dict) and value.get("version") == successor.VERSION
+    if (not isinstance(value, dict) or set(value) != (FIELDS | successor.EXTRA_FIELDS if is_successor else FIELDS)
             or not isinstance(value["old_pending"], dict)
             or not isinstance(value["old_guard"], dict)
             or not isinstance(value["proof"], dict)
-            or value["version"] not in (VERSION, CROSS_BOOT_VERSION)
+            or value["version"] not in (VERSION, CROSS_BOOT_VERSION, successor.VERSION)
             or value["status"] not in ("FENCED", "PREPARED")
             or not artifacts.valid_digest(value["card_digest"])
             or not artifacts.valid_digest(value["old_control_sha256"])
@@ -70,7 +73,9 @@ def validate(value):
                       "guard":value["old_guard"]})
     proof = value["proof"]
     permit = value["old_pending"]["retirement"]["first_write"]
-    cross_boot = value["version"] == CROSS_BOOT_VERSION
+    if is_successor:
+        successor.validate_extension(value)
+    cross_boot = value["version"] == CROSS_BOOT_VERSION or is_successor and value["predecessor"]["version"] == CROSS_BOOT_VERSION
     if (set(proof) != (CROSS_BOOT_FIELDS if cross_boot else PROOF_FIELDS)
             or type(proof["audit_bytes"]) is not int
             or proof["audit_bytes"] < 0
@@ -106,10 +111,11 @@ def validate(value):
 
 def validate_card(card):
     from . import installation as i
+    extra = successor.CARD_FIELDS if isinstance(card, dict) and card.get("schema") == successor.CARD_VERSION else set()
     if (not isinstance(card, dict) or set(card) != {"schema", "carrier", "project_id",
             "authorization_ref", "old_control_sha256", "old_revision", "old_operation_id",
-            "old_receipt", "new_receipt", "new_operation_id", "canonical_revision"}
-            or card["schema"] != CARD_VERSION
+            "old_receipt", "new_receipt", "new_operation_id", "canonical_revision"} | extra
+            or card["schema"] not in (CARD_VERSION, successor.CARD_VERSION)
             or not artifacts.valid_digest(card["old_control_sha256"])
             or type(card["old_revision"]) is not int
             or not i._identifier(card["old_operation_id"])
@@ -122,6 +128,8 @@ def validate_card(card):
     if (old_fp == new_fp or old["project_id"] != card["project_id"]
             or new["project_id"] != card["project_id"]):
         error("HANDOFF_NEW_REQUEST_NOT_DISTINCT")
+    if extra:
+        successor.check_card(card)
     return old, old_fp, new, new_fp
 
 
@@ -201,7 +209,7 @@ def retired_runtime_records(manager, record, old_boot, current_boot):
     digests = {name:None if value is None else i.generations.contract_sha256(value)
                for name,value in values.items()}
     sealed = record.get("rollout_handoff")
-    if sealed and sealed["version"] == CROSS_BOOT_VERSION:
+    if sealed and "old_boot" in sealed["proof"]:
         # Recovery can be interrupted between exact file removals. Every
         # surviving file must still match the coherent set sealed before FENCE.
         expected = sealed["proof"]["runtime_records"]
@@ -245,7 +253,7 @@ def retired_runtime_records(manager, record, old_boot, current_boot):
 def cross_boot_retirement_proven(manager, record):
     """recover_control may retire only the exact stale records sealed by FENCE."""
     h = record.get("rollout_handoff")
-    if (not h or h["version"] != CROSS_BOOT_VERSION or h["status"] != "FENCED"
+    if (not h or "old_boot" not in h["proof"] or h["status"] != "FENCED"
             or not record.get("pending") or record["pending"]["id"] != h["old_pending"]["id"]):
         return False
     validate(h)
@@ -348,7 +356,13 @@ def prove_no_effect(manager, record, card):
 def transition(intent, before, after):
     """Pure closed before/after shape; save separately rederives the proof."""
     expected = copy.deepcopy(before)
-    if intent.endswith("FENCE"):
+    if intent == "V2_FENCED_HANDOFF_SUCCESSOR":
+        scope = _AUTHORITY.get()
+        if not scope or not scope.get("successor_digest"):
+            error("HANDOFF_EXECUTION_SCOPE_REQUIRED")
+        expected = successor.image(before, scope["card"], scope["successor_digest"])
+        validate(expected["rollout_handoff"])
+    elif intent.endswith("FENCE"):
         h = after.get("rollout_handoff")
         validate(h)
         if (before.get("rollout_handoff") or before.get("rollout_completion")
@@ -385,6 +399,10 @@ def writer_proof(manager, before, after, intent):
     scope = _AUTHORITY.get()
     if not scope or scope["manager"] is not manager:
         error("HANDOFF_EXECUTION_SCOPE_REQUIRED")
+    if intent.name == "V2_FENCED_HANDOFF_SUCCESSOR":
+        successor.check_binding(manager, before, scope["card"], scope["successor_digest"])
+    if before.get("rollout_handoff", {}).get("version") == successor.VERSION:
+        task_compat.check_tasks(manager, before, require_stopped=True)
     proof = prove_no_effect(manager, before, scope["card"])
     stored = after["rollout_handoff"]["proof"]
     if proof != stored:
@@ -402,7 +420,8 @@ def retire_old(manager, record):
         task = manager.scheduler.observe(binding["name"])
         if not task or task["identity"] != binding["identity"]:
             error("HANDOFF_TASK_IDENTITY_CHANGED")
-        manager.scheduler.enable(binding["name"], binding["identity"], False)
+        if task["enabled"]:
+            manager.scheduler.enable(binding["name"], binding["identity"], False)
         for instance in task.get("instances", []):
             manager.scheduler.stop_instance(binding["name"], binding["identity"], instance["guid"])
     for binding in tasks.values():
@@ -418,6 +437,8 @@ def retire_old(manager, record):
 def prepared_image(manager, record, card):
     from . import installation as i
     h = record["rollout_handoff"]
+    if h["version"] == successor.VERSION:
+        task_compat.check_tasks(manager, record, require_stopped=True)
     if windows.boot_identity() != h["proof"]["boot"]:
         error("HANDOFF_BOOT_CHANGED")
     if _BOOT_OWNER.get() is not manager:
@@ -444,7 +465,8 @@ def prepared_image(manager, record, card):
         "gateway": {"name": target["task_name"], "identity": target_task},
         "console": {"name": i.CONSOLE_TASK, "identity": manager.scheduler.plan(manager._console_xml(target))["identity"]},
         "tunnel": {"name": i.TUNNEL_TASK, "identity": manager.scheduler.plan(manager._tunnel_xml(target,tunnel))["identity"]}},
-        tunnel=tunnel, legacy_tasks=h["old_guard"]["generation"]["legacy_tasks"])
+        tunnel=tunnel, legacy_tasks={name:task_compat.stable_expected(manager, record, name, identity)
+            for name,identity in h["old_guard"]["generation"]["legacy_tasks"].items()})
     if contract["generation_id"] == h["old_guard"]["generation"]["generation_id"]:
         error("HANDOFF_GENERATION_NOT_DISTINCT")
     result = copy.deepcopy(record)
@@ -458,12 +480,17 @@ def prepared_image(manager, record, card):
             "legacy_runtime": None, "old_artifact": record["current"]["artifact"],
             "execution_card": card["authorization_ref"], "tunnel": tunnel}}
     result["rollout_handoff"]["status"] = "PREPARED"
+    result["pending"]["retirement"]["suppressed"] = {
+        name:task_compat.stable_expected(manager, record, name, identity)
+        for name,identity in h["old_pending"]["retirement"]["suppressed"].items()}
     return result
 
 
 def check_start_binding(manager, record, card, card_digest):
     """Shared observational binding check; never a locked zero-effect proof."""
     from . import installation as i
+    if card["schema"] == successor.CARD_VERSION:
+        return successor.check_binding(manager, record, card, card_digest)
     marker = record.get("rollout_handoff")
     if marker:
         if marker["card_digest"] != card_digest:
@@ -480,9 +507,18 @@ def check_start_binding(manager, record, card, card_digest):
 
 
 def execute(manager, card, card_digest):
+    validate_card(card)
+    if card["schema"] == successor.CARD_VERSION:
+        return successor.execute(manager, card, card_digest)
+    with finalization.lifetime(manager):
+        return execute_admitted(manager, card, card_digest)
+
+
+def execute_admitted(manager, card, card_digest):
     from . import installation as i
     _, _, _, new_fp = validate_card(card)
-    with finalization.lifetime(manager):
+    # lifetime is already held by execute/successor.execute across all edges.
+    with _existing_lifetime(manager):
         with manager.locked(timeout=10):
             record = manager.read()
             qualify(manager, record, card, child=True)
@@ -493,6 +529,7 @@ def execute(manager, card, card_digest):
                     return {"status": "HANDOFF_ALREADY_PREPARED", "mutation_performed": False,
                         "current_write_mode": record["guard"]["mode"]}
             else:
+                task_compat.check_tasks(manager, record)
                 with boot_owner_exclusion(manager, record), manager.store_exclusive(record, first_write=True) as lock:
                     token = finalization._STORE.set(lock)
                     auth = _AUTHORITY.set({"manager":manager,"card":card,"prepared":None})
@@ -552,6 +589,12 @@ def host_observations(manager, record):
             "cwd": str(Path.cwd())}
 
 
+@contextmanager
+def _existing_lifetime(manager):
+    finalization.require_lease(manager)
+    yield
+
+
 def observation_snapshot(manager):
     from . import installation as i
     record = manager.read()
@@ -585,7 +628,15 @@ def child_action(manager, path, digest, *, preflight=False):
                 error("HANDOFF_PREFLIGHT_STATE_CHANGED")
             if preflight:
                 check_start_binding(manager, manager.read(), card, digest)
+                task_report = task_compat.check_tasks(manager, manager.read(),
+                    card.get("identity_compatibility"),
+                    require_stopped=card["schema"] == successor.CARD_VERSION)
+                after = observation_snapshot(manager)
+                if after != before:
+                    error("HANDOFF_PREFLIGHT_STATE_CHANGED")
                 return {"status": "HANDOFF_PREFLIGHT_PASS", "mode": "READ_ONLY",
+                    "recovery_tasks": task_report,
+                    "resume_preflight": bool(manager.read().get("rollout_handoff")),
                     "carrier": identity, "observations": observations, "admission": report,
                     "before": before, "after": after, "control_store_permit_unchanged": True,
                     "fence_performed": False, "permit_revoked": False, "new_pending_created": False,

@@ -9,6 +9,7 @@ import ctypes
 from ctypes import wintypes
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import socket
@@ -381,6 +382,24 @@ def current_profile_directory():
 def path_key(path):
     # Do not resolve away a reparse point before checking it.
     return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def task_path_key(value, *, optional=False):
+    """Task configuration identity, never the observer's effective directory."""
+    if optional and value in (None, ""):
+        return None
+    if (not isinstance(value, str) or not value or value != value.strip()
+            or "%" in value or "\x00" in value
+            or not ntpath.isabs(value) or not ntpath.splitdrive(value)[0]):
+        raise WindowsInstallationError("TASK_PATH_CONFIGURATION_INVALID")
+    return ntpath.normcase(ntpath.normpath(value))
+
+
+def task_directory_key(value, legacy_context=None):
+    stable = task_path_key(value, optional=True)
+    if stable is None and legacy_context is not None:
+        return task_path_key(legacy_context)
+    return stable
 
 
 def account_sid(value):
@@ -1096,12 +1115,21 @@ class Scheduler:
         definition.XmlText = xml
         return self.describe(definition)
 
+    def identity_pair(self, name, historical_context):
+        task = self.task(name)
+        if task is None:
+            raise WindowsInstallationError("TASK_DESCRIPTOR_UNKNOWN")
+        definition, descriptor = task.Definition, task.GetSecurityDescriptor(5)
+        return {"stable_identity": self.describe(definition, descriptor)["identity"],
+                "legacy_identity": self.describe(definition, descriptor,
+                    _legacy_context=historical_context)["identity"]}
+
     @staticmethod
     def security_descriptor():
         return "O:%sD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;%s)" % (current_sid(), current_sid())
 
     @staticmethod
-    def describe(definition, security_descriptor=None):
+    def describe(definition, security_descriptor=None, *, _legacy_context=None):
         import win32security as security
         descriptor = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
             security_descriptor or Scheduler.security_descriptor(), 1)
@@ -1137,9 +1165,9 @@ class Scheduler:
                 "principal": account_sid(definition.Principal.UserId),
                 "logon_type": definition.Principal.LogonType,
                 "run_level": definition.Principal.RunLevel,
-                "actions": [{"type": action.Type, "path": path_key(action.Path),
+                "actions": [{"type": action.Type, "path": task_path_key(action.Path),
                              "arguments": split_command('"placeholder" ' + action.Arguments)[1:],
-                             "cwd": path_key(action.WorkingDirectory)} for action in actions]}
+                             "cwd": task_directory_key(action.WorkingDirectory, _legacy_context)} for action in actions]}
         settings = definition.Settings
         # Scheduler rewrites XML defaults, element order and account spelling on
         # Enabled assignment. Compare normalized API semantics, not that XML.

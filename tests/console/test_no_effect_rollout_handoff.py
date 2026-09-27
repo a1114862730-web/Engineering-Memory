@@ -23,6 +23,12 @@ from test_installation_consistency import plant
 def handoff_world(world, monkeypatch):
     manager,path,gateway,receipt,canonical = world
     record=manager.read()
+    # Explicit OS rows for every recovery task; identity admission itself is
+    # real. Older tests supplied only the task used by the finalization fixture.
+    tasks = {name:None if identity is None else {"identity":identity,
+             "enabled":False,"state":1,"instances":[]}
+             for name,identity in h.task_compat.expected_tasks(record).items()}
+    monkeypatch.setattr(manager.scheduler,'observe',lambda name:copy.deepcopy(tasks.get(name)))
     new=copy.deepcopy(receipt); new['task_id']='NEW-HANDOFF-FIRST'
     card={'schema':h.CARD_VERSION,'carrier':{'archive_sha256':'d'*64,'manifest_sha256':'e'*64,
         'source_root':str(Path(__file__).resolve().parents[2])},
@@ -281,7 +287,7 @@ def test_cross_boot_never_substitutes_for_absence(reboot_world,monkeypatch,attac
     elif attack=='earlier_boot':monkeypatch.setattr(i.windows,'boot_identity',lambda:'20260925000000.000000+480')
     elif attack=='active_task':
         original=manager.scheduler.observe
-        monkeypatch.setattr(manager.scheduler,'observe',lambda name:dict(original(name),state=4))
+        monkeypatch.setattr(manager.scheduler,'observe',lambda name:dict(original(name),state=4) if original(name) else None)
     elif attack=='listener':monkeypatch.setattr(i.windows,'listener_pids',lambda p:[9876])
     elif attack=='owner_lock':
         lock=i.WriterLock(str(manager.root/'runtime-owner'));lock.acquire()

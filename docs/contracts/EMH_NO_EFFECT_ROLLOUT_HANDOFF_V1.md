@@ -197,3 +197,56 @@ output fails closed with an output-error code and stderr digest; it does not
 print arbitrary stderr that might contain private caller input. Diagnostic
 stages distinguish pre-FENCE qualification from entered handoff execution.
 Reports are operational observations, never Canonical facts or approval tokens.
+
+## Optional task directory identity and a successor of an existing FENCE
+
+Forward development authority:
+`EMH-TASK-IDENTITY-AND-FENCED-HANDOFF-RESUME-CORRECTION-1`.
+
+Scheduler identity V2 represents an unconfigured WorkingDirectory as null.
+Missing XML and native COM empty values have this same configuration meaning.
+Explicit absolute directories retain their normalized value. Relative, drive
+relative, whitespace and environment expressions refuse; executable and other
+required paths do not acquire optional semantics. The global path key is unchanged.
+
+`EMH_TASK_IDENTITY_COMPATIBILITY_V1` is a narrow witness bound to installation,
+old operation, original FENCE card, full legacy task digest and stable task
+digest. Its normalization context is recovered from a pinned successful host
+prepare execution event in its original protected log, never a legacy_cwd
+request field. The reviewed card pins the event bytes and provenance location.
+That event is provenance only: the native task definition and security descriptor
+must reproduce the entire frozen legacy digest using the old algorithm and the
+recorded context. Reproduction uses explicit values, never chdir/hash search.
+Enabled/state/instances are checked separately; they cannot substitute for
+configuration identity. Unknown provenance formats refuse. This is a bounded
+legacy migration adapter, not an API for accepting agent-reported task facts.
+
+The existing source launch and child commands accept the explicit versioned
+`EMH_FENCED_ROLLOUT_SUCCESSOR_CARD_V1`. It includes the original card and pinned
+original file, fresh FENCED raw control digest/revision, compatibility witnesses,
+a new operation/request and explicit target. V1 supports a target identical to
+the separately qualified management carrier; a different target refuses. No old
+card bytes are modified and no new artifact inherits an earlier activation grant.
+
+The sole new intent `V2_FENCED_HANDOFF_SUCCESSOR` only changes the handoff marker
+and increments guard revision. Its source remains WRITE_BLOCKED/containment.
+`EMH_FENCED_ROLLOUT_SUCCESSOR_V1` preserves the entire old marker, proof, reserved
+operation, original target, original card digest and the FENCED control digest.
+Only V1/V2 predecessor markers qualify; nested successors are not accepted.
+The original operation stays pending until ordinary handoff PREPARE creates the
+new blocked operation. There is never a pending-null/writable intermediate state.
+
+Both edges retain request lifetime exclusion, installation and store locks, raw
+CAS, current zero-effect proof and management image checks. Recovery task checks
+cover all generation/legacy/suppressed tasks, including absence expectations.
+Legacy identities are rederived at use; only the new generation and suppressed
+task bindings receive stable identities. The original frozen fields are retained.
+Old reserved requests are revoked alongside the original first request. Exact
+successor replay resumes; conflicting cards or successors refuse. PREPARED replay
+does not perform another mutation or reopen a later containment.
+
+Read-only preflight works on FENCED state using the same successor binding and
+task checks. It provides no lease or reusable permission. Execution and every
+successor control commit repeat current task, store, permit and identity checks.
+Path/image/security admission remains unchanged. Actual live execution requires
+a separately approved exact successor card after candidate delta review.
