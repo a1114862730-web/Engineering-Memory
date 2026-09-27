@@ -69,8 +69,8 @@ def _deny(intent, before, after, code):
 
 def test_exact_three_member_forward_taxonomy_and_23_fences():
     assert install.RUNTIME_TAXONOMY_TARGET == {
-        "production": 39, "bootstrap": 1, "reserved_denied": 2,
-        "enum_members": 42, "anti_intent_runtime_members": 0}
+        "production": 46, "bootstrap": 1, "reserved_denied": 2,
+        "enum_members": 49, "anti_intent_runtime_members": 0}
     assert {member.name for member in install.RECOVERY_WRITE_INTENTS} == {
         "V1_SELECTED_ARTIFACT_RECOVERY_OPEN",
         "V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE",
@@ -110,8 +110,11 @@ def test_all_35_old_members_refuse_recovery_and_unknown_pending_at_policy():
         try:
             install.authorize_control_write(member, before, after)
         except install.InstallationError as exc:
-            assert exc.code in ("WRITE_INTENT_RECOVERY_KIND_REQUIRES_RECOVERY_INTENT",
-                                "WRITE_INTENT_RESERVED_DENIED")
+            if member.name in install.restart.INTENTS:
+                assert exc.code == "RESTART_TRANSITION_INVALID"
+            else:
+                assert exc.code in ("WRITE_INTENT_RECOVERY_KIND_REQUIRES_RECOVERY_INTENT",
+                                    "WRITE_INTENT_RESERVED_DENIED")
         else:
             pytest.fail(member.name)
     _deny(install.WriteIntent.V2_TRANSFER_REQUEST, _record(),

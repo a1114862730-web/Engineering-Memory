@@ -48,6 +48,8 @@ Tests: tests/console/test_b4a_restart_policy.py; test_b4a_restart_entries.py; te
 
 Discovered exact packaging count dependency: `tests/console/test_private_runtime_distribution.py` pins100 application files; the two declared recovery modules require102. Only that exact count is adjusted, under the original packaging-test authorization.
 
+Official full on baa6e74 discovered a second historical taxonomy census in `tests/console/test_selected_artifact_recovery_policy.py`. Its original recovery-member and23 legacy-fence checks remain; the current census is49/46 and the seven new restart intents have their exact new refusal code checked separately from the preserved old-member refusal codes. No frozen historical fixture or selected-artifact recovery implementation changes.
+
 ## Verification and limits
 
 Deterministic wrong bindings/no-policy/revocation/concurrent stop/late worker/budget/stable reset/crash+response-loss/owner try-lock/PID reuse cases; actual entry token positive and negative controls; historical PREPARED+completion real chain; real private artifact/MCP ordinary Receipt+Canonical twice, disclosed synthetic Scheduler/boot. Clean commit official full, official builder/identity closure, UNSELECTED materialization and final-location read-only preflight. No production enrol, control/task/service changes, reboot, push, master product integration, parent P6 or repeated B1 closeout. Independent implementation review follows candidate delivery.
