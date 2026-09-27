@@ -207,26 +207,22 @@ def test_the_bootstrap_intent_still_creates_an_ordinary_record():
 # M13 -- the release_floor grant belongs to exactly one intent
 # ---------------------------------------------------------------------------
 
-def test_the_release_floor_grant_is_registered_against_exactly_two_intents():
+def test_release_floor_grant_preserves_original_pair_and_exact_upgrade_terminal():
     """M13.  Opening the grant to every intent is the blanket freeze being deleted.
 
-    Exactly two intents name `release_floor`: the bootstrap intent, which ESTABLISHES the
-    field when it creates a record, and the one resume transition that legitimately raises
-    it.  Any third intent naming the field is the freeze leaking.
+    The original bootstrap/transfer pair remains. The forward committed-upgrade
+    terminal has the only additional grant, backed by its real completion proof.
     """
     # A branch names the floor in fields (C4 branch shape) or in projection (carried-over
-    # branch shape); the invariant is that only these two intents name it at all.
+    # branch shape); no other intent may name the floor.
     def _names_release_floor(branch):
         return ("release_floor" in (branch.get("projection") or ())
                 or "/release_floor" in (branch.get("fields") or ()))
     grant = sorted(member.name for member in install.RUNTIME_WRITE_INTENTS
                    if any(_names_release_floor(branch)
                           for branch in install._WRITE_INTENT_POLICY[member]))
-    # Two intents name the field, and they are the original pair: the bootstrap intent
-    # ESTABLISHES it on a record that does not exist yet, and the resume completion is the
-    # only write that may MOVE it over an existing record.  The second half of this test
-    # proves the move half by sweeping every other intent.
-    assert grant == ["CONTROL_RECORD_INITIAL_ESTABLISH", "V2_TRANSFER_RESUME"], grant
+    assert grant == ["CONTROL_RECORD_INITIAL_ESTABLISH", "V2_TRANSFER_RESUME",
+                     "V2_UPGRADE_FINALIZE"], grant
     bootstrap = install._WRITE_INTENT_POLICY[install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH]
     assert "ABSENT" in bootstrap[0]["sources"], bootstrap[0]["sources"]
 

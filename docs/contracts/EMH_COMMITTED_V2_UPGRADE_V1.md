@@ -22,7 +22,7 @@ The new terminal links the complete source binding and verifies a different actu
 | Edge | Source → target | Required evidence and effects | Resume |
 |---|---|---|---|
 | plan/preflight | committed source → unchanged | Shared target/source qualification, task identity, source terminal, roots and compatibility; proposal does not authorize | Read-only, repeatable |
-| begin | committed source → stop reservation | Exact card/raw source CAS, new operation/request, source success; old-readable `pending.kind=stop` with original process/incarnation retirement only; operation ID is first 128 bits of canonical card SHA-256; guard blocked | Same card only; old controller still reads old schema; full card is external frozen input |
+| begin | committed source → stop reservation | Exact card/raw source CAS, new operation/request, source success; old-readable `pending.kind=stop` with original process/incarnation retirement only; operation ID is first 128 bits of versioned lossless control-JSON commitment; guard blocked | Same card only; old controller still reads old schema; full card is external frozen input |
 | retire/bind | stop reservation → upgrade TARGET_BOUND | Old runtime owner and processes retired, exact tasks disabled, writer cohort empty, Candidate and journal locks drained; only then introduce new control subrecord and bind target controller/application/generation | Each task effect is BEFORE/TARGET/UNKNOWN; UNKNOWN stays blocked |
 | migrate tasks | TARGET_BOUND → TASKS_READY | Exact planned XML, original account/security preserved, all task definitions at target and inactive | Target match skips duplicate registration |
 | reserve/start | TASKS_READY → SPAWN_RESERVED | Retained controller owner, fresh operation/card binding, durable incarnation before native child side effect | Exact dead predecessor proof; same operation, new attempt incarnation |
@@ -69,7 +69,7 @@ the supported failure route; copying old JSON is not a supported rollback.
 
 Reader correction during source inspection: structural validation alone permits a retirement
 dictionary, but the old physical reader closes its members. No upgrade metadata may be
-inserted there. The old-readable operation ID binds the complete canonical card (including
+inserted there. The old-readable operation ID binds the complete versioned control-JSON card commitment (including
 source raw digest, target and new receipt); the full card digest is additionally persisted
 after retirement. A cleared/replaced stop reservation cannot be reclaimed as an upgrade.
 
@@ -94,3 +94,15 @@ MCP receipts/readbacks. Native processes, locks, CAS, private launcher and MCP a
 Scheduler/boot adapters must be disclosed. All interruption points above require resumed
 positive evidence as well as refusal evidence. Official full/build/qualification bind final
 clean bytes. Production preflight is read-only; production enrol/login/reboot remain unperformed.
+
+
+### Native historical identifier commitment
+
+The real old artifact retains Windows file indices outside the JCS safe integer
+domain. Upgrade card and predecessor commitments use `control_digest`: compact
+sorted JSON, ASCII escaping, finite numbers only, then JCS SHA-256 of
+`{"format":"EMH_UPGRADE_CONTROL_JSON_V1","json":<that JSON string>}`.
+This lossless versioned encoding distinguishes an integer from a decimal string
+and preserves every source-history field. Raw source-control and card-file SHA-256
+checks remain separate. Existing receipt, selection, generation and terminal JCS
+commitments and the public JCS implementation are unchanged.

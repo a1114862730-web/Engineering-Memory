@@ -52,8 +52,19 @@ def error(code):
     raise InstallationError(code)
 
 
+def control_digest(value):
+    """Versioned lossless JSON commitment for native 64-bit historical IDs.
+
+    The public JCS number domain is unchanged. Its input here is one JSON string;
+    sorted compact JSON preserves the complete control values and their types.
+    """
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True, allow_nan=False)
+    return digest({"format": "EMH_UPGRADE_CONTROL_JSON_V1", "json": encoded})
+
+
 def operation(card):
-    return digest(card)[:32]
+    return control_digest(card)[:32]
 
 
 def validate_card(card):
@@ -137,7 +148,7 @@ def validate(record):
     if not isinstance(u, dict) or set(u) != FIELDS or u["version"] != VERSION:
         error("UPGRADE_RECORD_INVALID")
     card = validate_card(u["card"])
-    if (u["card_digest"] != digest(card) or u["operation_id"] != operation(card)
+    if (u["card_digest"] != control_digest(card) or u["operation_id"] != operation(card)
             or u["stage"] not in STAGES or record["owner_sid"] != card["owner_sid"]
             or record.get("rollout_completion") != card["source_record"]["rollout_completion"]
             or record.get("rollout_handoff") != card["source_record"].get("rollout_handoff")
@@ -182,7 +193,7 @@ def validate(record):
     if u["completion"] is not None:
         c = u["completion"]
         if (not isinstance(c, dict) or set(c) != {"version", "predecessor_digest", "card_digest", "success"}
-                or c["version"] != VERSION or c["predecessor_digest"] != digest(card["source_record"])
+                or c["version"] != VERSION or c["predecessor_digest"] != control_digest(card["source_record"])
                 or c["card_digest"] != u["card_digest"]):
             error("UPGRADE_COMPLETION_INVALID")
         i.finalization.validate(c["success"])
@@ -401,7 +412,7 @@ def preflight(manager, card):
     if manager.read() != record:
         error("UPGRADE_SOURCE_CHANGED")
     return {"status": "UPGRADE_PREFLIGHT_PASS", "operation_id": operation(card),
-            "card_digest": digest(card), "source_control_sha256": card["source_control_sha256"],
+            "card_digest": control_digest(card), "source_control_sha256": card["source_control_sha256"],
             "target": target, "generation": generation, "tunnel": tunnel,
             "mutation_performed": False, "authority_issued": False,
             "execution_entry": "upgrade-apply", "rollback": "NOT_AUTHORIZED_OR_PROVEN"}
@@ -473,7 +484,7 @@ def completion_proof(manager, record, raw_digest):
         "source_control_sha256": raw_digest, "source_revision": record["guard"]["revision"],
         "committed_revision": record["guard"]["revision"] + 1}
     i.finalization.validate(success)
-    return {"version": VERSION, "predecessor_digest": digest(u["card"]["source_record"]),
+    return {"version": VERSION, "predecessor_digest": control_digest(u["card"]["source_record"]),
             "card_digest": u["card_digest"], "success": success}
 
 
@@ -590,7 +601,7 @@ def retire_and_bind(manager, card):
                 error("UPGRADE_JOURNAL_WRITER_ACTIVE")
             try:
                 target, generation, tunnel = target_plan(manager, card)
-                u = {"version": VERSION, "card": copy.deepcopy(card), "card_digest": digest(card),
+                u = {"version": VERSION, "card": copy.deepcopy(card), "card_digest": control_digest(card),
                     "operation_id": operation(card), "stage": "TARGET_BOUND", "target": target,
                     "generation": generation, "tunnel": tunnel, "attempt": None,
                     "first_write": None, "completion": None}
@@ -895,7 +906,7 @@ def status(manager, card):
         return {"status": "SOURCE_RETIREMENT_RESERVED", "operation_id": operation(card),
                 "next_action": "upgrade-resume", "mutation_performed": False}
     u = record.get("upgrade")
-    if not u or u.get("card_digest") != digest(card):
+    if not u or u.get("card_digest") != control_digest(card):
         error("UPGRADE_OPERATION_NOT_FOUND")
     validate(record)
     effect = manager.first_write_effect(record) if own_pending(record) else "TERMINAL_OR_REVOKED"

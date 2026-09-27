@@ -59,7 +59,7 @@ def test_old_reader_consumes_bridge_and_rejects_metadata(source, monkeypatch):
     exec(compile(ast.fix_missing_locations(ast.Module(body=[structural, read], type_ignores=[])), "exact_old_reader.py", "exec"), namespace)
     plant(manager, after)
     assert namespace["old_read"](manager) == after
-    after["pending"]["retirement"]["upgrade_card_digest"] = u.digest(card)
+    after["pending"]["retirement"]["upgrade_card_digest"] = u.control_digest(card)
     plant(manager, after)
     with pytest.raises(i.InstallationError, match="CONTROL_RETIREMENT_INVALID"):
         namespace["old_read"](manager)
@@ -145,7 +145,7 @@ def upgrade_ready(source, monkeypatch):
     record["current"] = target
     record["guard"]["controller"] = copy.deepcopy(target)
     record["guard"]["generation"]["controller_artifact"] = copy.deepcopy(target["artifact"])
-    record["upgrade"] = {"version": u.VERSION, "card": card, "card_digest": u.digest(card),
+    record["upgrade"] = {"version": u.VERSION, "card": card, "card_digest": u.control_digest(card),
         "operation_id": u.operation(card), "stage": "READ_READY", "target": target,
         "generation": copy.deepcopy(record["guard"]["generation"]), "tunnel": {},
         "attempt": {"incarnation": "b" * 32, "number": 1, "boot": "boot-before"},
@@ -282,3 +282,61 @@ def test_exact_forward_taxonomy_and_manifest():
     assert len(names) == 63 and i.RUNTIME_TAXONOMY_TARGET == overlay["target"]
     for name in u.INTENTS:
         assert i._WRITE_INTENT_POLICY[getattr(i.WriteIntent, name)][0]["projection"] == u.PROJECTIONS[name]
+
+
+@pytest.mark.parametrize("file_id", [9007199254740992, 16607023626281763, 18446744073709551615])
+def test_native_historical_file_identity_is_lossless_and_type_bound(file_id):
+    from runtime.jcs import JcsNumberDomainError
+    card = {"source_record": {"rollout_handoff": {"proof": {
+        "store_token": {"store_file_identity": [42, file_id]}}}}}
+    with pytest.raises(JcsNumberDomainError):
+        u.digest(card)
+    original = u.control_digest(card)
+    assert u.control_digest(json.loads(json.dumps(card))) == original
+    changed = copy.deepcopy(card)
+    slot = changed["source_record"]["rollout_handoff"]["proof"]["store_token"]
+    slot["store_file_identity"][1] = file_id + 1
+    assert u.control_digest(changed) != original
+    slot["store_file_identity"][1] = str(file_id)
+    assert u.control_digest(changed) != original
+    assert u.operation(card) == original[:32]
+
+
+def test_native_history_commitment_rejects_non_json_numbers():
+    with pytest.raises(ValueError):
+        u.control_digest({"historical": float("nan")})
+
+
+def test_zero_effect_request_resumes_same_operation_and_real_receipt(upgrade_ready, monkeypatch):
+    manager, path, gateway, receipt, canonical, card = upgrade_ready
+    u.admit(manager, card)
+    original = gateway.write_loop.intake_agent_report
+    def fail_before_candidate(*args, **kwargs):
+        raise RuntimeError("ISOLATED_BEFORE_CANDIDATE_EFFECT")
+    monkeypatch.setattr(gateway.write_loop, "intake_agent_report", fail_before_candidate)
+    with pytest.raises(RuntimeError, match="ISOLATED_BEFORE_CANDIDATE_EFFECT"):
+        gateway.submit_engineering_receipt(receipt, transport="CLI")
+    interrupted = manager.read()
+    assert interrupted["guard"]["mode"] == "WRITE_BLOCKED"
+    assert manager.first_write_effect(interrupted) == "ATTEMPT_BOUND_NO_PHYSICAL_EFFECT"
+    operation_id = interrupted["pending"]["id"]
+    old_attempt = interrupted["upgrade"]["first_write"]["bound_attempt_id"]
+    tasks = {x["name"]: {"identity": x["identity"], "enabled": True,
+        "state": 4, "instances": [{"engine_pid": 42}]} for x in interrupted["guard"]["generation"]["tasks"].values()}
+    monkeypatch.setattr(manager.scheduler, "observe", lambda name: tasks.get(name))
+    monkeypatch.setattr(manager.scheduler, "enable", lambda *args: None)
+    # This fixture supplies synthetic tasks; native task XML/identity is covered
+    # by the separate private-artifact chain. Keep receipt and control writers real.
+    monkeypatch.setattr(u, "assert_target_tasks", lambda *args, **kwargs: None)
+    u.resume(manager, card)
+    ready = manager.read()
+    assert ready["pending"]["id"] == operation_id
+    assert ready["upgrade"]["first_write"]["bound_attempt_id"] is None
+    assert ready["upgrade"]["stage"] == "ADMISSION_OPEN"
+    monkeypatch.setattr(gateway.write_loop, "intake_agent_report", original)
+    result = gateway.submit_engineering_receipt(receipt, transport="CLI")
+    assert result["ingestion_status"] == "ACCEPTED", result
+    assert manager.read()["upgrade"]["first_write"]["bound_attempt_id"] != old_attempt
+    assert u.finalize(manager, card)["status"] == "UPGRADE_FINALIZED"
+    from test_rollout_finalization import exact
+    exact(gateway, result, canonical)
