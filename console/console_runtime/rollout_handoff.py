@@ -266,11 +266,23 @@ def cross_boot_retirement_proven(manager, record):
 
 def prove_no_effect(manager, record, card):
     """No boolean alone proves absence; require stable physical and journal facts."""
+    return _no_effect_facts(manager, record, card, retained_leases=True)
+
+
+def observe_no_effect(manager, record, card):
+    """Same facts without leases: diagnostic only, never a writer proof."""
+    result = _no_effect_facts(manager, record, card, retained_leases=False)
+    result["status"] = "NO_EFFECT_OBSERVED_NOT_AUTHORITY"
+    return result
+
+
+def _no_effect_facts(manager, record, card, *, retained_leases):
     from . import installation as i
     from .candidate_store import CandidateStore
     from .canonical import CanonicalSession
-    finalization.require_lease(manager)
-    finalization.require_store(record)
+    if retained_leases:
+        finalization.require_lease(manager)
+        finalization.require_store(record)
     old, fingerprint, _, _ = validate_card(card)
     historical = record.get("rollout_handoff")
     pending = historical["old_pending"] if historical else record.get("pending")
@@ -297,7 +309,7 @@ def prove_no_effect(manager, record, card):
     if historical and boot != historical["proof"]["boot"]:
         error("HANDOFF_BOOT_CHANGED")
     if boot != old_boot:
-        if _BOOT_OWNER.get() is not manager:
+        if retained_leases and _BOOT_OWNER.get() is not manager:
             error("HANDOFF_RETIRED_BOOT_OWNER_LEASE_REQUIRED")
         records = retired_runtime_records(manager, record, old_boot, boot)
         if historical:
@@ -631,11 +643,13 @@ def child_action(manager, path, digest, *, preflight=False):
                 task_report = task_compat.check_tasks(manager, manager.read(),
                     card.get("identity_compatibility"),
                     require_stopped=card["schema"] == successor.CARD_VERSION)
+                no_effect = observe_no_effect(manager, manager.read(), card)
                 after = observation_snapshot(manager)
                 if after != before:
                     error("HANDOFF_PREFLIGHT_STATE_CHANGED")
                 return {"status": "HANDOFF_PREFLIGHT_PASS", "mode": "READ_ONLY",
                     "recovery_tasks": task_report,
+                    "no_effect_observation": no_effect,
                     "resume_preflight": bool(manager.read().get("rollout_handoff")),
                     "carrier": identity, "observations": observations, "admission": report,
                     "before": before, "after": after, "control_store_permit_unchanged": True,

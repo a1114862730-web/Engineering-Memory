@@ -126,13 +126,15 @@ def check_tasks(manager, record, witnesses=None, *, require_stopped=False):
             or any(w.get("task_name") not in expected for w in witnesses)):
         fail("TASK_COMPATIBILITY_TASK_SET_CHANGED")
     results = {}
+    guard = (record.get("rollout_handoff") or {}).get("old_guard", record["guard"])
+    retirement_targets = {b["name"] for b in guard["generation"]["tasks"].values()}
     for name, identity in expected.items():
         actual = manager.scheduler.observe(name)
         stable = stable_expected(manager, record, name, identity, witnesses)
         if ((identity is None and actual is not None) or identity is not None and (
                 not actual or actual["identity"] != stable)):
             fail("HANDOFF_RECOVERY_TASK_IDENTITY_CHANGED")
-        if require_stopped and actual and (actual["enabled"] or actual.get("instances") or actual.get("state") in (2, 4)):
+        if (require_stopped or name not in retirement_targets) and actual and (actual["enabled"] or actual.get("instances") or actual.get("state") in (2, 4)):
             fail("HANDOFF_RECOVERY_TASK_NOT_QUIESCENT")
         results[name] = {"legacy_identity": identity, "stable_identity": stable,
                          "identity_version": "TASK_OPTIONAL_DIRECTORY_V2", "matched": True}

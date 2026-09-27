@@ -168,6 +168,20 @@ def test_successor_cannot_enter_concurrently_with_old_request(fenced):
     assert (manager.root/i.RECORD).read_bytes()==raw
 
 
+def test_no_effect_observation_is_readonly_and_not_a_writer_proof(fenced):
+    world,card,_=fenced;manager,path,*_=world
+    raw=(manager.root/i.RECORD).read_bytes()
+    observed=h.observe_no_effect(manager,manager.read(),card)
+    assert observed['status']=='NO_EFFECT_OBSERVED_NOT_AUTHORITY'
+    with pytest.raises(i.InstallationError,match='ROLLOUT_COMPLETION_SCOPE_REQUIRED'):
+        h.prove_no_effect(manager,manager.read(),card)
+    assert (manager.root/i.RECORD).read_bytes()==raw
+    # A stable but changed store must not produce a green preflight.
+    path.write_bytes(b'unknown-effect')
+    with pytest.raises(Exception):h.observe_no_effect(manager,manager.read(),card)
+    assert (manager.root/i.RECORD).read_bytes()==raw
+
+
 def test_compatibility_uses_full_native_configuration_and_recorded_context(tmp_path,monkeypatch):
     from types import SimpleNamespace
     from contextlib import nullcontext
