@@ -9,9 +9,17 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 
 新 AI 第一跳：先使用上述显式 `project_id` 执行只读 Bootstrap；仅当任务涉及施工或修改时，才按需读取机器地图中的对应 `execution_locator` 区域。地图只负责导航，不代表当前工程状态，也不得覆盖 Canonical 或 Current Context。
 
-> 本文件是本地永久入口（pointer-only，不复制整套协议）。
+> 本文件是本项目永久入口与执行边界；具体协议沿下列入口读取。
 > ChatGPT 新窗口读入口：`docs/EMH_BOOTSTRAP_V1.md`。
 > Executor 入口：`docs/EMH_EXECUTOR_FRONTDOOR_V1.md`。
+
+## 授权、角色与治理适用范围
+
+- 本项目的执行权限来自 Owner 当前指令、任务卡和正式合同。型号只表示工作分配，不授予审批权；不得因为用户级模板或历史记录写着某个旧型号而阻止已获授权的执行体。执行、独立复核与人工裁决按本轮明确分工，不能由执行体自行兼任尚未授权的审批角色。
+- 使用完整模型名称。分别记录 `requested_model`、`observed_model`、`model_evidence_source`；实际型号只接受可见客户端配置或可信运行元数据，不可观测时为 `UNKNOWN`。`CODEX`、`DEEPSEEK`、`WEB_CHATGPT` 等 Actor 只作 provenance，模型自述和 Actor 名称均不能证明实际型号；不反向改写历史记录。
+- Owner 可以授权依据工程事实修订治理文件。执行前列明实际写集、禁止范围及适用 AGENTS 链；任务授权可明确允许将直接相关文件纳入开发范围，新增路径先记入精确清单并说明关联，不能自行突破冻结核心或禁止路径。精确路径卡仍按其 allowlist 执行。
+- 治理修订不得成为 Agent 自行撤销安全规则的通用例外：平台/工具审批、秘密、系统权限、Human HIGH、Canonical writer 和明确生产边界持续有效。真实拒绝不能通过换工具、换身份、改名或要求用户代跑同一被拒效果规避。
+- 治理候选须说明 base/commit、独立复核状态与拟应用位置；提交隔离分支不等于已对主仓、其他 worktree 或并发执行体生效。应用与交班须有明确范围，不批量同步用户级或其他项目规则。
 
 ## 固定规则
 
@@ -34,6 +42,7 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 - 工程结果已形成而 EMH 记录失败时，保留原有 `PASS`/`FAIL` 等工程事实，明确报告 `EMH_RECORDING: BLOCKED_OR_FAILED`，并停止该链后续工程推进；不得为继续推进而改写结果。
 - `EMH_WRITE: FORBIDDEN` 仅用于尚未形成应记录结果的纯只读取证、明确的安全/审批/裁决边界，或任务卡写明理由的例外。它不再是普通工程任务的默认值。
 - Git 证明代码、提交、树和 diff；Handoff 传递执行体之间的事实；EMH 记录 Goal 生命周期、工程事实、判断、决策、状态迁移、provenance 和证据绑定。任何改变或解释工程生命周期的事实，不得只存在于一个 AI 对话中。
+- 阶段 `PASS_FINAL/CLOSED`、父 Goal closeout、Git commit、主分支集成、push 和生产激活分别取证、分别声明。阶段记录须明确 `phase` 与父 Goal 状态；只关闭阶段时不得选用 `GOAL_CLOSEOUT`。正式记录类型以实时合同为准，缺失时保留缺口，不手改投影或推断 parentage。
 
 ## ChatGPT 读启动
 
@@ -73,19 +82,32 @@ engineering_map_pointer: docs/engineering-map/map.yaml
 - baseline、Git 或事实冲突返回 `CONFLICT` / `EVIDENCE_GAP`，禁止伪造统一事实或因果。
 - **CONTENT_IMPORTANCE != WRITE_ACTION_RISK**：`DECISION`、`GOAL_CLOSEOUT`、`PASS/WARN/FAIL/BLOCKED` 等记录标签不自动等于 high-impact。Agent interpretation 不自动升级为 Human Ruling；普通记录走机器合同与 digest binding，真正 authority-changing/destructive mutation 继续要求人工确认。
 - High-impact Relation 的本地确认只可由 `emh relation confirm-local` 调用既有 `RelationWork.confirm_local` 签发；MCP `relation.commit` 只消费 operation-bound、one-shot、TTL-bound confirmation，public `confirm=true` 不构成确认。
-- 正式测试入口：仓库根执行 `tools/run_tests.ps1 -Python <python.exe> -Suite full`；也可显式设置 `EMH_TEST_PYTHON`。禁止猜 PATH、自动安装依赖或自动创建环境。
+- 正式产品 full 入口：仓库根执行 `tools/run_tests.ps1 -Python <python.exe> -Suite full`；也可显式设置 `EMH_TEST_PYTHON`。所需验证由改动和任务合同决定，纯治理文档使用规则场景、链接与 diff 检查，不因此强制产品 full 或生产重启。解释器须用核验后的明确路径；本地环境按下节准入。
 - Handoff Snapshot 只能保存 pointer/context，不得进入 CURRENT 或成为第二事实源。
 - Raw Material Synthesis 仅作 legacy/recovery/unstructured fallback；禁止继续扩展万能 parser。
 
+## 项目本地环境准入
+
+已授权的构建、测试、验证确需环境时，执行体可在已注册或明确授权的 project/worktree 内自主创建或修复隔离环境，同时满足：
+
+1. 使用已有官方 bootstrap 和足够固定、来源可核验的依赖合同；已有 lock/hash 必须遵守。缺包只补已批准的精确身份，禁止重解析 latest、擅改锁文件或安装未知依赖。缺少可信合同则报告具体缺口。
+2. 核验解释器版本、架构、来源与依赖身份，优先可信缓存。安装依赖可能执行代码，不能仅凭“项目本地”推定可信；安装前明确仓外缓存、临时输出及副作用范围。
+3. 不更改系统级 Python、共享 PATH、服务、驱动、共享 ACL、认证材料或安全策略；需要这些效果时取得额外明确权限。不得整体搬运别人的 venv 冒充当前环境。
+4. 继续通过正式 source-carrier、rootdir、依赖与 SC/G1 路径门。可核验并绑定已存在的合格根或过程级环境变量；不得伪装路径、篡改环境描述或降低守卫。秘密不得进入日志、候选或 Canonical。
+5. 分别记录测试解释器、依赖来源、源码 rootdir 与模型 provenance。使用其他 worktree 的解释器须披露并证明实际模块来源及门禁；路径来源本身既不证明有效，也不自动证明无效。
+
 ## 本地施工现场处置
 
-`command exit != 0` 本身不等于任务失败，也不自动等于 `HARD_STOP`。失败后先检查是否产生部分写入，再判断失败性质、工程事实影响、授权范围内的恢复路径，以及继续是否会污染现场、伪造事实或突破安全边界；任何现场处置都不得扩大本轮授权文件、覆盖禁止范围、修改冻结核心或改变产品路线。禁止用 `COMMAND_FAILED → IMMEDIATE_TASK_STOP` 代替工程判断，也禁止为了继续而绕过安全门。
+`command exit != 0` 本身不等于任务失败，也不自动等于 `HARD_STOP`。本项目不采用用户级通用模板中的“命令失败立即停止”作为唯一判断。失败后先检查是否产生部分写入，再判断失败性质、工程事实影响、授权范围内的恢复路径，以及继续是否会污染现场、伪造事实或突破安全边界；任何现场处置都不得扩大本轮授权效果、覆盖禁止范围、修改冻结核心或改变产品路线。禁止用 `COMMAND_FAILED → IMMEDIATE_TASK_STOP` 代替工程判断，也禁止为了继续而绕过安全门。
 
 - **NOTE_ONLY**：`rg` / grep / find 无匹配、预期探测空结果、展示性提示或不影响后续机器事实的普通噪声。若命令语义本就是“查有没有”，`NO_MATCH != EXECUTION_FAILURE`；记录后继续。
-- **FIELD_RETRY**：工具或执行载体的可恢复摩擦，尚未证明产品错误。刷新真实上下文后做有事实依据的 bounded retry；禁止盲目重复、安装依赖、修改全局环境或无限重试。
+- **FIELD_RETRY**：工具或执行载体的可恢复摩擦，尚未证明产品错误。诊断脚本、调用参数、测试 fixture、合格根绑定、过程级环境变量、短时锁竞争与正式幂等重试可在既定权限内自主处理；依赖修复遵守本地环境准入。每次重试须有目的、次数/时间上限或新证据，稳定相同拒绝不得无限重试；仅等待正常锁释放，不强制破锁。超时先回读效果再重放同一请求，不换 submission key 掩盖未知效果。
 - **FIELD_REPAIR**：测试已进入真实实现，根因位于当前 Goal 的授权写集。执行 `inspect → diagnose → repair → targeted retest → regression`；普通 assertion/error 不自动中止整个 Goal。
 - **CONTROLLED_FIELD_LOOP**：同一 Goal 内若出现 `探测 → 局部问题 → bounded repair → targeted verification` 的同类有限循环，只要仍在授权 scope 且不改变架构或安全模型，允许包内继续；不得机械裂成连续 FIX 小包。
-- **HARD_STOP**：仅用于真实边界，包括 secret/credential 或安全风险、数据完整性或真实产品断言失败且继续会产生错误结果、未知/越界写入、无法解释的外部 worktree mutation、未知 hang 且继续可能污染现场、必须突破授权范围、必须修改 `runtime/` 或 `schema/v0.1/`、新增 Schema 或改变权限模型、架构/产品第一性冲突、关键机器证据缺失且继续只能猜、不可逆或 destructive Git 风险、必须修改全局环境，或目标操作失败且不存在授权范围内的等价恢复路径。停止报告必须给出 `failed_operation`、`failure_class`、`evidence`、`why_not_retry`、`why_not_field_repair` 与 `blocked_remaining_work`。
+- **开发与精确激活**：开发包可在已授权开发范围内修复直接相关的实现、测试和合同，不因流程未逐步预写而逐项请示；精确生产激活只消费审核过的冻结字节，发现必须改源码时停止相应现场变更、形成新的修复候选，禁止以 loop 热补。保留首次失败、归因置信度及修复后验证，最后一次绿色不能覆盖失败历史。
+- **HARD_STOP**：仅用于真实边界，包括 secret/credential 或安全风险、数据完整性或真实产品断言失败且继续会产生错误结果、未知/越界写入、无法解释的外部 worktree mutation、未知 hang 且继续可能污染现场、必须突破授权范围或修改本卡冻结/禁止的 `runtime/`、`schema/v0.1/` 等路径、未经授权新增 Schema 或改变权限模型、架构/产品第一性冲突、关键机器证据缺失且继续只能猜、不可逆或 destructive Git 风险、未经授权修改全局环境，或目标操作失败且不存在授权范围内的等价恢复路径。停止报告必须给出 `failed_operation`、`failure_class`、`evidence`、`why_not_retry`、`why_not_field_repair` 与 `blocked_remaining_work`。边界只阻断受影响工作项，其他已授权且独立的工作可继续。
+
+主仓已有 dirty 时保留原字节与来源，采用隔离施工；禁止将 reset/stash/clean 或整理整个仓库作为开工前提。重启后 PID、端口或 boot 观察变化不直接证明损坏；先走正式只读身份与效果检查。自动恢复、任务 enable、服务重启与解除 containment 必须各自有持续有效的正式许可，不能从旧成功记录推导。
 
 已验证的现场例：`PATCH_CONTEXT_MISMATCH → FIELD_RETRY`；`WRONG_TEST_EXECUTION_CARRIER → FIELD_RETRY`；`TARGETED_TEST_FAILURE_IN_AUTHORIZED_SCOPE → FIELD_REPAIR`；`rg` exit 1 先判定是否仅为 no-match，不得仅按退出码 Hard Stop。战略层的 Goal、架构、授权与冻结边界仍由用户/ChatGPT 决定；Codex 只处理当前范围内的实现、测试和现场摩擦。
 

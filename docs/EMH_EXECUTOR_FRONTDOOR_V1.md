@@ -1,6 +1,6 @@
 # EMH_EXECUTOR_FRONTDOOR_V1
 
-执行 AI 在施工、只读复核、设计或失败任务结束时，必须交回足够形成 [`ENGINEERING_FACT_RECEIPT_V1`](contracts/ENGINEERING_FACT_RECEIPT_V1.md) 的工程事实；只有具备 EMH 接入且获得本轮提交授权的执行体才按本入口提交。完整协议见 [`EMH_SUBMISSION_PROTOCOL_V1`](contracts/EMH_SUBMISSION_PROTOCOL_V1.md)。
+执行 AI 在施工、只读复核、设计或失败任务结束时，必须交回足够形成 [`ENGINEERING_FACT_RECEIPT_V1`](contracts/ENGINEERING_FACT_RECEIPT_V1.md) 的工程事实。普通工程生命周期记账按根 [`AGENTS.md`](../AGENTS.md) 的默认授权，由形成事实的同一执行体通过本入口提交并精确回读；真正 Human HIGH、MANUAL 或明确写入例外继续遵守实时合同。完整协议见 [`EMH_SUBMISSION_PROTOCOL_V1`](contracts/EMH_SUBMISSION_PROTOCOL_V1.md)。
 
 ## 你需要做什么
 
@@ -61,7 +61,9 @@ EMH_HANDOFF:
 
 这些字段只同步顶层现场处置规则的报告要求，不新增 machine gate、failure class 或 Wire schema。
 
-当前默认链路是 `执行 AI 返回 → 用户 + ChatGPT 审阅 → 提交者读取 live contract → EMH Front Door`，不得描述成自动提交，也不得把 handoff 自报成 Receipt、Candidate 或 Canonical effect。
+具备接入时，默认链路是 `执行 → 验证 → 同一执行体读取 live contract → Receipt Gateway → Receipt/Candidate/Canonical 精确回读 → handoff`；普通记账不逐条等待人工确认。无接入或明确审批边界时返回结构化材料，由获授权提交者接续；不得把 handoff 自报成 Receipt、Candidate 或 Canonical effect。
+
+阶段收口须明确 phase 与父 Goal 状态；阶段 `CLOSED` 不等于父 Goal `CLOSED`，不得为仅关闭阶段选择 `GOAL_CLOSEOUT`。Git commit、主分支集成、push、生产激活与各自验收分别声明。型号与 Actor 不构成裁决权，具体权限来自 Owner 与正式合同。
 
 若 Task Card 已携带由机器证据支持的 `extensions.goal_node` parentage，执行 AI 应原样回传，不得自行补造、修改，或根据名称、时间和相邻历史推断 parentage。`EMH_GOAL_NODE_V1` 没有 `phase` 字段；阶段只能留在 Task Card 文本、facts 或 `task_id`，不得扩展为 `goal_node.phase`。
 
@@ -90,9 +92,13 @@ Produce / edit Receipt
 Validate Receipt
   (schema + identity + secret preflight)
     ↓
-Human / Review Gate
+Read live write contract
     ↓
-Submit Receipt
+Submit through Receipt Gateway
+    ↓
+Machine contract approval / actual Human HIGH or MANUAL boundary
+    ↓
+Exact Receipt → Candidate → Canonical readback
 ```
 
 ### Resident Runtime 生效闭环
@@ -109,7 +115,7 @@ Runtime configuration，以及 Connector 实际依赖的运行时代码。固定
 2. 完成磁盘级测试；
 3. 确认 Git 与 worktree 状态；
 4. 明确判断本轮改动是否影响 Resident Runtime；
-5. 若影响，使用仓库既有的官方 refresh/restart 路径；
+5. 若影响且本轮已授权生产刷新，绑定精确制品、身份和范围后使用既有官方 refresh/restart 路径；未授权时记录 `RUNTIME_ACCEPTANCE=NOT_PERFORMED` 及后续所需权限，仍可完成独立的源码交付；
 6. refresh 后重新执行 live machine acceptance；
 7. 只有磁盘级与运行态级证据均通过，才可声明 `RUNTIME_ACCEPTANCE`，或执行
    runtime-sensitive Goal closeout。
@@ -173,8 +179,9 @@ DISK_CODE_PASS_RUNTIME_STALE:
   classification: FIELD_REPAIR
 ```
 
-该情形不自动等于代码施工失败，也不自动创建新 Goal；应留在当前 Goal，刷新官方
-Runtime 后重新执行 live acceptance。只有 Runtime 无法启动、官方刷新路径损坏、
+该情形不自动等于代码施工失败，也不自动创建新 Goal；应留在当前 Goal，在生产刷新
+已获授权时经正式路径刷新并重新执行 live acceptance。此分类本身不授予生产刷新、
+任务 enable 或解除 containment 的权限。只有 Runtime 无法启动、官方刷新路径损坏、
 refresh 后 live behavior 仍与 disk code 矛盾、安全边界异常，或出现无法解释的状态
 污染时，才升级 failure 分类。
 
