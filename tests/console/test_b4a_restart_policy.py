@@ -60,9 +60,11 @@ def test_exact_forward_taxonomy_and_history():
     root = Path(__file__).resolve().parents[2]
     overlay = json.loads((root / "tests/fixtures/c4/b4a-restart-forward-taxonomy-v1.json").read_bytes())
     names = [m.name for m in i.RUNTIME_WRITE_INTENTS]
-    assert names == overlay["target_members_in_order"]
+    assert names[:49] == overlay["target_members_in_order"]
     assert names[:42] == overlay["base_members_in_order"]
-    assert len(names) == 49 and names[42:] == list(p.INTENTS)
+    assert names[42:49] == list(p.INTENTS)
+    upgrade = json.loads((root / "tests/fixtures/c4/committed-v2-upgrade-forward-taxonomy-v1.json").read_bytes())
+    assert names == upgrade["target_members_in_order"]
     assert hashlib.sha256(json.dumps(names[:42], separators=(",", ":")).encode()).hexdigest() == overlay["base_names_sha256"]
 
 

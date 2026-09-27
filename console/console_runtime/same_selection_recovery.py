@@ -387,6 +387,9 @@ def admit_entry(role, *, control_root=None, run_root=None, canonical_root=None,
             or role == "tunnel" and (selected_runtime_root is None
                 or i.windows.path_key(selected_runtime_root) != i.windows.path_key(roots.install_root))):
         p.error("RESTART_ENTRY_ROOTS_MISMATCH")
+    from . import committed_upgrade
+    if committed_upgrade.own_pending(record):
+        return committed_upgrade.EntryPermit(manager, record, role).wait(timeout)
     initial = initial_rollout(record)
     if not initial:
         p.require_policy(record, manager.root)

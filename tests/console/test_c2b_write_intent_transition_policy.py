@@ -38,8 +38,8 @@ CLASS_ORDER = ["V1", "V1_UNINSTALLED", "V2_ROLLOUT", "V2_COMMITTED", "V2_LEGACY_
                "V2_BLOCKED", "V2_RECOVERY", "V2_LEGACY_ACTIVE", "V2_UNINSTALLED",
                "V2_UNREACHABLE_GUARD", "V3_PRISTINE", "V3_AUTHORITY_BEARING"]
 
-RUNTIME_MEMBER_COUNT = 49
-PRODUCTION_COUNT = 46
+RUNTIME_MEMBER_COUNT = 63
+PRODUCTION_COUNT = 60
 BOOTSTRAP_COUNT = 1
 RESERVED_COUNT = 2
 #: Intents that produce no matrix cell by construction.
@@ -77,6 +77,10 @@ RUNTIME_MEMBER_NAMES = frozenset((
     "V2_RESTART_POLICY_ENROL", "V2_RESTART_POLICY_REVOKE", "V2_RESTART_BEGIN",
     "V2_RESTART_ADVANCE", "V2_RESTART_ACCEPT", "V2_RESTART_FAIL", "V2_RESTART_STABLE_RESET",
 ))
+
+UPGRADE_OVERLAY = json.loads((ROOT / "tests/fixtures/c4/committed-v2-upgrade-forward-taxonomy-v1.json").read_bytes())
+assert RUNTIME_MEMBER_NAMES == frozenset(UPGRADE_OVERLAY["base_members_in_order"])
+RUNTIME_MEMBER_NAMES |= frozenset(UPGRADE_OVERLAY["added_members"])
 
 #: (intent, source class, target class) triples the C4 branch table must authorize.  Every one
 #: comes from a frozen C4 row that `policy_authority_current_enum` marks FROZEN_C3_ALLOW, or

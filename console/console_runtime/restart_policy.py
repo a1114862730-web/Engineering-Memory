@@ -66,7 +66,7 @@ def binding(record, root):
     return {"installation_root": str(Path(root).resolve()), "owner_sid": record["owner_sid"],
             "selection": digest(record["current"]), "controller": digest(g["controller"]),
             "production": digest(g["production"]), "generation": digest(g.get("generation")),
-            "completion": digest(record.get("rollout_completion"))}
+            "completion": digest((record.get("upgrade") or {}).get("completion", record.get("rollout_completion")))}
 
 
 def require_policy(record, root=None):
@@ -218,6 +218,9 @@ def terminal_history(manager, record):
     from .candidate_store import CandidateStore
     from .canonical import CanonicalSession
     from ingestion.receipt import load_receipt
+    if "upgrade" in record:
+        from . import committed_upgrade
+        return committed_upgrade.terminal_history(manager, record)
     c = record.get("rollout_completion")
     if not c:
         error("RESTART_TERMINAL_COMPLETION_MISSING")

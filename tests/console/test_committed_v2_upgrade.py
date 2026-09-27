@@ -1,0 +1,284 @@
+"""Upgrade authority boundaries, preserving real approved receipt history."""
+import ast
+import copy
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+import pytest
+from console_runtime import installation as i, committed_upgrade as u
+from test_rollout_finalization import world, submit_first
+
+
+@pytest.fixture
+def source(world):
+    manager, path, gateway, receipt, canonical = world
+    _, args = submit_first(world)
+    manager.finalize_rollout(**args)
+    return world
+
+
+def card_for(manager):
+    record = manager.read()
+    return {"schema": u.CARD_VERSION, "nonce": "d" * 32, "owner_sid": record["owner_sid"],
+            "control_root": str(manager.root), "source_control_sha256": i.artifacts.digest_file(manager.root / i.RECORD),
+            "source_record": record, "carrier": {"source_root": str(manager.root), "source_commit": "a" * 40,
+                "source_tree": "b" * 40, "archive_path": str(manager.root / "fixture.zip"),
+                "archive_sha256": hashlib.sha256(b"new-upgrade-fixture").hexdigest(),
+                "manifest_sha256": record["current"]["artifact"]["manifest_sha256"],
+                "descriptor_path": str(manager.root / "fixture.json"), "descriptor_sha256": "d" * 64},
+            "release_order": record["release_floor"] + 1,
+            "first_request": {"receipt_id": "EFR-NEW-UPGRADE", "request_fingerprint": "c" * 64},
+            "authorization_ref": "ISOLATED_UNIT_FIXTURE"}
+
+
+def reservation(record, card):
+    after = copy.deepcopy(record)
+    after["pending"] = {"id": u.operation(card), "kind": "stop", "stage": "intent",
+                        "before": record["current"], "target": record["current"], "retirement": {}}
+    after["guard"].update(mode="WRITE_BLOCKED", revision=record["guard"]["revision"] + 1)
+    return after
+
+
+def test_old_reader_consumes_bridge_and_rejects_metadata(source, monkeypatch):
+    manager = source[0]
+    from test_installation_consistency import plant
+    card = card_for(manager)
+    original = manager.read()
+    after = reservation(original, card)
+    i.authorize_control_write(i.WriteIntent.V2_UPGRADE_RESERVE, original, after)
+    assert u.bridge(after, card)
+    # Execute unmodified historical method body, not a new-code approximation.
+    raw = subprocess.check_output(["git", "show", "7c11833e8d8de0623ac722bf0002cac07450d965:console/console_runtime/installation.py"])
+    module = ast.parse(raw)
+    cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "Installation")
+    read = copy.deepcopy(next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "read"))
+    read.name = "old_read"
+    structural = copy.deepcopy(next(n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == "validate_control_record_structure"))
+    namespace = dict(vars(i))
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[structural, read], type_ignores=[])), "exact_old_reader.py", "exec"), namespace)
+    plant(manager, after)
+    assert namespace["old_read"](manager) == after
+    after["pending"]["retirement"]["upgrade_card_digest"] = u.digest(card)
+    plant(manager, after)
+    with pytest.raises(i.InstallationError, match="CONTROL_RETIREMENT_INVALID"):
+        namespace["old_read"](manager)
+
+
+@pytest.mark.parametrize("field", ["nonce", "authorization_ref", "first_request", "release_order", "source_control_sha256", "carrier"])
+def test_bridge_is_bound_to_every_card_member(source, field):
+    manager = source[0]
+    card = card_for(manager)
+    after = reservation(manager.read(), card)
+    changed = copy.deepcopy(card)
+    changed[field] = {"different": True} if isinstance(changed[field], dict) else str(changed[field]) + "different"
+    assert u.operation(changed) != u.operation(card)
+    assert not u.bridge(after, changed)
+
+
+@pytest.mark.parametrize("attack", ["history", "current", "controller", "production", "revision", "mode", "pending_cleared"])
+def test_bridge_cannot_claim_changed_source(source, attack):
+    manager = source[0]
+    card = card_for(manager)
+    record = reservation(manager.read(), card)
+    if attack == "history": record["rollout_completion"]["boot"] = "FORGED"
+    elif attack == "current": record["current"]["selection_id"] = "e" * 32
+    elif attack in ("controller", "production"): record["guard"][attack]["injected"] = True
+    elif attack == "revision": record["guard"]["revision"] = 0
+    elif attack == "mode": record["guard"]["mode"] = "RECOVERY_REQUIRED"
+    else: record["pending"] = None
+    assert not u.bridge(record, card)
+
+
+def test_reservation_requires_physical_authority_before_write(source):
+    manager = source[0]
+    card = card_for(manager)
+    before = (manager.root / i.RECORD).read_bytes()
+    with manager.locked():
+        with pytest.raises(i.InstallationError, match="UPGRADE_PRIVATE_AUTHORITY_REQUIRED"):
+            manager.save(reservation(manager.read(), card), intent=i.WriteIntent.V2_UPGRADE_RESERVE,
+                         expected_control_sha256=hashlib.sha256(before).hexdigest())
+    assert (manager.root / i.RECORD).read_bytes() == before
+
+
+@pytest.mark.parametrize("field", ["pending", "restart_policy", "mode", "history", "first_request"])
+def test_source_support_domain_is_closed(source, field):
+    manager = source[0]
+    card = card_for(manager)
+    if field == "pending": card["source_record"]["pending"] = {"kind": "business"}
+    elif field == "restart_policy": card["source_record"]["restart_policy"] = {"enabled": True}
+    elif field == "mode": card["source_record"]["guard"]["mode"] = "WRITE_BLOCKED"
+    elif field == "history": del card["source_record"]["rollout_completion"]
+    else: card["first_request"]["receipt_id"] = card["source_record"]["rollout_completion"]["receipt_id"]
+    with pytest.raises(i.InstallationError):
+        u.validate_card(card)
+
+
+def test_shared_physical_receipt_proof_has_unchanged_old_result(source):
+    manager = source[0]
+    record = manager.read()
+    c = record["rollout_completion"]
+    permit = {"receipt_id": c["receipt_id"], "expected_request_fingerprint": c["request_fingerprint"],
+              "before_store_token": {"store_file_identity": i.first_write_token(record["guard"]["production"]["path"])["store_file_identity"]}}
+    proof = i.finalization.committed_receipt(manager, record, permit)
+    assert proof == {key: c[key] for key in ("candidate_id", "project_id", "canonical_refs")}
+
+
+@pytest.fixture
+def upgrade_ready(source, monkeypatch):
+    """Synthetic OS/artifact preparation; real writer/Gateway/Canonical thereafter.
+
+    This unit fixture is not the required unmodified-old-artifact acceptance.
+    """
+    from test_installation_consistency import plant
+    from test_receipt_gateway import make_receipt
+    from console_runtime.receipt_schema import normalize_receipt
+    from runtime.jcs import canonical_json
+    manager, path, gateway, _, canonical = source
+    card = card_for(manager)
+    receipt = make_receipt(gateway, task_id="DISTINCT-UPGRADE-FIRST")
+    normalized, _ = normalize_receipt(receipt)
+    card["first_request"] = {"receipt_id": normalized["receipt_id"],
+        "request_fingerprint": hashlib.sha256(canonical_json(normalized).encode()).hexdigest()}
+    record = manager.read()
+    target = u.target_selection(card, record["current"]["task_identity"])
+    record["current"] = target
+    record["guard"]["controller"] = copy.deepcopy(target)
+    record["guard"]["generation"]["controller_artifact"] = copy.deepcopy(target["artifact"])
+    record["upgrade"] = {"version": u.VERSION, "card": card, "card_digest": u.digest(card),
+        "operation_id": u.operation(card), "stage": "READ_READY", "target": target,
+        "generation": copy.deepcopy(record["guard"]["generation"]), "tunnel": {},
+        "attempt": {"incarnation": "b" * 32, "number": 1, "boot": "boot-before"},
+        "first_write": None, "completion": None}
+    record["pending"] = u.pending_for(record["upgrade"])
+    record["guard"]["mode"] = "WRITE_BLOCKED"
+    record["guard"]["revision"] += 1
+    plant(manager, record)
+    monkeypatch.setattr(i.Installation, "_carrier", lambda self, controller: None)
+    monkeypatch.setattr(u, "require_runtime", lambda manager, record, **kw: {"incarnation": record["upgrade"]["attempt"]["incarnation"]})
+    # Real predecessor proof, terminal proof, admission locks, save and ingestion
+    # are deliberately not mocked. Only the established OS fixture is extended.
+    return manager, path, gateway, receipt, canonical, card
+
+
+def upgrade_first(fixture):
+    manager, path, gateway, receipt, canonical, card = fixture
+    u.admit(manager, card)
+    result = gateway.submit_engineering_receipt(receipt, transport="CLI")
+    assert result["ingestion_status"] == "ACCEPTED", result
+    assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
+    assert manager.first_write_effect(manager.read()) == "ATTEMPT_BOUND_PRODUCT_EFFECT"
+    return result
+
+
+def test_upgrade_new_actual_terminal_and_ordinary_write(upgrade_ready, monkeypatch):
+    from test_rollout_finalization import exact
+    from test_receipt_gateway import make_receipt
+    manager, path, gateway, receipt, canonical, card = upgrade_ready
+    old = copy.deepcopy(manager.read()["rollout_completion"])
+    first = upgrade_first(upgrade_ready)
+    exact(gateway, first, canonical)
+    result = u.finalize(manager, card)
+    assert result["status"] == "UPGRADE_FINALIZED"
+    record = manager.read()
+    assert record["rollout_completion"] == old and record["pending"] is None
+    assert u.terminal_history(manager, record) == record["upgrade"]["completion"]
+    assert record["upgrade"]["completion"]["success"]["receipt_id"] != old["receipt_id"]
+    ordinary = gateway.submit_engineering_receipt(make_receipt(gateway, task_id="AFTER-UPGRADE"), transport="CLI")
+    assert ordinary["ingestion_status"] == "ACCEPTED", ordinary
+    exact(gateway, ordinary, canonical)
+    raw = (manager.root / i.RECORD).read_bytes()
+    assert u.finalize(manager, card)["status"] == "ALREADY_FINALIZED"
+    assert (manager.root / i.RECORD).read_bytes() == raw
+    manager.block_writes()
+    contained = (manager.root / i.RECORD).read_bytes()
+    assert u.finalize(manager, card)["current_write_mode"] == "WRITE_BLOCKED"
+    assert (manager.root / i.RECORD).read_bytes() == contained
+
+
+@pytest.mark.parametrize("cut", ["before", "after"])
+def test_finalize_interruption_reenters_without_second_receipt(upgrade_ready, monkeypatch, cut):
+    manager, _, gateway, receipt, _, card = upgrade_ready
+    first = upgrade_first(upgrade_ready)
+    original = manager.save
+    def crash(value, **kwargs):
+        if kwargs["intent"] == i.WriteIntent.V2_UPGRADE_FINALIZE:
+            if cut == "after": original(value, **kwargs)
+            raise RuntimeError("ISOLATED_TERMINAL_CUT")
+        return original(value, **kwargs)
+    monkeypatch.setattr(manager, "save", crash)
+    with pytest.raises(RuntimeError, match="ISOLATED_TERMINAL_CUT"):
+        u.finalize(manager, card)
+    monkeypatch.setattr(manager, "save", original)
+    assert u.finalize(manager, card)["status"] == ("UPGRADE_FINALIZED" if cut == "before" else "ALREADY_FINALIZED")
+    assert len(gateway.write_loop.store.by_receipt_id(first["receipt_id"])) == 1
+
+
+def test_unrelated_receipt_and_late_scope_are_denied(upgrade_ready):
+    from test_receipt_gateway import make_receipt
+    manager, _, gateway, _, _, card = upgrade_ready
+    u.admit(manager, card)
+    wrong = gateway.submit_engineering_receipt(make_receipt(gateway, task_id="WRONG-UPGRADE-RECEIPT"), transport="CLI")
+    assert wrong["ingestion_status"] == "REJECTED"
+    manager.block_writes()
+    raw = (manager.root / i.RECORD).read_bytes()
+    assert manager.read()["upgrade"]["stage"] == "REVOKED"
+    manager.block_writes(expected_rollout_operation_id=u.operation(card))
+    assert (manager.root / i.RECORD).read_bytes() == raw
+
+
+def test_new_terminal_enrol_and_old_completion_only_refusal(upgrade_ready, monkeypatch):
+    from console_runtime import restart_policy as p
+    from test_installation_consistency import plant
+    manager, _, _, _, _, card = upgrade_ready
+    upgrade_first(upgrade_ready)
+    u.finalize(manager, card)
+    completed = manager.read()
+    tasks = {x["name"]: {"identity": x["identity"], "enabled": True}
+             for x in completed["guard"]["generation"]["tasks"].values()}
+    monkeypatch.setattr(manager.scheduler, "observe", lambda name: tasks.get(name))
+    old_only = copy.deepcopy(completed)
+    del old_only["upgrade"]
+    plant(manager, old_only)
+    with pytest.raises(i.InstallationError, match="RESTART_TERMINAL_BINDING_CHANGED"):
+        p.configure(manager, "enrol", i.artifacts.digest_file(manager.root / i.RECORD))
+    plant(manager, completed)
+    assert p.configure(manager, "enrol", i.artifacts.digest_file(manager.root / i.RECORD))["status"] == "ENROLLED"
+    enrolled = manager.read()
+    assert enrolled["restart_policy"]["binding"]["completion"] == u.digest(completed["upgrade"]["completion"])
+    assert enrolled["rollout_completion"] == card["source_record"]["rollout_completion"]
+    assert p.terminal_history(manager, enrolled) == completed["upgrade"]["completion"]
+
+
+@pytest.mark.parametrize("attack", ["card", "old_completion", "new_completion", "target", "pending", "guard", "token"])
+def test_active_upgrade_fields_cannot_be_smuggled(upgrade_ready, attack):
+    manager = upgrade_ready[0]
+    before = manager.read()
+    after = u.revised(before, stage="REVOKED")
+    after["guard"]["mode"] = "WRITE_BLOCKED"
+    after["pending"] = u.stop_pending(before)
+    if attack == "card": after["upgrade"]["card"]["authorization_ref"] = "REPLACED"
+    elif attack == "old_completion": after["rollout_completion"]["boot"] = "REPLACED"
+    elif attack == "new_completion": after["upgrade"]["completion"] = {"forged": True}
+    elif attack == "target": after["current"]["selection_id"] = "e" * 32
+    elif attack == "pending": after["pending"] = None
+    elif attack == "guard": after["guard"]["mode"] = "V2_WRITABLE"
+    else: after["upgrade"]["first_write"] = {"forged": True}
+    with pytest.raises(i.InstallationError):
+        i.authorize_control_write(i.WriteIntent.V2_UPGRADE_REVOKE, before, after)
+
+
+def test_exact_forward_taxonomy_and_manifest():
+    root = Path(__file__).resolve().parents[2]
+    directory = root / "tests/fixtures/c4"
+    manifest = json.loads((directory / "committed-v2-upgrade-manifest-v1.json").read_bytes())
+    for item in manifest["files"]:
+        assert hashlib.sha256((directory / item["path"]).read_bytes()).hexdigest() == item["sha256"]
+    overlay = json.loads((directory / "committed-v2-upgrade-forward-taxonomy-v1.json").read_bytes())
+    names = [x.name for x in i.RUNTIME_WRITE_INTENTS]
+    assert names == overlay["target_members_in_order"]
+    assert names[:49] == overlay["base_members_in_order"]
+    assert names[49:] == list(u.INTENTS) == overlay["added_members"]
+    assert len(names) == 63 and i.RUNTIME_TAXONOMY_TARGET == overlay["target"]
+    for name in u.INTENTS:
+        assert i._WRITE_INTENT_POLICY[getattr(i.WriteIntent, name)][0]["projection"] == u.PROJECTIONS[name]

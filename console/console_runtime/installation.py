@@ -27,6 +27,7 @@ from . import selected_artifact_recovery as recovery
 from . import rollout_finalization as finalization
 from . import rollout_handoff as handoff
 from . import restart_policy as restart
+from . import committed_upgrade as upgrade
 from . import windows_installation as windows
 from . import writer_cohort as writers
 from .distribution import DistributionRoots, standard_discovery_locator_path
@@ -401,6 +402,9 @@ def first_write_request_gate(path):
             or windows.path_key(path) != windows.path_key(record["guard"]["production"]["path"])):
         return
     pending = record["pending"]
+    if upgrade.own_pending(record):
+        upgrade.request_gate(record)
+        return
     if pending and pending["kind"] == "rollout":
         permit = pending["retirement"].get("first_write")
         if permit and permit["bound_attempt_id"]:
@@ -486,7 +490,7 @@ def gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
         with windows.path_guard(root):
             record = manager.read()
         pending = record and record.get("pending")
-        if (pending and pending.get("kind") == "rollout"
+        if (pending and (pending.get("kind") == "rollout" or upgrade.own_pending(record))
                 and (windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
                      or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True)):
             with finalization.lifetime(manager):
@@ -526,6 +530,8 @@ def _gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
                 raise InstallationError("HANDOFF_OLD_REQUEST_REVOKED")
             if revoked and revoked.get("predecessor") and fingerprint == revoked["predecessor"]["new_request_fingerprint"]:
                 raise InstallationError("HANDOFF_OLD_REQUEST_REVOKED")
+            if upgrade.own_pending(record):
+                context = upgrade.bind_request(manager, path, attempt, fingerprint, receipt_id)
             if pending and pending["kind"] == "rollout":
                 finalization.require_lease(manager)
                 with manager.locked(timeout=10):
@@ -1005,7 +1011,7 @@ def candidate_mutation_context(path):
         guard = record["guard"]
         pending = record["pending"]
         first_write = None
-        if pending and pending["kind"] == "rollout" and pending["stage"] == "first_write_attempt_bound":
+        if pending and (pending["kind"] == "rollout" and pending["stage"] == "first_write_attempt_bound" or upgrade.own_pending(record) and pending["stage"] == "ATTEMPT_BOUND"):
             permit = pending["retirement"]["first_write"]
             attempt = _ATTEMPT.get()
             if (attempt is not None and attempt["execution"] == _execution_identity()
@@ -1099,6 +1105,9 @@ def validate_control_record_structure(record):
     if "rollout_handoff" in record and record["version"] == VERSION_V2:
         required.add("rollout_handoff")
         handoff.validate(record["rollout_handoff"])
+    if "upgrade" in record and record["version"] == VERSION_V2:
+        required.add("upgrade")
+        upgrade.validate(record)
     if "restart_policy" in record and record["version"] == VERSION_V2:
         required.add("restart_policy")
         restart.validate(record["restart_policy"])
@@ -1111,7 +1120,9 @@ def validate_control_record_structure(record):
     if record["current"] is not None and not isinstance(record["current"], dict):
         raise InstallationError("CONTROL_RECORD_INVALID")
     pending = record["pending"]
-    if isinstance(pending, dict) and pending.get("kind") == "rollout":
+    if isinstance(pending, dict) and pending.get("kind") == "upgrade":
+        upgrade.validate(record)
+    elif isinstance(pending, dict) and pending.get("kind") == "rollout":
         if record["version"] != VERSION_V2:
             raise InstallationError("CONTROL_ROLLOUT_REQUIRES_V2")
         if (set(pending) != {"id", "kind", "stage", "before", "target", "retirement"}
@@ -1528,8 +1539,7 @@ def require_local_cli_write_generation(path, *, carrier_root, executable,
                 observed = Installation(root, scheduler=object()).read()
             pending = observed and observed.get("pending")
             if (observed and observed.get("version") == VERSION_V2
-                    and pending and pending.get("kind") == "rollout"
-                    and pending.get("stage") == "first_write_admission_open"
+                    and pending and (pending.get("kind") == "rollout" and pending.get("stage") == "first_write_admission_open" or upgrade.own_pending(observed) and pending.get("stage") == "ADMISSION_OPEN")
                     and observed["guard"]["mode"] == "V2_WRITABLE"
                     and not pending["retirement"]["first_write"]["bound_attempt_id"]
                     and windows.path_key(path) == windows.path_key(observed["guard"]["production"]["path"])):
@@ -1849,6 +1859,20 @@ _WRITE_INTENT_DECLARATION = (
     "V2_RESTART_ACCEPT",
     "V2_RESTART_FAIL",
     "V2_RESTART_STABLE_RESET",
+    "V2_UPGRADE_RESERVE",
+    "V2_UPGRADE_BIND",
+    "V2_UPGRADE_TASKS_READY",
+    "V2_UPGRADE_SPAWN",
+    "V2_UPGRADE_READ_READY",
+    "V2_UPGRADE_ADMIT",
+    "V2_UPGRADE_ATTEMPT_BIND",
+    "V2_UPGRADE_CLOSE",
+    "V2_UPGRADE_FINALIZE",
+    "V2_UPGRADE_INTERRUPT",
+    "V2_UPGRADE_REVOKE",
+    "V2_UPGRADE_RESUME_BOUND",
+    "V2_UPGRADE_RESUME_COMPLETE",
+    "V2_UPGRADE_RESET_NO_EFFECT",
 )
 for _name in _WRITE_INTENT_DECLARATION:
     WriteIntent.define(_name)
@@ -1870,10 +1894,10 @@ WRITE_INTENT_CLASSES = {
 }
 #: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 46,
+    "production": 60,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 49,
+    "enum_members": 63,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -2539,6 +2563,9 @@ def classify_control_record(record):
     if "migration" in record:
         validate_control_record_structure(record)
         return "V2_MIGRATION_INTENT"
+    if "upgrade" in record:
+        upgrade.validate(record)
+        return "V2_UPGRADE"
     version = record.get("version")
     if version == VERSION_V3:
         current = record.get("current_generation")
@@ -2854,12 +2881,33 @@ for _restart_name in restart.INTENTS:
 del _restart_name
 
 
+for _upgrade_name in upgrade.INTENTS:
+    _WRITE_INTENT_POLICY[getattr(WriteIntent, _upgrade_name)] = [{
+        "sources": (("V2_COMMITTED",) if _upgrade_name == upgrade.INTENTS[0] else
+                    ("V2_LEGACY_PENDING",) if _upgrade_name == upgrade.INTENTS[1] else ("V2_UPGRADE",)),
+        "target": "V2_LEGACY_PENDING" if _upgrade_name == upgrade.INTENTS[0] else "V2_UPGRADE",
+        "projection": upgrade.PROJECTIONS[_upgrade_name],
+        "relationship": "COMMITTED_UPGRADE_EXACT_RECONSTRUCTION",
+    }]
+del _upgrade_name
+
+
 def authorize_control_write(intent, authoritative_record, proposed_record):
     if not isinstance(intent, WriteIntent) or intent not in RUNTIME_WRITE_INTENTS:
         raise InstallationError("WRITE_INTENT_UNKNOWN")
+    if intent.name in upgrade.INTENTS:
+        return upgrade.transition(intent.name, authoritative_record, proposed_record)
     if intent.name in restart.INTENTS:
         return restart.transition(intent.name, authoritative_record, proposed_record)
     before, after = restart.legacy_projection(authoritative_record, proposed_record)
+    if (before or {}).get("upgrade") is not None:
+        if upgrade.own_pending(before):
+            raise InstallationError("UPGRADE_OPERATION_REQUIRES_OWN_INTENT")
+        if after.get("upgrade") != before["upgrade"]:
+            raise InstallationError("UPGRADE_HISTORY_CHANGED")
+        before, after = copy.deepcopy(before), copy.deepcopy(after)
+        del before["upgrade"]
+        del after["upgrade"]
     return _authorize_legacy_control_write(intent, before, after)
 
 
@@ -4284,6 +4332,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if "rollout_handoff" in record and record["version"] == VERSION_V2:
             required.add("rollout_handoff")
             handoff.validate(record["rollout_handoff"])
+        if "upgrade" in record and record["version"] == VERSION_V2:
+            required.add("upgrade")
+            upgrade.validate(record)
         if "restart_policy" in record and record["version"] == VERSION_V2:
             required.add("restart_policy")
             restart.validate(record["restart_policy"])
@@ -4294,7 +4345,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if record["current"] is not None:
             validate_selection(record["current"])
         pending = record["pending"]
-        if isinstance(pending, dict) and pending.get("kind") == "rollout":
+        if isinstance(pending, dict) and pending.get("kind") == "upgrade":
+            upgrade.validate(record)
+        elif isinstance(pending, dict) and pending.get("kind") == "rollout":
             if record["version"] != VERSION_V2:
                 raise InstallationError("CONTROL_ROLLOUT_REQUIRES_V2")
             validate_rollout(pending)
@@ -4463,7 +4516,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         """
         if _owned_control_lock(self.root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
-        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE) and expected_control_sha256 is None:
+        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE or isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS) and expected_control_sha256 is None:
             raise InstallationError("CONTROL_DIGEST_CONFLICT")
         if intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN:
             pending = value.get("pending")
@@ -4496,6 +4549,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if expected_control_sha256 is None:
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
             restart.writer_proof(self, authoritative, value, intent.name)
+        if isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS:
+            upgrade.writer_proof(self, authoritative, value, intent.name)
         if intent in HANDOFF_WRITE_INTENTS:
             handoff.writer_proof(self, authoritative, value, intent)
         if intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE:
@@ -4877,7 +4932,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if (fresh["guard"]["production"] != record["guard"]["production"]
                     or fresh["guard"]["mode"] not in ("WRITE_BLOCKED", "RECOVERY_REQUIRED")
                     and not (first_write and fresh == record and fresh["pending"]
-                             and fresh["pending"]["kind"] == "rollout")):
+                             and (fresh["pending"]["kind"] == "rollout" or upgrade.own_pending(fresh)))):
                 raise InstallationError("MAINTENANCE_CONTROL_CHANGED")
             yield lock
         finally:
@@ -4888,6 +4943,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         record = require_no_migration_intent(self.read())
         if not record or record["version"] != VERSION_V2:
             raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
+        if upgrade.own_pending(record):
+            proposed = upgrade.revoke_proposal(record)
+            return upgrade.commit(self, proposed, upgrade.INTENTS[10])
         if restart.own_pending(record):
             if durable_begin is not None:
                 durable_begin()
@@ -4905,8 +4963,12 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if expected_rollout_operation_id is not None:
                 observed = self.read()
                 pending = (observed or {}).get("pending") or {}
+                if (observed or {}).get("upgrade", {}).get("stage") in ("COMPLETE", "REVOKED"):
+                    return {"status": "STALE_REQUEST_SCOPE", "mutation_performed": False}
                 if pending.get("id") != expected_rollout_operation_id:
                     return {"status": "STALE_REQUEST_SCOPE", "mutation_performed": False}
+            if expected_rollout_operation_id is not None and upgrade.own_pending(observed):
+                return upgrade.close_request(self, observed)
             record = self._publish_writer_suppression(durable_begin=durable_begin)
         # Publication alone does not prove drain; admission owns this same lock.
         #
@@ -5743,6 +5805,15 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
     def request(self, kind):
         if kind not in ("start", "stop", "uninstall"):
             raise InstallationError("ACTION_INVALID")
+        revoked_upgrade = None
+        if kind == "stop":
+            with self.locked():
+                observed = self.read()
+                if observed and upgrade.own_pending(observed):
+                    record = upgrade.commit(self, upgrade.revoke_proposal(observed), upgrade.INTENTS[10])
+                    revoked_upgrade = record["pending"]["id"]
+            if revoked_upgrade:
+                return self._resume_v2(timeout=40, expected_operation_id=revoked_upgrade)
         with self.locked():
             record = require_v1_or_v2_control(self.read())
             if not record or not record["current"]:
@@ -6304,6 +6375,8 @@ def run_controller(manager, record):
             or len(task["actions"]) != 1 or windows.path_key(task["actions"][0]["path"]) != windows.path_key(spec[0])
             or task["actions"][0]["arguments"] != spec[1:]):
         raise InstallationError("RUNTIME_NOT_OWNED_BY_SELECTED_TASK")
+    if upgrade.own_pending(record):
+        return upgrade.run_controller(manager, record)
     if record.get("restart_policy") is not None and (
             record.get("pending") is None or restart.own_pending(record)):
         from .same_selection_recovery import run as run_restart
@@ -6648,7 +6721,7 @@ def main(argv=None):
         "launch-rollout-handoff-preflight", "no-effect-rollout-handoff-preflight",
         "launch-selected-artifact-recovery", "recovery-plan", "recovery-approve",
         "recovery-execute", "recovery-resume", "recovery-status",
-        "restart-policy-status", "restart-policy-enrol", "restart-policy-revoke"))
+        "upgrade-plan", "upgrade-preflight", "upgrade-apply", "upgrade-resume", "upgrade-status", "upgrade-finalize", "restart-policy-status", "restart-policy-enrol", "restart-policy-revoke"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
     parser.add_argument("--operation-id", help="Expected existing operation; never creates migration authority")
@@ -6683,6 +6756,14 @@ def main(argv=None):
             run_selected(args.control_root, args.selection_id)
             return 0
         installation = Installation(args.control_root)
+        if args.action.startswith("upgrade-"):
+            if not args.execution_card:
+                raise InstallationError("UPGRADE_CARD_REQUIRED")
+            if not args.card_sha256:
+                return upgrade.launch(installation, args.execution_card, args.action)
+            result = upgrade.child_action(installation, args.execution_card, args.card_sha256, args.action)
+            print(json.dumps(result, ensure_ascii=True))
+            return 0
         if args.action in ("launch-rollout-handoff", "launch-rollout-handoff-preflight"):
             if not args.execution_card:
                 raise InstallationError("HANDOFF_CARD_REQUIRED")
