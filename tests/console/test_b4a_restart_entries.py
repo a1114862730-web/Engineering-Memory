@@ -116,6 +116,7 @@ W = Path(__file__).resolve().parents[2]
 
 @pytest.fixture
 def world(monkeypatch):
+    observe_api = i.Installation.observe_v2
     record=enrolled();record['current']['roots'].update(install_root=str(W),resource_root=str(W))
     run=record['current']['roots']['runtime_root']
     record['guard']['generation']={'tasks':{'console':{'name':'CONSOLE','identity':'c'*64}},'tunnel_restart':{'runtime_attestation_locator':str(Path(run)/'tunnel-generation.json')}}
@@ -133,6 +134,8 @@ def world(monkeypatch):
             try:yield
             finally:self.depth-=1
         def observe_v2(self,fresh,launch_readiness=False):
+            return observe_api(self, fresh, launch_readiness=launch_readiness)
+        def physical_observation(self,fresh,launch_readiness=False):
             self.polls+=1
             if self.seal_race and self.depth:return {'status':'INSTALLED_STOPPED'}
             return {'status':'RUNNING' if self.ready else 'INSTALLED_STOPPED'}
@@ -141,7 +144,7 @@ def world(monkeypatch):
         def runtime(self):
             a=self.record['restart_policy']['attempt'];inc=a['incarnation']
             runtime={'selection_id':self.record['current']['selection_id'],'application_artifact':self.record['current']['artifact'],'incarnation':inc,'controller':{'pid':1},'launch_control_revision':self.record['guard']['revision']}
-            intent={'operation_id':a['id'],'selection_id':runtime['selection_id'],'application_artifact':runtime['application_artifact'],'launch_incarnation':inc,'controller_identity':runtime['controller'],'control_revision':runtime['launch_control_revision'],'status':'LAUNCH_PENDING' if self.record['pending'] else 'LAUNCH_COMPLETE','expected_child_spec':i.child_launch_spec(self.record['current'],self.root,inc)}
+            intent={'operation_id':a['id'],'selection_id':runtime['selection_id'],'application_artifact':runtime['application_artifact'],'launch_incarnation':inc,'controller_identity':runtime['controller'],'control_revision':runtime['launch_control_revision'],'status':'LAUNCH_COMPLETE','expected_child_spec':i.child_launch_spec(self.record['current'],self.root,inc)}
             return runtime,intent
     manager=Manager()
     def sleep(_):
@@ -154,6 +157,7 @@ def world(monkeypatch):
         runtime,intent=manager.runtime()
         return runtime if Path(path).name==i.RUNTIME_RECORD_V2 else intent
     monkeypatch.setattr(i,'Installation',lambda *a,**kw:manager)
+    monkeypatch.setattr(i,'observe_controller_child',lambda manager, fresh, **kw: manager.physical_observation(fresh, **kw))
     monkeypatch.setattr(i,'read_record',read_record)
     monkeypatch.setattr(r,'role_identity',role_identity)
     monkeypatch.setattr(r.time,'sleep',sleep)
@@ -201,7 +205,7 @@ def test_wait_is_bounded_without_full_generation(world):
     with pytest.raises(i.InstallationError,match='RESTART_ENTRY_TIMEOUT'):admit(timeout=0)
     assert manager.polls==1
 
-@pytest.mark.parametrize('attack',['missing','readiness_race','wrong_incarnation'])
+@pytest.mark.parametrize('attack',['missing','readiness_race','wrong_incarnation','launch_pending'])
 def test_seal_requires_fresh_exact_runtime(world,attack):
     manager,admit=world;manager.start()
     if attack=='missing':manager.runtime_missing=True
@@ -209,7 +213,9 @@ def test_seal_requires_fresh_exact_runtime(world,attack):
     else:
         real=manager.runtime
         def wrong():
-            runtime,intent=real();runtime['incarnation']='d'*32
+            runtime,intent=real()
+            if attack=='launch_pending':intent['status']='LAUNCH_PENDING'
+            else:runtime['incarnation']='d'*32
             return runtime,intent
         manager.runtime=wrong
     with pytest.raises(i.InstallationError,match='RESTART_ENTRY_RUNTIME_INVALID'):admit(timeout=0)

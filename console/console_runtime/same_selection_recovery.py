@@ -311,8 +311,9 @@ class EntryPermit:
         intent = i.read_record(self.manager.root / i.LAUNCH_INTENT)
         a = record["restart_policy"]["attempt"]
         if (not runtime or not intent
+                or intent.get("status") != "LAUNCH_COMPLETE"
                 or not i.launch_matches(intent, runtime, record, self.manager.root)
-                or self.manager.observe_v2(record, launch_readiness=True)["status"] != "RUNNING"
+                or self.manager.observe_v2(record)["status"] != "RUNNING"
                 or a and (a["incarnation"] != runtime["incarnation"]
                     or a["id"] != intent["operation_id"]
                     or a["stage"] not in ("SPAWN_RESERVED", "CHILD_READ_READY", "COMPLETE"))
@@ -393,7 +394,7 @@ def admit_entry(role, *, control_root=None, run_root=None, canonical_root=None,
     deadline = time.monotonic() + min(max(timeout, 0), 60)
     while True:
         fresh = permit.check()
-        ready = manager.observe_v2(fresh, launch_readiness=True)["status"] == "RUNNING"
+        ready = manager.observe_v2(fresh)["status"] == "RUNNING"
         if ready and role == "tunnel":
             expected = fresh["guard"]["generation"]["tasks"]["console"]
             task = manager.scheduler.observe(expected["name"])
