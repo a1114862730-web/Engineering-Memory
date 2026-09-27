@@ -285,7 +285,7 @@ def test_real_control_lock_contention_rechecks_before_effect(world, tmp_path, mo
             manager.record['restart_policy'].update(enabled=False, epoch=2, revocation_reason='STOP')
         if outcome != 'timeout':
             holder.release()
-        assert done.wait(7)
+        assert done.wait(37)
     finally:
         holder.release()
         thread.join(7)
@@ -297,4 +297,4 @@ def test_real_control_lock_contention_rechecks_before_effect(world, tmp_path, mo
         assert result[0].code == 'RESTART_REVOKED' and not permit.runtime_bound
     else:
         assert len(result) == 1 and isinstance(result[0], WriterAlreadyActiveError)
-        assert 4.5 <= time.monotonic() - started < 8 and not permit.runtime_bound
+        assert 29.5 <= time.monotonic() - started < 40 and not permit.runtime_bound
