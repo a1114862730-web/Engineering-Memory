@@ -13,11 +13,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
+import traceback
 import uuid
 import threading
+from datetime import datetime, timezone
 
 from runtime.writer_lock import WriterLock, WriterAlreadyActiveError
 from . import artifact_verification as artifacts
@@ -6715,6 +6718,38 @@ def run_selected(control_root, selection_id):
             lock.release()
 
 
+def _record_run_failure(args, exc, result):
+    """Keep a bounded reason when a native pythonw task has no output streams."""
+    if args.action != "run":
+        return
+    try:
+        root = Path(args.control_root) if args.control_root else default_control_root()
+        directory = root / "runtime-owner"
+        if not directory.is_dir():
+            return
+        code = result["reason_code"]
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Z0-9_]{1,96}", code):
+            code = "UNCLASSIFIED"
+        frames = traceback.extract_tb(exc.__traceback__)[-12:]
+        event = {
+            "schema": "EMH_NATIVE_RUN_FAILURE_V1",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "pid": os.getpid(),
+            "reason_code": code,
+            "error_type": type(exc).__name__,
+            "frames": [{"file": Path(frame.filename).name, "function": frame.name,
+                        "line": frame.lineno} for frame in frames],
+        }
+        with windows.path_guard(directory):
+            path = directory / ("startup-failure-" + uuid.uuid4().hex + ".json")
+            with path.open("x", encoding="utf-8", newline="\n") as handle:
+                json.dump(event, handle, sort_keys=True, separators=(",", ":"))
+                handle.write("\n")
+    except Exception:
+        # Diagnostics never replace the original refusal or its exit status.
+        pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="emh-installation")
     parser.add_argument("action", choices=("status", "plan", "plan-transfer", "select", "resume", "abort", "start", "stop", "uninstall", "run", "recognize-legacy",
@@ -6874,6 +6909,7 @@ def main(argv=None):
         if getattr(exc, "security_side_effect", None):
             result.update(activation_allowed=False, security_side_effect=exc.security_side_effect,
                           automatic_restore_descriptor=False)
+        _record_run_failure(args, exc, result)
         print(json.dumps(result))
         return 2
     except Exception as exc:
@@ -6881,6 +6917,7 @@ def main(argv=None):
                   "error_type": type(exc).__name__}
         if getattr(exc, "management_diagnostics", None) is not None:
             result["management_diagnostics"] = exc.management_diagnostics
+        _record_run_failure(args, exc, result)
         print(json.dumps(result))
         return 2
 
