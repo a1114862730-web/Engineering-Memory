@@ -7,6 +7,7 @@
 - 单端口单进程：FastAPI serve 前端 build 产物 + API。
 """
 import argparse
+from contextlib import nullcontext
 import logging
 import os
 import site
@@ -44,7 +45,8 @@ if _WORKSPACE not in sys.path:
 from .api import create_app
 from .paths import (canonical_root, ensure_run_dir, log_path, pid_path,
                     resource_root, run_dir)
-from .security import load_or_create_token, loopback_only
+from .security import load_or_create_token, loopback_only, read_token, SecurityError
+from .same_selection_recovery import admit_entry
 
 DEFAULT_PORT = 8787
 
@@ -65,6 +67,7 @@ def main(argv=None):
     parser.add_argument("--canonical-root", default=None)
     parser.add_argument("--run-dir", default=None)
     parser.add_argument("--readmodel-dir", default=None)
+    parser.add_argument("--installation-control-root", default=None)
     parser.add_argument("--static-dir", default=None)
     parser.add_argument(_RUNTIME_SITE_FLAG, default=None,
                         help=argparse.SUPPRESS)
@@ -76,6 +79,9 @@ def main(argv=None):
     if not (1 <= args.port <= 65535):
         parser.error("port 必须在 [1, 65535]")
 
+    permit = admit_entry("console", control_root=args.installation_control_root,
+        run_root=args.run_dir, canonical_root=args.canonical_root)
+
     # Runtime path overrides must be active before creating the credential,
     # logger or PID.  Otherwise --run-dir can silently write to console/run.
     if args.run_dir:
@@ -85,8 +91,13 @@ def main(argv=None):
     if args.readmodel_dir:
         os.environ["EMH_READMODEL_DIR"] = args.readmodel_dir
 
-    ensure_run_dir()
-    load_or_create_token()
+    with permit.guarded() if permit else nullcontext():
+        if permit and not permit.initial:
+            if read_token() is None:
+                raise SecurityError("RESTART_EXISTING_CREDENTIAL_REQUIRED")
+        else:
+            ensure_run_dir()
+            load_or_create_token()
 
     logging.basicConfig(
         level=logging.INFO,
@@ -96,9 +107,9 @@ def main(argv=None):
 
     static_dir = None if args.no_static else (
         args.static_dir or str(resource_root() / "console" / "ui" / "dist"))
-    app = create_app(static_dir=static_dir)
-
-    pid_path().write_text(str(os.getpid()), encoding="ascii")
+    with permit.guarded() if permit else nullcontext():
+        app = create_app(static_dir=static_dir)
+        pid_path().write_text(str(os.getpid()), encoding="ascii")
     logging.getLogger("emh.console").info(
         "EMH Console 启动: http://%s:%d (pid=%d)",
         args.host, args.port, os.getpid())
@@ -107,6 +118,18 @@ def main(argv=None):
         run_dir())
 
     import uvicorn
+    if permit:
+        # Bind while the short control lease still validates operation/epoch.
+        # Serving never retains that lock or waits for its own final generation.
+        with permit.guarded():
+            config = uvicorn.Config(app, host=args.host, port=args.port,
+                log_config=None, log_level="warning", access_log=False)
+            sock = config.bind_socket()
+        try:
+            uvicorn.Server(config).run(sockets=[sock])
+        finally:
+            sock.close()
+        return
     # A genuine pythonw.exe has no stdout/stderr handles.  Keep Uvicorn on the
     # file logger above instead of installing its default console handlers.
     uvicorn.run(app, host=args.host, port=args.port, log_config=None,

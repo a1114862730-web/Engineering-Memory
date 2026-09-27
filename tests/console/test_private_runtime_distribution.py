@@ -203,7 +203,7 @@ def test_generation_build_input_capabilities_fail_closed(attack):
         del manifest["generation_contract"]["recovery_protocol"]
     with pytest.raises(builder.DistributionBuildError):
         builder._validate_manifest(manifest)
-    assert len(manifest["application_files"]) == 100
+    assert len(manifest["application_files"]) == 102
     assert {"console/console_runtime/installation.py",
             "console/console_runtime/rollout_handoff.py",
             "console/console_runtime/fenced_successor.py",

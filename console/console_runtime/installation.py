@@ -26,6 +26,7 @@ from . import projects
 from . import selected_artifact_recovery as recovery
 from . import rollout_finalization as finalization
 from . import rollout_handoff as handoff
+from . import restart_policy as restart
 from . import windows_installation as windows
 from . import writer_cohort as writers
 from .distribution import DistributionRoots, standard_discovery_locator_path
@@ -1098,6 +1099,9 @@ def validate_control_record_structure(record):
     if "rollout_handoff" in record and record["version"] == VERSION_V2:
         required.add("rollout_handoff")
         handoff.validate(record["rollout_handoff"])
+    if "restart_policy" in record and record["version"] == VERSION_V2:
+        required.add("restart_policy")
+        restart.validate(record["restart_policy"])
     if set(record) != required:
         raise InstallationError("CONTROL_RECORD_INVALID")
     if "migration" in record:
@@ -1838,6 +1842,13 @@ _WRITE_INTENT_DECLARATION = (
     "V2_FENCED_HANDOFF_SUCCESSOR",
     "V2_ROLLBACK_PREPARE",
     "V2_ROLLBACK_EXECUTE",
+    "V2_RESTART_POLICY_ENROL",
+    "V2_RESTART_POLICY_REVOKE",
+    "V2_RESTART_BEGIN",
+    "V2_RESTART_ADVANCE",
+    "V2_RESTART_ACCEPT",
+    "V2_RESTART_FAIL",
+    "V2_RESTART_STABLE_RESET",
 )
 for _name in _WRITE_INTENT_DECLARATION:
     WriteIntent.define(_name)
@@ -1859,10 +1870,10 @@ WRITE_INTENT_CLASSES = {
 }
 #: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 39,
+    "production": 46,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 42,
+    "enum_members": 49,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -2821,7 +2832,38 @@ def _source_classes(sources):
 
 
 
+# Forward entries are inspectable in the same closed taxonomy. Exact authority is
+# reconstructed by restart.transition, not inferred from this projection metadata.
+_RESTART_CLASSES = {
+    "V2_RESTART_POLICY_ENROL": (("V2_COMMITTED",), ("V2_COMMITTED",)),
+    "V2_RESTART_POLICY_REVOKE": (("V2_COMMITTED", "V2_LEGACY_PENDING", "V2_BLOCKED"),
+                                 ("V2_BLOCKED", "V2_LEGACY_PENDING")),
+    "V2_RESTART_BEGIN": (("V2_COMMITTED", "V2_BLOCKED"), ("V2_LEGACY_PENDING",)),
+    "V2_RESTART_ADVANCE": (("V2_LEGACY_PENDING",), ("V2_LEGACY_PENDING",)),
+    "V2_RESTART_ACCEPT": (("V2_LEGACY_PENDING",), ("V2_COMMITTED",)),
+    "V2_RESTART_FAIL": (("V2_LEGACY_PENDING", "V2_COMMITTED"), ("V2_BLOCKED",)),
+    "V2_RESTART_STABLE_RESET": (("V2_COMMITTED",), ("V2_COMMITTED",)),
+}
+for _restart_name in restart.INTENTS:
+    _WRITE_INTENT_POLICY[getattr(WriteIntent, _restart_name)] = [{
+        "sources": _RESTART_CLASSES[_restart_name][0],
+        "target": _RESTART_CLASSES[_restart_name][1],
+        "projection": ("restart_policy", "pending", "guard/mode", "guard/revision"),
+        "relationship": "B4A_EXACT_RECONSTRUCTED_TRANSITION",
+    }]
+del _restart_name
+
+
 def authorize_control_write(intent, authoritative_record, proposed_record):
+    if not isinstance(intent, WriteIntent) or intent not in RUNTIME_WRITE_INTENTS:
+        raise InstallationError("WRITE_INTENT_UNKNOWN")
+    if intent.name in restart.INTENTS:
+        return restart.transition(intent.name, authoritative_record, proposed_record)
+    before, after = restart.legacy_projection(authoritative_record, proposed_record)
+    return _authorize_legacy_control_write(intent, before, after)
+
+
+def _authorize_legacy_control_write(intent, authoritative_record, proposed_record):
     """The central C2B transition policy.  Pure: no I/O, deny by default.
 
     Returns None when the write is authorized and raises InstallationError with a closed
@@ -4242,6 +4284,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if "rollout_handoff" in record and record["version"] == VERSION_V2:
             required.add("rollout_handoff")
             handoff.validate(record["rollout_handoff"])
+        if "restart_policy" in record and record["version"] == VERSION_V2:
+            required.add("restart_policy")
+            restart.validate(record["restart_policy"])
         if (set(record) != required
                 or record["owner_sid"] != windows.current_sid()
                 or type(record["release_floor"]) is not int or record["release_floor"] < 0):
@@ -4442,7 +4487,15 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     or proposed_migration.get("source_control_sha256")
                     != artifacts.digest_file(path)):
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
+        if (authoritative and authoritative.get("restart_policy") is not None
+                and isinstance(intent, WriteIntent) and intent.name not in restart.INTENTS):
+            # Existing exact transition plus deterministic revocation in one write.
+            value["restart_policy"] = restart.revoked(authoritative, "LEGACY_CONTROL_TRANSITION")
         authorize_control_write(intent, authoritative, value)
+        if isinstance(intent, WriteIntent) and intent.name in restart.INTENTS:
+            if expected_control_sha256 is None:
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+            restart.writer_proof(self, authoritative, value, intent.name)
         if intent in HANDOFF_WRITE_INTENTS:
             handoff.writer_proof(self, authoritative, value, intent)
         if intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE:
@@ -4835,6 +4888,11 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         record = require_no_migration_intent(self.read())
         if not record or record["version"] != VERSION_V2:
             raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
+        if restart.own_pending(record):
+            if durable_begin is not None:
+                durable_begin()
+            proposed = restart.revoke_proposal(record, "LEGACY_CONTROL_TRANSITION")
+            return restart.commit(self, record, proposed, "V2_RESTART_POLICY_REVOKE")
         record["guard"]["mode"] = "WRITE_BLOCKED"
         record["guard"]["revision"] += 1
         if durable_begin is not None:
@@ -5237,7 +5295,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 "--run-dir", str(roots.runtime_root),
                 "--readmodel-dir", str(
                     roots.data_root / "readmodel" / "generated-v0.1"),
-                "--no-static"])
+                "--no-static", "--installation-control-root", str(self.root)])
 
     def _tunnel_xml(self, selection, tunnel):
         from .gateway_lifecycle import _task_xml
@@ -5278,6 +5336,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         client = next(item for item in dependencies
                       if item["name"] == "tunnel-client")
         arguments = ["-I", "-B", "-m", "console_runtime.tunnel_resident",
+            "--installation-control-root", str(self.root),
             "--tunnel-client", client["locator"], "--profile", tunnel["profile"],
             "--runtime-key-file", tunnel["runtime_key_file"],
             "--actor-credential-target", tunnel["actor_credential_target"],
@@ -5688,6 +5747,11 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             record = require_v1_or_v2_control(self.read())
             if not record or not record["current"]:
                 raise InstallationError("NOT_INSTALLED")
+            if kind in ("stop", "uninstall") and restart.own_pending(record):
+                proposed = restart.revoke_proposal(record, kind.upper())
+                restart.commit(self, record, proposed, "V2_RESTART_POLICY_REVOKE")
+                return {"status": "RESTART_REVOKED", "mutation_performed": True,
+                        "child_retirement": "OWNING_CONTROLLER_JOB", "uninstall_completed": False}
             if record["pending"]:
                 raise InstallationError("PENDING_OPERATION_REQUIRES_RESUME")
             observed = self.observe(record["current"])
@@ -6240,6 +6304,12 @@ def run_controller(manager, record):
             or len(task["actions"]) != 1 or windows.path_key(task["actions"][0]["path"]) != windows.path_key(spec[0])
             or task["actions"][0]["arguments"] != spec[1:]):
         raise InstallationError("RUNTIME_NOT_OWNED_BY_SELECTED_TASK")
+    if record.get("restart_policy") is not None and (
+            record.get("pending") is None or restart.own_pending(record)):
+        from .same_selection_recovery import run as run_restart
+        return run_restart(manager, record)
+    if record.get("rollout_completion") and record.get("pending") is None:
+        raise InstallationError("RESTART_POLICY_ABSENT")
     if (read_record(manager.root / LAUNCH_INTENT) is not None
             or read_record(manager.root / RUNTIME_RECORD_V2) is not None):
         raise InstallationError("UNKNOWN_RESIDUE")
@@ -6559,7 +6629,8 @@ def main(argv=None):
         "launch-rollout-handoff", "no-effect-rollout-handoff",
         "launch-rollout-handoff-preflight", "no-effect-rollout-handoff-preflight",
         "launch-selected-artifact-recovery", "recovery-plan", "recovery-approve",
-        "recovery-execute", "recovery-resume", "recovery-status"))
+        "recovery-execute", "recovery-resume", "recovery-status",
+        "restart-policy-status", "restart-policy-enrol", "restart-policy-revoke"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
     parser.add_argument("--operation-id", help="Expected existing operation; never creates migration authority")
@@ -6626,7 +6697,10 @@ def main(argv=None):
                 return 0
             print(json.dumps(result, ensure_ascii=True))
             return 0 if result["status"] != "BLOCKED" else 2
-        if args.action == "materialize-reviewed-artifact":
+        if args.action.startswith("restart-policy-"):
+            result = restart.configure(installation, args.action.removeprefix("restart-policy-"),
+                args.expected_control_sha256)
+        elif args.action == "materialize-reviewed-artifact":
             result = installation.materialize_reviewed_artifact(archive=args.archive,
                 archive_sha256=args.archive_sha256, manifest_sha256=args.manifest_sha256,
                 operation_id=args.operation_id, execution_card=read_record(args.execution_card))
