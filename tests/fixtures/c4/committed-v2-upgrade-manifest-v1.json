@@ -3,7 +3,7 @@
   "files": [
     {
       "path": "committed-v2-upgrade-forward-taxonomy-v1.json",
-      "sha256": "eeceee17bb0e7f57eb39cbdc5f1cf48d0236035a7238f0f73f9a894ea4b18fdd"
+      "sha256": "8bef340de2acb1f336e0500e4927450b518b892bba741bbf7da5a307648c2c9b"
     },
     {
       "path": "b4a-restart-forward-taxonomy-v1.json",
