@@ -307,6 +307,48 @@ def test_native_history_commitment_rejects_non_json_numbers():
         u.control_digest({"historical": float("nan")})
 
 
+def test_old_retirement_extra_containment_cannot_be_consumed(source):
+    manager = source[0]
+    card = card_for(manager)
+    reserved = reservation(manager.read(), card)
+    u.source_retirement_boundary(reserved, card, {"runtime": {"fixture": True}})
+    reserved["guard"]["revision"] += 1
+    u.source_retirement_boundary(reserved, card, {"runtime": None})
+    with pytest.raises(i.InstallationError, match="UPGRADE_SOURCE_AUTHORITY_AMBIGUOUS"):
+        u.source_retirement_boundary(reserved, card, {"runtime": {"fixture": True}})
+    reserved["guard"]["revision"] += 1
+    assert not u.bridge(reserved, card)
+    with pytest.raises(i.InstallationError, match="UPGRADE_RESERVATION_CHANGED"):
+        u.source_retirement_boundary(reserved, card, {"runtime": None})
+
+
+@pytest.mark.parametrize("state", ["dead", "live", "reused"])
+def test_independent_manager_proves_old_controller_death_without_owner_field(tmp_path, monkeypatch, state):
+    from types import SimpleNamespace
+    from console_runtime.same_selection_recovery import require_dead_child
+    manager = SimpleNamespace(root=tmp_path)
+    owner = {"pid": 12345, "creation_time": 134348450285000000,
+             "executable": str(tmp_path / "pythonw.exe"), "owner_sid": "S-1-5-21-FIXTURE"}
+    record = {"current": {"port": 19373, "selection_id": "a" * 32,
+                          "artifact": {"archive_sha256": "b" * 64}}}
+    intent = {"selection_id": record["current"]["selection_id"],
+              "application_artifact": record["current"]["artifact"], "controller_identity": owner}
+    monkeypatch.setattr(i, "read_record", lambda path: intent if path.name == i.LAUNCH_INTENT else None)
+    monkeypatch.setattr(i.windows, "listener_pids", lambda port: [])
+    class Handle:
+        def __init__(self, pid): assert pid == owner["pid"]
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def identity(self): return {**owner, "creation_time": 1} if state == "reused" else owner
+        def exited(self): return state == "dead"
+    monkeypatch.setattr(i.windows, "ProcessHandle", Handle)
+    if state == "dead":
+        assert require_dead_child(manager, record)[i.LAUNCH_INTENT] == intent
+    else:
+        with pytest.raises(i.InstallationError, match="RESTART_PID_REUSED" if state == "reused" else "RESTART_OLD_CONTROLLER_ALIVE"):
+            require_dead_child(manager, record)
+
+
 def test_zero_effect_request_resumes_same_operation_and_real_receipt(upgrade_ready, monkeypatch):
     manager, path, gateway, receipt, canonical, card = upgrade_ready
     u.admit(manager, card)

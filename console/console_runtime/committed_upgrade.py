@@ -124,7 +124,7 @@ def bridge(record, card):
             or pending.get("target") != source["current"]
             or set(pending) != {"id", "kind", "stage", "before", "target", "retirement"}
             or record["guard"]["mode"] != "WRITE_BLOCKED"
-            or record["guard"]["revision"] < source["guard"]["revision"] + 1):
+            or record["guard"]["revision"] - source["guard"]["revision"] not in (1, 2)):
         return False
     comparison = copy.deepcopy(record)
     comparison["pending"] = None
@@ -138,6 +138,20 @@ def own_pending(record):
     pending = record.get("pending") or {}
     return bool(u and u.get("stage") not in ("COMPLETE", "REVOKED")
                 and pending.get("kind") == "upgrade" and pending.get("id") == u.get("operation_id"))
+
+
+def source_retirement_boundary(record, card, residues):
+    """An additional containment publication cannot be inherited as upgrade authority.
+
+    The old controller publishes suppression exactly once, then removes all its
+    runtime records before exit. A second revision with residue cannot distinguish
+    that interrupted path from external containment following a controller crash.
+    """
+    if not bridge(record, card):
+        error("UPGRADE_RESERVATION_CHANGED")
+    if (record["guard"]["revision"] == card["source_record"]["guard"]["revision"] + 2
+            and any(value is not None for value in residues.values())):
+        error("UPGRADE_SOURCE_AUTHORITY_AMBIGUOUS")
 
 
 def validate(record):
@@ -589,6 +603,7 @@ def retire_and_bind(manager, card):
         manager._assert_no_runtime_owner()
         from .same_selection_recovery import require_dead_child
         residues = require_dead_child(manager, record)
+        source_retirement_boundary(record, card, residues)
         for name, value in residues.items():
             if value is not None and not i.windows.remove_matching_json(manager.root / name, lambda x, v=value: x == v):
                 error("UPGRADE_SOURCE_RESIDUE_CHANGED")

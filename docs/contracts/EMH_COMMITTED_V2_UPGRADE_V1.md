@@ -106,3 +106,17 @@ This lossless versioned encoding distinguishes an integer from a decimal string
 and preserves every source-history field. Raw source-control and card-file SHA-256
 checks remain separate. Existing receipt, selection, generation and terminal JCS
 commitments and the public JCS implementation are unchanged.
+
+### Old-reader retirement authority boundary
+
+The original controller performs exactly one suppression publication before its
+graceful exit, and removes its launch/runtime records before releasing its owner.
+The bridge permits only the reservation revision and that single publication.
+Any further revision is superseding authority and is refused. If the extra
+publication exists but runtime residue remains after controller exit, its cause
+cannot be distinguished from external containment after a crash: report
+`UPGRADE_SOURCE_AUTHORITY_AMBIGUOUS` and retain closure. A known controller crash
+before that publication can resume with exact dead-process proof. This boundary
+preserves containment while keeping the physically distinguishable paths resumable.
+Independent management processes have no retained controller identity; they must
+prove the recorded controller is dead instead of assuming that attribute exists.

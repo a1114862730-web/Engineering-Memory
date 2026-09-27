@@ -72,7 +72,7 @@ def require_dead_child(manager, record):
             p.error("RESTART_RESIDUE_IDENTITY_INVALID")
         owner = intent.get("controller_identity")
         i.validate_process(owner)
-        if owner != manager._controller_identity:
+        if owner != getattr(manager, "_controller_identity", None):
             try:
                 with i.windows.ProcessHandle(owner["pid"]) as handle:
                     if handle.identity() != owner:
