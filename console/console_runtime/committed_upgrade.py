@@ -464,7 +464,7 @@ def assert_target_tasks(manager, record, *, stopped=False):
             error("UPGRADE_TARGET_TASK_CHANGED")
 
 
-def require_runtime(manager, record, *, converged=False):
+def require_runtime(manager, record, *, converged=False, launch_readiness=False):
     from . import installation as i
     u = record["upgrade"]
     runtime = i.read_record(manager.root / i.RUNTIME_RECORD_V2)
@@ -473,7 +473,7 @@ def require_runtime(manager, record, *, converged=False):
             or runtime["incarnation"] != u["attempt"]["incarnation"]
             or intent["operation_id"] != u["operation_id"]
             or not i.launch_matches(intent, runtime, record, manager.root)
-            or manager.observe_v2(record, launch_readiness=True)["status"] != "RUNNING"
+            or manager.observe_v2(record, launch_readiness=launch_readiness)["status"] != "RUNNING"
             or converged and manager.production_generation_status(record)["status"] != "CONVERGED"):
         error("UPGRADE_RUNTIME_NOT_READY")
     return runtime
@@ -826,7 +826,7 @@ def run_controller(manager, record):
                    lambda r: manager.observe_v2(r, launch_readiness=True)["status"] == "RUNNING", 30)
         with manager.locked(timeout=10):
             fresh = manager.read()
-            require_runtime(manager, fresh)
+            require_runtime(manager, fresh, launch_readiness=True)
             if i.read_record(manager.root / i.LAUNCH_INTENT) != intent:
                 error("UPGRADE_RESIDUE_CHANGED")
             intent["status"] = "LAUNCH_COMPLETE"

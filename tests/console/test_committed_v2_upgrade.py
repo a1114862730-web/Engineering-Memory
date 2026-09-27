@@ -307,6 +307,40 @@ def test_native_history_commitment_rejects_non_json_numbers():
         u.control_digest({"historical": float("nan")})
 
 
+def test_role_and_management_readiness_never_borrow_controller_ownership(tmp_path, monkeypatch):
+    from types import SimpleNamespace, MethodType
+    manager = SimpleNamespace(root=tmp_path)
+    manager.observe_v2 = MethodType(i.Installation.observe_v2, manager)
+    record = {"upgrade": {"attempt": {"incarnation": "x"}, "operation_id": "op"}}
+    runtime = {"incarnation": "x"};intent = {"operation_id": "op", "status": "LAUNCH_COMPLETE"}
+    monkeypatch.setattr(i, "read_record", lambda p: runtime if p.name == i.RUNTIME_RECORD_V2 else intent)
+    monkeypatch.setattr(i, "launch_matches", lambda *args: True)
+    calls = []
+    def observe(m, r, *, launch_readiness=False):
+        calls.append(launch_readiness)
+        assert intent["status"] == "LAUNCH_COMPLETE" or launch_readiness
+        return {"status": "RUNNING"}
+    monkeypatch.setattr(i, "observe_controller_child", observe)
+    assert u.require_runtime(manager, record) == runtime
+    assert calls == [False]
+    # The only pending-launch call must prove the retained controller owner.
+    manager._runtime_owner = object();manager._controller_identity = object()
+    checked = []
+    manager._retained_owner = lambda *args: checked.append(args)
+    intent["status"] = "LAUNCH_PENDING"
+    assert u.require_runtime(manager, record, launch_readiness=True) == runtime
+    assert checked == [(manager._runtime_owner, manager._controller_identity)]
+    assert calls == [False, True]
+
+
+def test_b4a_inspectable_policy_names_upgrade_history_class():
+    from console_runtime import restart_policy
+    for name in restart_policy.INTENTS:
+        entry = i._WRITE_INTENT_POLICY[getattr(i.WriteIntent, name)][0]
+        assert "V2_UPGRADE" in entry["sources"]
+        assert "V2_UPGRADE" in entry["target"]
+
+
 def test_old_retirement_extra_containment_cannot_be_consumed(source):
     manager = source[0]
     card = card_for(manager)

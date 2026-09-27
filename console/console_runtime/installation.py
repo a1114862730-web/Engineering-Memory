@@ -2873,8 +2873,10 @@ _RESTART_CLASSES = {
 }
 for _restart_name in restart.INTENTS:
     _WRITE_INTENT_POLICY[getattr(WriteIntent, _restart_name)] = [{
-        "sources": _RESTART_CLASSES[_restart_name][0],
-        "target": _RESTART_CLASSES[_restart_name][1],
+        # A retained upgrade terminal has its own classifier even while B4-A
+        # runs. restart.transition still reconstructs every permitted substate.
+        "sources": _RESTART_CLASSES[_restart_name][0] + ("V2_UPGRADE",),
+        "target": _RESTART_CLASSES[_restart_name][1] + ("V2_UPGRADE",),
         "projection": ("restart_policy", "pending", "guard/mode", "guard/revision"),
         "relationship": "B4A_EXACT_RECONSTRUCTED_TRANSITION",
     }]
