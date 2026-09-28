@@ -32,6 +32,11 @@ tests/console/test_selected_artifact_recovery_policy.py. They currently compare
 the complete runtime set to the previous 63-member tail. Preserve that exact
 prefix and add the two-member successor overlay; do not change old fixtures.
 
+tests/console/test_private_runtime_distribution.py is also directly affected:
+the manifest closure grows from 103 to 105 members for the two dedicated
+modules. Update that exact count and assert both new paths; preserve all
+capability rejection assertions. First full failure is retained in evidence.
+
 Measured production predecessor compact JSON is 112289 bytes. Retaining it
 produces approximately 174418 bytes before the new proof. The existing 128 KiB
 reader would refuse its own successor. read_record therefore permits at most
