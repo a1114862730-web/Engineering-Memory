@@ -69,8 +69,8 @@ def _deny(intent, before, after, code):
 
 def test_exact_three_member_forward_taxonomy_and_23_fences():
     assert install.RUNTIME_TAXONOMY_TARGET == {
-        "production": 60, "bootstrap": 1, "reserved_denied": 2,
-        "enum_members": 63, "anti_intent_runtime_members": 0}
+        "production": 62, "bootstrap": 1, "reserved_denied": 2,
+        "enum_members": 65, "anti_intent_runtime_members": 0}
     assert {member.name for member in install.RECOVERY_WRITE_INTENTS} == {
         "V1_SELECTED_ARTIFACT_RECOVERY_OPEN",
         "V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE",
@@ -110,7 +110,9 @@ def test_all_35_old_members_refuse_recovery_and_unknown_pending_at_policy():
         try:
             install.authorize_control_write(member, before, after)
         except install.InstallationError as exc:
-            if member.name in install.upgrade.INTENTS:
+            if member.name in install.successor.INTENTS:
+                assert exc.code in ("SUCCESSOR_PRIVATE_AUTHORITY_REQUIRED", "UPGRADE_RECORD_INVALID")
+            elif member.name in install.upgrade.INTENTS:
                 assert exc.code in ("UPGRADE_RESERVATION_INVALID", "UPGRADE_RECORD_INVALID")
             elif member.name in install.restart.INTENTS:
                 assert exc.code == "RESTART_TRANSITION_INVALID"

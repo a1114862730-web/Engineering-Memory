@@ -64,7 +64,9 @@ def test_exact_forward_taxonomy_and_history():
     assert names[:42] == overlay["base_members_in_order"]
     assert names[42:49] == list(p.INTENTS)
     upgrade = json.loads((root / "tests/fixtures/c4/committed-v2-upgrade-forward-taxonomy-v1.json").read_bytes())
-    assert names == upgrade["target_members_in_order"]
+    assert names[:63] == upgrade["target_members_in_order"]
+    successor = json.loads((root / "tests/fixtures/c4/tasks-ready-successor-forward-taxonomy-v1.json").read_bytes())
+    assert names == successor["target_members_in_order"]
     assert hashlib.sha256(json.dumps(names[:42], separators=(",", ":")).encode()).hexdigest() == overlay["base_names_sha256"]
 
 

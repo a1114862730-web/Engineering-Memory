@@ -13,14 +13,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import tempfile
 import time
-import traceback
 import uuid
 import threading
-from datetime import datetime, timezone
 
 from runtime.writer_lock import WriterLock, WriterAlreadyActiveError
 from . import artifact_verification as artifacts
@@ -31,6 +28,7 @@ from . import rollout_finalization as finalization
 from . import rollout_handoff as handoff
 from . import restart_policy as restart
 from . import committed_upgrade as upgrade
+from . import upgrade_successor as successor
 from . import windows_installation as windows
 from . import writer_cohort as writers
 from .distribution import DistributionRoots, standard_discovery_locator_path
@@ -526,6 +524,7 @@ def _gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
         if record and record["version"] == VERSION_V2 and (
                 windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
                 or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True):
+            successor.reject_revoked_request(record, fingerprint, receipt_id)
             pending = record["pending"]
             revoked = record.get("rollout_handoff")
             if revoked and (fingerprint == revoked["proof"]["request_fingerprint"]
@@ -764,10 +763,10 @@ def atomic_record(path, body, *, control_write_capability=None, record_root=None
 def read_record(path):
     try:
         with Path(path).open('rb') as handle:
-            raw = handle.read(128 * 1024 + 1)
+            raw = handle.read(256 * 1024 + 1)
     except FileNotFoundError:
         return None
-    if len(raw) > 128 * 1024:
+    if len(raw) > 256 * 1024:
         raise InstallationError("CONTROL_RECORD_TOO_LARGE")
     try:
         def unique_fields(pairs):
@@ -782,6 +781,11 @@ def read_record(path):
         raise InstallationError("CONTROL_RECORD_CORRUPT") from exc
     if not isinstance(value, dict):
         raise InstallationError("CONTROL_RECORD_CORRUPT")
+    if len(raw) > 128 * 1024 and (Path(path).name != RECORD
+            or value.get("version") != VERSION_V2
+            or not isinstance(value.get("upgrade"), dict)
+            or value["upgrade"].get("version") != successor.VERSION):
+        raise InstallationError("CONTROL_RECORD_TOO_LARGE")
     return value
 
 
@@ -1876,6 +1880,8 @@ _WRITE_INTENT_DECLARATION = (
     "V2_UPGRADE_RESUME_BOUND",
     "V2_UPGRADE_RESUME_COMPLETE",
     "V2_UPGRADE_RESET_NO_EFFECT",
+    "V2_UPGRADE_SUCCESSOR_RESERVE",
+    "V2_UPGRADE_SUCCESSOR_BIND",
 )
 for _name in _WRITE_INTENT_DECLARATION:
     WriteIntent.define(_name)
@@ -1897,10 +1903,10 @@ WRITE_INTENT_CLASSES = {
 }
 #: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 60,
+    "production": 62,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 63,
+    "enum_members": 65,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -2896,10 +2902,20 @@ for _upgrade_name in upgrade.INTENTS:
     }]
 del _upgrade_name
 
+for _successor_name in successor.INTENTS:
+    _WRITE_INTENT_POLICY[getattr(WriteIntent, _successor_name)] = [{
+        "sources": ("V2_UPGRADE",), "target": "V2_UPGRADE",
+        "projection": successor.PROJECTIONS[_successor_name],
+        "relationship": "TASKS_READY_SUCCESSOR_EXACT_RECONSTRUCTION",
+    }]
+del _successor_name
+
 
 def authorize_control_write(intent, authoritative_record, proposed_record):
     if not isinstance(intent, WriteIntent) or intent not in RUNTIME_WRITE_INTENTS:
         raise InstallationError("WRITE_INTENT_UNKNOWN")
+    if intent.name in successor.INTENTS:
+        return successor.transition(intent.name, authoritative_record, proposed_record)
     if intent.name in upgrade.INTENTS:
         return upgrade.transition(intent.name, authoritative_record, proposed_record)
     if intent.name in restart.INTENTS:
@@ -4521,7 +4537,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         """
         if _owned_control_lock(self.root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
-        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE or isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS) and expected_control_sha256 is None:
+        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE or isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS + successor.INTENTS) and expected_control_sha256 is None:
             raise InstallationError("CONTROL_DIGEST_CONFLICT")
         if intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN:
             pending = value.get("pending")
@@ -4556,6 +4572,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             restart.writer_proof(self, authoritative, value, intent.name)
         if isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS:
             upgrade.writer_proof(self, authoritative, value, intent.name)
+        if isinstance(intent, WriteIntent) and intent.name in successor.INTENTS:
+            successor.writer_proof(self, authoritative, value, intent.name)
         if intent in HANDOFF_WRITE_INTENTS:
             handoff.writer_proof(self, authoritative, value, intent)
         if intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE:
@@ -4568,6 +4586,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if "migration" in authoritative:
                 validate_migration_intent(authoritative, control_root=self.root)
         validate_control_record_structure(value)
+        if ((value.get("upgrade") or {}).get("version") == successor.VERSION
+                and len(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                   separators=(",", ":")).encode("utf-8")) + 1 > 256 * 1024):
+            raise InstallationError("SUCCESSOR_RECORD_TOO_LARGE")
         if "migration" in value:
             validate_migration_intent(value, control_root=self.root)
         if intent in RECOVERY_WRITE_INTENTS:
@@ -6719,35 +6741,8 @@ def run_selected(control_root, selection_id):
 
 
 def _record_run_failure(args, exc, result):
-    """Keep a bounded reason when a native pythonw task has no output streams."""
-    if args.action != "run":
-        return
-    try:
-        root = Path(args.control_root) if args.control_root else default_control_root()
-        directory = root / "runtime-owner"
-        if not directory.is_dir():
-            return
-        code = result["reason_code"]
-        if not isinstance(code, str) or not re.fullmatch(r"[A-Z0-9_]{1,96}", code):
-            code = "UNCLASSIFIED"
-        frames = traceback.extract_tb(exc.__traceback__)[-12:]
-        event = {
-            "schema": "EMH_NATIVE_RUN_FAILURE_V1",
-            "occurred_at": datetime.now(timezone.utc).isoformat(),
-            "pid": os.getpid(),
-            "reason_code": code,
-            "error_type": type(exc).__name__,
-            "frames": [{"file": Path(frame.filename).name, "function": frame.name,
-                        "line": frame.lineno} for frame in frames],
-        }
-        with windows.path_guard(directory):
-            path = directory / ("startup-failure-" + uuid.uuid4().hex + ".json")
-            with path.open("x", encoding="utf-8", newline="\n") as handle:
-                json.dump(event, handle, sort_keys=True, separators=(",", ":"))
-                handle.write("\n")
-    except Exception:
-        # Diagnostics never replace the original refusal or its exit status.
-        pass
+    from .native_startup_diagnostics import record
+    record(args, exc, result)
 
 
 def main(argv=None):
@@ -6758,7 +6753,9 @@ def main(argv=None):
         "launch-rollout-handoff-preflight", "no-effect-rollout-handoff-preflight",
         "launch-selected-artifact-recovery", "recovery-plan", "recovery-approve",
         "recovery-execute", "recovery-resume", "recovery-status",
-        "upgrade-plan", "upgrade-preflight", "upgrade-apply", "upgrade-resume", "upgrade-status", "upgrade-finalize", "restart-policy-status", "restart-policy-enrol", "restart-policy-revoke"))
+        "upgrade-plan", "upgrade-preflight", "upgrade-apply", "upgrade-resume", "upgrade-status", "upgrade-finalize",
+        "upgrade-successor-plan", "upgrade-successor-preflight", "upgrade-successor-apply", "upgrade-successor-resume", "upgrade-successor-status",
+        "restart-policy-status", "restart-policy-enrol", "restart-policy-revoke"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
     parser.add_argument("--operation-id", help="Expected existing operation; never creates migration authority")

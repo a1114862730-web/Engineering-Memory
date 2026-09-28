@@ -276,10 +276,12 @@ def test_exact_forward_taxonomy_and_manifest():
         assert hashlib.sha256((directory / item["path"]).read_bytes()).hexdigest() == item["sha256"]
     overlay = json.loads((directory / "committed-v2-upgrade-forward-taxonomy-v1.json").read_bytes())
     names = [x.name for x in i.RUNTIME_WRITE_INTENTS]
-    assert names == overlay["target_members_in_order"]
+    assert names[:63] == overlay["target_members_in_order"]
     assert names[:49] == overlay["base_members_in_order"]
-    assert names[49:] == list(u.INTENTS) == overlay["added_members"]
-    assert len(names) == 63 and i.RUNTIME_TAXONOMY_TARGET == overlay["target"]
+    assert names[49:63] == list(u.INTENTS) == overlay["added_members"]
+    successor = json.loads((directory / "tasks-ready-successor-forward-taxonomy-v1.json").read_bytes())
+    assert names == successor["target_members_in_order"]
+    assert len(names) == 65 and i.RUNTIME_TAXONOMY_TARGET == successor["target"]
     for name in u.INTENTS:
         assert i._WRITE_INTENT_POLICY[getattr(i.WriteIntent, name)][0]["projection"] == u.PROJECTIONS[name]
 

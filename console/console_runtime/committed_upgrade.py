@@ -69,6 +69,9 @@ def operation(card):
 
 def validate_card(card):
     from . import installation as i
+    from . import upgrade_successor as successor
+    if isinstance(card, dict) and card.get("schema") == successor.CARD_VERSION:
+        return successor.validate_card(card)
     if (not isinstance(card, dict) or set(card) != CARD_FIELDS
             or card["schema"] != CARD_VERSION or not i._identifier(card["nonce"])
             or not isinstance(card["authorization_ref"], str) or not card["authorization_ref"]
@@ -159,9 +162,12 @@ def validate(record):
     if not isinstance(record, dict):
         error("UPGRADE_RECORD_INVALID")
     u = record.get("upgrade")
-    if not isinstance(u, dict) or set(u) != FIELDS or u["version"] != VERSION:
+    from . import upgrade_successor as successor
+    if not isinstance(u, dict) or set(u) != FIELDS or u["version"] not in (VERSION, successor.VERSION):
         error("UPGRADE_RECORD_INVALID")
     card = validate_card(u["card"])
+    if (u["version"] == successor.VERSION) != (card["schema"] == successor.CARD_VERSION):
+        error("UPGRADE_RECORD_VERSION_INVALID")
     if (u["card_digest"] != control_digest(card) or u["operation_id"] != operation(card)
             or u["stage"] not in STAGES or record["owner_sid"] != card["owner_sid"]
             or record.get("rollout_completion") != card["source_record"]["rollout_completion"]
@@ -207,7 +213,7 @@ def validate(record):
     if u["completion"] is not None:
         c = u["completion"]
         if (not isinstance(c, dict) or set(c) != {"version", "predecessor_digest", "card_digest", "success"}
-                or c["version"] != VERSION or c["predecessor_digest"] != control_digest(card["source_record"])
+                or c["version"] != u["version"] or c["predecessor_digest"] != control_digest(card["source_record"])
                 or c["card_digest"] != u["card_digest"]):
             error("UPGRADE_COMPLETION_INVALID")
         i.finalization.validate(c["success"])
@@ -337,6 +343,10 @@ def commit(manager, after, name):
 
 def source_history(manager, card):
     from . import restart_policy as p
+    from . import upgrade_successor as successor
+    if card["schema"] == successor.CARD_VERSION:
+        successor.validate_card(card)
+        return source_history(manager, card["source_record"]["upgrade"]["card"])
     return p.terminal_history(manager, card["source_record"])
 
 
@@ -498,7 +508,7 @@ def completion_proof(manager, record, raw_digest):
         "source_control_sha256": raw_digest, "source_revision": record["guard"]["revision"],
         "committed_revision": record["guard"]["revision"] + 1}
     i.finalization.validate(success)
-    return {"version": VERSION, "predecessor_digest": control_digest(u["card"]["source_record"]),
+    return {"version": u["version"], "predecessor_digest": control_digest(u["card"]["source_record"]),
             "card_digest": u["card_digest"], "success": success}
 
 
@@ -1059,17 +1069,26 @@ def qualify(manager, card, *, child):
 
 def child_action(manager, path, raw_digest, action):
     from . import installation as i, rollout_handoff as handoff
+    from . import upgrade_successor as successor
     from .management_system_images import Admission
     raw = Path(path).read_bytes()
     if i.artifacts.digest_bytes(raw) != raw_digest:
         error("UPGRADE_CARD_CHANGED")
-    card = validate_card(json.loads(raw))
+    card = json.loads(raw)
+    if action == "upgrade-successor-plan":
+        successor.validate_card(card, template=True)
+    else:
+        validate_card(card)
     qualify(manager, card, child=True)
     root = manager.root / "artifacts" / card["carrier"]["archive_sha256"]
     with Admission(root, card["carrier"]["manifest_sha256"]) as admission:
         admission.check()
         token = handoff._IMAGES.set(admission)
         try:
+            if action.startswith("upgrade-successor-"):
+                return successor.action(manager, card, action)
+            if card["schema"] == successor.CARD_VERSION and action in ("upgrade-plan", "upgrade-preflight", "upgrade-apply"):
+                error("SUCCESSOR_EXPLICIT_ENTRY_REQUIRED")
             if action in ("upgrade-plan", "upgrade-preflight"):
                 return preflight(manager, card)
             if action == "upgrade-status":
@@ -1095,9 +1114,14 @@ def launch(manager, path, action):
     import sys
     import tempfile
     from . import installation as i, selected_artifact_recovery as carrier
+    from . import upgrade_successor as successor
     from .management_system_images import system_directory
     raw = Path(path).read_bytes()
-    card = validate_card(json.loads(raw))
+    card = json.loads(raw)
+    if action == "upgrade-successor-plan":
+        successor.validate_card(card, template=True)
+    else:
+        validate_card(card)
     source = carrier._clean_source(card["carrier"], require_master=False)
     if (Path(__file__).resolve() != source / "console" / "console_runtime" / "committed_upgrade.py"
             or Path(sys.executable).resolve() != source / ".venv" / "Scripts" / "python.exe"):

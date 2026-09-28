@@ -262,7 +262,8 @@ def test_the_runtime_taxonomy_retains_c4_and_adds_owner_migration_edges(overlay)
     all_names = [member.name for member in members]
     assert all_names[:49] == restart["target_members_in_order"]
     upgrade = _load("committed-v2-upgrade-forward-taxonomy-v1.json")
-    assert all_names == upgrade["target_members_in_order"]
+    assert all_names[:63] == upgrade["target_members_in_order"]
+    assert all_names == _load("tasks-ready-successor-forward-taxonomy-v1.json")["target_members_in_order"]
     assert all_names[:42] == restart["base_members_in_order"]
     members = members[:42]
     new_names = (recovery["forward_delta"]["added_members"] + finalization["forward_delta"]["added_members"]
@@ -277,14 +278,14 @@ def test_the_runtime_taxonomy_retains_c4_and_adds_owner_migration_edges(overlay)
         (FIXTURES / "no_effect_rollout_handoff_taxonomy_forward_amendment.json").read_bytes()).hexdigest()
     assert successor["forward_target"] == {**install.RUNTIME_TAXONOMY_TARGET,
         "production": 39, "enum_members": 42}
-    assert install.RUNTIME_TAXONOMY_TARGET == {"production": 60, "bootstrap": 1,
-        "reserved_denied": 2, "enum_members": 63, "anti_intent_runtime_members": 0}
+    assert install.RUNTIME_TAXONOMY_TARGET == {"production": 62, "bootstrap": 1,
+        "reserved_denied": 2, "enum_members": 65, "anti_intent_runtime_members": 0}
     assert [member.name for member in members] == (historical_names[:-2] + new_names
                                                     + historical_names[-2:])
     reserved = [member for member in members
                 if not install._WRITE_INTENT_POLICY[member][0]["sources"]]
     assert len(reserved) == final["reserved_denied"]
-    assert len(install.WRITE_INTENT_CLASSES["RUNTIME_PRODUCTION_INTENT"]) == 60
+    assert len(install.WRITE_INTENT_CLASSES["RUNTIME_PRODUCTION_INTENT"]) == 62
     names = {member.name for member in members}
     assert "V2_TO_PRISTINE_V3_MIGRATION" not in names
     assert {"V2_MIGRATION_INTENT_OPEN", "V2_MIGRATION_INTENT_COMMIT_TO_V3"} <= names
