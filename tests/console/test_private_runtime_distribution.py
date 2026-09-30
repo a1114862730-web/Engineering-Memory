@@ -203,10 +203,11 @@ def test_generation_build_input_capabilities_fail_closed(attack):
         del manifest["generation_contract"]["recovery_protocol"]
     with pytest.raises(builder.DistributionBuildError):
         builder._validate_manifest(manifest)
-    assert len(manifest["application_files"]) == 106
+    assert len(manifest["application_files"]) == 107
     assert "console/console_runtime/management_defender_origin.py" in {row["path"] for row in manifest["application_files"]}
     assert {"console/console_runtime/committed_upgrade.py",
             "console/console_runtime/upgrade_successor.py",
+            "console/console_runtime/unbound_first_request.py",
             "console/console_runtime/native_startup_diagnostics.py",
             "console/console_runtime/installation.py",
             "console/console_runtime/rollout_handoff.py",

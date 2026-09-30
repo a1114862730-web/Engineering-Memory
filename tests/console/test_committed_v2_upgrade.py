@@ -320,8 +320,9 @@ def test_exact_forward_taxonomy_and_manifest():
     assert names[:49] == overlay["base_members_in_order"]
     assert names[49:63] == list(u.INTENTS) == overlay["added_members"]
     successor = json.loads((directory / "tasks-ready-successor-forward-taxonomy-v1.json").read_bytes())
-    assert names == successor["target_members_in_order"]
-    assert len(names) == 65 and i.RUNTIME_TAXONOMY_TARGET == successor["target"]
+    assert names[:65] == successor["target_members_in_order"]
+    assert len(names[:65]) == 65
+    assert successor["target"] == {**i.RUNTIME_TAXONOMY_TARGET, "production": 62, "enum_members": 65}
     for name in u.INTENTS:
         assert i._WRITE_INTENT_POLICY[getattr(i.WriteIntent, name)][0]["projection"] == u.PROJECTIONS[name]
 

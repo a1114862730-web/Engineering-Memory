@@ -36,6 +36,7 @@
     {"path": "console/console_runtime/canonical.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/committed_upgrade.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/upgrade_successor.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/unbound_first_request.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/native_startup_diagnostics.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/contracts.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/current_context_projection.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},

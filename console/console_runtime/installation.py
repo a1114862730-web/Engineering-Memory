@@ -29,6 +29,7 @@ from . import rollout_handoff as handoff
 from . import restart_policy as restart
 from . import committed_upgrade as upgrade
 from . import upgrade_successor as successor
+from . import unbound_first_request as correction
 from . import windows_installation as windows
 from . import writer_cohort as writers
 from .distribution import DistributionRoots, standard_discovery_locator_path
@@ -525,6 +526,7 @@ def _gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
                 windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
                 or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True):
             successor.reject_revoked_request(record, fingerprint, receipt_id)
+            correction.reject_revoked_request(record, fingerprint, receipt_id)
             pending = record["pending"]
             revoked = record.get("rollout_handoff")
             if revoked and (fingerprint == revoked["proof"]["request_fingerprint"]
@@ -784,7 +786,7 @@ def read_record(path):
     if len(raw) > 128 * 1024 and (Path(path).name != RECORD
             or value.get("version") != VERSION_V2
             or not isinstance(value.get("upgrade"), dict)
-            or value["upgrade"].get("version") != successor.VERSION):
+            or value["upgrade"].get("version") not in (successor.VERSION, correction.VERSION)):
         raise InstallationError("CONTROL_RECORD_TOO_LARGE")
     return value
 
@@ -1882,6 +1884,8 @@ _WRITE_INTENT_DECLARATION = (
     "V2_UPGRADE_RESET_NO_EFFECT",
     "V2_UPGRADE_SUCCESSOR_RESERVE",
     "V2_UPGRADE_SUCCESSOR_BIND",
+    "V2_UNBOUND_REQUEST_FENCE",
+    "V2_UNBOUND_REQUEST_BIND",
 )
 for _name in _WRITE_INTENT_DECLARATION:
     WriteIntent.define(_name)
@@ -1903,10 +1907,10 @@ WRITE_INTENT_CLASSES = {
 }
 #: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 62,
+    "production": 64,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 65,
+    "enum_members": 67,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -2910,10 +2914,20 @@ for _successor_name in successor.INTENTS:
     }]
 del _successor_name
 
+for _correction_name in correction.INTENTS:
+    _WRITE_INTENT_POLICY[getattr(WriteIntent, _correction_name)] = [{
+        "sources": ("V2_UPGRADE",), "target": "V2_UPGRADE",
+        "projection": correction.PROJECTIONS[_correction_name],
+        "relationship": "UNBOUND_REQUEST_EXACT_RECONSTRUCTION",
+    }]
+del _correction_name
+
 
 def authorize_control_write(intent, authoritative_record, proposed_record):
     if not isinstance(intent, WriteIntent) or intent not in RUNTIME_WRITE_INTENTS:
         raise InstallationError("WRITE_INTENT_UNKNOWN")
+    if intent.name in correction.INTENTS:
+        return correction.transition(intent.name, authoritative_record, proposed_record)
     if intent.name in successor.INTENTS:
         return successor.transition(intent.name, authoritative_record, proposed_record)
     if intent.name in upgrade.INTENTS:
@@ -4537,7 +4551,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         """
         if _owned_control_lock(self.root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
-        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE or isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS + successor.INTENTS) and expected_control_sha256 is None:
+        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE or isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS + successor.INTENTS + correction.INTENTS) and expected_control_sha256 is None:
             raise InstallationError("CONTROL_DIGEST_CONFLICT")
         if intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN:
             pending = value.get("pending")
@@ -4574,6 +4588,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             upgrade.writer_proof(self, authoritative, value, intent.name)
         if isinstance(intent, WriteIntent) and intent.name in successor.INTENTS:
             successor.writer_proof(self, authoritative, value, intent.name)
+        if isinstance(intent, WriteIntent) and intent.name in correction.INTENTS:
+            correction.writer_proof(self, authoritative, value, intent.name)
         if intent in HANDOFF_WRITE_INTENTS:
             handoff.writer_proof(self, authoritative, value, intent)
         if intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE:
@@ -4586,7 +4602,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if "migration" in authoritative:
                 validate_migration_intent(authoritative, control_root=self.root)
         validate_control_record_structure(value)
-        if ((value.get("upgrade") or {}).get("version") == successor.VERSION
+        if ((value.get("upgrade") or {}).get("version") in (successor.VERSION, correction.VERSION)
                 and len(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                    separators=(",", ":")).encode("utf-8")) + 1 > 256 * 1024):
             raise InstallationError("SUCCESSOR_RECORD_TOO_LARGE")
@@ -4634,7 +4650,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         # Exact bytes this write must produce: the same recipe atomic_record uses.
         intended = json.dumps(value, ensure_ascii=False, sort_keys=True,
                               separators=(",", ":")).encode("utf-8") + b"\n"
-        limit = (256 if (value.get("upgrade") or {}).get("version") == successor.VERSION else 128) * 1024
+        limit = (256 if (value.get("upgrade") or {}).get("version") in (successor.VERSION, correction.VERSION) else 128) * 1024
         if len(intended) > limit:
             raise InstallationError("CONTROL_RECORD_TOO_LARGE")
         intended_sha = artifacts.digest_bytes(intended)
@@ -6756,6 +6772,7 @@ def main(argv=None):
         "recovery-execute", "recovery-resume", "recovery-status",
         "upgrade-plan", "upgrade-preflight", "upgrade-apply", "upgrade-resume", "upgrade-status", "upgrade-finalize",
         "upgrade-successor-plan", "upgrade-successor-preflight", "upgrade-successor-apply", "upgrade-successor-resume", "upgrade-successor-status",
+        "upgrade-unbound-plan", "upgrade-unbound-preflight", "upgrade-unbound-apply", "upgrade-unbound-resume", "upgrade-unbound-status",
         "restart-policy-status", "restart-policy-enrol", "restart-policy-revoke"))
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")

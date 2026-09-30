@@ -70,6 +70,9 @@ def operation(card):
 def validate_card(card):
     from . import installation as i
     from . import upgrade_successor as successor
+    from . import unbound_first_request as correction
+    if isinstance(card, dict) and card.get("schema") == correction.CARD_VERSION:
+        return correction.validate_card(card)
     if isinstance(card, dict) and card.get("schema") == successor.CARD_VERSION:
         return successor.validate_card(card)
     if (not isinstance(card, dict) or set(card) != CARD_FIELDS
@@ -163,10 +166,12 @@ def validate(record):
         error("UPGRADE_RECORD_INVALID")
     u = record.get("upgrade")
     from . import upgrade_successor as successor
-    if not isinstance(u, dict) or set(u) != FIELDS or u["version"] not in (VERSION, successor.VERSION):
+    from . import unbound_first_request as correction
+    if not isinstance(u, dict) or set(u) != FIELDS or u["version"] not in (VERSION, successor.VERSION, correction.VERSION):
         error("UPGRADE_RECORD_INVALID")
     card = validate_card(u["card"])
-    if (u["version"] == successor.VERSION) != (card["schema"] == successor.CARD_VERSION):
+    if ((u["version"] == successor.VERSION) != (card["schema"] == successor.CARD_VERSION)
+            or (u["version"] == correction.VERSION) != (card["schema"] == correction.CARD_VERSION)):
         error("UPGRADE_RECORD_VERSION_INVALID")
     if (u["card_digest"] != control_digest(card) or u["operation_id"] != operation(card)
             or u["stage"] not in STAGES or record["owner_sid"] != card["owner_sid"]
@@ -344,6 +349,10 @@ def commit(manager, after, name):
 def source_history(manager, card):
     from . import restart_policy as p
     from . import upgrade_successor as successor
+    from . import unbound_first_request as correction
+    if card["schema"] == correction.CARD_VERSION:
+        correction.validate_card(card)
+        return source_history(manager, card["source_record"]["upgrade"]["card"])
     if card["schema"] == successor.CARD_VERSION:
         successor.validate_card(card)
         return source_history(manager, card["source_record"]["upgrade"]["card"])
@@ -1070,12 +1079,15 @@ def qualify(manager, card, *, child):
 def child_action(manager, path, raw_digest, action):
     from . import installation as i, rollout_handoff as handoff
     from . import upgrade_successor as successor
+    from . import unbound_first_request as correction
     from .management_system_images import Admission
     raw = Path(path).read_bytes()
     if i.artifacts.digest_bytes(raw) != raw_digest:
         error("UPGRADE_CARD_CHANGED")
     card = json.loads(raw)
-    if action == "upgrade-successor-plan":
+    if action == "upgrade-unbound-plan":
+        correction.validate_card(card, template=True)
+    elif action == "upgrade-successor-plan":
         successor.validate_card(card, template=True)
     else:
         validate_card(card)
@@ -1088,6 +1100,13 @@ def child_action(manager, path, raw_digest, action):
         admission.check()
         token = handoff._IMAGES.set(admission)
         try:
+            if action.startswith("upgrade-unbound-"):
+                result = correction.action(manager, card, action)
+                if action in ("upgrade-unbound-plan", "upgrade-unbound-preflight"):
+                    result["management_admission"] = admission.check()
+                return result
+            if card["schema"] == correction.CARD_VERSION and action in ("upgrade-plan", "upgrade-preflight", "upgrade-apply"):
+                error("UNBOUND_EXPLICIT_ENTRY_REQUIRED")
             if action.startswith("upgrade-successor-"):
                 result = successor.action(manager, card, action)
                 if action in ("upgrade-successor-plan", "upgrade-successor-preflight"):
@@ -1123,10 +1142,13 @@ def launch(manager, path, action):
     import tempfile
     from . import installation as i, selected_artifact_recovery as carrier
     from . import upgrade_successor as successor
+    from . import unbound_first_request as correction
     from .management_system_images import system_directory
     raw = Path(path).read_bytes()
     card = json.loads(raw)
-    if action == "upgrade-successor-plan":
+    if action == "upgrade-unbound-plan":
+        correction.validate_card(card, template=True)
+    elif action == "upgrade-successor-plan":
         successor.validate_card(card, template=True)
     else:
         validate_card(card)
@@ -1145,14 +1167,16 @@ def launch(manager, path, action):
         result = subprocess.run([str(root / "python.exe"), "-I", "-B", str(root / "console" / "emh.py"),
             "installation", action, "--control-root", str(manager.root), "--execution-card", str(Path(path).resolve()),
             "--card-sha256", i.artifacts.digest_bytes(raw)], env=env, cwd=tempfile.gettempdir(),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            stdout=subprocess.PIPE,
+            stderr=(None if action in ("upgrade-unbound-apply", "upgrade-unbound-resume") else subprocess.PIPE),
+            text=True, encoding="utf-8",
+            creationflags=(0 if action in ("upgrade-unbound-apply", "upgrade-unbound-resume") else getattr(subprocess, "CREATE_NO_WINDOW", 0)))
         try:
             output = json.loads(result.stdout)
             if not isinstance(output, dict) or "status" not in output:
                 raise ValueError("result")
         except (ValueError, TypeError):
             output = {"status": "BLOCKED", "reason_code": "UPGRADE_CHILD_DIAGNOSTIC_UNAVAILABLE",
-                "child_exit": result.returncode, "stderr_sha256": i.artifacts.digest_bytes(result.stderr.encode())}
+                "child_exit": result.returncode, "stderr_sha256": i.artifacts.digest_bytes((result.stderr or "").encode())}
         print(json.dumps(output))
         return result.returncode

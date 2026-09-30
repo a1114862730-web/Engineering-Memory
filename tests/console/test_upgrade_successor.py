@@ -221,9 +221,9 @@ def test_exact_forward_taxonomy_preserves_63_member_prefix():
     assert hashlib.sha256(predecessor.read_bytes()).hexdigest() == overlay["predecessor"]["sha256"]
     names = [member.name for member in i.RUNTIME_WRITE_INTENTS]
     assert names[:63] == overlay["base_members_in_order"]
-    assert names[63:] == overlay["added_members"] == list(s.INTENTS)
-    assert names == overlay["target_members_in_order"]
-    assert i.RUNTIME_TAXONOMY_TARGET == overlay["target"]
+    assert names[63:65] == overlay["added_members"] == list(s.INTENTS)
+    assert names[:65] == overlay["target_members_in_order"]
+    assert overlay["target"] == {**i.RUNTIME_TAXONOMY_TARGET, "production": 62, "enum_members": 65}
     for name in s.INTENTS:
         assert list(i._WRITE_INTENT_POLICY[getattr(i.WriteIntent, name)][0]["projection"]) == overlay["projections"][name]
 
