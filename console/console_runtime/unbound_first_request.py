@@ -150,6 +150,19 @@ def no_effect(manager, card):
     ids = {request["receipt_id"] for request in requests}
     # Both historical and current ingestion roots are read, never migrated.
     for intake in (root, root / "ingestion"):
+        registry = intake / "ingestion" / "registry.jsonl"
+        try:
+            rows = registry.read_bytes().splitlines() if registry.exists() else ()
+            for line in rows:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if not isinstance(row, dict) or not row.get("ingestion_id"):
+                    error("UNBOUND_INGESTION_EFFECT_UNKNOWN")
+                if row.get("source_content_hash") in hashes or row.get("source_revision") in ids:
+                    error("UNBOUND_INGESTION_EFFECT_PRESENT")
+        except (ValueError, OSError):
+            error("UNBOUND_INGESTION_EFFECT_UNKNOWN")
         if any((intake / "evidence" / fingerprint).exists() for fingerprint in hashes):
             error("UNBOUND_MATERIAL_EFFECT_PRESENT")
         for kind in ("receipts", "envelopes"):

@@ -80,7 +80,7 @@ permission database or journal writer is introduced.
 
 Joint no-effect proof covers physical Store identity/content token, both request
 identities in Candidate records and Canonical source events, current/historical
-evidence directories, ingestion Receipt/envelope residues, the digest-verified
+evidence directories, ingestion Receipt/envelope and append-only registry residues, the digest-verified
 matching Gateway audit rows, boot and original successful history. Malformed
 or unknown matching effects fail closed. The proof and semantic validation are
 rechecked inside the sole writer. A concurrent first-write lifetime prevents

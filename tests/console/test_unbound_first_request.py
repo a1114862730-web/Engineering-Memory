@@ -209,7 +209,8 @@ def test_old_runtime_and_lease_prevent_new_shape(correction_ready, monkeypatch):
     assert (manager.root / i.RECORD).read_bytes() == before
 
 
-@pytest.mark.parametrize('effect', ['store', 'material', 'legacy_material', 'receipt', 'envelope', 'audit'])
+@pytest.mark.parametrize('effect', ['store', 'material', 'legacy_material', 'receipt', 'envelope',
+                                 'registry_hash', 'registry_receipt', 'registry_unknown', 'audit'])
 def test_joint_no_effect_proof_rechecked_inside_writer(correction_ready, effect):
     manager, card, *_ = correction_ready
     before = (manager.root / i.RECORD).read_bytes()
@@ -221,18 +222,30 @@ def test_joint_no_effect_proof_rechecked_inside_writer(correction_ready, effect)
         root = root / ('ingestion/evidence' if effect == 'material' else 'evidence')
         (root / card['first_request']['request_fingerprint']).mkdir(parents=True)
     elif effect in ('receipt', 'envelope'):
-        root = i._roots(manager.read()['current']).data_root / 'canonical-main/ingestion/ingestion'
+        root = i._roots(manager.read()['current']).data_root / 'canonical-main/ingestion'
         root = root / ('receipts' if effect == 'receipt' else 'envelopes')
         root.mkdir(parents=True, exist_ok=True)
         envelope = {'source_content_hash': card['first_request']['request_fingerprint']}
         (root / 'ORPHAN.json').write_text(json.dumps({'envelope': envelope} if effect == 'receipt' else envelope))
+    elif effect.startswith('registry_'):
+        root = i._roots(manager.read()['current']).data_root / 'canonical-main/ingestion'
+        root.mkdir(parents=True, exist_ok=True)
+        row = ({'ingestion_id': 'ING-ORPHAN', 'status': 'NOT_COMMITTED',
+                'source_content_hash': card['first_request']['request_fingerprint']}
+               if effect == 'registry_hash' else
+               {'ingestion_id': 'ING-ORPHAN', 'source_revision': card['first_request']['receipt_id']})
+        with (root / 'registry.jsonl').open('ab') as handle:
+            handle.write((('{unknown' if effect == 'registry_unknown' else json.dumps(row)) + '\n').encode())
     else:
         audit = i._roots(manager.read()['current']).runtime_root / 'gateway-audit/receipts.jsonl'
         with audit.open('ab') as handle:
             handle.write((json.dumps({'input_reference': 'receipt:' + card['first_request']['receipt_id']}) + '\n').encode())
     with synthetic_local_operator(manager, card), c.leases(manager, card, retired=False):
-        with pytest.raises(Exception):
+        with pytest.raises(i.InstallationError) as refusal:
             u.commit(manager, c.reservation(card), c.INTENTS[0])
+        if effect.startswith('registry_'):
+            assert refusal.value.code == ('UNBOUND_INGESTION_EFFECT_UNKNOWN' if effect == 'registry_unknown'
+                                          else 'UNBOUND_INGESTION_EFFECT_PRESENT')
     assert (manager.root / i.RECORD).read_bytes() == before
 
 
