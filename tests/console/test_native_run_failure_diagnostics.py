@@ -7,6 +7,29 @@ from console_runtime import installation
 from console_runtime import native_startup_diagnostics as diagnostics
 
 
+def test_module_entry_delegates_to_canonical_writer_and_scope(monkeypatch):
+    import runpy
+    import warnings
+    calls = []
+    def package_main():
+        from console_runtime import installation as imported
+        calls.append(imported)
+        assert imported.WriteIntent is installation.WriteIntent
+        return 71
+    monkeypatch.setattr(installation, 'main', package_main)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_module('console_runtime.installation', run_name='__main__')
+    assert exc.value.code == 71 and calls == [installation]
+
+
+def test_fixed_writer_intent_refusal_is_safe_diagnostic_vocabulary():
+    exc = installation.InstallationError('WRITE_INTENT_UNKNOWN')
+    assert diagnostics.exception_fact(exc)['reason_code'] == 'WRITE_INTENT_UNKNOWN'
+    assert diagnostics.exception_fact(installation.InstallationError('WRITE_INTENT_UNKNOWN_PRIVATE_VALUE'))['reason_code'] == 'UNKNOWN'
+
+
 @pytest.fixture(autouse=True)
 def bound_diagnostic(tmp_path, monkeypatch):
     # Synthetic protected-identity adapter; real binding is tested separately.

@@ -6921,4 +6921,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # The Scheduler invokes this module with -m. Cross-module lifecycle helpers
+    # import console_runtime.installation; execute that same module's main so
+    # WriteIntent, private capabilities and ContextVars have one identity.
+    from .installation import main as package_main
+    raise SystemExit(package_main())

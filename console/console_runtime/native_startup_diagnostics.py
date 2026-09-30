@@ -28,6 +28,7 @@ CODES = frozenset((
     "RUNTIME_OWNER_ACTIVE", "CONTROLLER_EXECUTABLE_MISMATCH",
     "CONTROLLER_TASK_IDENTITY_INVALID", "RUNTIME_TASK_IDENTITY_INVALID",
     "CONTROL_RECORD_LOCKED", "CONTROL_RECORD_BUSY",
+    "WRITE_INTENT_UNKNOWN",
 ))
 FILES = frozenset(("installation.py", "committed_upgrade.py", "upgrade_successor.py",
     "windows_installation.py", "same_selection_recovery.py", "restart_policy.py",

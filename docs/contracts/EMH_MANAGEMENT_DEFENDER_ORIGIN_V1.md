@@ -14,8 +14,11 @@ This contract is frozen before implementation. No production activation authorit
   retained source/object binding, existing native trust and bounded census.
 - console/console_runtime/committed_upgrade.py: necessary native read observations
   before qualification; final preflight census, never a reusable permit.
-- console/console_runtime/installation.py: inspection only; its existing final
-  active management census already follows writer proof and precedes atomic write.
+- console/console_runtime/installation.py: retain its existing final management
+  census; additionally fix the proven module-entry duplication described below.
+- console/console_runtime/native_startup_diagnostics.py and
+  tests/console/test_native_run_failure_diagnostics.py: retain the newly proven
+  fixed WRITE_INTENT_UNKNOWN code and verify canonical module-entry delegation.
 - console/console_runtime/rollout_handoff.py: the shared predecessor preflight
   also completes operation-specific read checks before its final image census.
 - tests/console/test_management_defender_origin.py (new): paired positive/negative
@@ -70,6 +73,24 @@ uses the signed disk preferred base and actual module address. The successful
 development probe (guest-request-13) is not final packaged/native acceptance.
 
 ## Declared native experiment start
+
+### Native startup defect discovered within this package
+
+The 327ec6c artifact's actual Scheduler Gateway task reached run_controller and
+failed at Installation.authorize_control_write with WRITE_INTENT_UNKNOWN before
+SPAWN_RESERVED. Evidence: native task instance/PID/creation-time-bound failure
+record and an immutable-private-interpreter type-identity reproduction. Running
+installation with `-m` defines a second WriteIntent in `__main__`; upgrade.commit
+imports the canonical package module's WriteIntent. Their names match but their
+class identities differ. The same duplication also splits module-private tokens
+and ContextVars. Do not weaken identity checks or change the 65 intents.
+
+Owner card section 6 explicitly permits direct deterministic startup defects.
+The surgical correction delegates the module entry to the canonical package
+module's main. The tested runtime then uses one set of classes and scopes. Keep
+the actual Scheduler action unchanged. Preserve the failed artifact and fixture;
+qualify new bytes and instantiate a separate test root rather than hot patching
+its selected carrier. The production historical reason remains UNKNOWN.
 
 The previous ff native apply refusal is preserved. Reuse a complete original
 nonproduction TASKS_READY state only if its original identities are usable.
