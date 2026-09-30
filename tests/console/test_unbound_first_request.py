@@ -107,6 +107,42 @@ def test_source_is_admission_not_rewound_and_history_is_exact(correction_ready, 
     u.source_history(manager, card)
 
 
+def test_disabled_existing_carriers_retire_before_binding(correction_ready, monkeypatch):
+    manager, card, *_ = correction_ready
+    reserved = fence(correction_ready)
+    tasks = copy.deepcopy(card['source_record']['guard']['generation']['tasks'])
+    observed = {row['name']: dict(identity=row['identity'], enabled=True,
+        instances=[] if role == 'gateway' else [{'guid': role + '-existing'}],
+        state=3 if role == 'gateway' else 4) for role, row in tasks.items()}
+    stopped = []
+    def disable(name, identity, value):
+        assert observed[name]['identity'] == identity
+        observed[name]['enabled'] = value
+        # Native Scheduler Disable leaves an already running instance intact.
+    def stop_instance(name, identity, guid):
+        assert c.bridge(manager.read(), card)
+        assert manager.read()['guard']['mode'] == 'WRITE_BLOCKED'
+        assert observed[name]['identity'] == identity
+        assert observed[name]['instances'] == [{'guid': guid}]
+        stopped.append((name, identity, guid))
+        observed[name].update(instances=[], state=3)
+    monkeypatch.setattr(manager.scheduler, 'observe', lambda name: copy.deepcopy(observed.get(name)))
+    monkeypatch.setattr(manager.scheduler, 'enable', disable)
+    monkeypatch.setattr(manager.scheduler, 'stop_instance', stop_instance, raising=False)
+    class RetiredBeforeBind(Exception):
+        pass
+    def quiescent(*_args, **_kwargs):
+        assert len(stopped) == 2
+        assert all(not row['instances'] and not row['enabled'] for row in observed.values())
+        assert manager.read() == reserved
+        raise RetiredBeforeBind
+    monkeypatch.setattr(c.s, 'quiescent', quiescent)
+    with pytest.raises(RetiredBeforeBind):
+        c.apply(manager, card)
+    assert {entry[2] for entry in stopped} == {'console-existing', 'tunnel-existing'}
+    assert manager.read() == reserved
+
+
 @pytest.mark.parametrize('attack', ['bound', 'receipt', 'stage', 'mode', 'completion', 'restart', 'same_request', 'revision'])
 def test_exact_domain_refuses_bound_unknown_or_wrong_predecessor(correction_ready, attack):
     _, card, *_ = correction_ready

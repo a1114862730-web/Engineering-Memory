@@ -361,6 +361,21 @@ def apply(manager, card):
             if not bridge(manager.read(), card):
                 error("UNBOUND_BRIDGE_CHANGED")
             manager.scheduler.enable(task["name"], task["identity"], False)
+    # Disabling a Scheduler definition does not retire its existing instance.
+    # The Gateway's original controller first drains its own child. Console and
+    # Tunnel then use the existing exact-instance lifecycle retirement contract.
+    gateway_task = card["source_record"]["guard"]["generation"]["tasks"]["gateway"]
+    def gateway_retired():
+        task = manager.scheduler.observe(gateway_task["name"])
+        return bool(task and task["identity"] == gateway_task["identity"]
+                    and not task["instances"] and task["state"] not in (2, 4))
+    if not i._wait(gateway_retired, 40):
+        error("UNBOUND_OLD_GATEWAY_EXIT_NOT_CONFIRMED")
+    with manager.locked(timeout=10):
+        before = manager.read()
+        if not bridge(before, card):
+            error("UNBOUND_BRIDGE_CHANGED")
+        manager._quiesce_successor_carriers(before)
     deadline = time.monotonic() + 45
     while True:
         try:
