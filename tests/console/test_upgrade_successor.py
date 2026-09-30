@@ -147,9 +147,13 @@ def test_bind_requires_retained_locks_even_with_exact_images(successor_ready):
     assert (manager.root / i.RECORD).read_bytes() == raw
 
 
-def test_real_writer_reservation_crash_and_same_card_bind(successor_ready, monkeypatch):
+@pytest.mark.parametrize("authority_padding", [0, 140000])
+def test_real_writer_reservation_crash_and_same_card_bind(successor_ready, monkeypatch, authority_padding):
     manager, card = successor_ready
+    card["authorization_ref"] += "x" * authority_padding
     target_image = new_image(manager, card)
+    if authority_padding:
+        assert 128 * 1024 < len(json.dumps(target_image).encode()) < 256 * 1024
     # OS/artifact adapter only. Store, journal, request lifetime, control writer,
     # CAS and physical no-effect proof remain real.
     monkeypatch.setattr(s, "quiescent", lambda *a, **kw: None)

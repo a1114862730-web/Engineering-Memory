@@ -4634,7 +4634,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         # Exact bytes this write must produce: the same recipe atomic_record uses.
         intended = json.dumps(value, ensure_ascii=False, sort_keys=True,
                               separators=(",", ":")).encode("utf-8") + b"\n"
-        if len(intended) > 128 * 1024:
+        limit = (256 if (value.get("upgrade") or {}).get("version") == successor.VERSION else 128) * 1024
+        if len(intended) > limit:
             raise InstallationError("CONTROL_RECORD_TOO_LARGE")
         intended_sha = artifacts.digest_bytes(intended)
         handoff.verify_execution_images()
