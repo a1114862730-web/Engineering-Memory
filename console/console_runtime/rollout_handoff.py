@@ -644,6 +644,7 @@ def child_action(manager, path, digest, *, preflight=False):
                     card.get("identity_compatibility"),
                     require_stopped=card["schema"] == successor.CARD_VERSION)
                 no_effect = observe_no_effect(manager, manager.read(), card)
+                report = admission.check()
                 after = observation_snapshot(manager)
                 if after != before:
                     error("HANDOFF_PREFLIGHT_STATE_CHANGED")

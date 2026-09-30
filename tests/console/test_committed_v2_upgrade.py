@@ -10,6 +10,46 @@ from console_runtime import installation as i, committed_upgrade as u
 from test_rollout_finalization import world, submit_first
 
 
+@pytest.mark.parametrize('action', ['upgrade-preflight', 'upgrade-successor-preflight'])
+def test_preflight_observes_native_dependencies_before_qualification_and_rechecks_last(source, monkeypatch, tmp_path, action):
+    from console_runtime import rollout_handoff as h, management_system_images as images, upgrade_successor as successor
+    manager = source[0]
+    card = card_for(manager)
+    path = tmp_path / 'preflight-card.json'
+    path.write_text(json.dumps(card))
+    order = []
+    monkeypatch.setattr(h, 'host_observations', lambda *_: order.append('native-read'))
+    monkeypatch.setattr(u, 'qualify', lambda *_a, **_k: order.append('qualify'))
+    monkeypatch.setattr(images.Admission, 'check', lambda *_: order.append('image') or {'status': 'PASS'})
+    monkeypatch.setattr(u, 'preflight', lambda *_: order.append('operation-read') or {'status': 'PASS'})
+    monkeypatch.setattr(successor, 'action', lambda *_: order.append('operation-read') or {'status': 'PASS'})
+    before = (manager.root / i.RECORD).read_bytes()
+    result = u.child_action(manager, path, hashlib.sha256(path.read_bytes()).hexdigest(), action)
+    assert order[0:2] == ['native-read', 'qualify']
+    assert order[-2:] == ['operation-read', 'image']
+    assert result['management_admission']['status'] == 'PASS'
+    assert (manager.root / i.RECORD).read_bytes() == before
+
+
+def test_late_preflight_image_refusal_is_zero_write(source, monkeypatch, tmp_path):
+    from console_runtime import rollout_handoff as h, management_system_images as images
+    manager = source[0]
+    card = card_for(manager)
+    path = tmp_path / 'preflight-card.json'
+    path.write_text(json.dumps(card))
+    monkeypatch.setattr(h, 'host_observations', lambda *_: None)
+    monkeypatch.setattr(u, 'qualify', lambda *_a, **_k: None)
+    monkeypatch.setattr(images.Admission, 'check', lambda *_: {'status': 'PASS'})
+    def late(*_):
+        monkeypatch.setattr(images.Admission, 'check', lambda *_: images.fail('LATE_IMAGE_REFUSED'))
+        return {'status': 'WOULD_HAVE_PASSED'}
+    monkeypatch.setattr(u, 'preflight', late)
+    before = (manager.root / i.RECORD).read_bytes()
+    with pytest.raises(i.windows.WindowsInstallationError, match='LATE_IMAGE_REFUSED'):
+        u.child_action(manager, path, hashlib.sha256(path.read_bytes()).hexdigest(), 'upgrade-preflight')
+    assert (manager.root / i.RECORD).read_bytes() == before
+
+
 @pytest.fixture
 def source(world):
     manager, path, gateway, receipt, canonical = world

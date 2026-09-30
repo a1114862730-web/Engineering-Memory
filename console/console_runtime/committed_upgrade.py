@@ -1079,6 +1079,9 @@ def child_action(manager, path, raw_digest, action):
         successor.validate_card(card, template=True)
     else:
         validate_card(card)
+    # Exercise read-only native providers before image qualification. In
+    # particular WMI/AMSI may add components that an earlier census cannot see.
+    handoff.host_observations(manager, manager.read())
     qualify(manager, card, child=True)
     root = manager.root / "artifacts" / card["carrier"]["archive_sha256"]
     with Admission(root, card["carrier"]["manifest_sha256"]) as admission:
@@ -1086,11 +1089,16 @@ def child_action(manager, path, raw_digest, action):
         token = handoff._IMAGES.set(admission)
         try:
             if action.startswith("upgrade-successor-"):
-                return successor.action(manager, card, action)
+                result = successor.action(manager, card, action)
+                if action in ("upgrade-successor-plan", "upgrade-successor-preflight"):
+                    result["management_admission"] = admission.check()
+                return result
             if card["schema"] == successor.CARD_VERSION and action in ("upgrade-plan", "upgrade-preflight", "upgrade-apply"):
                 error("SUCCESSOR_EXPLICIT_ENTRY_REQUIRED")
             if action in ("upgrade-plan", "upgrade-preflight"):
-                return preflight(manager, card)
+                result = preflight(manager, card)
+                result["management_admission"] = admission.check()
+                return result
             if action == "upgrade-status":
                 return status(manager, card)
             if action == "upgrade-finalize":
