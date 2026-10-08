@@ -486,6 +486,7 @@ def main(argv=None):
                         default=DEFAULT_ACTOR_CREDENTIAL_TARGET)
     parser.add_argument("--run-dir", required=True)
     parser.add_argument("--selected-runtime-root", required=True)
+    parser.add_argument("--control-root", required=True)
     parser.add_argument("--expected-generation", required=True)
     parser.add_argument("--carrier-manifest-sha256", required=True)
     parser.add_argument("--bundled-cloudflared", required=True,
@@ -496,6 +497,17 @@ def main(argv=None):
     parser.add_argument("--doctor", action="store_true")
     args = parser.parse_args(argv)
     try:
+        from .windows_installation import ensure_cache_context, path_guard
+        from .installation import read_record, require_no_migration_intent, RECORD, _roots
+        control = Path(args.control_root)
+        with path_guard(control):
+            record = require_no_migration_intent(read_record(control / RECORD))
+            selected = record and record.get("current")
+            if (not selected or _path_key(_roots(selected).install_root) !=
+                    _path_key(args.selected_runtime_root)
+                    or selected["artifact"]["manifest_sha256"] != args.carrier_manifest_sha256):
+                raise RuntimeError("TUNNEL_SELECTED_CONTROL_MISMATCH")
+            ensure_cache_context(control_root=control)
         dependencies = [json.loads(item) for item in args.external_dependency]
         bundled_cloudflared = json.loads(args.bundled_cloudflared)
         code = run_tunnel(args.tunnel_client, args.profile,

@@ -140,9 +140,41 @@ def _generation_args(client):
     }
 
 
-def _main_generation_args(client):
+def _main_generation_args(client, monkeypatch):
+    # main() reads the real synthetic record and checks its runtime/manifest.
+    # Only the new OS path/cache qualification is modeled in these Job/log tests.
+    from console_runtime import installation, windows_installation
+    control = client.parents[2] / "control"
+    control.mkdir()
+    data = control.parent / "data"
+    runtime = data / "console" / "run"
+    selection = {"layout": "legacy", "artifact": {
+        "archive_sha256": "a" * 64, "manifest_sha256": "2" * 64},
+        "roots": {"install_root": str(WORKSPACE),
+                  "resource_root": str(WORKSPACE), "data_root": str(data),
+                  "runtime_root": str(runtime), "config_root": str(runtime)}}
+    record = {"version": installation.VERSION, "owner_sid": "synthetic-owner",
+              "current": selection, "pending": None, "release_floor": 1}
+    (control / installation.RECORD).write_text(
+        json.dumps(record), encoding="utf-8")
+    cache_calls = []
+
+    @contextmanager
+    def synthetic_path_guard(path):
+        assert Path(path) == control
+        yield [(str(control), 0, 0)]
+
+    def synthetic_cache_context(*, control_root):
+        assert Path(control_root) == control
+        cache_calls.append(control)
+        return {"qualification": "SYNTHETIC_OS_ONLY"}
+
+    monkeypatch.setattr(windows_installation, "path_guard", synthetic_path_guard)
+    monkeypatch.setattr(windows_installation, "ensure_cache_context",
+                        synthetic_cache_context)
     result = [
         "--selected-runtime-root", str(WORKSPACE),
+        "--control-root", str(control),
         "--expected-generation", "1" * 64,
         "--carrier-manifest-sha256", "2" * 64,
         "--bundled-cloudflared", _bundled_cli(),
@@ -150,7 +182,7 @@ def _main_generation_args(client):
     ]
     for item in _dependency_cli(client):
         result.extend(["--external-dependency", item])
-    return result
+    return result, cache_calls
 
 
 def _runtime_key_file(tmp_path, monkeypatch):
@@ -682,16 +714,18 @@ def test_resident_job_bind_failure_closes_handle_and_spawns_nothing(
         tunnel_resident.subprocess, "Popen",
         lambda *args, **kwargs: spawned.append((args, kwargs)))
 
+    generation_args, cache_calls = _main_generation_args(client, monkeypatch)
     with pytest.raises(SystemExit) as stopped:
         tunnel_resident.main([
             "--tunnel-client", str(client),
             "--profile", "local-http",
             "--runtime-key-file", str(runtime_key),
             "--run-dir", str(run_dir),
-            *_main_generation_args(client),
+            *generation_args,
         ])
 
     assert stopped.value.code == 2
+    assert len(cache_calls) == 1
     assert closed == [0x1234]
     assert spawned == []
     log_text = (run_dir / tunnel_resident.LOG_FILE).read_text(encoding="utf-8")
@@ -860,6 +894,7 @@ def test_failure_log_records_error_code_not_secret_message(tmp_path, monkeypatch
 
     monkeypatch.setattr(tunnel_resident, "read_generic_credential",
                         fail_without_exposing_value)
+    generation_args, cache_calls = _main_generation_args(client, monkeypatch)
     with pytest.raises(SystemExit) as stopped:
         tunnel_resident.main([
             "--tunnel-client", str(client),
@@ -867,9 +902,10 @@ def test_failure_log_records_error_code_not_secret_message(tmp_path, monkeypatch
             "--runtime-key-file", str(runtime_key),
             "--actor-credential-target", "EMH/WEB_CHATGPT",
             "--run-dir", str(tmp_path / "run"),
-            *_main_generation_args(client),
+            *generation_args,
         ])
     assert stopped.value.code == 2
+    assert len(cache_calls) == 1
     log_text = (tmp_path / "run" / tunnel_resident.LOG_FILE).read_text(
         encoding="utf-8")
     assert ACTOR_SECRET not in log_text

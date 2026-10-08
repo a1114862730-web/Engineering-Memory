@@ -835,7 +835,9 @@ def test_g1_real_external_controllers_resume_owned_gateway(monkeypatch,cut):
     with zipfile.ZipFile(archive) as packed:packed.extractall(runtime)
     program='''import json,pathlib,socket,sys,time,os
 root=pathlib.Path(sys.argv[1]);sock=socket.socket();sock.bind(('127.0.0.1',0));sock.listen()
-(root/'ready.json').write_text(json.dumps({'pid':os.getpid(),'port':sock.getsockname()[1]}))
+ready_temp=root/('ready-'+str(os.getpid())+'-'+str(time.time_ns())+'.tmp')
+ready_temp.write_text(json.dumps({'pid':os.getpid(),'port':sock.getsockname()[1]}))
+os.replace(ready_temp,root/'ready.json')
 while not (root/'gateway-stop.request').exists() and not (root/'owned-exit').exists():time.sleep(.01)
 sock.close()
 '''
@@ -2131,6 +2133,7 @@ def test_managed_controller_exact_stop_and_no_force_switch(guard_control, monkey
             raise Crash(stage)
     monkeypatch.setattr(install, "launch_checkpoint", checkpoint)
     monkeypatch.setattr(install, "_wait", lambda predicate, timeout: predicate())
+    monkeypatch.setattr(install, "_wait_before", lambda predicate, deadline: predicate())
     def remove(path, predicate):
         if not predicate(install.read_record(path)): return False
         path.unlink()
@@ -2373,6 +2376,8 @@ def coordinator(tmp_path, monkeypatch):
             return {"status": "RUNNING" if row["state"] == 4 else "INSTALLED_STOPPED"}
 
     monkeypatch.setattr(install.windows, "current_sid", lambda: "synthetic-sid")
+    # This coordinator explicitly models OS/cache qualification, not native COM.
+    monkeypatch.setattr(install.windows, "ensure_cache_context", lambda **_: None)
     monkeypatch.setattr(install.windows, "path_guard", lambda *_: nullcontext())
     monkeypatch.setattr(install.windows, "protect_new_directory", lambda path: path.mkdir())
     monkeypatch.setattr(install.windows, "listener_pids", lambda _port: [])

@@ -35,6 +35,13 @@ def main():
     i.windows.current_sid = lambda: "synthetic-owner"
     i.windows.path_guard = lambda path: nullcontext()
     i.windows.boot_identity = lambda: "boot-before"
+    # This carrier's SID/path/boot facts are already synthetic. The new cache
+    # qualification shares that OS boundary; business writes and guards stay real.
+    cache_calls = []
+    def synthetic_cache_context(**kwargs):
+        cache_calls.append(dict(kwargs))
+        return {"qualification": "SYNTHETIC_OS_ONLY"}
+    i.windows.ensure_cache_context = synthetic_cache_context
     manager = i.Installation(root, scheduler=object())
     record = manager.read()
     for value in record["current"]["roots"].values():
@@ -105,6 +112,8 @@ def main():
                   "completion": result, "normal": normal}
     output.update(pid=os.getpid(), product_module=str(Path(rf.__file__).resolve()),
                   product_module_sha256=i.artifacts.digest_file(rf.__file__),
+                  cache_qualification="SYNTHETIC_OS_ONLY",
+                  cache_qualification_calls=len(cache_calls),
                   isolation="SYNTHETIC_OS_REAL_PRODUCT_WRITES")
     print(json.dumps(output))
 

@@ -6,6 +6,7 @@ Run this file with ROOT RECEIPT_ID TASK_ID to read an already published store.
 import gc
 import json
 import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -35,16 +36,40 @@ def save(path, value):
     Path(path).write_text(json.dumps(value, ensure_ascii=True, indent=2), encoding="utf-8")
 
 
+def cli_profile(root):
+    """Use this test's own profile; never fall back after an explicit refusal."""
+    supplied = os.environ.get("EMH_TEST_CLI_PROFILE_ROOT")
+    if supplied == "":
+        raise ValueError("CLI_TEST_PROFILE_EMPTY")
+    profile = Path(supplied) if supplied is not None else Path(root).parent / "cli-profile"
+    if not profile.is_absolute() or ".." in profile.parts:
+        raise ValueError("CLI_TEST_PROFILE_NOT_ABSOLUTE")
+    for item in (profile, *profile.parents):
+        if item == profile and supplied is None and not os.path.lexists(item):
+            continue
+        info = item.lstat()  # Explicit missing inputs fail before child launch.
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError("CLI_TEST_PROFILE_REPARSE")
+    if supplied is None and not os.path.lexists(profile):
+        profile.mkdir()
+    if not profile.is_dir():
+        raise ValueError("CLI_TEST_PROFILE_NOT_DIRECTORY")
+    if os.path.lexists(profile / ".emh-installation"):
+        raise ValueError("CLI_TEST_PROFILE_HAS_CONTROL")
+    return profile
+
+
 def environment(root, *, minimal=True):
-    # Strip inherited application/Python controls; retain ordinary OS variables.
-    if minimal:
-        keys = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP"}
-        env = {k: v for k, v in os.environ.items() if k.upper() in keys}
-    else:
-        env = {k: v for k, v in os.environ.items()
-               if not k.upper().startswith(("EMH_", "PYTHON", "GIT_"))}
+    # Minimal now means closed OS variables plus an explicit isolated profile;
+    # it does not exercise the product's missing-HOME native-profile fallback.
+    profile = cli_profile(root)
+    keys = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP"}
+    if not minimal:
+        keys |= {"SYSTEMDRIVE", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in keys}
     env.update(EMH_CANONICAL_ROOT=str(root / "canonical"),
                EMH_RUN_DIR=str(root / "run"), EMH_READMODEL_DIR=str(root / "readmodel"),
+               HOME=str(profile), USERPROFILE=str(profile),
                PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
     return env
 

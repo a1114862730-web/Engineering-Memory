@@ -1,6 +1,10 @@
 """Real CLI process boundaries against isolated, generated persistence."""
 import json
+import hashlib
+import os
+from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,6 +12,71 @@ from persisted_chain_helpers import (
     PROJECT, GOAL, PHASE, NEXT, cli, fresh_recover, navigation_receipt,
     process, recover, save, freeze_seed,
 )
+import persisted_chain_helpers as helper
+
+
+def test_cli_child_observes_isolated_profile_and_closed_environment(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    root.mkdir()
+    monkeypatch.setenv("EMH_CONTROL_ROOT", "inherited-control-must-not-be-used")
+    monkeypatch.setenv("PYTHONPATH", "inherited-python-must-not-be-used")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "inherited-git-must-not-be-used")
+    monkeypatch.setenv("CLI_TEST_UNRELATED", "must-not-be-forwarded")
+    program = (
+        "import json,os,sys;"
+        f"sys.path.insert(0,{str(helper.REPO)!r});"
+        f"sys.path.insert(0,{str(helper.REPO / 'console')!r});"
+        "from console_runtime.installation import default_control_root;"
+        "print(json.dumps(dict(home=os.environ['HOME'],profile=os.environ['USERPROFILE'],"
+        "control=str(default_control_root()),"
+        "leaked=[k for k in ('EMH_CONTROL_ROOT','PYTHONPATH','GIT_CONFIG_GLOBAL',"
+        "'CLI_TEST_UNRELATED') if k in os.environ])))"
+    )
+    profile = helper.cli_profile(root)
+    for minimal in (True, False):
+        result = process(["-c", program], root=root, cwd=tmp_path, minimal=minimal)
+        assert result.returncode == 0, result.stderr
+        actual = json.loads(result.stdout)
+        assert actual["home"] == actual["profile"] == str(profile)
+        assert Path(actual["control"]) == profile / ".emh-installation"
+        assert actual["leaked"] == []
+        assert not os.path.lexists(profile / ".emh-installation")
+
+
+def test_cli_bad_profile_rejected_before_child_and_store_unchanged(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    root.mkdir()
+    (root / "public.txt").write_bytes(b"unchanged synthetic store")
+    def snapshot():
+        return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in root.rglob("*") if p.is_file()}
+    before = snapshot()
+    calls = []
+    def forbidden_launch(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("CLI_CHILD_MUST_NOT_START")
+    monkeypatch.setattr(helper.subprocess, "run", forbidden_launch)
+    for supplied in ("", "relative-profile", str(tmp_path / "missing-profile")):
+        monkeypatch.setenv("EMH_TEST_CLI_PROFILE_ROOT", supplied)
+        with pytest.raises((ValueError, FileNotFoundError)):
+            process(["-c", "raise SystemExit(99)"], root=root, cwd=tmp_path)
+    profile = tmp_path / "public-profile"
+    profile.mkdir()
+    monkeypatch.setenv("EMH_TEST_CLI_PROFILE_ROOT", str(profile))
+    with monkeypatch.context() as aliases:
+        original_lstat = Path.lstat
+        def reparse_metadata(path, *args, **kwargs):
+            if path == profile:
+                return SimpleNamespace(st_mode=0o040700, st_file_attributes=0x400)
+            return original_lstat(path, *args, **kwargs)
+        aliases.setattr(Path, "lstat", reparse_metadata)
+        with pytest.raises(ValueError, match="CLI_TEST_PROFILE_REPARSE"):
+            process(["-c", "raise SystemExit(99)"], root=root, cwd=tmp_path)
+    (profile / ".emh-installation").mkdir()
+    with pytest.raises(ValueError, match="CLI_TEST_PROFILE_HAS_CONTROL"):
+        process(["-c", "raise SystemExit(99)"], root=root, cwd=tmp_path)
+    assert calls == []
+    assert snapshot() == before
 
 
 def git(repo, *args):

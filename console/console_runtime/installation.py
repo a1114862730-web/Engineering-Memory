@@ -12,6 +12,7 @@ import copy
 import hashlib
 import json
 import os
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -4347,12 +4348,15 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         return record
 
     @contextmanager
-    def locked(self, *, create=False, timeout=0):
+    def locked(self, *, create=False, timeout=0, deadline=None):
+        if _owned_control_lock(self.root) is not None:
+            raise WriterAlreadyActiveError("CONTROL_LOCK_NOT_REENTRANT")
         if create and not self.root.exists():
             windows.protect_new_directory(self.root)
         with windows.path_guard(self.root):
             lock = WriterLock(str(self.root))
-            deadline = time.monotonic() + timeout
+            absolute_deadline = deadline
+            deadline = time.monotonic() + timeout if deadline is None else deadline
             while True:
                 try:
                     lock.acquire()
@@ -4361,6 +4365,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(.01)
+            if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
+                lock.release()
+                raise InstallationError("CONTROL_LOCK_DEADLINE_EXCEEDED")
             try:
                 token = _CONTROL_LOCK_OWNED.set(lock)
             except BaseException:
@@ -4383,7 +4390,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 finally:
                     lock.release()
 
-    def save(self, value, *, intent, expected_control_sha256=None):
+    def save(self, value, *, intent, expected_control_sha256=None,
+             deadline=None, late_effect_code="COMMITTED_AFTER_DEADLINE"):
         """The SOLE sanctioned writer of the authoritative control record.
 
         Asserts, rather than assumes, that this execution context owns the
@@ -4503,11 +4511,19 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("CONTROL_RECORD_TOO_LARGE")
         intended_sha = artifacts.digest_bytes(intended)
         handoff.verify_execution_images()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise InstallationError("CONTROL_WRITE_DEADLINE_EXCEEDED")
         atomic_record(path, value, record_root=self.root,
                       control_write_capability=_CONTROL_RECORD_WRITE_CAPABILITY)
         written = path.read_bytes()
         if written != intended or artifacts.digest_bytes(written) != intended_sha:
             raise InstallationError("CONTROL_RECORD_READBACK_MISMATCH")
+        if deadline is not None and time.monotonic() >= deadline:
+            error = InstallationError(late_effect_code)
+            error.durable_effect = {"control_sha256": intended_sha,
+                                    "pending": value.get("pending"),
+                                    "release_floor": value.get("release_floor")}
+            raise error
         return written
 
     def save_binding(self, value, *, intent, expected_control_sha256):
@@ -5278,6 +5294,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         client = next(item for item in dependencies
                       if item["name"] == "tunnel-client")
         arguments = ["-I", "-B", "-m", "console_runtime.tunnel_resident",
+            "--control-root", str(self.root),
             "--tunnel-client", client["locator"], "--profile", tunnel["profile"],
             "--runtime-key-file", tunnel["runtime_key_file"],
             "--actor-credential-target", tunnel["actor_credential_target"],
@@ -5863,6 +5880,20 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             return recovery_decision(record, {'error': 'RECOVERY_OBSERVATION_UNKNOWN'})
 
     def resume(self, *, timeout=30, expected_operation_id=None):
+        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout < 0:
+            raise InstallationError("RESUME_TIMEOUT_INVALID")
+        entered = time.monotonic()
+        prepare_deadline = entered + 30
+        total_deadline = prepare_deadline + timeout + 5
+        def preparing(*, mutated=False):
+            if time.monotonic() >= prepare_deadline:
+                raise InstallationError("PREPARATION_MUTATION_AFTER_DEADLINE" if mutated
+                                        else "PREPARATION_DEADLINE_EXCEEDED")
+        def preparation_effect(action):
+            preparing()
+            result = action()
+            preparing(mutated=True)
+            return result
         initial = require_v1_or_v2_control(self.read())
         if (initial and initial["pending"] and initial["pending"]["kind"]
                 == SELECTED_ARTIFACT_RECOVERY_KIND):
@@ -5871,7 +5902,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("USE_CONTINUE_V2_ROLLOUT")
         if initial and initial["version"] == VERSION_V2:
             return self._resume_v2(timeout=timeout, expected_operation_id=expected_operation_id)
-        with self.locked():
+        with self.locked(deadline=prepare_deadline):
             record = require_v1_or_v2_control(self.read())
             if expected_operation_id is not None and (
                     not record or not record["pending"] or record["pending"]["id"] != expected_operation_id):
@@ -5892,31 +5923,40 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 # target identity, never by assuming the old task still exists.
                 actual = self.scheduler.observe(target["task_name"])
                 if 'RETIRE_PREDECESSOR' in steps:
-                    self._retire(pending, timeout)
+                    preparation_effect(lambda: self._retire(pending,
+                        max(0, min(timeout, prepare_deadline - time.monotonic()))))
                 self._assert_no_runtime_owner()
                 if pending["kind"] == "uninstall":
                     before = pending["before"]
-                    self.scheduler.delete(before["task_name"], before["task_identity"])
+                    preparation_effect(lambda: self.scheduler.delete(
+                        before["task_name"], before["task_identity"]))
+                    preparing()
                     self._cleanup_locator(before)
                     record.update(current=None, pending=None)
-                    self.save(record, intent=WriteIntent.V2_TRANSFER_UNINSTALL)
+                    self.save(record, intent=WriteIntent.V2_TRANSFER_UNINSTALL,
+                              deadline=prepare_deadline,
+                              late_effect_code="PREPARATION_MUTATION_AFTER_DEADLINE")
                     return {"status": "UNINSTALLED", "data_preserved": True}
                 if pending["kind"] == "stop":
                     record["pending"] = None
-                    self.save(record, intent=WriteIntent.V2_TRANSFER_STOP)
+                    self.save(record, intent=WriteIntent.V2_TRANSFER_STOP,
+                              deadline=prepare_deadline,
+                              late_effect_code="PREPARATION_MUTATION_AFTER_DEADLINE")
                     return self.observe(record["current"])
                 self._verify(target)
                 if 'REGISTER_TARGET_DEFINITION' in steps:
-                    self.scheduler.register(target["task_name"], self._xml(target),
+                    preparation_effect(lambda: self.scheduler.register(target["task_name"], self._xml(target),
                         expected_identity=((pending["before"] or {}).get("task_identity")
-                            or pending["retirement"].get("legacy", {}).get("task_identity")))
-                self._reconcile_pending_security(record)
+                            or pending["retirement"].get("legacy", {}).get("task_identity"))))
+                preparation_effect(lambda: self._reconcile_pending_security(record))
                 pending["stage"] = "selected"
                 record["current"] = target
-                self.save(record, intent=WriteIntent.V2_TRANSFER_RESUME)
+                self.save(record, intent=WriteIntent.V2_TRANSFER_RESUME,
+                          deadline=prepare_deadline,
+                          late_effect_code="PREPARATION_MUTATION_AFTER_DEADLINE")
             self._verify(target)
             if pending["kind"] == "transfer":
-                self._reconcile_pending_security(record)
+                preparation_effect(lambda: self._reconcile_pending_security(record))
             decision = self._decide_recovery(record, expected_operation_id=expected_operation_id)
             if decision['status'] == 'BLOCKED':
                 raise InstallationError(decision['reason_code'])
@@ -5925,12 +5965,31 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if actual is None or actual["identity"] != target["task_identity"]:
                 raise InstallationError("OWNERSHIP_CONFLICT")
             if 'ENABLE_TARGET' in steps:
-                self.scheduler.enable(target["task_name"], target["task_identity"], True)
+                preparation_effect(lambda: self.scheduler.enable(
+                    target["task_name"], target["task_identity"], True))
             if 'START_TARGET' in steps:
                 if windows.listener_pids(target["port"]):
                     raise InstallationError("LISTENER_OWNERSHIP_CONFLICT")
-                self.scheduler.start(target["task_name"], target["task_identity"])
-            if not _wait(lambda: self.observe(target)["status"] == "RUNNING", timeout):
+                preparation_effect(lambda: self.scheduler.start(target["task_name"], target["task_identity"]))
+            preparing()
+            handoff_sha = artifacts.digest_file(self.root / RECORD)
+        # The lock's finally has physically released and revoked the write lease.
+        preparing(mutated=True)
+        ready_deadline = min(time.monotonic() + timeout, total_deadline)
+        if not _wait_before(lambda: self.observe(target)["status"] == "RUNNING", ready_deadline):
+            raise InstallationError("TARGET_NOT_VERIFIED_MAINTENANCE_FORWARD_REPAIR")
+        commit_deadline = min(time.monotonic() + 5, total_deadline)
+        with self.locked(deadline=commit_deadline):
+            if artifacts.digest_file(self.root / RECORD) != handoff_sha:
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+            record = require_v1_or_v2_control(self.read())
+            if record.get("migration") or record.get("pending") != pending or record.get("current") != target:
+                raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
+            self._verify(target)
+            observed = self.observe(target)
+            if time.monotonic() >= commit_deadline:
+                raise InstallationError("CONTROL_WRITE_DEADLINE_EXCEEDED")
+            if observed["status"] != "RUNNING":
                 raise InstallationError("TARGET_NOT_VERIFIED_MAINTENANCE_FORWARD_REPAIR")
             # C2B invariant (not a free assignment): the release floor is monotone and may
             # only ever advance to the release the operation is COMMITTING.  Enforced here
@@ -5945,8 +6004,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if committed_release > current_floor:
                 record["release_floor"] = committed_release
             record["pending"] = None
-            self.save(record, intent=WriteIntent.V2_TRANSFER_RESUME)
-            return self.observe(target)
+            self.save(record, intent=WriteIntent.V2_TRANSFER_RESUME,
+                      expected_control_sha256=handoff_sha, deadline=commit_deadline)
+            return observed
 
     def _resume_v2(self, *, timeout, expected_operation_id):
         with self.locked():
@@ -6025,6 +6085,18 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         from .gateway_lifecycle import _remove_matching_locator
         _remove_matching_locator({"endpoint": "http://127.0.0.1:%d/mcp" % selection["port"],
                                   "roots": selection["roots"]}, locator_path=Path(selection["locator_path"]))
+
+
+def _wait_before(predicate, deadline):
+    """One absolute observation window; late synchronous success is rejected."""
+    while time.monotonic() < deadline:
+        result = predicate()
+        if time.monotonic() >= deadline:
+            return False
+        if result:
+            return True
+        time.sleep(min(.2, max(0, deadline - time.monotonic())))
+    return False
 
 
 def _wait(predicate, timeout):
@@ -6497,7 +6569,21 @@ def run_controller(manager, record):
 
 
 def run_selected(control_root, selection_id):
+    startup_deadline = time.monotonic() + 30
+    def starting():
+        if time.monotonic() >= startup_deadline:
+            raise InstallationError("STARTUP_DEADLINE_EXCEEDED")
+    # Early fence precedes cache effects. The post-owner locked recheck remains.
+    root = Path(control_root)
+    if not root.is_absolute():
+        raise InstallationError("ABSOLUTE_CONTROL_ROOT_REQUIRED")
+    with windows.path_guard(root):
+        require_no_migration_intent(read_record(root / RECORD))
+    starting()
+    windows.ensure_cache_context(control_root=control_root)
+    starting()
     installation = Installation(control_root)
+    starting()
     with windows.path_guard(installation.root):
         require_no_migration_intent(installation.read())
         lock = WriterLock(str(installation.root / "runtime-owner"))
@@ -6506,8 +6592,9 @@ def run_selected(control_root, selection_id):
             # A migration opener holds the installation lock through intent
             # publication.  The post-owner recheck must share that lock or it
             # could observe old V2 between the opener's owner probe and write.
-            with installation.locked():
+            with installation.locked(deadline=startup_deadline):
                 record = require_no_migration_intent(installation.read())
+            starting()
             selection = record and record["current"]
             pending = record and record["pending"]
             if record and record["version"] == VERSION_V2:
@@ -6517,6 +6604,7 @@ def run_selected(control_root, selection_id):
                 installation._runtime_owner = lock
                 with windows.ProcessHandle(os.getpid()) as process:
                     installation._controller_identity = process.identity()
+                starting()
                 return run_controller(installation, record)
             if (not selection or selection["selection_id"] != selection_id
                     or pending and not (pending["kind"] == "transfer"
@@ -6526,23 +6614,36 @@ def run_selected(control_root, selection_id):
             if windows.path_key(sys.executable) != windows.path_key(roots.install_root / "pythonw.exe"):
                 raise InstallationError("PRIVATE_RUNTIME_EXECUTABLE_MISMATCH")
             task = installation.scheduler.observe(selection["task_name"])
+            starting()
             if not task or task["identity"] != selection["task_identity"] or not task["enabled"]:
                 raise InstallationError("TASK_OWNERSHIP_CONFLICT")
             def own_task_instance():
+                starting()
                 observed = installation.scheduler.observe(selection["task_name"])
+                starting()
                 return bool(observed and observed["identity"] == selection["task_identity"]
                     and observed["enabled"] and len(observed["instances"]) == 1
                     and observed["instances"][0]["engine_pid"] == os.getpid())
-            if not _wait(own_task_instance, 5):
+            if not _wait_before(own_task_instance,
+                                min(time.monotonic() + 5, startup_deadline)):
                 raise InstallationError("RUNTIME_NOT_OWNED_BY_SELECTED_TASK")
             with windows.path_guard(roots.install_root):
                 installation._verify(selection)
+                starting()
                 installation._verify_stores(selection)
+                starting()
                 with windows.ProcessHandle(os.getpid()) as process:
                     runtime = {"version": VERSION, "selection_id": selection_id,
                                "incarnation": uuid.uuid4().hex, "process": process.identity()}
+                starting()
                 atomic_record(installation.root / RUNTIME_RECORD, runtime)
+                if time.monotonic() >= startup_deadline:
+                    error = InstallationError("INCARNATION_WRITTEN_STARTUP_DEADLINE_EXCEEDED")
+                    error.durable_effect = {"incarnation": runtime["incarnation"],
+                                            "selection_id": selection_id}
+                    raise error
                 from .gateway_lifecycle import run
+                starting()
                 return run(roots=roots, port=selection["port"], storage_layout=selection["layout"],
                            delegation_mode=selection["delegation_mode"],
                            stop_identity={**runtime, "control_root": str(installation.root)},
@@ -6696,6 +6797,8 @@ def main(argv=None):
         result = {"status": "BLOCKED", "reason_code": exc.code}
         if getattr(exc, "management_diagnostics", None) is not None:
             result["management_diagnostics"] = exc.management_diagnostics
+        if getattr(exc, "durable_effect", None) is not None:
+            result["durable_effect"] = exc.durable_effect
         if getattr(exc, "security_side_effect", None):
             result.update(activation_allowed=False, security_side_effect=exc.security_side_effect,
                           automatic_restore_descriptor=False)
