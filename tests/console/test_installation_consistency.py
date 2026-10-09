@@ -1668,6 +1668,8 @@ def test_r1_model_d_successful_real_old_gate_does_not_authorize_rollback(m7_cont
 def test_r1_model_d_rollback_prepare_is_recognized_and_denied_at_the_cli(m7_control, monkeypatch, capsys):
     """The operator phase stays a closed, recognized phase; its OLD_B effect is DENIED."""
     manager, path, raw, calls = _rollback_containment(m7_control, monkeypatch)
+    # The CLI must use this fixture's Scheduler facts, never the host COM service.
+    monkeypatch.setattr(install.windows, "Scheduler", lambda: manager.scheduler)
     actions = []
     # Earlier control-plane prerequisites are satisfied so that the observed
     # reason code is the rollback-policy denial and not an unrelated gate.

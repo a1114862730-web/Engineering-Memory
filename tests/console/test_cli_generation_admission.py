@@ -359,7 +359,9 @@ def test_every_cli_receipt_route_crosses_generation_gate_without_canonical_effec
             "goal_id": "GOAL-CLI-GENERATION",
             "task_id": "PRODUCE-SUBMIT",
             "actor": "WEB_CHATGPT",
-            "actor_role": "ORCHESTRATOR",
+            # This denial probe has no source-edit facts to ingest. Avoid
+            # capturing the unrelated checkout/test-output dirty inventory.
+            "actor_role": "READ_ONLY_REVIEWER",
             "receipt_type": "CONSTRUCTION",
             "outcome": {"result": "PASS", "resulting_state": {"status": "TEST"}},
         }
@@ -369,7 +371,9 @@ def test_every_cli_receipt_route_crosses_generation_gate_without_canonical_effec
         assert main(["produce-receipt", "--task-result", str(task_path),
                      "--output", str(output_path), "--repo-root", str(ROOT),
                      "--submit"]) == 2
-        body = json.loads(capsys.readouterr().out)["gateway"]
+        produced = json.loads(capsys.readouterr().out)
+        assert "gateway" in produced, produced
+        body = produced["gateway"]
 
     assert body["ingestion_status"] == "REJECTED"
     assert body["reason_code"] == "CLI_RUNTIME_GENERATION_MISMATCH"

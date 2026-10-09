@@ -624,6 +624,7 @@ def test_mcp_production_write_refuses_intent_before_generation_admission(
     open_intent(world)
     before = path.read_bytes()
     original_installation = install.Installation
+    monkeypatch.setenv("EMH_CONTROL_ROOT", str(manager.root))
 
     def selected_installation(*args, **kwargs):
         if not kwargs and (not args or args in ((None,), (str(manager.root),))):

@@ -515,6 +515,8 @@ class CandidateStore:
                     # compaction must never replace an alternate hardlink name.
                     self._path = context["path"]
                 self._load()
+                if context is not None and context.get("setup_write") and self._partial_tail:
+                    raise CandidateStoreReadOnlyError("SETUP_WRITE_PARTIAL_CANDIDATE")
                 if context is not None and context.get("first_write"):
                     if self._partial_tail:
                         raise CandidateStoreReadOnlyError("FIRST_WRITE_PARTIAL_TAIL_REQUIRES_EXPLICIT_RECOVERY")

@@ -24,6 +24,7 @@ from tools.sqlite_restore_lab import freeze_seed, receipt_for
 PROJECT = "project:sandbox-alpha"
 CREDENTIAL = "generation-admission-test-credential-0001"
 REAL_RUNTIME_CONTRACT = generations.runtime_contract
+REAL_INSTALLATION = installation.Installation
 REAL_ATTESTATION_FROM_HEADERS = generations.attestation_from_headers
 ROLE_PATHS = (
     "console/console_runtime/installation.py",
@@ -102,7 +103,7 @@ def _canonical_snapshot(root: Path):
     }
 
 
-def _call_tool(mcp, name, arguments, *, extra_headers=None):
+def _call_tool(mcp, name, arguments, *, extra_headers=None, following=()):
     app = mcp.streamable_http_app()
 
     async def run():
@@ -118,7 +119,10 @@ def _call_tool(mcp, name, arguments, *, extra_headers=None):
                         http_client=http) as streams:
                     async with ClientSession(streams[0], streams[1]) as session:
                         await session.initialize()
-                        return await session.call_tool(name, arguments)
+                        first = await session.call_tool(name, arguments)
+                        if following:
+                            return [first] + [await session.call_tool(n, a) for n, a in following]
+                        return first
 
     return anyio.run(run)
 
@@ -308,3 +312,112 @@ def test_invalid_explicit_root_cannot_fall_back(tmp_path, monkeypatch, bad_root)
     assert call.structuredContent["status"] == "CONTROL_ROOT_INVALID"
     assert gateway.write_loop.store.all() == []
     assert _canonical_snapshot(tmp_path / "world") == before
+
+
+@pytest.fixture
+def setup_wire(tmp_path, monkeypatch):
+    """Real ASGI/MCP protocol, auth, control, locks and stores.
+
+    Only the selected executable/module and protected OS boundary is synthetic.
+    Runtime/attestation parsing and all data-plane admission remain real.
+    """
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "console"))
+    from test_setup_first_write import new_world, _enable
+    monkeypatch.setattr(installation, "Installation", REAL_INSTALLATION)
+    root = tmp_path / "control" / "artifacts" / ("a" * 64)
+    _write_runtime_manifest(root, _artifact_contract())
+    active = REAL_RUNTIME_CONTRACT(root)
+    world = new_world(tmp_path, monkeypatch,
+                      selected_manifest=active["runtime_manifest_sha256"])
+    _enable(world, monkeypatch)
+    manager, roots, _ = world
+    # Keep the true Installation reader and local authority validator. COM
+    # Scheduler construction is an OS substitute, not a convergence result.
+    monkeypatch.setattr(installation.windows, "Scheduler", lambda: object())
+    _use_runtime_root(monkeypatch, root)
+    mcp, gateway = build_mcp_server(root_routes=roots, projection_restore_enabled=True)
+    gateway.actors.register("GENERATION_TEST", credential=CREDENTIAL)
+    gateway.bind_actor_project("GENERATION_TEST", PROJECT)
+    headers = generations.attestation_headers(generations.runtime_manifest_attestation(root))
+    return mcp, gateway, manager, roots, headers
+
+
+def test_setup_wire_two_distinct_receipts_full_readback(setup_wire):
+    from test_setup_first_write import _full_readback
+    mcp, gateway, manager, roots, headers = setup_wire
+    candidates = []
+    calls = _call_tool(mcp, "emh_submit_engineering_receipt",
+        {"receipt": _receipt("SETUP-WIRE-0")}, extra_headers=headers,
+        following=[("emh_submit_engineering_receipt", {"receipt": _receipt("SETUP-WIRE-1")})])
+    for call in calls:
+        candidates.append(_full_readback(roots, gateway, call.structuredContent)["candidate_id"])
+    assert len(set(candidates)) == 2
+    assert installation.classify_control_record(manager.read()) == "V2_SETUP_WRITABLE"
+
+
+@pytest.mark.parametrize("attack", [
+    "missing-attestation", "wrong-attestation", "legacy-protocol",
+    "runtime-drift", "root-replaced", "disabled", "unbound", "unauthenticated",
+    "candidate", "relation", "before-store-lock", "gateway-root",
+])
+def test_setup_wire_refuses_without_effect(setup_wire, monkeypatch, attack):
+    import copy
+    mcp, gateway, manager, roots, headers = setup_wire
+    before = {n: (roots.canonical_root / n).read_bytes()
+              for n in ("events.jsonl", "journal_head.json", "checkpoint_head.json")}
+    name, args = "emh_submit_engineering_receipt", {"receipt": _receipt("SETUP-DENY-" + attack)}
+    if attack == "missing-attestation":
+        headers = {}
+    elif attack == "wrong-attestation":
+        headers = {**headers, generations.HEADER_GENERATION: "f" * 64}
+    elif attack == "legacy-protocol":
+        headers = {**headers, generations.HEADER_PROTOCOL: "legacy"}
+    elif attack == "runtime-drift":
+        root = Path(manager.read()["current"]["roots"]["install_root"])
+        (root / "runtime-manifest.json").write_text("{}", encoding="utf-8")
+    elif attack == "root-replaced":
+        # Change actual filesystem identity, not the signed control authority.
+        roots.run_root.rename(roots.run_root.with_name("old-run"))
+        roots.run_root.mkdir()
+    elif attack == "gateway-root":
+        gateway.candidate_store_path = roots.run_root / "alternate-candidates.jsonl"
+    elif attack == "disabled":
+        gateway.actors.set_enabled("GENERATION_TEST", False)
+    elif attack == "unbound":
+        gateway.unbind_actor_project("GENERATION_TEST", PROJECT)
+    elif attack == "unauthenticated":
+        headers = {**headers, "Authorization": "Bearer invalid-synthetic"}
+    elif attack == "candidate":
+        name, args = "emh_memory_work", {"action":"create", "request":{"project_id":PROJECT}}
+    elif attack == "relation":
+        name, args = "emh_relation_work", {"action":"prepare", "request":{"project_id":PROJECT}}
+    elif attack == "before-store-lock":
+        from console_runtime import candidate_store
+        original = candidate_store.CandidateStore._acquire_process_lock
+        def drift(store):
+            lock = original(store)
+            record = manager.read()
+            # Adversarial external replacement, never used in positive proof.
+            record["guard"]["revision"] += 1
+            (manager.root / installation.RECORD).write_text(json.dumps(record))
+            return lock
+        monkeypatch.setattr(candidate_store.CandidateStore, "_acquire_process_lock", drift)
+    result = _call_tool(mcp, name, args, extra_headers=headers).structuredContent
+    expected = {
+        "missing-attestation": "PRODUCTION_INGRESS_GENERATION_REJECTED",
+        "wrong-attestation": "PRODUCTION_INGRESS_GENERATION_REJECTED",
+        "legacy-protocol": "PRODUCTION_INGRESS_GENERATION_REJECTED",
+        "runtime-drift": "PRODUCTION_GENERATION_NOT_CONVERGED",
+        "root-replaced": "SETUP_WRITE_ROOT_IDENTITY_CHANGED",
+        "gateway-root": "SETUP_WRITE_GATEWAY_ROOT_MISMATCH",
+        "disabled": "ACTOR_DISABLED", "unauthenticated": "ACTOR_CREDENTIAL_INVALID",
+        "candidate": "PRODUCTION_GENERATION_NOT_CONVERGED",
+        "relation": "PRODUCTION_GENERATION_NOT_CONVERGED",
+    }
+    if attack in expected:
+        assert result.get("status") == expected[attack], result
+    assert result.get("ingestion_status") != "ACCEPTED", result
+    assert result.get("canonical_effect") != "CANONICAL_COMMITTED", result
+    assert {n: (roots.canonical_root / n).read_bytes() for n in before} == before
+    assert not roots.candidate_store_path.exists()

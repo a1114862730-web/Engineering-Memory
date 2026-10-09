@@ -4,7 +4,7 @@ This is an on-demand Setup/Distribution control plane, not a resident or busines
 registry. Its record owns desired configuration and pending intent only. Task,
 process and listener observations are never committed as a second RUNNING truth.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 from functools import wraps
 import argparse
@@ -401,6 +401,8 @@ def first_write_request_gate(path):
             or windows.path_key(path) != windows.path_key(record["guard"]["production"]["path"])):
         return
     pending = record["pending"]
+    if pending and pending["kind"] == SETUP_FORWARD_KIND:
+        raise InstallationError("PRODUCTION_WRITE_BLOCKED")
     if pending and pending["kind"] == "rollout":
         permit = pending["retirement"].get("first_write")
         if permit and permit["bound_attempt_id"]:
@@ -486,10 +488,15 @@ def gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
         with windows.path_guard(root):
             record = manager.read()
         pending = record and record.get("pending")
-        if (pending and pending.get("kind") == "rollout"
+        if ((pending and pending.get("kind") in ("rollout", SETUP_FORWARD_KIND)
+                or record and "local_write" in record.get("guard", {}))
                 and (windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
                      or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True)):
             with finalization.lifetime(manager):
+                # Preserve the legacy rollout's revoked-request precedence.
+                # Setup needs a fresh gate after acquiring the shared lifetime.
+                if not pending or pending.get("kind") != "rollout":
+                    first_write_request_gate(path)
                 with _gateway_attempt_scope(path, attempt, fingerprint, receipt_id) as context:
                     yield context
             return
@@ -703,7 +710,25 @@ def _is_control_record_path(path, record_root=None):
     return identity
 
 
-def atomic_record(path, body, *, control_write_capability=None, record_root=None):
+def _record_replacement_token(path):
+    """Read-only identity and exact-byte proof for a bounded replacement retry."""
+    try:
+        before = Path(path).stat()
+        with Path(path).open("rb") as handle:
+            raw = handle.read(128 * 1024 + 1)
+        after = Path(path).stat()
+    except FileNotFoundError:
+        return None
+    identity = lambda info: (info.st_dev, info.st_ino, info.st_size)
+    if len(raw) > 128 * 1024:
+        raise InstallationError("CONTROL_RECORD_TOO_LARGE")
+    if identity(before) != identity(after) or len(raw) != before.st_size:
+        raise InstallationError("CONTROL_REPLACEMENT_OBSERVATION_CHANGED")
+    return (*identity(before), hashlib.sha256(raw).hexdigest())
+
+
+def atomic_record(path, body, *, control_write_capability=None, record_root=None,
+                  deadline=None):
     """Serialize one record atomically.
 
     The authoritative control record may be persisted ONLY by the sanctioned
@@ -727,12 +752,15 @@ def atomic_record(path, body, *, control_write_capability=None, record_root=None
     who can edit this source and delete the check.
     """
     path = Path(path)
-    if _is_control_record_path(path, record_root):
+    control_record = _is_control_record_path(path, record_root)
+    if control_record:
         if control_write_capability is not _CONTROL_RECORD_WRITE_CAPABILITY:
             raise InstallationError("CONTROL_RECORD_WRITE_AUTHORITY_REQUIRED")
         root = Path(record_root) if record_root is not None else path.parent
         if _owned_control_lock(root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
+    previous = (_record_replacement_token(path)
+                if control_record and os.name == "nt" else None)
     temporary = path.with_name(".%s.%s.tmp" % (path.name, uuid.uuid4().hex))
     try:
         with temporary.open("x", encoding="utf-8", newline="\n") as handle:
@@ -741,11 +769,42 @@ def atomic_record(path, body, *, control_write_capability=None, record_root=None
             handle.flush()
             os.fsync(handle.fileno())
         if os.name == "nt":
+            import pywintypes
             import win32file
             # REPLACE_EXISTING | WRITE_THROUGH. Never report a durable intent
             # merely because a userspace buffer or rename call completed.
-            win32file.MoveFileEx(str(temporary), str(path), 1 | 8)
+            proposed = _record_replacement_token(temporary) if control_record else None
+            if control_record and proposed is None:
+                raise InstallationError("CONTROL_REPLACEMENT_OBSERVATION_CHANGED")
+            retry_deadline = time.monotonic() + 1.0
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise InstallationError("CONTROL_WRITE_DEADLINE_EXCEEDED")
+                try:
+                    win32file.MoveFileEx(str(temporary), str(path), 1 | 8)
+                    break
+                except pywintypes.error as exc:
+                    if (not control_record or exc.winerror not in (5, 32, 33)
+                            or time.monotonic() >= retry_deadline):
+                        raise
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise InstallationError("CONTROL_WRITE_DEADLINE_EXCEEDED") from exc
+                    # A reader can transiently deny replacement on Windows.
+                    # Retry only after proving both objects still unchanged;
+                    # a lost response, disappearance or foreign change is UNKNOWN.
+                    if _owned_control_lock(root) is None:
+                        raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK") from exc
+                    try:
+                        no_effect = (_record_replacement_token(temporary) == proposed
+                                     and _record_replacement_token(path) == previous)
+                    except (OSError, InstallationError):
+                        no_effect = False
+                    if not no_effect:
+                        raise
+                    time.sleep(.01)
         else:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise InstallationError("CONTROL_WRITE_DEADLINE_EXCEEDED")
             os.replace(temporary, path)
     finally:
         if temporary.exists():
@@ -1004,6 +1063,12 @@ def candidate_mutation_context(path):
             raise InstallationError("PRODUCTION_GUARD_NOT_ESTABLISHED")
         guard = record["guard"]
         pending = record["pending"]
+        if "local_write" in guard:
+            _require_setup_write_current(Installation(root, scheduler=object()), record)
+            return {**binding, "control_root": str(root), "revision": guard["revision"],
+                    "selection_id": selected["selection_id"], "mode": guard["mode"],
+                    "setup_write": True,
+                    "control_sha256": artifacts.digest_file(root / RECORD)}
         first_write = None
         if pending and pending["kind"] == "rollout" and pending["stage"] == "first_write_attempt_bound":
             permit = pending["retirement"]["first_write"]
@@ -1099,6 +1164,9 @@ def validate_control_record_structure(record):
     if "rollout_handoff" in record and record["version"] == VERSION_V2:
         required.add("rollout_handoff")
         handoff.validate(record["rollout_handoff"])
+    if "setup_full_completion" in record:
+        required.add("setup_full_completion")
+        validate_setup_completion(record)
     if set(record) != required:
         raise InstallationError("CONTROL_RECORD_INVALID")
     if "migration" in record:
@@ -1121,6 +1189,8 @@ def validate_control_record_structure(record):
             recovery.validate_pending(pending, record)
         except recovery.RecoveryContractError as exc:
             raise InstallationError(exc.code) from exc
+    elif isinstance(pending, dict) and pending.get("kind") == SETUP_FORWARD_KIND:
+        validate_setup_forward(record)
     elif pending is not None:
         if (not isinstance(pending, dict) or set(pending) != {
                 "id", "kind", "before", "target", "retirement", "stage"}
@@ -1141,14 +1211,176 @@ def validate_control_record_structure(record):
     return record
 
 
+SETUP_WRITE_SCHEMA = "EMH_SETUP_WRITE_AUTHORITY_V1"
+SETUP_FORWARD_KIND = "setup_full"
+_SETUP_WRITE_LOCKS = ContextVar("setup_write_locks", default=None)
+
+
+def validate_setup_write_authority(record):
+    if (not isinstance(record, dict) or not isinstance(record.get("guard"), dict)
+            or not {"mode", "operation", "controller"}.issubset(record["guard"])
+            or not {"version", "pending", "current"}.issubset(record)):
+        raise InstallationError("SETUP_WRITE_AUTHORITY_INVALID")
+    guard = record["guard"]
+    value = guard.get("local_write")
+    keys = {"schema", "operation_id", "source_control_sha256", "selection_sha256",
+            "root_identities", "initial_state"}
+    if (record["version"] != VERSION_V2 or record["pending"] is not None
+            or guard["mode"] != "V2_WRITABLE" or guard["operation"] is not None
+            or "generation" in guard or guard["controller"] != record["current"]
+            or not isinstance(value, dict) or set(value) != keys
+            or value["schema"] != SETUP_WRITE_SCHEMA
+            or not _identifier(value["operation_id"])
+            or not artifacts.valid_digest(value["source_control_sha256"])
+            or value["selection_sha256"] != artifacts.digest_bytes(
+                _canonical_record_bytes(record["current"]))
+            or not isinstance(value["root_identities"], dict)
+            or set(value["root_identities"]) != {"control", "install_root",
+                "resource_root", "data_root", "runtime_root", "config_root"}
+            or any(not isinstance(v, list) or len(v) != 2
+                   or any(type(n) is not int or n < 0 for n in v) or v[1] == 0
+                   for v in value["root_identities"].values())
+            or not isinstance(value["initial_state"], dict)
+            or set(value["initial_state"]) != {"project_id", "room_id",
+                "canonical_revision", "event_count", "candidate_present",
+                "candidate_count", "head_sha256", "genesis_event_digest"}
+            or value["initial_state"]["event_count"] != 1
+            or value["initial_state"]["candidate_present"] is not False
+            or value["initial_state"]["candidate_count"] != 0
+            or not artifacts.valid_digest(value["initial_state"]["head_sha256"])
+            or not artifacts.valid_digest(value["initial_state"]["genesis_event_digest"])):
+        raise InstallationError("SETUP_WRITE_AUTHORITY_INVALID")
+
+
+def _setup_roots(selection):
+    from .paths import ResolvedEmhRoots
+    if selection["layout"] != "split_setup":
+        raise InstallationError("SETUP_WRITE_LAYOUT_REQUIRED")
+    roots = _roots(selection)
+    return ResolvedEmhRoots.resolve(state_root=roots.runtime_root.parent,
+        install_root=roots.install_root, resource_root=roots.resource_root,
+        data_root=roots.data_root, config_root=roots.config_root,
+        run_root=roots.runtime_root)
+
+
+def _setup_root_identities(control, selection):
+    result = {}
+    for name, path in {"control": str(control), **selection["roots"]}.items():
+        _plain_path(path)
+        with windows.path_guard(path):
+            info = Path(path).stat()
+            if not Path(path).is_dir() or not info.st_ino:
+                raise InstallationError("SETUP_WRITE_ROOT_IDENTITY_UNKNOWN")
+            result[name] = [info.st_dev, info.st_ino]
+    return result
+
+
+def _setup_state(selection, project_id, *, require_genesis=False):
+    from .setup import observe_setup_write_state, StateGenesisError
+    from .candidate_store import CandidateStoreCorruptError
+    try:
+        roots = _setup_roots(selection)
+        for path in (roots.candidate_store_path, roots.canonical_root / "events.jsonl",
+                     roots.canonical_root / "journal_head.json",
+                     roots.canonical_root / "checkpoint_head.json",
+                     roots.canonical_root / "checkpoints"):
+            _plain_path(path)
+            if path.is_file() and path.stat().st_nlink != 1:
+                raise InstallationError("SETUP_WRITE_FILE_ALIAS_REJECTED")
+        return observe_setup_write_state(roots,
+            project_id=project_id, require_genesis=require_genesis)
+    except (StateGenesisError, CandidateStoreCorruptError, OSError, ValueError) as exc:
+        raise InstallationError(getattr(exc, "code", "SETUP_WRITE_STATE_INVALID")) from exc
+
+
+def _require_setup_write_current(manager, record):
+    validate_setup_write_authority(record)
+    authority = record["guard"]["local_write"]
+    manager._carrier(record["current"])
+    if _setup_root_identities(manager.root, record["current"]) != authority["root_identities"]:
+        raise InstallationError("SETUP_WRITE_ROOT_IDENTITY_CHANGED")
+    current = _setup_state(record["current"], authority["initial_state"]["project_id"])
+    if any(current[key] != authority["initial_state"][key]
+           for key in ("room_id", "genesis_event_digest")):
+        raise InstallationError("SETUP_WRITE_GENESIS_BINDING_CHANGED")
+    return authority
+
+
+def _setup_forward_source(record):
+    """Reconstruct only the bound source for the unchanged steady validator."""
+    source = copy.deepcopy(record)
+    pending = source["pending"]
+    source["pending"] = None
+    source["guard"].pop("generation", None)
+    source["guard"].update(mode="V2_WRITABLE", revision=pending["source_revision"],
+                           local_write=copy.deepcopy(pending["source_authority"]))
+    return source
+
+
+def validate_setup_forward(record):
+    p = record.get("pending")
+    if (record.get("version") != VERSION_V2 or not isinstance(p, dict)
+            or set(p) != {"id", "kind", "stage", "target", "source_authority",
+                "source_revision", "source_control_sha256", "proof", "tunnel",
+                "plans", "effects", "boot"}
+            or p["kind"] != SETUP_FORWARD_KIND or not _identifier(p["id"])
+            or p["stage"] not in ("prepared", "effects", "ready")
+            or type(p["source_revision"]) is not int or p["source_revision"] < 1
+            or not artifacts.valid_digest(p["source_control_sha256"])
+            or p["target"] != record["current"]
+            or record["guard"].get("mode") != "WRITE_BLOCKED"
+            or record["guard"].get("operation") is not None
+            or "local_write" in record["guard"]
+            or not isinstance(p["plans"], dict)
+            or set(p["plans"]) != {"gateway", "console", "tunnel"}
+            or not isinstance(p["effects"], list) or len(p["effects"]) != 9):
+        raise InstallationError("SETUP_FORWARD_INVALID")
+    validate_setup_write_authority(_setup_forward_source(record))
+    if artifacts.digest_bytes(_canonical_record_bytes(_setup_forward_source(record))) != p["source_control_sha256"]:
+        raise InstallationError("SETUP_FORWARD_SOURCE_CONFLICT")
+    states = []
+    for effect, (action, role) in zip(p["effects"],
+            ((a, r) for a in ("register", "enable", "start")
+             for r in ("gateway", "console", "tunnel"))):
+        if (not isinstance(effect, dict) or set(effect) != {"action", "role", "state", "before"}
+                or effect["action"] != action or effect["role"] != role
+                or effect["state"] not in ("planned", "intent", "observed")):
+            raise InstallationError("SETUP_FORWARD_EFFECT_INVALID")
+        states.append(effect["state"])
+    # A single ordered operation: one in-flight effect, no skipped predecessors.
+    remaining = states[states.count("observed"):]
+    if (states[:states.count("observed")] != ["observed"] * states.count("observed")
+            or remaining not in (["planned"] * len(remaining),
+                ["intent"] + ["planned"] * (len(remaining) - 1))
+            or (p["stage"] == "ready") != (not remaining)
+            or p["stage"] == "prepared" and any(s != "planned" for s in states)):
+        raise InstallationError("SETUP_FORWARD_EFFECT_ORDER_INVALID")
+
+
+def validate_setup_completion(record):
+    value = record["setup_full_completion"]
+    if (record.get("version") != VERSION_V2 or not isinstance(value, dict)
+            or set(value) != {"operation_id", "source_control_sha256", "source_authority_sha256",
+                "source_revision", "proof_sha256", "generation_sha256", "effects_sha256"}
+            or not _identifier(value["operation_id"])
+            or type(value["source_revision"]) is not int or value["source_revision"] < 1
+            or any(not artifacts.valid_digest(value[k]) for k in value
+                   if k not in ("operation_id", "source_revision"))):
+        raise InstallationError("SETUP_FORWARD_COMPLETION_INVALID")
+
+
+
 def validate_guard(record):
     guard = record["guard"]
     if (not isinstance(guard, dict) or set(guard) not in ({
             "controller", "production", "mode", "revision", "operation"}, {
-            "controller", "production", "mode", "revision", "operation", "generation"})
+            "controller", "production", "mode", "revision", "operation", "generation"}, {
+            "controller", "production", "mode", "revision", "operation", "local_write"})
             or guard["mode"] not in WRITE_MODES or type(guard["revision"]) is not int
             or guard["revision"] < 1 or record["current"] is None):
         raise InstallationError("CONTROL_GUARD_INVALID")
+    if "local_write" in guard:
+        validate_setup_write_authority(record)
     if "generation" in guard:
         try:
             generations.validate_host_contract(guard["generation"])
@@ -1538,9 +1770,21 @@ def require_local_cli_write_generation(path, *, carrier_root, executable,
     if context is None:
         return {"production_write_ingress_allowed": True,
                 "scope": "NON_PRODUCTION_STORE", "reason_code": None}
-    manager = Installation(context["control_root"])
+    manager = (Installation(context["control_root"], scheduler=object())
+               if context.get("setup_write") else Installation(context["control_root"]))
     with windows.path_guard(manager.root):
         record = manager.read()
+        if context.get("setup_write"):
+            _require_setup_write_current(manager, record)
+            manager._require_setup_ingress(record, carrier_root=carrier_root,
+                executable=executable, launcher=launcher, module_origins=module_origins,
+                require_cli_launcher=require_cli_launcher)
+            if artifacts.digest_file(manager.root / RECORD) != context["control_sha256"]:
+                raise InstallationError("PRODUCTION_CONTROL_CHANGED")
+            return {"production_write_ingress_allowed": True,
+                    "scope": "SELECTED_SETUP_WRITES", "reason_code": None,
+                    "selection_id": context["selection_id"],
+                    "control_revision": context["revision"]}
         if (not record or record.get("version") != VERSION_V2
                 or not isinstance(record.get("guard"), dict)
                 or record["guard"].get("generation") is None
@@ -1784,6 +2028,10 @@ class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
     V1_SELECTED_ARTIFACT_RECOVERY_OPEN = None
     V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE = None
     V1_SELECTED_ARTIFACT_RECOVERY_CLEAR = None
+    V1_SETUP_WRITE_ESTABLISH = None
+    V2_SETUP_WRITE_PROMOTE_FULL = None
+    V2_SETUP_FORWARD_PREPARE = None
+    V2_SETUP_FORWARD_ADVANCE = None
 
     # --- reserved-denied: present so the frozen rollback writers are
     #     explicitly annotated, but the policy ALWAYS denies them.  C2B does
@@ -1797,6 +2045,10 @@ class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
 #: carrier write is V2_ROLLOUT_LAUNCH_READY); `V2_CONTROLLER_STORE_FLATTEN_BIND` and
 #: `V2_NONROLLOUT_LAUNCH_COMPLETE` are ADDED.
 _WRITE_INTENT_DECLARATION = (
+    "V1_SETUP_WRITE_ESTABLISH",
+    "V2_SETUP_WRITE_PROMOTE_FULL",
+    "V2_SETUP_FORWARD_PREPARE",
+    "V2_SETUP_FORWARD_ADVANCE",
     "CONTROL_RECORD_INITIAL_ESTABLISH",
     "V1_TO_V2_GUARD_ESTABLISH",
     "V2_MIGRATION_INTENT_OPEN",
@@ -1860,10 +2112,10 @@ WRITE_INTENT_CLASSES = {
 }
 #: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 39,
+    "production": 43,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 42,
+    "enum_members": 46,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -1899,6 +2151,25 @@ GENERATOR_ONLY_ANTI_INTENTS = ("V2_TRANSFER_UNINSTALL_V2_REFUSED",)
 #:   relationship / whole_record / target_from_source / supersedes
 #:               extra frozen constraints
 _WRITE_INTENT_POLICY = {
+    WriteIntent.V1_SETUP_WRITE_ESTABLISH: [{
+        "sources": ("V1",), "target": "V2_SETUP_WRITABLE",
+        "projection": ("version", "guard"), "pending_kinds": (None,),
+    }],
+    WriteIntent.V2_SETUP_WRITE_PROMOTE_FULL: [{
+        "sources": ("V2_SETUP_FORWARD",), "target": "V2_COMMITTED",
+        "projection": ("pending", "guard/mode", "guard/revision", "setup_full_completion"),
+        "pending_kinds": (SETUP_FORWARD_KIND,), "modes": ("WRITE_BLOCKED",),
+    }],
+    WriteIntent.V2_SETUP_FORWARD_PREPARE: [{
+        "sources": ("V2_SETUP_WRITABLE",), "target": "V2_SETUP_FORWARD",
+        "projection": ("pending", "guard/local_write", "guard/generation", "guard/mode", "guard/revision"),
+        "pending_kinds": (None,), "modes": ("V2_WRITABLE",),
+    }],
+    WriteIntent.V2_SETUP_FORWARD_ADVANCE: [{
+        "sources": ("V2_SETUP_FORWARD",), "target": "V2_SETUP_FORWARD",
+        "projection": ("pending", "guard/revision"),
+        "pending_kinds": (SETUP_FORWARD_KIND,), "modes": ("WRITE_BLOCKED",),
+    }],
     WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH: [{
 
             # Fixture/bootstrap creation.  This is the only sanctioned way NON-PRODUCTION
@@ -2466,7 +2737,9 @@ _LEGACY_PENDING_BRANCHES = frozenset((
 _observed_pending_branches = frozenset(
     (intent.name, index)
     for intent, branches in _WRITE_INTENT_POLICY.items()
-    if intent not in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS and intent != WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE
+    if intent not in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS | {
+        WriteIntent.V2_SETUP_FORWARD_PREPARE, WriteIntent.V2_SETUP_FORWARD_ADVANCE,
+        WriteIntent.V2_SETUP_WRITE_PROMOTE_FULL, WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE}
     for index, branch in enumerate(branches)
     if any(path.lstrip("/") == "pending" or path.lstrip("/").startswith("pending/")
            for path in (branch.get("projection") or branch.get("fields") or ())))
@@ -2561,6 +2834,12 @@ def classify_control_record(record):
     if version != VERSION_V2:
         return "V2_UNREACHABLE_GUARD"
     guard = record.get("guard") or {}
+    if "local_write" in guard:
+        validate_setup_write_authority(record)
+        return "V2_SETUP_WRITABLE"
+    if (record.get("pending") or {}).get("kind") == SETUP_FORWARD_KIND:
+        validate_setup_forward(record)
+        return "V2_SETUP_FORWARD"
     mode = guard.get("mode")
     pending = record.get("pending")
     kind = pending.get("kind") if isinstance(pending, dict) else None
@@ -2853,8 +3132,12 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
     after_pending = (proposed_record or {}).get("pending")
     before_kind = before_pending.get("kind") if isinstance(before_pending, dict) else None
     after_kind = after_pending.get("kind") if isinstance(after_pending, dict) else None
-    if after_kind not in _LEGACY_PENDING_KINDS + (SELECTED_ARTIFACT_RECOVERY_KIND,):
+    if after_kind not in _LEGACY_PENDING_KINDS + (SELECTED_ARTIFACT_RECOVERY_KIND, SETUP_FORWARD_KIND):
         raise InstallationError("WRITE_INTENT_PENDING_KIND_UNKNOWN")
+    if (SETUP_FORWARD_KIND in (before_kind, after_kind) and intent not in (
+            WriteIntent.V2_SETUP_FORWARD_PREPARE, WriteIntent.V2_SETUP_FORWARD_ADVANCE,
+            WriteIntent.V2_SETUP_WRITE_PROMOTE_FULL)):
+        raise InstallationError("WRITE_INTENT_SETUP_FORWARD_REQUIRED")
     if intent not in RECOVERY_WRITE_INTENTS and (
             before_kind == SELECTED_ARTIFACT_RECOVERY_KIND
             or after_kind == SELECTED_ARTIFACT_RECOVERY_KIND):
@@ -2972,7 +3255,8 @@ def authorize_control_write(intent, authoritative_record, proposed_record):
             raise InstallationError("WRITE_INTENT_CANNOT_CHANGE_CONTROL_VERSION")
         if next_version not in (VERSION, VERSION_V2):
             raise InstallationError("WRITE_INTENT_CANNOT_CHANGE_CONTROL_VERSION")
-    elif intent in (WriteIntent.V1_TO_V2_GUARD_ESTABLISH, WriteIntent.V2_ROLLOUT_PREPARE):
+    elif intent in (WriteIntent.V1_TO_V2_GUARD_ESTABLISH, WriteIntent.V2_ROLLOUT_PREPARE,
+                    WriteIntent.V1_SETUP_WRITE_ESTABLISH):
         if next_version != VERSION_V2 or current_version != VERSION:
             raise InstallationError("WRITE_INTENT_ILLEGAL_VERSION_EDGE")
     elif intent == WriteIntent.V2_MIGRATION_INTENT_COMMIT_TO_V3:
@@ -4243,6 +4527,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if "rollout_handoff" in record and record["version"] == VERSION_V2:
             required.add("rollout_handoff")
             handoff.validate(record["rollout_handoff"])
+        if "setup_full_completion" in record:
+            required.add("setup_full_completion")
+            validate_setup_completion(record)
         if (set(record) != required
                 or record["owner_sid"] != windows.current_sid()
                 or type(record["release_floor"]) is not int or record["release_floor"] < 0):
@@ -4259,6 +4546,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 recovery.validate_pending(pending, record)
             except recovery.RecoveryContractError as exc:
                 raise InstallationError(exc.code) from exc
+        elif isinstance(pending, dict) and pending.get("kind") == SETUP_FORWARD_KIND:
+            validate_setup_forward(record)
         elif pending is not None:
             if (not isinstance(pending, dict) or set(pending) != {
                     "id", "kind", "before", "target", "retirement", "stage"}
@@ -4444,6 +4733,26 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
         # Authoritative pre-state: read the record from disk, not from the caller.
         authoritative = read_record(path)
+        if intent in (WriteIntent.V1_SETUP_WRITE_ESTABLISH,
+                      WriteIntent.V2_SETUP_WRITE_PROMOTE_FULL,
+                      WriteIntent.V2_SETUP_FORWARD_PREPARE,
+                      WriteIntent.V2_SETUP_FORWARD_ADVANCE):
+            if expected_control_sha256 is None or authoritative is None:
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+            self._require_setup_locks(authoritative)
+            self._carrier(authoritative["current"])
+            if intent == WriteIntent.V1_SETUP_WRITE_ESTABLISH:
+                authority = value.get("guard", {}).get("local_write", {})
+                if (authority.get("source_control_sha256") != expected_control_sha256
+                        or authority.get("root_identities") != _setup_root_identities(
+                            self.root, authoritative["current"])
+                        or authority.get("initial_state") != _setup_state(
+                            authoritative["current"],
+                            authority.get("initial_state", {}).get("project_id"),
+                            require_genesis=True)):
+                    raise InstallationError("SETUP_WRITE_PROOF_CHANGED")
+            else:
+                self._prove_setup_forward_write(authoritative, value, intent)
         if intent == WriteIntent.V2_MIGRATION_INTENT_OPEN:
             proposed_migration = value.get("migration")
             if (not isinstance(proposed_migration, dict)
@@ -4514,7 +4823,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if deadline is not None and time.monotonic() >= deadline:
             raise InstallationError("CONTROL_WRITE_DEADLINE_EXCEEDED")
         atomic_record(path, value, record_root=self.root,
-                      control_write_capability=_CONTROL_RECORD_WRITE_CAPABILITY)
+                      control_write_capability=_CONTROL_RECORD_WRITE_CAPABILITY,
+                      deadline=deadline)
         written = path.read_bytes()
         if written != intended or artifacts.digest_bytes(written) != intended_sha:
             raise InstallationError("CONTROL_RECORD_READBACK_MISMATCH")
@@ -4789,6 +5099,425 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     "control_sha256": artifacts.digest_bytes(written), "version": VERSION_V3,
                     "written": True, "rollback_enabled": False,
                     "generation_facts_created": False}
+
+    def _require_setup_ingress(self, record, *, carrier_root, executable,
+                               launcher, module_origins, require_cli_launcher):
+        selected_root = _roots(record["current"]).install_root
+        if (windows.path_key(carrier_root) != windows.path_key(selected_root)
+                or windows.path_key(executable) not in {
+                    windows.path_key(selected_root / "python.exe"),
+                    windows.path_key(selected_root / "pythonw.exe")}
+                or not isinstance(module_origins, dict)
+                or set(module_origins) != set(generations.LOCAL_CLI_MODULES)
+                or any(windows.path_key(origin) != windows.path_key(selected_root / name)
+                       for name, origin in module_origins.items())
+                or require_cli_launcher and windows.path_key(launcher) != windows.path_key(
+                    selected_root / generations.LOCAL_CLI_ENTRYPOINT)):
+            raise InstallationError("SETUP_WRITE_CARRIER_MISMATCH")
+
+    @contextmanager
+    def _setup_write_exclusive(self, record):
+        """Nonblocking Installation -> Candidate -> Canonical writer locks."""
+        paths = (production_binding(record["current"])["lock_root"],
+                 _setup_roots(record["current"]).canonical_root)
+        locks, token = [], None
+        try:
+            for path in paths:
+                lock = WriterLock(str(path))
+                lock.acquire()
+                locks.append(lock)
+            token = _SETUP_WRITE_LOCKS.set((str(self.root), tuple(locks)))
+            yield
+        finally:
+            if token is not None:
+                _SETUP_WRITE_LOCKS.reset(token)
+            for lock in reversed(locks):
+                lock.release()
+
+    def _require_setup_locks(self, record):
+        held = _SETUP_WRITE_LOCKS.get()
+        paths = (production_binding(record["current"])["lock_root"],
+                 _setup_roots(record["current"]).canonical_root)
+        if (held is None or held[0] != str(self.root) or len(held[1]) != 2
+                or any(not lock.held or windows.path_key(lock.data_dir) != windows.path_key(path)
+                       for lock, path in zip(held[1], paths))):
+            raise InstallationError("SETUP_WRITE_LOCKS_REQUIRED")
+
+    def initialize_setup_writes(self, *, project_id, operation_id, expected_control_sha256):
+        """One CAS publication; no Candidate fabrication or Task effects."""
+        if not _identifier(operation_id) or not artifacts.valid_digest(expected_control_sha256):
+            raise InstallationError("SETUP_WRITE_OPERATION_BINDING_REQUIRED")
+        with self.locked():
+            record = require_no_migration_intent(self.read())
+            if record and "local_write" in record.get("guard", {}):
+                authority = _require_setup_write_current(self, record)
+                if (authority["operation_id"] != operation_id
+                        or authority["source_control_sha256"] != expected_control_sha256
+                        or authority["initial_state"]["project_id"] != project_id):
+                    raise InstallationError("SETUP_WRITE_OPERATION_CONFLICT")
+                return {"status": "SETUP_WRITES_READY", "written": False,
+                        "operation_id": operation_id,
+                        "control_sha256": artifacts.digest_file(self.root / RECORD)}
+            if (not record or record["version"] != VERSION
+                    or record["current"] is None or record["pending"] is not None):
+                raise InstallationError("SETUP_WRITE_REQUIRES_COMMITTED_V1")
+            self._carrier(record["current"])
+            with self._setup_write_exclusive(record):
+                proof = _setup_state(record["current"], project_id, require_genesis=True)
+                proposal = copy.deepcopy(record)
+                proposal["version"] = VERSION_V2
+                proposal["guard"] = {
+                    "controller": copy.deepcopy(record["current"]),
+                    "production": production_binding(record["current"]),
+                    "mode": "V2_WRITABLE", "revision": 1, "operation": None,
+                    "local_write": {
+                        "schema": SETUP_WRITE_SCHEMA, "operation_id": operation_id,
+                        "source_control_sha256": expected_control_sha256,
+                        "selection_sha256": artifacts.digest_bytes(
+                            _canonical_record_bytes(record["current"])),
+                        "root_identities": _setup_root_identities(self.root, record["current"]),
+                        "initial_state": proof}}
+                raw = self.save(proposal, intent=WriteIntent.V1_SETUP_WRITE_ESTABLISH,
+                                expected_control_sha256=expected_control_sha256)
+                return {"status": "SETUP_WRITES_READY", "written": True,
+                        "operation_id": operation_id, "control_sha256": artifacts.digest_bytes(raw)}
+
+    def _setup_forward_proof(self, source):
+        """Modern chain evidence, deliberately separate from legacy first-write tokens."""
+        authority = _require_setup_write_current(self, source)
+        roots = _setup_roots(source["current"])
+        state = _setup_state(source["current"], authority["initial_state"]["project_id"])
+        if not state["candidate_present"] or not state["candidate_count"]:
+            raise InstallationError("SETUP_FORWARD_BUSINESS_CHAIN_REQUIRED")
+        token = store_token(roots.candidate_store_path)
+        if token["physical_class"] != "V2_OR_MIXED_VALID_CHAIN":
+            raise InstallationError("SETUP_FORWARD_V2_CHAIN_REQUIRED")
+        from .candidate_store import CandidateStore
+        candidates = CandidateStore(roots.candidate_store_path, read_only=True).all()
+        sources = set()
+        from runtime.engine import JournalEngine
+        from ingestion.receipt import load_receipt
+        engine = JournalEngine(str(roots.canonical_root))
+        try:
+            engine.open(read_only=True)
+            for candidate in candidates:
+                refs = candidate.get("canonical_refs") or {}
+                if candidate.get("status") != "APPROVED" or not refs.get("memory_id"):
+                    raise InstallationError("SETUP_FORWARD_UNFINISHED_CANDIDATE")
+                memory = engine.state.get(refs["memory_id"])
+                report = load_receipt(str(roots.canonical_root / "ingestion"), refs.get("ingestion_id", ""))
+                checkpoint = (report or {}).get("checkpoint") or {}
+                if (not memory or memory[1].get("claim") != candidate.get("claim")
+                        or (report or {}).get("status") != "COMMITTED_CHECKPOINTED"
+                        or checkpoint.get("checkpoint_id") != refs.get("checkpoint_id")
+                        or checkpoint.get("canonical_revision") != refs.get("canonical_revision")):
+                    raise InstallationError("SETUP_FORWARD_CANONICAL_BINDING_CONFLICT")
+        finally:
+            engine.close()
+        for candidate in candidates:
+            if candidate.get("status") != "APPROVED" or not candidate.get("canonical_refs"):
+                raise InstallationError("SETUP_FORWARD_UNFINISHED_CANDIDATE")
+            digest = (candidate.get("review_packet") or {}).get("source_content_hash")
+            if digest is not None:
+                if not artifacts.valid_digest(digest):
+                    raise InstallationError("SETUP_FORWARD_SOURCE_INVALID")
+                path = roots.canonical_root / "ingestion" / "evidence" / digest / "source.bin"
+                if artifacts.digest_file(path) != digest:
+                    raise InstallationError("SETUP_FORWARD_SOURCE_CHANGED")
+                sources.add(path)
+        paths = {roots.canonical_root / name for name in
+                 ("events.jsonl", "journal_head.json", "checkpoint_head.json")}
+        paths.update(p for p in (roots.canonical_root / "checkpoints").rglob("*") if p.is_file())
+        paths.update(sources)
+        files = {}
+        for path in sorted(paths):
+            _plain_path(path)
+            info = path.stat()
+            if not path.is_file() or info.st_nlink != 1:
+                raise InstallationError("SETUP_FORWARD_FILE_IDENTITY_INVALID")
+            files[path.relative_to(roots.canonical_root).as_posix()] = {
+                "identity": [info.st_dev, info.st_ino], "bytes": info.st_size,
+                "sha256": artifacts.digest_file(path)}
+        return {"state": state, "candidate": token,
+                "canonical_files_sha256": artifacts.digest_bytes(_canonical_record_bytes(files)),
+                "canonical_file_count": len(files),
+                "roots": _setup_root_identities(self.root, source["current"])}
+
+    def _setup_forward_plans(self, record, tunnel):
+        selected = record["current"]
+        self._carrier(selected)
+        self._verify(selected)
+        if application_write_mode(selected) != "V2_WRITABLE":
+            raise InstallationError("V2_APPLICATION_REQUIRED")
+        plans = {}
+        for role, name, xml in (
+                ("gateway", selected["task_name"], self._xml(selected)),
+                ("console", CONSOLE_TASK, self._console_xml(selected)),
+                ("tunnel", TUNNEL_TASK, self._tunnel_xml(selected, tunnel))):
+            plans[role] = {"name": name, "identity": self.scheduler.plan(xml)["identity"], "xml": xml}
+        if plans["gateway"]["identity"] != selected["task_identity"]:
+            raise InstallationError("SETUP_FORWARD_TASK_PLAN_CONFLICT")
+        legacy = {}
+        for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart", "EMH-MCP-Tunnel"):
+            task = self.scheduler.observe(name)
+            if task and (task.get("enabled") is not False or task.get("instances")
+                         or task.get("state") in (2, 4)):
+                raise InstallationError("LEGACY_WRITER_RETIREMENT_REQUIRED")
+            legacy[name] = task["identity"] if task else None
+        generation = self._generation_contract(selected, controller_artifact=selected["artifact"],
+            tasks={r: {k: p[k] for k in ("name", "identity")} for r, p in plans.items()},
+            tunnel=tunnel, legacy_tasks=legacy)
+        return plans, generation
+
+    def _setup_task_snapshot(self, plan):
+        task = self.scheduler.observe(plan["name"])
+        if task is None:
+            return None
+        if (task.get("identity") != plan["identity"] or type(task.get("enabled")) is not bool
+                or type(task.get("state")) is not int or not isinstance(task.get("instances"), list)):
+            raise InstallationError("SETUP_FORWARD_TASK_IDENTITY_UNKNOWN")
+        return {k: copy.deepcopy(task[k]) for k in ("identity", "enabled", "state", "instances")}
+
+    def _setup_forward_current(self, record, operation_id):
+        validate_setup_forward(record)
+        pending = record["pending"]
+        if pending["id"] != operation_id:
+            raise InstallationError("SETUP_FORWARD_OPERATION_CONFLICT")
+        self._carrier(record["current"])
+        if windows.boot_identity() != pending["boot"]:
+            raise InstallationError("SETUP_FORWARD_BOOT_CHANGED")
+        if self._setup_forward_proof(_setup_forward_source(record)) != pending["proof"]:
+            raise InstallationError("SETUP_FORWARD_DATA_CHANGED")
+        plans, generation = self._setup_forward_plans(record, pending["tunnel"])
+        if plans != pending["plans"] or generation != record["guard"]["generation"]:
+            raise InstallationError("SETUP_FORWARD_PLAN_CHANGED")
+        return pending
+
+    def _setup_forward_effect(self, record, index):
+        effect = record["pending"]["effects"][index]
+        current = self._setup_task_snapshot(record["pending"]["plans"][effect["role"]])
+        action = effect["action"]
+        if current:
+            stopped = not current["instances"] and current["state"] not in (2, 4)
+            if action == "register" and not current["enabled"] and stopped:
+                return "COMMITTED", current
+            if action == "enable" and current["enabled"] and stopped:
+                return "COMMITTED", current
+            if action == "start" and current["enabled"] and current["state"] == 4 and len(current["instances"]) == 1:
+                if effect["role"] == "gateway" and self.observe_v2(record).get("status") != "RUNNING":
+                    return "UNKNOWN", current
+                return "COMMITTED", current
+        if current == effect["before"]:
+            # A start may have run and exited; a stopped Task is never proof of NO_EFFECT.
+            return ("UNKNOWN" if action == "start" and effect["state"] == "intent"
+                    else "NO_EFFECT"), current
+        return "UNKNOWN", current
+
+    def _setup_forward_completion(self, record):
+        pending = self._setup_forward_current(record, record["pending"]["id"])
+        if pending["stage"] != "ready":
+            raise InstallationError("SETUP_FORWARD_EFFECTS_INCOMPLETE")
+        if self.production_generation_status(record).get("status") != "CONVERGED":
+            raise InstallationError("PRODUCTION_GENERATION_NOT_CONVERGED")
+        digest = lambda value: artifacts.digest_bytes(_canonical_record_bytes(value))
+        return {"operation_id": pending["id"], "source_control_sha256": pending["source_control_sha256"],
+                "source_revision": pending["source_revision"],
+                "source_authority_sha256": digest(pending["source_authority"]),
+                "proof_sha256": digest(pending["proof"]),
+                "generation_sha256": digest(record["guard"]["generation"]),
+                "effects_sha256": digest(pending["effects"])}
+
+    def _prove_setup_forward_write(self, before, after, intent):
+        """Writer-side evidence, not a caller-supplied completion or convergence flag."""
+        finalization.require_lease(self)
+        if after["guard"]["revision"] != before["guard"]["revision"] + 1:
+            raise InstallationError("SETUP_FORWARD_REVISION_CONFLICT")
+        if intent == WriteIntent.V2_SETUP_FORWARD_PREPARE:
+            _require_setup_write_current(self, before)
+            validate_setup_forward(after)
+            p = after["pending"]
+            if (_setup_forward_source(after) != before or p["stage"] != "prepared"
+                    or p["source_control_sha256"] != artifacts.digest_file(self.root / RECORD)
+                    or any(e["before"] is not None for e in p["effects"])):
+                raise InstallationError("SETUP_FORWARD_SOURCE_CONFLICT")
+            self._setup_forward_current(after, p["id"])
+            self._setup_forward_stopped(before, p["plans"])
+        elif intent == WriteIntent.V2_SETUP_FORWARD_ADVANCE:
+            p = self._setup_forward_current(before, before["pending"]["id"])
+            validate_setup_forward(after)
+            expected = copy.deepcopy(before)
+            i = next((i for i, e in enumerate(p["effects"]) if e["state"] != "observed"), None)
+            if i is None:
+                raise InstallationError("SETUP_FORWARD_EFFECTS_COMPLETE")
+            effect = expected["pending"]["effects"][i]
+            if effect["state"] == "planned":
+                effect["before"] = self._setup_task_snapshot(p["plans"][effect["role"]])
+                self._require_setup_effect_before(effect)
+                effect["state"] = "intent"
+            else:
+                if self._setup_forward_effect(before, i)[0] != "COMMITTED":
+                    raise InstallationError("SETUP_FORWARD_EFFECT_UNKNOWN")
+                effect["state"] = "observed"
+            expected["pending"]["stage"] = ("ready" if all(e["state"] == "observed"
+                for e in expected["pending"]["effects"]) else "effects")
+            expected["guard"]["revision"] += 1
+            if expected != after:
+                raise InstallationError("SETUP_FORWARD_TRANSITION_INVALID")
+        else:
+            expected = copy.deepcopy(before)
+            expected["setup_full_completion"] = self._setup_forward_completion(before)
+            expected["pending"] = None
+            expected["guard"]["mode"] = "V2_WRITABLE"
+            expected["guard"]["revision"] += 1
+            if expected != after:
+                raise InstallationError("SETUP_FORWARD_COMPLETION_CONFLICT")
+
+    def _setup_forward_stopped(self, record, plans):
+        # No legacy/runtime owner may survive the source. No boot/flatten is needed:
+        # all source writes already use V2 admission and both writer locks are held.
+        for name in (RUNTIME_RECORD, RUNTIME_RECORD_V2, LAUNCH_INTENT):
+            if read_record(self.root / name) is not None:
+                raise InstallationError("SETUP_FORWARD_RUNTIME_RETIREMENT_REQUIRED")
+        owner = WriterLock(str(self.root / "runtime-owner"))
+        owner.acquire()
+        try:
+            if windows.listener_pids(record["current"]["port"]):
+                raise InstallationError("SETUP_FORWARD_RUNTIME_RETIREMENT_REQUIRED")
+            for plan in plans.values():
+                task = self._setup_task_snapshot(plan)
+                if task and (task["enabled"] or task["instances"] or task["state"] in (2, 4)):
+                    raise InstallationError("SETUP_FORWARD_RUNTIME_RETIREMENT_REQUIRED")
+        finally:
+            owner.release()
+
+    @staticmethod
+    def _require_setup_effect_before(effect):
+        before = effect["before"]
+        if effect["action"] == "register" and before is None:
+            return
+        if (before is None or before["instances"] or before["state"] in (2, 4)
+                or before["enabled"] is not (effect["action"] == "start")):
+            raise InstallationError("SETUP_FORWARD_EFFECT_PRECONDITION")
+
+    def prepare_setup_full(self, *, operation_id, expected_control_sha256, expected_revision, tunnel):
+        if not _identifier(operation_id):
+            raise InstallationError("SETUP_FORWARD_OPERATION_REQUIRED")
+        with finalization.lifetime(self), self.locked():
+            record = self.read()
+            if (record.get("pending") or {}).get("kind") == SETUP_FORWARD_KIND:
+                p = self._setup_forward_current(record, operation_id)
+                if (p["source_control_sha256"] != expected_control_sha256
+                        or p["source_revision"] != expected_revision or p["tunnel"] != tunnel):
+                    raise InstallationError("SETUP_FORWARD_OPERATION_CONFLICT")
+                return self.setup_full_status(operation_id=operation_id)
+            _require_setup_write_current(self, record)
+            if record["guard"]["revision"] != expected_revision:
+                raise InstallationError("SETUP_FORWARD_REVISION_CONFLICT")
+            with self._setup_write_exclusive(record):
+                proof = self._setup_forward_proof(record)
+                plans, generation = self._setup_forward_plans(record, tunnel)
+                self._setup_forward_stopped(record, plans)
+                proposal = copy.deepcopy(record)
+                proposal["pending"] = {"kind": SETUP_FORWARD_KIND, "id": operation_id,
+                    "stage": "prepared", "target": copy.deepcopy(record["current"]),
+                    "source_authority": proposal["guard"].pop("local_write"),
+                    "source_revision": expected_revision, "source_control_sha256": expected_control_sha256,
+                    "proof": proof, "tunnel": copy.deepcopy(tunnel), "plans": plans,
+                    "boot": windows.boot_identity(), "effects": [{"action": action, "role": role,
+                        "state": "planned", "before": None} for action in ("register", "enable", "start")
+                        for role in ("gateway", "console", "tunnel")]}
+                proposal["guard"].update(mode="WRITE_BLOCKED", generation=generation,
+                                          revision=expected_revision + 1)
+                self.save(proposal, intent=WriteIntent.V2_SETUP_FORWARD_PREPARE,
+                          expected_control_sha256=expected_control_sha256)
+            return self.setup_full_status(operation_id=operation_id)
+
+    def setup_full_status(self, *, operation_id):
+        record = self.read()
+        completed = record.get("setup_full_completion")
+        if completed and completed["operation_id"] == operation_id:
+            return {"status": "COMMITTED", "completion": completed,
+                    "control_sha256": artifacts.digest_file(self.root / RECORD)}
+        p = self._setup_forward_current(record, operation_id)
+        i = next((i for i, e in enumerate(p["effects"]) if e["state"] != "observed"), None)
+        return {"status": "READY" if i is None else (self._setup_forward_effect(record, i)[0]
+                if p["effects"][i]["state"] == "intent" else "NO_EFFECT"),
+                "operation_id": operation_id, "stage": p["stage"], "next_effect": i,
+                "revision": record["guard"]["revision"],
+                "control_sha256": artifacts.digest_file(self.root / RECORD)}
+
+    def advance_setup_full(self, *, operation_id, expected_control_sha256, expected_revision):
+        lock_deadline = time.monotonic() + 5
+        with finalization.lifetime(self), self.locked(deadline=lock_deadline):
+            record = self.read()
+            if (artifacts.digest_file(self.root / RECORD) != expected_control_sha256
+                    or record["guard"]["revision"] != expected_revision):
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+            with self._setup_write_exclusive(record):
+                p = self._setup_forward_current(record, operation_id)
+                i = next((i for i, e in enumerate(p["effects"]) if e["state"] != "observed"), None)
+                if i is None:
+                    return self.setup_full_status(operation_id=operation_id)
+                effect = p["effects"][i]
+                fresh_intent = effect["state"] == "planned"
+                if fresh_intent:
+                    effect["before"] = self._setup_task_snapshot(p["plans"][effect["role"]])
+                    self._require_setup_effect_before(effect)
+                    effect["state"] = "intent"
+                    p["stage"] = "effects"
+                    record["guard"]["revision"] += 1
+                    self.save(record, intent=WriteIntent.V2_SETUP_FORWARD_ADVANCE,
+                              expected_control_sha256=expected_control_sha256)
+                result, observed = self._setup_forward_effect(record, i)
+                if (result == "NO_EFFECT" or fresh_intent and effect["action"] == "start"
+                        and observed == effect["before"]):
+                    plan = p["plans"][effect["role"]]
+                    # Durable intent precedes each external call. Exceptions leave it
+                    # available to the same-operation observer, never auto-replayed.
+                    launch_checkpoint("SETUP_FORWARD_BEFORE_" + effect["action"].upper())
+                    if effect["action"] == "register":
+                        self.scheduler.register(plan["name"], plan["xml"], expected_identity=None)
+                    elif effect["action"] == "enable":
+                        self.scheduler.enable(plan["name"], plan["identity"], True)
+                    else:
+                        self.scheduler.start(plan["name"], plan["identity"])
+                    launch_checkpoint("SETUP_FORWARD_AFTER_" + effect["action"].upper())
+                    result, _ = self._setup_forward_effect(record, i)
+                if result == "COMMITTED":
+                    digest = artifacts.digest_file(self.root / RECORD)
+                    effect["state"] = "observed"
+                    p["stage"] = "ready" if all(e["state"] == "observed" for e in p["effects"]) else "effects"
+                    record["guard"]["revision"] += 1
+                    self.save(record, intent=WriteIntent.V2_SETUP_FORWARD_ADVANCE,
+                              expected_control_sha256=digest)
+            return self.setup_full_status(operation_id=operation_id)
+
+    def promote_setup_writes(self, *, expected_control_sha256, operation_id=None,
+                             expected_revision=None, host_contract=None):
+        """Commit the issued forward operation; caller convergence is never authority."""
+        with finalization.lifetime(self), self.locked():
+            record = self.read()
+            completed = record.get("setup_full_completion")
+            if completed and completed["operation_id"] == operation_id:
+                return self.setup_full_status(operation_id=operation_id)
+            if (record.get("pending") or {}).get("kind") != SETUP_FORWARD_KIND:
+                raise InstallationError("SETUP_FORWARD_OPERATION_REQUIRED")
+            if record["guard"]["revision"] != expected_revision:
+                raise InstallationError("SETUP_FORWARD_REVISION_CONFLICT")
+            if host_contract is not None and host_contract != record["guard"]["generation"]:
+                raise InstallationError("SETUP_FORWARD_PLAN_CHANGED")
+            with self._setup_write_exclusive(record):
+                self._setup_forward_current(record, operation_id)
+                proposal = copy.deepcopy(record)
+                proposal["setup_full_completion"] = self._setup_forward_completion(record)
+                proposal["pending"] = None
+                proposal["guard"]["mode"] = "V2_WRITABLE"
+                proposal["guard"]["revision"] += 1
+                raw = self.save(proposal, intent=WriteIntent.V2_SETUP_WRITE_PROMOTE_FULL,
+                                expected_control_sha256=expected_control_sha256)
+                return {"status": "FULL_GENERATION_ADMITTED",
+                        "operation_id": operation_id, "control_sha256": artifacts.digest_bytes(raw)}
+
 
     def establish_guard(self):
         """V1 migration publishes a blocked V2 record under the operation lock."""
@@ -5141,6 +5870,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         with self.locked():
             record = require_no_migration_intent(self.read())
             pending = record and record["pending"]
+            if pending and pending["kind"] == SETUP_FORWARD_KIND:
+                raise InstallationError("USE_ADVANCE_SETUP_FULL")
             if (not record or record["version"] != VERSION_V2 or not pending
                     or pending["id"] != expected_operation_id):
                 raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
@@ -5464,6 +6195,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                         "pending": None, "rollback_policy": old_b_rollback_policy()}
             if record["pending"] and record["pending"]["kind"] == "rollout":
                 return self.rollout_report(record)
+            if (record.get("pending") or {}).get("kind") == SETUP_FORWARD_KIND:
+                return self.setup_full_status(operation_id=record["pending"]["id"])
             if (isinstance(record["pending"], dict)
                     and record["pending"].get("kind") == SELECTED_ARTIFACT_RECOVERY_KIND):
                 pending = record["pending"]
@@ -5900,6 +6633,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("USE_DEDICATED_SELECTED_ARTIFACT_RECOVERY")
         if initial and initial["pending"] and initial["pending"]["kind"] == "rollout":
             raise InstallationError("USE_CONTINUE_V2_ROLLOUT")
+        if initial and (initial.get("pending") or {}).get("kind") == SETUP_FORWARD_KIND:
+            raise InstallationError("USE_ADVANCE_SETUP_FULL")
         if initial and initial["version"] == VERSION_V2:
             return self._resume_v2(timeout=timeout, expected_operation_id=expected_operation_id)
         with self.locked(deadline=prepare_deadline):
@@ -6012,6 +6747,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         with self.locked():
             record = require_no_migration_intent(self.read())
             pending = record["pending"]
+            if pending and pending["kind"] == SETUP_FORWARD_KIND:
+                raise InstallationError("USE_ADVANCE_SETUP_FULL")
             if expected_operation_id is not None and (not pending or pending["id"] != expected_operation_id):
                 raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
             if not pending:
@@ -6329,6 +7066,7 @@ def run_controller(manager, record):
     # correct semantics for a recovery domain.
     committed = False
     operation_id = None
+    setup_forward = False
 
     def mark_durable_begin():
         nonlocal committed
@@ -6350,12 +7088,19 @@ def run_controller(manager, record):
             if windows.listener_pids(application["port"]):
                 raise InstallationError("UNKNOWN_RESIDUE")
             mode = application_write_mode(application)
+            setup_forward = bool(pending and pending["kind"] == SETUP_FORWARD_KIND)
+            setup_control_sha = artifacts.digest_file(manager.root / RECORD) if setup_forward else None
+            if setup_forward:
+                manager._setup_forward_current(record, pending["id"])
+                if (pending["effects"][6]["state"] not in ("intent", "observed")
+                        or mode != "V2_WRITABLE"):
+                    raise InstallationError("SETUP_FORWARD_LAUNCH_NOT_ISSUED")
             if (record["guard"]["mode"] == "RECOVERY_REQUIRED"
-                    or pending and pending["kind"] not in ("start", "transfer", "rollout")
+                    or pending and pending["kind"] not in ("start", "transfer", "rollout", SETUP_FORWARD_KIND)
                     or pending and pending["kind"] == "rollout" and pending["stage"] not in (
                         "activation_pending", "rollback_pre_write", "rollback_post_write")):
                 raise InstallationError("RUNTIME_NOT_SELECTED_OR_FENCED")
-            if record["guard"]["mode"] == "WRITE_BLOCKED":
+            if record["guard"]["mode"] == "WRITE_BLOCKED" and not setup_forward:
                 if not pending:
                     raise InstallationError("EXPLICIT_START_OPERATION_REQUIRED")
                 # Suppress the fixed legacy restart surfaces, capture identities once.
@@ -6388,16 +7133,22 @@ def run_controller(manager, record):
                         record["guard"]["revision"] += 1
                         committed = True
                         manager.save(record, intent=WriteIntent.V2_LEGACY_MODE_PUBLISH)
-            if record["guard"]["mode"] != mode:
+            if record["guard"]["mode"] != mode and not setup_forward:
                 raise InstallationError("APPLICATION_WRITE_MODE_CONFLICT")
             incarnation = uuid.uuid4().hex
             argv = child_launch_spec(application, manager.root, incarnation)
-            with manager.locked():
-                if (manager.read() != record or not pending
-                        or pending["kind"] not in ("start", "transfer", "rollout")
+            # A same-operation advance may still hold the installation lock.
+            # Only the Setup forward composition gains this bounded wait.
+            with (manager.locked(deadline=time.monotonic() + 5) if setup_forward
+                  else manager.locked()):
+                if (manager.read() != record or (setup_forward and
+                        artifacts.digest_file(manager.root / RECORD) != setup_control_sha) or not pending
+                        or pending["kind"] not in ("start", "transfer", "rollout", SETUP_FORWARD_KIND)
                         or pending["target"] != application
                         or read_record(manager.root / LAUNCH_INTENT) is not None):
                     raise InstallationError("EXACT_LAUNCH_OPERATION_REQUIRED")
+                if setup_forward:
+                    manager._setup_forward_current(record, pending["id"])
                 intent = {"operation_id": pending["id"], "selection_id": application["selection_id"],
                     "application_artifact": application["artifact"], "launch_incarnation": incarnation,
                     "expected_child_spec": argv, "controller_identity": manager._controller_identity,
@@ -6428,10 +7179,17 @@ def run_controller(manager, record):
             launch_checkpoint("CRASH_AFTER_RESUME_BEFORE_READY")
             if not _wait(lambda: manager.observe_v2(manager.read(), launch_readiness=True)["status"] == "RUNNING", 30):
                 raise InstallationError("CHILD_READINESS_NOT_PROVEN")
-            with manager.locked():
-                if manager.read() != record:
+            with (manager.locked(deadline=time.monotonic() + 5) if setup_forward
+                  else manager.locked()):
+                if (manager.read() != record or (setup_forward and
+                        artifacts.digest_file(manager.root / RECORD) != setup_control_sha)):
                     raise InstallationError("CONTROL_CHANGED_AT_READINESS")
-                if pending["kind"] == "rollout":
+                if setup_forward:
+                    manager._setup_forward_current(record, pending["id"])
+                    # Readiness is runtime evidence, not permission to unblock writes.
+                    # Only promote_setup_writes may commit this operation.
+                    completion_intent = None
+                elif pending["kind"] == "rollout":
                     manager._rollout_health(record)
                     record["pending"]["stage"] = "waiting_g3" if mode == "V2_WRITABLE" else "legacy_ready"
                     record["guard"]["revision"] += 1
@@ -6447,11 +7205,12 @@ def run_controller(manager, record):
                     completion_intent = WriteIntent.V2_NONROLLOUT_LAUNCH_COMPLETE
                 intent["status"] = "LAUNCH_COMPLETE"
                 atomic_record(manager.root / LAUNCH_INTENT, intent)
-                manager.save(record, intent=completion_intent)
+                if completion_intent is not None:
+                    manager.save(record, intent=completion_intent)
             while not child.observer.exited(100):
                 fresh = manager.read()
                 pending = fresh["pending"]
-                if pending and not (pending["kind"] == "rollout" and pending["stage"] in (
+                if pending and pending["kind"] != SETUP_FORWARD_KIND and not (pending["kind"] == "rollout" and pending["stage"] in (
                         "waiting_g3", "first_write_admission_open", "first_write_attempt_bound",
                         "first_write_resolved", "legacy_ready")):
                     break
@@ -6518,7 +7277,15 @@ def run_controller(manager, record):
         # A record that cannot even carry a guard (V1) or is gone has nothing to recover in the V2
         # recovery lifecycle either, so it is outside the domain by the same rule rather than by a
         # second, hand-written policy.
-        with manager.locked():
+        with ExitStack() as recovery_lock:
+            try:
+                recovery_lock.enter_context(manager.locked())
+            except Exception as lock_error:
+                if setup_forward:
+                    # A failed recovery observation must not replace the actual
+                    # launch/readiness failure; neither error authorizes a write.
+                    raise exc from lock_error
+                raise
             # The domain question itself must not be able to replace the original failure either.  A
             # pre-state the READER refuses -- or a record that is gone -- is outside the domain for
             # the same reason a pre-state with no branch is: the recovery lifecycle may not act on a
@@ -6660,7 +7427,12 @@ def main(argv=None):
         "launch-rollout-handoff", "no-effect-rollout-handoff",
         "launch-rollout-handoff-preflight", "no-effect-rollout-handoff-preflight",
         "launch-selected-artifact-recovery", "recovery-plan", "recovery-approve",
-        "recovery-execute", "recovery-resume", "recovery-status"))
+        "recovery-execute", "recovery-resume", "recovery-status",
+        "initialize-setup-writes", "promote-setup-writes", "prepare-setup-full",
+        "advance-setup-full", "setup-full-status"))
+    parser.add_argument("--project-id")
+    parser.add_argument("--host-contract", help="Existing FULL host contract JSON; live proof still required")
+    parser.add_argument("--setup-tunnel-plan", help="Public tunnel references and dependency identities; no secret values")
     parser.add_argument("--control-root", default=None)
     parser.add_argument("--selection-id")
     parser.add_argument("--operation-id", help="Expected existing operation; never creates migration authority")
@@ -6694,7 +7466,37 @@ def main(argv=None):
         if args.action == "run":
             run_selected(args.control_root, args.selection_id)
             return 0
-        installation = Installation(args.control_root)
+        installation = (Installation(args.control_root, scheduler=object())
+                        if args.action == "initialize-setup-writes" else Installation(args.control_root))
+        if args.action == "initialize-setup-writes":
+            result = installation.initialize_setup_writes(project_id=args.project_id,
+                operation_id=args.operation_id, expected_control_sha256=args.expected_control_sha256)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        if args.action == "promote-setup-writes":
+            result = installation.promote_setup_writes(
+                host_contract=(json.loads(Path(args.host_contract).read_text(encoding="utf-8"))
+                               if args.host_contract else None), operation_id=args.operation_id,
+                expected_revision=args.expected_revision,
+                expected_control_sha256=args.expected_control_sha256)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        if args.action in ("prepare-setup-full", "advance-setup-full", "setup-full-status"):
+            if args.action == "setup-full-status":
+                result = installation.setup_full_status(operation_id=args.operation_id)
+            elif args.action == "prepare-setup-full":
+                if not args.setup_tunnel_plan:
+                    raise InstallationError("TUNNEL_GENERATION_CONTRACT_INVALID")
+                result = installation.prepare_setup_full(operation_id=args.operation_id,
+                    expected_revision=args.expected_revision,
+                    expected_control_sha256=args.expected_control_sha256,
+                    tunnel=json.loads(Path(args.setup_tunnel_plan).read_text(encoding="utf-8")))
+            else:
+                result = installation.advance_setup_full(operation_id=args.operation_id,
+                    expected_revision=args.expected_revision,
+                    expected_control_sha256=args.expected_control_sha256)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         if args.action in ("launch-rollout-handoff", "launch-rollout-handoff-preflight"):
             if not args.execution_card:
                 raise InstallationError("HANDOFF_CARD_REQUIRED")

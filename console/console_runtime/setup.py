@@ -54,6 +54,7 @@ _RUN_ENTRIES = frozenset({
     "locks", "console.pid", "console.log", "mcp-gateway.pid",
     "mcp-gateway.log", "resident-state.json", "resident.log",
     "gateway-lifecycle.json", "gateway-lifecycle", "gateway-stop.request",
+    "tunnel-generation.json", "tunnel-resident.log",
 })
 _CANONICAL_ENTRIES = frozenset({
     "events.jsonl", "journal_head.json", "checkpoints",
@@ -399,9 +400,36 @@ def _validate_lifecycle_content(roots):
     from . import gateway_lifecycle as lifecycle
     from .distribution import DistributionRoots
     from .installation import read_record, validate_stop_request, InstallationError
+    from . import generation_convergence as generations
     try:
         distribution = DistributionRoots(roots.install_root, roots.resource_root,
             roots.data_root, roots.run_root, roots.config_root)
+        tunnel = roots.run_root / "tunnel-generation.json"
+        if tunnel.exists():
+            from .installation import _attested_child_identity, _attested_ancestry
+            if tunnel.is_symlink() or not tunnel.is_file() or tunnel.stat().st_size > 16384:
+                raise InstallationError("TUNNEL_ATTESTATION_FORMAT_INVALID")
+            value = read_record(tunnel)
+            if (not isinstance(value, dict) or set(value) != {"version", "wrapper_pid",
+                    "wrapper_creation_time", "child_pid", "child_identity", "child_ancestry",
+                    "bundled_cloudflared", "generation_id", "external_dependency_contract_sha256",
+                    "external_dependency_root"}
+                    or value["version"] != "EMH_TUNNEL_RUNTIME_ATTESTATION_V3"
+                    or any(type(value[k]) is not int or value[k] <= 0 for k in
+                           ("wrapper_pid", "wrapper_creation_time", "child_pid"))
+                    or _attested_child_identity(value["child_identity"]) is None
+                    or _attested_ancestry(value["child_ancestry"]) is None
+                    or value["child_pid"] != value["child_identity"]["pid"]
+                    or value["wrapper_pid"] != value["child_identity"]["parent_pid"]
+                    or value["wrapper_pid"] == value["child_pid"]
+                    or any(not isinstance(value[k], str) or len(value[k]) != 64
+                           or any(c not in "0123456789abcdef" for c in value[k])
+                           for k in ("generation_id", "external_dependency_contract_sha256"))):
+                raise InstallationError("TUNNEL_ATTESTATION_FORMAT_INVALID")
+            generations.validate_bundled_cloudflared(value["bundled_cloudflared"])
+            generations.validate_external_dependency_root(value["external_dependency_root"])
+            # Recognition only. Installation independently observes live process
+            # identities, carrier bytes and dependencies before FULL admission.
         state = roots.run_root / lifecycle.STATE_FILE
         if state.exists():
             if state.is_symlink() or state.stat().st_size > 128 * 1024:
@@ -422,7 +450,7 @@ def _validate_lifecycle_content(roots):
                    or p.stat().st_size > 4096 for p in directory.iterdir()):
                 raise InstallationError("LIFECYCLE_DIRECTORY_CONTENT_UNKNOWN")
     except (OSError, ValueError, TypeError, KeyError, InstallationError,
-            lifecycle.GatewayLifecycleError) as exc:
+            lifecycle.GatewayLifecycleError, generations.GenerationConvergenceError) as exc:
         raise _ClassificationIssue("UNKNOWN_CONTENT", "LIFECYCLE_CONTENT_INVALID",
             {"error_code": getattr(exc, "code", type(exc).__name__)}) from exc
 
@@ -493,6 +521,60 @@ def classify_setup_state(roots):
     except _ClassificationIssue as issue:
         evidence = [issue.evidence] if issue.evidence else []
         return _decision(roots, issue.state_class, [issue.reason_code], evidence)
+
+
+def observe_setup_write_state(roots, *, project_id, require_genesis=False):
+    """Read current integrity, not an assertion that this instance has no history.
+
+    Installation holds Candidate + Canonical writer locks when minting authority.
+    Ordinary admission rechecks a stable read; it never repairs partial stores.
+    """
+    from .candidate_store import CandidateStore
+    state = classify_setup_state(roots)
+    if state["state_class"] != "RECOGNIZED_COMPLETE_EMH":
+        raise StateGenesisError("SETUP_WRITE_STATE_NOT_COMPLETE", "state is not complete")
+    head = (roots.canonical_root / "journal_head.json").read_bytes()
+    if (roots.canonical_root / "events.jsonl").stat().st_size != json.loads(head).get("byte_offset"):
+        raise StateGenesisError("SETUP_WRITE_JOURNAL_TAIL", "uncommitted journal bytes are preserved")
+    identity = _load_canonical_identity(roots)
+    events = identity["events"]
+    active = [r for r in identity["rooms"] if r.get("project_id") == project_id
+              and r.get("status") == "ACTIVE" and r.get("default_detail_search") is True]
+    if len(active) != 1:
+        raise StateGenesisError("SETUP_WRITE_PROJECT_CONFLICT", "project Room is not unique")
+    exists = roots.candidate_store_path.exists()
+    snapshot = CandidateStore(str(roots.candidate_store_path), read_only=True)._read_state()
+    if snapshot[4]:
+        raise StateGenesisError("SETUP_WRITE_PARTIAL_CANDIDATE", "partial candidate is preserved")
+    genesis = (len(events) == 1 and events[0].get("event_type") == "ENTITY_CREATED"
+               and events[0].get("producer") == "SYSTEM"
+               and events[0].get("payload", {}).get("entity_type") == "ROOM"
+               and events[0]["payload"].get("entity") == active[0])
+    if require_genesis and (exists or not genesis):
+        raise StateGenesisError("SETUP_WRITE_REQUIRES_CURRENT_GENESIS", "forward initialization refused")
+    if not exists and not genesis:
+        raise StateGenesisError("SETUP_WRITE_MISSING_CANDIDATES", "business state has no candidate store")
+    if not genesis:
+        from ingestion.approval import entity_digest
+        # The Pipeline commits before WriteLoop publishes APPROVED. Its exact
+        # prepared entity identities cover that durable-response-loss interval.
+        prepared = {(v.get("entity_id"), v.get("entity_digest"))
+                    for c in snapshot[0].values()
+                    for v in (c.get("review_packet") or {}).get("candidates", [])
+                    if v.get("entity_type") == "MEMORY"}
+        memories = {(e["payload"]["entity_id"], entity_digest("MEMORY", e["payload"]["entity"]))
+                    for e in events if e.get("event_type") == "ENTITY_CREATED"
+                    and e.get("payload", {}).get("entity_type") == "MEMORY"}
+        if not memories.issubset(prepared):
+            raise StateGenesisError("SETUP_WRITE_CANDIDATE_HISTORY_GAP", "memory lacks candidate binding")
+    if head != (roots.canonical_root / "journal_head.json").read_bytes():
+        raise StateGenesisError("SETUP_WRITE_STATE_CHANGED", "canonical changed during observation")
+    return {"project_id": project_id, "room_id": active[0]["room_id"],
+            "canonical_revision": identity["revision"],
+            "event_count": len(events), "candidate_present": exists,
+            "candidate_count": len(snapshot[0]),
+            "genesis_event_digest": events[0]["event_digest"],
+            "head_sha256": hashlib.sha256(head).hexdigest()}
 
 
 def _now_iso():
@@ -1185,7 +1267,7 @@ def _product_error_from_exception(exc, roots, stage):
 def orchestrate_setup_product(
         roots, *, project_id=None, working_dir=None, actor_id, actor_role,
         credential, _before_step=None, _after_step=None, _gateway_probe=None,
-        installation_control_root=None):
+        installation_control_root=None, write_admission=None):
     """Compose verified Setup primitives into one bounded EMH Ready product path."""
     if not isinstance(roots, ResolvedEmhRoots):
         raise SetupProductError(
@@ -1194,6 +1276,13 @@ def orchestrate_setup_product(
                       "safe_rerun": False})
     actor_id, actor_role = _prevalidate_product_actor(
         actor_id=actor_id, actor_role=actor_role, credential=credential)
+    if write_admission is not None:
+        from .installation import artifacts, _identifier
+        if (not installation_control_root or not isinstance(write_admission, dict)
+                or set(write_admission) != {"operation_id", "expected_control_sha256"}
+                or not _identifier(write_admission["operation_id"])
+                or not artifacts.valid_digest(write_admission["expected_control_sha256"])):
+            raise SetupProductError("SETUP_WRITE_OPERATION_BINDING_REQUIRED", "INVALID_INPUT")
     resolved_project, resolution_method = _resolve_product_project(
         roots, project_id=project_id, working_dir=working_dir)
     inspected = classify_setup_state(roots)
@@ -1271,7 +1360,21 @@ def orchestrate_setup_product(
     if genesis.get("bootstrap_status") != "ENGINEERING_CONTEXT_READY":
         raise SetupProductError(
             "BOOTSTRAP_NOT_READY", "BOOTSTRAP_NOT_READY", exit_code=3)
+    write_result = None
+    if write_admission is not None:
+        from .installation import Installation, InstallationError, _setup_roots
+        manager = Installation(installation_control_root, scheduler=object())
+        try:
+            record = manager.read()
+            if not record or not record.get("current") or _setup_roots(record["current"]) != roots:
+                raise InstallationError("SETUP_WRITE_ROOT_BINDING_MISMATCH")
+            write_result = manager.initialize_setup_writes(
+                project_id=resolved_project, **write_admission)
+        except InstallationError as exc:
+            raise SetupProductError(exc.code, "WRITE_ADMISSION_NOT_ESTABLISHED",
+                evidence={"setup_complete": True, "write_effect_requires_readback": True}) from exc
     return {
+        **({"write_admission": write_result} if write_result is not None else {}),
         "schema_version": PRODUCT_SCHEMA_VERSION,
         "setup_status": "OK",
         "result": "EMH_READY",

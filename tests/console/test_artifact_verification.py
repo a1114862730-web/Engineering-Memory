@@ -226,7 +226,9 @@ def test_external_anchor_not_self_report(tiny_artifact):
 @pytest.mark.skipif(os.name != "nt", reason="real Windows ACL and path handles")
 def test_protected_materialization_and_launch_revalidation(tiny_artifact):
     archive, digest, manifest_digest = tiny_artifact
-    root = Path.home() / (".emh-r6-disposable-" + uuid.uuid4().hex)
+    task_root = Path(os.environ["EMH_SC_TEST_ROOT"]).resolve(strict=True)
+    with windows.path_guard(task_root):
+        root = task_root / "ctl" / ("v-" + uuid.uuid4().hex)
     windows.protect_new_directory(root)
     try:
         target = artifact.materialize(archive, archive_sha256=digest,
@@ -239,7 +241,8 @@ def test_protected_materialization_and_launch_revalidation(tiny_artifact):
         with windows.path_guard(target), pytest.raises(artifact.ArtifactVerificationError, match="MEMBER_CHANGED"):
             artifact.verify_directory(target, manifest_sha256=manifest_digest)
     finally:
-        assert root.parent == Path.home() and root.name.startswith(".emh-r6-disposable-")
+        assert root.resolve(strict=True).parent == task_root / "ctl"
+        assert root.name.startswith("v-")
         windows.assert_regular(root)
         shutil.rmtree(root)
 
@@ -260,7 +263,9 @@ def test_broad_modify_acl_rejected(tmp_path):
 
 @pytest.mark.skipif(os.name != "nt", reason="real Windows replacement and reparse guards")
 def test_ancestor_replacement_and_reparse_are_rejected():
-    root = Path.home() / (".emh-r6-disposable-" + uuid.uuid4().hex)
+    task_root = Path(os.environ["EMH_SC_TEST_ROOT"]).resolve(strict=True)
+    with windows.path_guard(task_root):
+        root = task_root / "ctl" / ("v-" + uuid.uuid4().hex)
     windows.protect_new_directory(root)
     parent, leaf, link = root / "parent", root / "parent" / "leaf", root / "link"
     try:
@@ -274,7 +279,8 @@ def test_ancestor_replacement_and_reparse_are_rejected():
             with windows.path_guard(link):
                 pass
     finally:
-        assert root.parent == Path.home() and root.name.startswith(".emh-r6-disposable-")
+        assert root.resolve(strict=True).parent == task_root / "ctl"
+        assert root.name.startswith("v-")
         if link.is_symlink():
             link.unlink()
         windows.assert_regular(root)

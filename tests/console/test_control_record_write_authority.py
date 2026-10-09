@@ -879,7 +879,14 @@ TRANSITIVELY_LOCKED_SAVE_SCOPES = {
     "_writer_checkpoint": 1,
     "save_binding": 1,
 }
-LEXICALLY_LOCKED_SAVE_SITES = 25  # W2 accepted-control save owns the same lock
+HISTORICAL_LEXICALLY_LOCKED_SAVE_SITES = 25
+SETUP_LOCKED_SAVE_SCOPES = {
+    "initialize_setup_writes": "V1_SETUP_WRITE_ESTABLISH",
+    "promote_setup_writes": "V2_SETUP_WRITE_PROMOTE_FULL",
+    "prepare_setup_full": "V2_SETUP_FORWARD_PREPARE",
+}
+FORWARD_ADVANCE_SAVE_SITES = 2  # intent-before and observation-after, both exact CAS
+LEXICALLY_LOCKED_SAVE_SITES = HISTORICAL_LEXICALLY_LOCKED_SAVE_SITES + len(SETUP_LOCKED_SAVE_SCOPES) + FORWARD_ADVANCE_SAVE_SITES
 
 
 def test_production_save_census_includes_both_locked_migration_edges():
@@ -917,6 +924,21 @@ def test_production_save_census_includes_both_locked_migration_edges():
                 name = scope(node.lineno)
                 outside[name] = outside.get(name, 0) + 1
     assert len(inside) == LEXICALLY_LOCKED_SAVE_SITES, sorted(inside)
+    for method, intent in SETUP_LOCKED_SAVE_SCOPES.items():
+        sites = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and ast.unparse(n.func) == "self.save" and scope(n.lineno) == method]
+        assert len(sites) == 1 and sites[0].lineno in inside
+        kwargs = {k.arg: ast.unparse(k.value) for k in sites[0].keywords}
+        assert kwargs["intent"] == "WriteIntent." + intent
+        assert kwargs["expected_control_sha256"] == "expected_control_sha256"
+    advances = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                and ast.unparse(n.func) == "self.save" and scope(n.lineno) == "advance_setup_full"]
+    assert len(advances) == FORWARD_ADVANCE_SAVE_SITES
+    assert {ast.unparse(next(k.value for k in n.keywords if k.arg == "intent"))
+            for n in advances} == {"WriteIntent.V2_SETUP_FORWARD_ADVANCE"}
+    assert {ast.unparse(next(k.value for k in n.keywords if k.arg == "expected_control_sha256"))
+            for n in advances} == {"expected_control_sha256", "digest"}
+    assert all(n.lineno in inside for n in advances)
     assert sum(scope(line) in ("migrate_v3_state", "recover_v3_migration")
                for line in inside) == 2
     assert outside == TRANSITIVELY_LOCKED_SAVE_SCOPES, outside

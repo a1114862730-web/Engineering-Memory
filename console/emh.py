@@ -246,7 +246,10 @@ def cmd_setup_run(args):
             roots, project_id=args.project_id, working_dir=args.working_dir,
             actor_id=args.actor_id, actor_role=args.actor_role,
             credential=credential,
-            installation_control_root=args.installation_control_root)
+            installation_control_root=args.installation_control_root,
+            write_admission=({"operation_id": args.write_operation_id,
+                              "expected_control_sha256": args.expected_control_sha256}
+                             if args.write_operation_id or args.expected_control_sha256 else None))
         exit_code = 0
     except SetupProductError as exc:
         exit_code = exc.exit_code
@@ -1025,6 +1028,8 @@ def build_parser():
         "run", help="单一路径初始化/续跑并验证 EMH Ready")
     setup_run.add_argument("--state-root", required=True)
     setup_run.add_argument("--installation-control-root", default=None)
+    setup_run.add_argument("--write-operation-id", default=None)
+    setup_run.add_argument("--expected-control-sha256", default=None)
     setup_run.add_argument("--install-root", default=None)
     setup_run.add_argument("--resource-root", default=None)
     setup_run.add_argument("--data-root", default=None)

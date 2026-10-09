@@ -1690,13 +1690,14 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     def authenticated_call(tool_name, ctx, invoke, *, project_id=None,
                            require_membership=False, allow_sole_binding=False,
                            invoke_with_project=False, observation=False, read=False,
-                           production_write=False):
+                           production_write=False, setup_receipt=False):
         if production_write:
             original = invoke
 
             def invoke(*args):
                 from .installation import (Installation, InstallationError, VERSION_V2,
-                                           require_no_migration_intent)
+                                           require_no_migration_intent,
+                                           _require_setup_write_current, _setup_roots)
                 # The controller and store admission already carry this exact
                 # root. Never compare the resident to a different default
                 # installation, or fall back from an invalid explicit root.
@@ -1723,7 +1724,21 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                 "RUNTIME_GENERATION_CONTRACT_UNAVAILABLE",
                         })
                 else:
-                    if (not record or record.get("version") != VERSION_V2
+                    setup = bool(setup_receipt and record
+                                 and "local_write" in record.get("guard", {}))
+                    if setup:
+                        try:
+                            _require_setup_write_current(manager, record)
+                            expected = _setup_roots(record["current"])
+                            if (gateway.root_routes != expected
+                                    or Path(gateway.data_dir) != expected.canonical_root
+                                    or gateway.candidate_store_path != expected.candidate_store_path
+                                    or gateway.config_root != expected.config_root
+                                    or gateway.run_dir != expected.run_root):
+                                raise InstallationError("SETUP_WRITE_GATEWAY_ROOT_MISMATCH")
+                        except InstallationError as exc:
+                            raise GatewayError(exc.code, "Setup write authority is invalid") from exc
+                    elif (not record or record.get("version") != VERSION_V2
                             or not isinstance(record.get("guard"), dict)
                             or record["guard"].get("generation") is None):
                         raise GatewayError(
@@ -1731,16 +1746,16 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                             "production carrier generation contract is unavailable")
                     selected_manifest = record["current"]["artifact"][
                         "manifest_sha256"]
-                    host_contract = record["guard"]["generation"]
+                    host_contract = record["guard"].get("generation")
                     if (record["guard"].get("mode") != "V2_WRITABLE"
                             or active["runtime_manifest_sha256"] != selected_manifest
-                            or host_contract.get("artifact_contract")
+                            or not setup and host_contract.get("artifact_contract")
                             != active["artifact_contract"]):
                         raise GatewayError(
                             "PRODUCTION_GENERATION_NOT_CONVERGED",
                             "resident Gateway is not the selected generation")
-                    status = manager.production_generation_status(record)
-                    if status.get("status") != "CONVERGED":
+                    status = (None if setup else manager.production_generation_status(record))
+                    if status is not None and status.get("status") != "CONVERGED":
                         raise GatewayError(
                             "PRODUCTION_GENERATION_NOT_CONVERGED",
                             "production carriers are not converged",
@@ -1952,7 +1967,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             "emh_submit_engineering_receipt", ctx,
             lambda actor: submit_receipt_input(
                 gateway, receipt, transport="MCP", transport_actor=actor),
-            production_write=True)
+            production_write=True, setup_receipt=True)
 
     @mcp.tool(
         name="emh_relation_work", structured_output=True,

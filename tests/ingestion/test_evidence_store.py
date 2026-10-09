@@ -63,7 +63,7 @@ class _StatWithoutIdentity:
 
 
 class _MutatingReadHandle:
-    """Mutate an unread part of a file after the first successful read."""
+    """Mutate a file after the first successful read."""
 
     def __init__(self, handle, mutate):
         self._handle = handle
@@ -642,7 +642,9 @@ class TestEvidenceStoreFileIntake(unittest.TestCase):
         # scheduler race, so the byte/path recheck is independently tested.
         raw = b"0123456789abcdef"
         mutations = {
-            "same-size": lambda source: source.write_bytes(b"0123456789abcdeZ"),
+            # Change the already-read prefix so the second pass must differ,
+            # even when the physical metadata is restored below.
+            "same-size": lambda source: source.write_bytes(b"Z123456789abcdef"),
             "truncate-rewrite": lambda source: source.write_bytes(b"short"),
             "replace-by-rename": lambda source: os.replace(
                 self._replacement_file(source), source),
@@ -653,6 +655,7 @@ class TestEvidenceStoreFileIntake(unittest.TestCase):
                 source = self.sources / (label + ".bin")
                 source.write_bytes(raw)
                 digest = _sha256(raw)
+                before = source.stat()
                 reached = {"read": False, "write_attempted": False,
                            "mutated": False}
 
@@ -662,19 +665,26 @@ class TestEvidenceStoreFileIntake(unittest.TestCase):
                     def run_writer():
                         reached["write_attempted"] = True
                         mutate(source)
+                        if label == "same-size":
+                            os.utime(source, ns=(before.st_atime_ns,
+                                                 before.st_mtime_ns))
                         reached["mutated"] = True
                     return _MutatingReadHandle(handle, run_writer)
 
                 with mock.patch("ingestion.evidence_store._CHUNK_BYTES", 4), \
                      mock.patch("ingestion.evidence_store._open_source_for_ingest",
-                                side_effect=at_first_read, create=True):
-                    with self.assertRaisesRegex(
-                            EvidenceError, "SOURCE_CHANGED_DURING_INGEST"):
+                                side_effect=at_first_read, create=True), \
+                     mock.patch.object(self.store, "_publish_stage",
+                                       wraps=self.store._publish_stage) as publish:
+                    with self.assertRaises(EvidenceError) as rejected:
                         self.store.store_file(
                             source, expected_sha256=digest,
                             metadata=_metadata(label + ".bin"),
                             stored_at=STORED_AT)
 
+                self.assertEqual(str(rejected.exception),
+                                 "SOURCE_CHANGED_DURING_INGEST")
+                publish.assert_not_called()
                 self.assertTrue(reached["read"])
                 self.assertTrue(reached["write_attempted"])
                 if label in ("same-size", "truncate-rewrite") or os.name != "nt":
@@ -683,8 +693,65 @@ class TestEvidenceStoreFileIntake(unittest.TestCase):
                     # Windows denies rename/unlink against the still-open
                     # handle; refusal is required even when the attack fails.
                     self.assertFalse(reached["mutated"])
+                if label == "same-size":
+                    after = source.stat()
+                    for field in ("st_size", "st_mtime_ns", "st_dev", "st_ino"):
+                        self.assertEqual(getattr(after, field),
+                                         getattr(before, field), field)
+                    self.assertEqual(source.read_bytes(), b"Z123456789abcdef")
                 self.assertFalse(self._object_dir(digest).exists())
+                changed = {"same-size": b"Z123456789abcdef",
+                           "truncate-rewrite": b"short",
+                           "replace-by-rename": b"replacement object",
+                           "delete-recreate": b"new object"}[label]
+                self.assertFalse(self._object_dir(_sha256(changed)).exists())
                 self._assert_no_temporary_objects()
+
+    def test_unread_tail_with_same_metadata_rejects_exact_digest_without_publish(self):
+        # As in the read-boundary test, bypass only the Windows sharing guard.
+        # Both passes see the changed, previously unread tail; preserve actual
+        # metadata with os.utime so only the expected content digest rejects it.
+        raw = b"0123456789abcdef"
+        changed = b"0123456789abcdeZ"
+        source = self.sources / "unread-stable.bin"
+        source.write_bytes(raw)
+        before = source.stat()
+        expected = _sha256(raw)
+        observed = _sha256(changed)
+        reached = {"mutated": False}
+
+        def at_first_read(path):
+            handle = open(path, "rb", buffering=0)
+
+            def mutate():
+                source.write_bytes(changed)
+                os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+                reached["mutated"] = True
+
+            return _MutatingReadHandle(handle, mutate)
+
+        with mock.patch("ingestion.evidence_store._CHUNK_BYTES", 4), \
+             mock.patch("ingestion.evidence_store._open_source_for_ingest",
+                        side_effect=at_first_read), \
+             mock.patch.object(self.store, "_publish_stage",
+                               wraps=self.store._publish_stage) as publish:
+            with self.assertRaises(EvidenceError) as rejected:
+                self.store.store_file(
+                    source, expected_sha256=expected,
+                    metadata=_metadata("unread-stable.bin"), stored_at=STORED_AT)
+
+        self.assertTrue(reached["mutated"])
+        after = source.stat()
+        for field in ("st_size", "st_mtime_ns", "st_dev", "st_ino"):
+            self.assertEqual(getattr(after, field), getattr(before, field), field)
+        self.assertEqual(source.read_bytes(), changed)
+        self.assertEqual(str(rejected.exception),
+                         "EXPECTED_SHA256_MISMATCH: expected=%s observed=%s" %
+                         (expected, observed))
+        publish.assert_not_called()
+        self.assertFalse(self._object_dir(expected).exists())
+        self.assertFalse(self._object_dir(observed).exists())
+        self._assert_no_temporary_objects()
 
     def _replacement_file(self, source):
         replacement = source.with_suffix(".replacement")
