@@ -95,4 +95,3 @@ def test_relocation_does_not_admit_other_code_or_unproven_paths(declared_copy, a
     elif attack == "malformed_manifest":
         manifest["runtime_manifest_version"] = "UNRECOGNIZED"
     assert not allowed(declared_copy)
-
