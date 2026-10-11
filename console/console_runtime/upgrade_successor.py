@@ -94,6 +94,7 @@ def bridge(record, card):
 
 
 def image(before, card, target, generation, tunnel):
+    from . import installation as i
     after = copy.deepcopy(before)
     upgrade = {"version": VERSION, "card": copy.deepcopy(card), "card_digest": u.control_digest(card),
         "operation_id": u.operation(card), "stage": "TARGET_BOUND", "target": target,
@@ -102,7 +103,7 @@ def image(before, card, target, generation, tunnel):
     after.update(upgrade=upgrade, current=copy.deepcopy(target), pending=u.pending_for(upgrade))
     after["guard"].update(controller=copy.deepcopy(target), generation=copy.deepcopy(generation),
                             revision=before["guard"]["revision"] + 1)
-    if len(json.dumps(after, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")) + 1 > 256 * 1024:
+    if len(json.dumps(after, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")) + 1 > i.control_record_limit(after):
         error("SUCCESSOR_RECORD_TOO_LARGE")
     return after
 

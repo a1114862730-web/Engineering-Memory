@@ -144,7 +144,7 @@ def test_public_apply_reserves_completed_predecessor_before_resuming(completed_e
 
 
 @pytest.mark.parametrize('version,limit', [(u.VERSION, 1024 * 1024),
-    (i.successor.VERSION, 256 * 1024), (i.correction.VERSION, 256 * 1024), (None, 128 * 1024)])
+    (i.successor.VERSION, 1024 * 1024), (i.correction.VERSION, 1024 * 1024), (None, 128 * 1024)])
 def test_reader_format_capacity_and_replacement_token_agree(tmp_path, version, limit):
     # Parser capacity only; these deliberately incomplete records grant no authority.
     value = {'version': i.VERSION_V2, 'padding': ''}
@@ -177,6 +177,26 @@ def test_upgrade_capacity_is_checked_before_source_is_retired(source, monkeypatc
     with pytest.raises(i.InstallationError, match='UPGRADE_CONTROL_CAPACITY_INSUFFICIENT'):
         u.preflight(manager, card)
     assert (manager.root / i.RECORD).read_bytes() == before
+
+
+@pytest.mark.parametrize('builder', [i.successor.image, i.correction.image])
+def test_forward_image_capacity_matches_reader_and_remains_bounded(tmp_path, builder):
+    # Size/format construction only; the intentionally incomplete image must
+    # never be confused with transition or write authority.
+    before = {'version': i.VERSION_V2, 'guard': {'revision': 1}}
+    card = {'source_record': {'current': {}}, 'authorization_ref': 'x' * (300 * 1024)}
+    after = builder(before, card, {}, {}, {})
+    raw = json.dumps(after, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+    assert 256 * 1024 < len(raw) < i.MAX_CONTROL_RECORD_BYTES
+    path = tmp_path / i.RECORD
+    path.write_bytes(raw)
+    assert i.read_record(path) == after
+    assert i._record_replacement_token(path)[2] == len(raw)
+    with pytest.raises(i.InstallationError):
+        i.validate_control_record_structure(after)
+    card['authorization_ref'] = 'x' * i.MAX_CONTROL_RECORD_BYTES
+    with pytest.raises(i.InstallationError, match='SUCCESSOR_RECORD_TOO_LARGE'):
+        builder(before, card, {}, {}, {})
 
 
 def test_completed_history_survives_real_ordinary_compaction(completed_enrolled, monkeypatch):

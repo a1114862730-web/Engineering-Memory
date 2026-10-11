@@ -30,6 +30,55 @@ _CACHE_INITIALIZATION = threading.RLock()
 _CACHE_CONTEXT = None
 
 
+def _manifested_native_relocation(native, expected, guards):
+    """Accept only the declared root copy of the same RECORD-verified DLL.
+
+    The manifest proves the relocation, not code authority: both copies must
+    still equal the wheel member already verified by the caller.
+    """
+    from . import artifact_verification as artifacts
+    root = Path(sys.executable).parent
+    member = "pywin32_system32/" + expected.name
+    original = "Lib/site-packages/" + member
+    if (expected.name not in ("pythoncom311.dll", "pywintypes311.dll")
+            or path_key(expected) != path_key(root / original)
+            or path_key(native) != path_key(root / expected.name)):
+        return False
+    try:
+        guards.enter_context(dependency_file_guard(root / "runtime-manifest.json"))
+        guards.enter_context(dependency_file_guard(native))
+        raw = (root / "runtime-manifest.json").read_bytes()
+        manifest, files = artifacts.parse_manifest(raw, artifacts.digest_bytes(raw))
+        digest = artifacts.digest_file(expected)
+        size = expected.stat().st_size
+        if artifacts.digest_file(native) != digest:
+            return False
+        for name in (original, expected.name):
+            item = files.get(name, {})
+            if (item.get("sha256") != digest or item.get("size") != size
+                    or item.get("mode_class") != "EXECUTABLE"):
+                return False
+        wheels = [row for row in manifest.get("dependencies", [])
+                  if row.get("normalized_name") == "pywin32"
+                  and row.get("version") == "312"]
+        copies = [row for row in manifest.get("dependency_member_provenance", [])
+                  if row.get("materialized_member") == expected.name]
+        if len(wheels) != 1 or len(copies) != 1:
+            return False
+        wheel, copy = wheels[0], copies[0]
+        return (copy.get("dependency") == "pywin32"
+                and copy.get("materialization") == "RELOCATE_EXACT_BYTES"
+                and copy.get("source_member") == member
+                and copy.get("source_member_sha256") == digest
+                and copy.get("materialized_member_sha256") == digest
+                and copy.get("wheel_filename") == wheel.get("artifact_filename")
+                and artifacts.valid_digest(wheel.get("sha256"))
+                and copy.get("wheel_sha256") == wheel["sha256"])
+    except (OSError, ValueError, TypeError, AttributeError,
+            artifacts.ArtifactVerificationError, WindowsInstallationError):
+        return False
+
+
 @contextmanager
 def _qualified_com_carrier():
     """Bind public installed metadata, bytes, native modules and source ancestry."""
@@ -72,7 +121,8 @@ def _qualified_com_carrier():
                 native = Path(getattr(module, "__file__", ""))
                 expected = Path(distribution.locate_file(
                     "pywin32_system32/" + name + "311.dll"))
-                if path_key(native) != path_key(expected):
+                if (path_key(native) != path_key(expected)
+                        and not _manifested_native_relocation(native, expected, guards)):
                     raise WindowsInstallationError("COM_NATIVE_PREIMPORT_CONFLICT")
         yield package.parent, digest.hexdigest()
 

@@ -736,7 +736,7 @@ def control_record_limit(value):
                 and previous.get("stage") == "COMPLETE"):
             return MAX_CONTROL_RECORD_BYTES
         if version in (successor.VERSION, correction.VERSION):
-            return 256 * 1024
+            return MAX_CONTROL_RECORD_BYTES
     return 128 * 1024
 
 

@@ -209,6 +209,9 @@ def test_reader_size_bound_only_expands_for_successor(tmp_path):
     record["upgrade"]["version"] = s.VERSION
     record["padding"] = "x" * 270000
     path.write_text(json.dumps(record))
+    assert i.read_record(path) == record
+    record["padding"] = "x" * i.MAX_CONTROL_RECORD_BYTES
+    path.write_text(json.dumps(record))
     with pytest.raises(i.InstallationError, match="CONTROL_RECORD_TOO_LARGE"):
         i.read_record(path)
 
