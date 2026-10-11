@@ -42,9 +42,11 @@ Windows 目录级 rename 非 power-loss 原子（如实报告 manifest.atomicity
 校验通过并 swap 成功后存在）。
 """
 import json
+import logging
 import os
 import re
 import shutil
+import time
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import wraps
@@ -1454,6 +1456,44 @@ class ReadModelBuilder:
     # ======================================================================
     # 原子提交（§17：staged swap；Windows 如实报告）
     # ======================================================================
+    @staticmethod
+    def _rename_directory(source, destination):
+        """Bounded recovery from Windows readers temporarily denying rename.
+
+        Never change permissions or repeat an operation whose source/destination
+        changed. Persistent access denial remains an error, including on rollback.
+        """
+        identity = os.stat(source, follow_symlinks=False)
+        identity = (identity.st_dev, identity.st_ino, identity.st_mode)
+        deadline = time.monotonic() + 1.0
+        delays = (0.01, 0.02, 0.04, 0.08, 0.16, 0.20, 0.20, 0.20)
+        first_error = None
+        for attempt in range(len(delays) + 1):
+            try:
+                os.rename(source, destination)
+                return
+            except OSError as exc:
+                if first_error is None:
+                    first_error = exc
+                if (os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33)
+                        or attempt == len(delays)):
+                    raise first_error
+                delay = delays[attempt]
+                if time.monotonic() + delay >= deadline:
+                    raise first_error
+                logging.getLogger(__name__).warning(
+                    "Read Model rename denied temporarily: winerror=%s attempt=%s",
+                    exc.winerror, attempt + 1)
+                time.sleep(delay)
+                try:
+                    current = os.stat(source, follow_symlinks=False)
+                except OSError:
+                    raise first_error
+                if ((current.st_dev, current.st_ino, current.st_mode) != identity
+                        or os.path.lexists(destination)
+                        or time.monotonic() >= deadline):
+                    raise first_error
+
     def _commit(self, files):
         final = os.path.abspath(self.output_dir)
         parent = os.path.dirname(final)
@@ -1479,12 +1519,12 @@ class ReadModelBuilder:
                 shutil.rmtree(prev)
             had_prev = os.path.exists(final)
             if had_prev:
-                os.rename(final, prev)
+                self._rename_directory(final, prev)
             try:
-                os.rename(tmp, final)
+                self._rename_directory(tmp, final)
             except BaseException:
                 if had_prev:
-                    os.rename(prev, final)
+                    self._rename_directory(prev, final)
                 raise
             if had_prev:
                 shutil.rmtree(prev, ignore_errors=True)
