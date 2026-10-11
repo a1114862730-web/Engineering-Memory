@@ -8,6 +8,7 @@ import threading
 import time
 
 import anyio
+import asyncio
 import httpx
 import pytest
 from mcp import ClientSession
@@ -379,6 +380,135 @@ def test_pre_send_upstream_failure_is_not_mislabeled_as_unknown():
         "automatic_retry": False,
         "reason_code": "UPSTREAM_UNAVAILABLE",
     }
+
+
+@pytest.mark.parametrize("cleanup_layer", ["http", "session"])
+@pytest.mark.parametrize("call_outcome", ["success", "rejection", "lost", "invalid"])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_cleanup_failure_never_reclassifies_dispatched_call_as_not_sent(
+        monkeypatch, cleanup_layer, call_outcome, grouped):
+    """Exercise the real _session exception boundary, including task groups."""
+    from console_runtime import stdio_connector as connector
+
+    calls = []
+    body = {"status": "ACCEPTED" if call_outcome == "success" else "REJECTED"}
+    upstream = CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(body))],
+        structuredContent=body, isError=call_outcome == "rejection")
+
+    def fail_cleanup():
+        error = RuntimeError("synthetic cleanup failure")
+        if grouped:
+            raise ExceptionGroup("synthetic transport task group", [error])
+        raise error
+
+    @asynccontextmanager
+    async def http_session(*_args, **_kwargs):
+        try:
+            yield (None, None, None)
+        finally:
+            if cleanup_layer == "http":
+                fail_cleanup()
+
+    class Session:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            if cleanup_layer == "session":
+                fail_cleanup()
+
+        async def initialize(self):
+            pass
+
+        async def call_tool(self, name, arguments):
+            calls.append((name, arguments))
+            if call_outcome == "lost":
+                raise RuntimeError("synthetic lost response")
+            if call_outcome == "invalid":
+                return {"not": "a typed tool result"}
+            return upstream
+
+    monkeypatch.setattr(connector, "streamablehttp_client", http_session)
+    monkeypatch.setattr(connector, "ClientSession", Session)
+    proxy = GatewayProxy(
+        endpoint="http://127.0.0.1:1/mcp", credential="SYNTHETIC",
+        profile=PROFILE, carrier_attestation={})
+    arguments = {"submission_key": "synthetic-stable-identity"}
+    result = anyio.run(lambda: proxy.call_tool("receipt.submit", arguments))
+    assert calls == [("receipt.submit", arguments)]
+    if call_outcome in ("success", "rejection"):
+        assert result is upstream
+    else:
+        assert result.structuredContent == {
+            "result_state": "UNKNOWN", "automatic_retry": False,
+            "reason_code": "UPSTREAM_RESULT_UNKNOWN",
+        }
+
+
+def test_cancelled_dispatched_call_is_not_swallowed_or_retried():
+    calls = []
+
+    class Session:
+        async def call_tool(self, name, arguments):
+            calls.append((name, arguments))
+            raise asyncio.CancelledError()
+
+    proxy = SessionProxy(Session())
+    with pytest.raises(asyncio.CancelledError):
+        anyio.run(lambda: proxy.call_tool("receipt.submit", {}))
+    assert calls == [("receipt.submit", {})]
+    assert proxy.opened == proxy.closed == 1
+
+
+def test_invalid_call_result_without_cleanup_error_is_unknown():
+    calls = []
+
+    class Session:
+        async def call_tool(self, name, arguments):
+            calls.append((name, arguments))
+            return None
+
+    proxy = SessionProxy(Session())
+    result = anyio.run(lambda: proxy.call_tool("receipt.submit", {}))
+    assert calls == [("receipt.submit", {})]
+    assert proxy.opened == proxy.closed == 1
+    assert result.structuredContent == {
+        "result_state": "UNKNOWN", "automatic_retry": False,
+        "reason_code": "UPSTREAM_PROTOCOL_INVALID",
+    }
+
+
+def test_invalid_dispatched_result_is_unknown_over_mcp():
+    class InvalidProxy(FakeProxy):
+        async def call_tool(self, name, arguments):
+            self.calls.append((name, arguments))
+            return {"not": "a typed tool result"}
+
+    async def scenario():
+        proxy = InvalidProxy()
+        server = build_proxy_server(proxy)
+        client_send, server_receive = anyio.create_memory_object_stream(20)
+        server_send, client_receive = anyio.create_memory_object_stream(20)
+        async with client_send, server_receive, server_send, client_receive:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(
+                    server.run, server_receive, server_send, _options(server))
+                async with ClientSession(client_receive, client_send) as session:
+                    await session.initialize()
+                    result = await session.call_tool("dynamic_alpha", {})
+                tasks.cancel_scope.cancel()
+        assert proxy.calls == [("dynamic_alpha", {})]
+        assert result.isError is True
+        assert result.structuredContent == {
+            "result_state": "UNKNOWN", "automatic_retry": False,
+            "reason_code": "UPSTREAM_PROTOCOL_INVALID",
+        }
+
+    anyio.run(scenario)
 
 
 def _composed_child_target():

@@ -160,15 +160,24 @@ class GatewayProxy:
             return await session.list_tools(cursor=cursor)
 
     async def call_tool(self, name, arguments):
+        call_started = False
+        result = None
         try:
             async with self._session() as session:
+                # Context exit can fail too, including an ExceptionGroup from
+                # the HTTP transport. Track dispatch outside that boundary.
+                call_started = True
                 try:
-                    return await session.call_tool(name, arguments)
+                    result = await session.call_tool(name, arguments)
                 except Exception as exc:
                     raise LocalConnectorError(
                         "UPSTREAM_RESULT_UNKNOWN") from exc
         except LocalConnectorError as exc:
-            if exc.code == "UPSTREAM_RESULT_UNKNOWN":
+            # A received tool result remains authoritative if cleanup fails.
+            # Preserve rejections and errors just as exactly as successes.
+            if isinstance(result, CallToolResult):
+                return result
+            if call_started:
                 return _error_result({
                     "result_state": "UNKNOWN",
                     "automatic_retry": False,
@@ -179,6 +188,13 @@ class GatewayProxy:
                 "automatic_retry": False,
                 "reason_code": exc.code,
             })
+        if not isinstance(result, CallToolResult):
+            return _error_result({
+                "result_state": "UNKNOWN",
+                "automatic_retry": False,
+                "reason_code": "UPSTREAM_PROTOCOL_INVALID",
+            })
+        return result
 
 
 def build_proxy_server(proxy, *, initialized_event=None):
@@ -206,7 +222,7 @@ def build_proxy_server(proxy, *, initialized_event=None):
         result = await proxy.call_tool(name, arguments)
         if not isinstance(result, CallToolResult):
             return _error_result({
-                "result_state": "NOT_SENT",
+                "result_state": "UNKNOWN",
                 "automatic_retry": False,
                 "reason_code": "UPSTREAM_PROTOCOL_INVALID",
             })

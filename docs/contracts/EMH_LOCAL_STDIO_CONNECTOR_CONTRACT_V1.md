@@ -123,6 +123,18 @@ the connector returns:
 Existing Receipt idempotency and exact readback are the recovery path. The
 connector never guesses whether a tool is a read or a write.
 
+`NOT_SENT` is reserved for failure before the requested tool call begins.
+Errors while leaving the HTTP or MCP session do not prove that a dispatched
+call had no effect. If a typed upstream result was already received, that
+exact result is preserved even if session cleanup subsequently fails. This
+applies equally to successful results and upstream rejections.
+
+After dispatch, an absent result is `UNKNOWN / UPSTREAM_RESULT_UNKNOWN`;
+an invalid result is `UNKNOWN / UPSTREAM_PROTOCOL_INVALID`. Neither permits
+automatic retry. Cancellation continues to propagate to the caller rather
+than being converted into a false no-send claim. Existing request identity,
+Receipt idempotency and exact readback remain the recovery mechanism.
+
 ## 7. Process and launcher
 
 The `STDIO_CONNECTOR` distribution carrier resolves to the sibling
