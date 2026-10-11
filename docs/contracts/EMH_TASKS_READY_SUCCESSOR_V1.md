@@ -39,9 +39,15 @@ capability rejection assertions. First full failure is retained in evidence.
 
 Measured production predecessor compact JSON is 112289 bytes. Retaining it
 produces approximately 174418 bytes before the new proof. The existing 128 KiB
-reader would refuse its own successor. read_record therefore permits at most
-256 KiB only for the exact new successor control version; all other records
-keep 128 KiB. The writer refuses an oversized image before any durable write.
+reader would refuse its own successor. That initial delivery permitted 256 KiB
+for the exact new successor control version; this is historical capacity evidence.
+The current host/R6 integration uses the shared finite 1 MiB limit for successor
+and correction records, including the real control writer. Legacy/unknown records
+and runtime side records keep their previous limits. Plan and frozen preflight
+use the freshly observed proof to size the actual reservation and target, requiring
+the source-readable bridge to fit and retaining 64 KiB of target completion space.
+An oversized image is refused before retirement; saving independently enforces
+the same format-specific limit before any durable write.
 
 Canonical, Candidate and journal schemas/writers, general policy/identity/ACL
 and loader contracts, dependencies, D1 helper, production and other worktrees

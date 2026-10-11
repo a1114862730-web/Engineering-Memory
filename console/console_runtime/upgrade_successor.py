@@ -213,6 +213,16 @@ def no_effect(manager, card):
         "boot": i.windows.boot_identity()}
 
 
+def check_capacity(source, reserved, bound):
+    """Prove both write images fit before retirement; capacity grants no authority."""
+    from . import installation as i
+    encoded = lambda value: len(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                           separators=(",", ":")).encode("utf-8")) + 1
+    if (encoded(reserved) > i.control_record_limit(source)
+            or encoded(bound) + 64 * 1024 > i.control_record_limit(bound)):
+        error("UPGRADE_CONTROL_CAPACITY_INSUFFICIENT")
+
+
 def preflight(manager, card, *, template=False):
     from . import installation as i, selected_artifact_recovery as carrier
     validate_card(card, template=template)
@@ -231,6 +241,13 @@ def preflight(manager, card, *, template=False):
     proof = no_effect(manager, card)
     if not template and proof != card["no_effect_proof"]:
         error("SUCCESSOR_NO_EFFECT_BASELINE_CHANGED")
+    observed_card = dict(card, no_effect_proof=proof)
+    if template:
+        target, generation, tunnel = u.target_plan(manager, observed_card)
+    reserved = reservation(observed_card)
+    bound = image(reserved, observed_card, target, generation, tunnel)
+    u.validate(bound)
+    check_capacity(source, reserved, bound)
     if manager.read() != source:
         error("SUCCESSOR_SOURCE_CHANGED")
     return {"status": "SUCCESSOR_PLAN_OBSERVED" if template else "SUCCESSOR_PREFLIGHT_PASS",

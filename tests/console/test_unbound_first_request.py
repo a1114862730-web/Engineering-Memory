@@ -285,10 +285,16 @@ def test_joint_no_effect_proof_rechecked_inside_writer(correction_ready, effect)
     assert (manager.root / i.RECORD).read_bytes() == before
 
 
-def test_corrected_first_write_finalization_and_two_distinct_ordinary_facts(correction_ready, monkeypatch):
-    manager, card, gateway, canonical, *_ = correction_ready
+@pytest.mark.parametrize('authority_padding', [0, 300 * 1024])
+def test_corrected_first_write_finalization_and_two_distinct_ordinary_facts(correction_ready, monkeypatch, authority_padding):
+    manager, card, gateway, canonical, target, generation = correction_ready
+    card['authorization_ref'] += 'x' * authority_padding
+    target.update(u.target_selection(card, generation['tasks']['gateway']['identity']))
     fence(correction_ready)
     corrected = bind(correction_ready, monkeypatch)
+    if authority_padding:
+        assert 256 * 1024 < len((manager.root / i.RECORD).read_bytes()) < i.MAX_CONTROL_RECORD_BYTES
+        assert manager.read() == corrected
     # Model only the new native process becoming READ_READY. Product admission,
     # attempt, sole writer, Gateway, ingestion and finalization stay real.
     corrected = u.revised(corrected, stage='READ_READY')
@@ -316,6 +322,35 @@ def test_corrected_first_write_finalization_and_two_distinct_ordinary_facts(corr
     contained = (manager.root / i.RECORD).read_bytes()
     assert u.finalize(manager, card)['current_write_mode'] == 'WRITE_BLOCKED'
     assert (manager.root / i.RECORD).read_bytes() == contained
+
+
+@pytest.mark.parametrize('template', [False, True])
+@pytest.mark.parametrize('target_bytes', [375670, 1024 * 1024 - 32 * 1024, 1024 * 1024 + 1])
+def test_capacity_preflight_uses_observed_proof_before_retirement(correction_ready, monkeypatch, template, target_bytes):
+    manager, card, _, _, target, generation = correction_ready
+    original = (manager.root / i.RECORD).read_bytes()
+    encoded = lambda value: len(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                           separators=(',', ':')).encode('utf-8')) + 1
+    initial = c.image(c.reservation(card), card, target, generation, {})
+    card['authorization_ref'] += 'x' * (target_bytes - encoded(initial))
+    target.update(u.target_selection(card, generation['tasks']['gateway']['identity']))
+    # Only the current native-process observation is synthetic. The card,
+    # physical no-effect proof, semantic validation and capacity code stay real.
+    monkeypatch.setattr(u, 'require_runtime', lambda *_a, **_k: None)
+    if template:
+        card.update(no_effect_proof=None, request_validation=None)
+    if target_bytes <= i.MAX_CONTROL_RECORD_BYTES - 64 * 1024:
+        result = c.preflight(manager, card, template=template)
+        assert result['status'] == ('UNBOUND_PLAN_OBSERVED' if template else 'UNBOUND_PREFLIGHT_PASS')
+        assert result['mutation_performed'] is False
+        observed = dict(card, no_effect_proof=result['no_effect_proof'], request_validation=result['request_validation'])
+        assert encoded(c.image(c.reservation(observed), observed, target, generation, {})) == target_bytes
+    else:
+        expected = ('SUCCESSOR_RECORD_TOO_LARGE' if target_bytes > i.MAX_CONTROL_RECORD_BYTES
+                    else 'UPGRADE_CONTROL_CAPACITY_INSUFFICIENT')
+        with pytest.raises(i.InstallationError, match=expected):
+            c.preflight(manager, card, template=template)
+    assert (manager.root / i.RECORD).read_bytes() == original
 
 
 def test_forward_taxonomy_and_packaging_are_bound():

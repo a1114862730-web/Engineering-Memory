@@ -4970,7 +4970,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         validate_control_record_structure(value)
         if ((value.get("upgrade") or {}).get("version") in (successor.VERSION, correction.VERSION)
                 and len(json.dumps(value, ensure_ascii=False, sort_keys=True,
-                                   separators=(",", ":")).encode("utf-8")) + 1 > 256 * 1024):
+                                   separators=(",", ":")).encode("utf-8")) + 1 > control_record_limit(value)):
             raise InstallationError("SUCCESSOR_RECORD_TOO_LARGE")
         if "migration" in value:
             validate_migration_intent(value, control_root=self.root)

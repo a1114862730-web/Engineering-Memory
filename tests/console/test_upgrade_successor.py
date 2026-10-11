@@ -147,13 +147,14 @@ def test_bind_requires_retained_locks_even_with_exact_images(successor_ready):
     assert (manager.root / i.RECORD).read_bytes() == raw
 
 
-@pytest.mark.parametrize("authority_padding", [0, 140000])
+@pytest.mark.parametrize("authority_padding", [0, 140000, 300 * 1024])
 def test_real_writer_reservation_crash_and_same_card_bind(successor_ready, monkeypatch, authority_padding):
     manager, card = successor_ready
     card["authorization_ref"] += "x" * authority_padding
     target_image = new_image(manager, card)
     if authority_padding:
-        assert 128 * 1024 < len(json.dumps(target_image).encode()) < 256 * 1024
+        lower = 256 * 1024 if authority_padding > 256 * 1024 else 128 * 1024
+        assert lower < len(json.dumps(target_image).encode()) < i.MAX_CONTROL_RECORD_BYTES
     # OS/artifact adapter only. Store, journal, request lifetime, control writer,
     # CAS and physical no-effect proof remain real.
     monkeypatch.setattr(s, "quiescent", lambda *a, **kw: None)
@@ -170,6 +171,35 @@ def test_real_writer_reservation_crash_and_same_card_bind(successor_ready, monke
     for receipt_id, fingerprint in ((old["receipt_id"], "0" * 64), ("EFR-OTHER", old["request_fingerprint"])):
         with pytest.raises(i.InstallationError, match="SUCCESSOR_OLD_REQUEST_REVOKED"):
             s.reject_revoked_request(manager.read(), fingerprint, receipt_id)
+
+
+@pytest.mark.parametrize('template', [False, True])
+@pytest.mark.parametrize('target_bytes', [375670, 1024 * 1024 - 32 * 1024, 1024 * 1024 + 1])
+def test_preflight_capacity_uses_actual_observed_card(successor_ready, monkeypatch, template, target_bytes):
+    manager, card = successor_ready
+    original = (manager.root / i.RECORD).read_bytes()
+    encoded = lambda value: len(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                           separators=(',', ':')).encode('utf-8')) + 1
+    initial = new_image(manager, card)
+    card['authorization_ref'] += 'x' * (target_bytes - encoded(initial))
+    target = u.target_selection(card, initial['guard']['generation']['tasks']['gateway']['identity'])
+    generation = initial['guard']['generation']
+    monkeypatch.setattr(s, 'quiescent', lambda *_a, **_k: None)
+    monkeypatch.setattr(u, 'target_plan', lambda *_a: (target, generation, {}))
+    if template:
+        card['no_effect_proof'] = None
+    if target_bytes <= i.MAX_CONTROL_RECORD_BYTES - 64 * 1024:
+        result = s.preflight(manager, card, template=template)
+        assert result['status'] == ('SUCCESSOR_PLAN_OBSERVED' if template else 'SUCCESSOR_PREFLIGHT_PASS')
+        assert result['mutation_performed'] is False
+        observed = dict(card, no_effect_proof=result['no_effect_proof'])
+        assert encoded(new_image(manager, observed)) == target_bytes
+    else:
+        expected = ('SUCCESSOR_RECORD_TOO_LARGE' if target_bytes > i.MAX_CONTROL_RECORD_BYTES
+                    else 'UPGRADE_CONTROL_CAPACITY_INSUFFICIENT')
+        with pytest.raises(i.InstallationError, match=expected):
+            s.preflight(manager, card, template=template)
+    assert (manager.root / i.RECORD).read_bytes() == original
 
 
 def test_exact_unmodified_old_reader_bridge_and_new_shape(successor_ready):

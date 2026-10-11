@@ -114,8 +114,14 @@ receipt and Canonical references and is replay-safe without lifting containment.
 ## Version and validation boundary
 
 Record/card versions are `EMH_UNBOUND_FIRST_REQUEST_CORRECTION_V1` and
-`EMH_UNBOUND_FIRST_REQUEST_CORRECTION_CARD_V1`. New records retain the existing
-256 KiB bound used for predecessor history. The first 65 WriteIntent members
+`EMH_UNBOUND_FIRST_REQUEST_CORRECTION_CARD_V1`. The initial delivery used a
+256 KiB bound. In the host/R6 integration, successor and correction records use
+the same finite 1 MiB `installation.control_record_limit` in image construction,
+reading, real saving and replacement observation. Legacy/unknown formats and
+runtime side records retain their existing limits. Both plan and frozen preflight
+construct the target with freshly observed proof/validation, require the retirement
+image to fit its source format, and reserve 64 KiB for completion/restart metadata
+before any retirement. Capacity is never write authority. The first 65 WriteIntent members
 and historical taxonomy overlay remain intact; the two new production intents
 extend the total to 67 (64 production, 1 bootstrap, 2 reserved-denied).
 `tests/fixtures/c4/unbound-first-request-forward-taxonomy-v1.json` binds this

@@ -35,9 +35,9 @@ revocation/removal; it does not permit arbitrary policy edits.
 
 ## Bounded record capacity
 
-Legacy control records remain limited to 128 KiB. Existing successor and
-unbound-request records remain limited to 256 KiB. A committed upgrade retaining
-a completed predecessor upgrade has a finite 1 MiB limit. Runtime side records
+Legacy/unknown control records remain limited to 128 KiB. Existing successor and
+unbound-request records, and a committed upgrade retaining
+a completed predecessor upgrade, have a finite 1 MiB limit. Runtime side records
 remain at 128 KiB. Parsing capacity is not structural validation or authority.
 
 Read, save and Windows atomic replacement observation share compatible limits.
@@ -45,7 +45,33 @@ Preflight computes the actual reservation and target binding before source
 retirement, requires the bridge to fit its source format and reserves 64 KiB in
 the target for completion/restart metadata. Oversize records are rejected; history
 is not truncated or rewritten. This is a bounded integration measure, not a claim
-that recursively retained history can grow without limit.
+that recursively retained history can grow without limit. Successor/correction
+plan fills the observed proof before sizing; a null-proof template is not the
+actual target. Source construction, parsing and a passing full test suite alone
+do not prove that the real writer can persist the target.
+
+## Upfront switch statement
+
+Before activation, the execution package must disclose these facts together.
+This section exposes existing responsibilities; it grants no additional authority.
+
+| Item | Required statement and evidence |
+| --- | --- |
+| Identity | Exact host/Guest, control root, source record digest, source commit, target artifact/manifest and operation. Host acceptance never implies R6 acceptance. |
+| Effects | Identity-matched old roles retire; the new roles start; control records change through the sole writer. Bounded service interruption is expected. Git integration and Guest deployment are separate results. |
+| Owner action | The existing unbound correction requires a real local Owner terminal to type the exact operation before the fence. No password is part of that confirmation. A preflight result is not permission. |
+| Capacity | Both actual images must fit their format. Completion headroom is checked before retirement. The writer independently uses the same limit; history is never truncated to fit. |
+| Success | Correct selected artifact, real first Receipt/Candidate/Canonical full readback, formal completion, ordinary named writes and bounded RUNNING plus CONVERGED observations. Window closure and Task Running alone are insufficient. |
+| Recovery | Before a durable fence, failure grants no retirement. After the exact fence, the same operation resumes from fresh effect evidence without repeating its Owner confirmation. Unknown effects require readback, never a new request key. |
+| Wait limits | Existing correction control-lock waits are 10 seconds, old Gateway retirement wait is 40 seconds, and quiescence retry budget is 45 seconds. These are individual bounds, not a guaranteed total deadline: synchronous Windows COM calls are not preempted by these timers. |
+| Stop boundary | Changed card/source/target, unknown durable effects, revoked authority or unsafe recovery stops the affected action. No forced kill, lock deletion, credential/ACL changes or selected-artifact hot patch. |
+
+Qualification must include a structurally valid record larger than the old
+256 KiB threshold traversing real isolated save/bind. Correction coverage must
+also traverse first write, full readback, finalization and two ordinary writes.
+OS process/Task observations and local-Owner fixtures must be marked synthetic;
+they are not proof of native Scheduler acceptance. Oversize and insufficient
+completion headroom must be refused in preflight without changing the source.
 
 ## Evidence required
 

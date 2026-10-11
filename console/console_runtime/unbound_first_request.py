@@ -120,8 +120,12 @@ def bridge(record, card):
 
 
 def image(before, card, target, generation, tunnel):
+    from . import installation as i
     after = s.image(before, card, target, generation, tunnel)
     after["upgrade"]["version"] = VERSION
+    if len(json.dumps(after, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")) + 1 > i.control_record_limit(after):
+        error("SUCCESSOR_RECORD_TOO_LARGE")
     return after
 
 
@@ -231,6 +235,13 @@ def preflight(manager, card, *, template=False):
         error("UNBOUND_STORE_BASELINE_CHANGED")
     if not template and (proof != card["no_effect_proof"] or validation != card["request_validation"]):
         error("UNBOUND_PRECONDITION_CHANGED")
+    observed_card = dict(card, no_effect_proof=proof, request_validation=validation)
+    if template:
+        target, generation, tunnel = u.target_plan(manager, observed_card)
+    reserved = reservation(observed_card)
+    bound = image(reserved, observed_card, target, generation, tunnel)
+    u.validate(bound)
+    s.check_capacity(source, reserved, bound)
     if manager.read() != source:
         error("UNBOUND_SOURCE_CHANGED")
     return {"status": "UNBOUND_PLAN_OBSERVED" if template else "UNBOUND_PREFLIGHT_PASS",
