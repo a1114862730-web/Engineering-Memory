@@ -46,6 +46,48 @@ def _artifact_contract():
         application_identity={"sha256": "c" * 64, "count": len(files)})
 
 
+def test_generation_v2_contract_binds_recovery_and_state_capabilities():
+    contract = _artifact_contract()
+    assert contract["contract_version"] == convergence.ARTIFACT_CONTRACT_VERSION
+    assert contract["recovery_protocol"] == convergence.recovery_protocol_contract()
+    assert contract["state_compatibility"] == convergence.DEFAULT_STATE_COMPATIBILITY
+    assert convergence.validate_artifact_contract(contract) is contract
+
+
+@pytest.mark.parametrize("attack", [
+    "recovery-missing", "recovery-unknown", "state-missing", "state-unknown",
+    "generation-not-recomputed",
+])
+def test_generation_v2_capability_attacks_fail_closed(attack):
+    contract = _artifact_contract()
+    if attack == "recovery-missing":
+        del contract["recovery_protocol"]
+    elif attack == "recovery-unknown":
+        contract["recovery_protocol"]["controller_recovery_capability"] = "UNKNOWN"
+    elif attack == "state-missing":
+        del contract["state_compatibility"]["candidate_store_format"]
+    elif attack == "state-unknown":
+        contract["state_compatibility"]["canonical_journal_format"] = "UNKNOWN"
+    else:
+        contract["source"]["tree"] = "f" * 40
+    with pytest.raises(convergence.GenerationConvergenceError):
+        convergence.validate_artifact_contract(contract)
+
+
+def test_legacy_generation_contract_is_readable_but_not_v2_capable():
+    contract = _artifact_contract()
+    material = {key: contract[key] for key in (
+        "source", "application_identity_sha256", "carriers", "external_ingress")}
+    legacy = {
+        "contract_version": convergence.ARTIFACT_CONTRACT_VERSION_V1,
+        "generation_id": convergence.digest_bytes(convergence._json_bytes(material)),
+        **material,
+        "rollback_policy": "FULL_CROSS_CARRIER_CLOSURE_REQUIRED",
+    }
+    assert convergence.validate_artifact_contract(legacy) is legacy
+    assert "recovery_protocol" not in legacy and "state_compatibility" not in legacy
+
+
 BUNDLED_RELEASE_COMMIT = "8679787525edc8575b2948a7c4a50b6292c6d426"
 _BUNDLED = {
     "name": "cloudflared",
@@ -821,4 +863,3 @@ def test_restart_contract_binds_the_dependency_rows(tmp_path):
     assert contract["tunnel_restart"]["external_dependency_contract_sha256"] == \
         convergence.external_dependency_contract_sha256(
             contract["tunnel_dependencies"])
-

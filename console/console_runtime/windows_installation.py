@@ -9,8 +9,11 @@ import ctypes
 from ctypes import wintypes
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
+import sys
+import threading
 import socket
 import subprocess
 import xml.etree.ElementTree as ET
@@ -21,6 +24,281 @@ class WindowsInstallationError(RuntimeError):
         self.code = code
         self.security_side_effect = security_side_effect
         super().__init__(code)
+
+
+_CACHE_INITIALIZATION = threading.RLock()
+_CACHE_CONTEXT = None
+
+
+def _manifested_native_relocation(native, expected, guards):
+    """Accept only the declared root copy of the same RECORD-verified DLL.
+
+    The manifest proves the relocation, not code authority: both copies must
+    still equal the wheel member already verified by the caller.
+    """
+    from . import artifact_verification as artifacts
+    root = Path(sys.executable).parent
+    member = "pywin32_system32/" + expected.name
+    original = "Lib/site-packages/" + member
+    if (expected.name not in ("pythoncom311.dll", "pywintypes311.dll")
+            or path_key(expected) != path_key(root / original)
+            or path_key(native) != path_key(root / expected.name)):
+        return False
+    try:
+        guards.enter_context(dependency_file_guard(root / "runtime-manifest.json"))
+        guards.enter_context(dependency_file_guard(native))
+        raw = (root / "runtime-manifest.json").read_bytes()
+        manifest, files = artifacts.parse_manifest(raw, artifacts.digest_bytes(raw))
+        digest = artifacts.digest_file(expected)
+        size = expected.stat().st_size
+        if artifacts.digest_file(native) != digest:
+            return False
+        for name in (original, expected.name):
+            item = files.get(name, {})
+            if (item.get("sha256") != digest or item.get("size") != size
+                    or item.get("mode_class") != "EXECUTABLE"):
+                return False
+        wheels = [row for row in manifest.get("dependencies", [])
+                  if row.get("normalized_name") == "pywin32"
+                  and row.get("version") == "312"]
+        copies = [row for row in manifest.get("dependency_member_provenance", [])
+                  if row.get("materialized_member") == expected.name]
+        if len(wheels) != 1 or len(copies) != 1:
+            return False
+        wheel, copy = wheels[0], copies[0]
+        return (copy.get("dependency") == "pywin32"
+                and copy.get("materialization") == "RELOCATE_EXACT_BYTES"
+                and copy.get("source_member") == member
+                and copy.get("source_member_sha256") == digest
+                and copy.get("materialized_member_sha256") == digest
+                and copy.get("wheel_filename") == wheel.get("artifact_filename")
+                and artifacts.valid_digest(wheel.get("sha256"))
+                and copy.get("wheel_sha256") == wheel["sha256"])
+    except (OSError, ValueError, TypeError, AttributeError,
+            artifacts.ArtifactVerificationError, WindowsInstallationError):
+        return False
+
+
+@contextmanager
+def _qualified_com_carrier():
+    """Bind public installed metadata, bytes, native modules and source ancestry."""
+    import base64
+    import importlib.metadata
+    import importlib.util
+    import struct
+    if os.name != "nt" or sys.version_info[:2] != (3, 11) or struct.calcsize("P") != 8:
+        raise WindowsInstallationError("COM_CARRIER_PLATFORM_MISMATCH")
+    distribution = importlib.metadata.distribution("pywin32")
+    if distribution.version != "312" or not distribution.files:
+        raise WindowsInstallationError("COM_CARRIER_VERSION_MISMATCH")
+    package = Path(distribution.locate_file("win32com/__init__.py"))
+    spec = importlib.util.find_spec("win32com")
+    if spec is None or path_key(spec.origin) != path_key(package):
+        raise WindowsInstallationError("COM_SOURCE_IMPORT_CONFLICT")
+    digest = hashlib.sha256()
+    from contextlib import ExitStack
+    with ExitStack() as guards:
+        guards.enter_context(path_guard(Path(__file__).parent))
+        for anchor in (Path(__file__), Path(sys.executable)):
+            guards.enter_context(dependency_file_guard(anchor))
+            digest.update(str(path_key(anchor)).encode("utf-8"))
+            digest.update(hashlib.sha256(anchor.read_bytes()).digest())
+        for member in sorted(distribution.files, key=str):
+            if member.hash is None:
+                continue
+            path = Path(distribution.locate_file(member))
+            guards.enter_context(dependency_file_guard(path))
+            if member.hash.mode != "sha256":
+                raise WindowsInstallationError("COM_CARRIER_HASH_ALGORITHM")
+            actual = hashlib.sha256(path.read_bytes()).digest()
+            encoded = base64.urlsafe_b64encode(actual).rstrip(b"=").decode("ascii")
+            if encoded != member.hash.value:
+                raise WindowsInstallationError("COM_CARRIER_MEMBER_CHANGED")
+            digest.update(str(member).encode("utf-8") + b"\0" + actual)
+        for name in ("pythoncom", "pywintypes"):
+            module = sys.modules.get(name)
+            if module is not None:
+                native = Path(getattr(module, "__file__", ""))
+                expected = Path(distribution.locate_file(
+                    "pywin32_system32/" + name + "311.dll"))
+                if (path_key(native) != path_key(expected)
+                        and not _manifested_native_relocation(native, expected, guards)):
+                    raise WindowsInstallationError("COM_NATIVE_PREIMPORT_CONFLICT")
+        yield package.parent, digest.hexdigest()
+
+
+def _com_registry_preflight(package):
+    """Read the same three public subkey defaults used by pywin32 312."""
+    import winreg
+    base = r"SOFTWARE\Python\PythonCore\3.11\PythonPath\win32com"
+    for name in ("Extensions", "BuildPath", "GenPath"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base + "\\" + name) as key:
+                value, _kind = winreg.QueryValueEx(key, "")
+        except FileNotFoundError:
+            continue
+        if name != "Extensions" or not isinstance(value, str) or path_key(value) != path_key(package.parent / "win32comext"):
+            raise WindowsInstallationError("COM_REGISTRY_PATH_CONFLICT")
+
+
+@contextmanager
+def _com_bootstrap_imports():
+    """Reject nested code before execution while the guarded root initializes."""
+    finders = tuple(sys.meta_path)
+
+    class BootstrapGuard:
+        def find_spec(self, fullname, path=None, target=None):
+            if not fullname.startswith("win32com."):
+                return None
+            if fullname != "win32com.gen_py":
+                raise WindowsInstallationError("COM_CLIENT_PREIMPORT_CONFLICT")
+            # An absent gen_py lets trusted __init__ create its inert namespace.
+            # Resolve existing finders only to inspect specs, never their loaders.
+            for finder in finders:
+                resolve = getattr(finder, "find_spec", None)
+                if resolve is None:
+                    raise WindowsInstallationError("COM_SOURCE_IMPORT_CONFLICT")
+                try:
+                    found = resolve(fullname, path, target)
+                except ImportError as exc:
+                    raise WindowsInstallationError("COM_SOURCE_IMPORT_CONFLICT") from exc
+                if found is not None:
+                    # RuntimeError is deliberate: pywin32 catches ImportError.
+                    raise WindowsInstallationError("COM_EXTERNAL_GEN_PY_REJECTED")
+            raise ModuleNotFoundError(name=fullname)
+
+    guard = BootstrapGuard()
+    sys.meta_path.insert(0, guard)
+    try:
+        yield guard
+    finally:
+        # Remove only our temporary guard; preserve unrelated finder ownership.
+        sys.meta_path[:] = [finder for finder in sys.meta_path if finder is not guard]
+
+
+def ensure_cache_context(*, control_root=None, deployment_root=None):
+    """Lazily bind one native process slot before any COM client import.
+
+    No quota, deletion or parent ACL repair. No-argument observations reuse an
+    existing explicit context; an explicit different realm always fails closed.
+    """
+    global _CACHE_CONTEXT
+    if control_root is not None and deployment_root is not None:
+        raise WindowsInstallationError("COM_CACHE_REALM_CONFLICT")
+    with _CACHE_INITIALIZATION:
+        requested = ("control", path_key(control_root)) if control_root is not None else (
+            ("deployment", path_key(deployment_root)) if deployment_root is not None else None)
+        if _CACHE_CONTEXT is not None:
+            if requested is not None and requested != _CACHE_CONTEXT["realm"]:
+                raise WindowsInstallationError("COM_CACHE_REALM_CONFLICT")
+            import win32com
+            generated = sys.modules.get("win32com.gen_py")
+            if (win32com.__gen_path__ != _CACHE_CONTEXT["slot"] or generated is None
+                    or list(generated.__path__) != [_CACHE_CONTEXT["slot"]]):
+                raise WindowsInstallationError("COM_CACHE_BINDING_CHANGED")
+            with path_guard(Path(_CACHE_CONTEXT["slot"])):
+                package = Path(_CACHE_CONTEXT["source_package"])
+                if (path_key(win32com.__file__) != path_key(package / "__init__.py")
+                        or [path_key(p) for p in win32com.__path__] !=
+                        [path_key(package), path_key(package.parent / "win32comext")]):
+                    raise WindowsInstallationError("COM_SOURCE_IMPORT_CONFLICT")
+            return dict(_CACHE_CONTEXT)
+        if any(name == "win32com" or name.startswith("win32com.") for name in sys.modules):
+            raise WindowsInstallationError("COM_CLIENT_PREIMPORT_CONFLICT")
+        with _qualified_com_carrier() as (package, carrier_sha):
+            _com_registry_preflight(package)
+            # A package-local gen_py would be imported by third-party __init__ before
+            # binding. Never read it, including a dangling reparse image.
+            if os.path.lexists(package / "gen_py"):
+                raise WindowsInstallationError("COM_EXTERNAL_GEN_PY_REJECTED")
+            if control_root is not None:
+                anchor = Path(control_root)
+                subtree = ("com-cache",)
+            elif deployment_root is not None:
+                anchor = Path(deployment_root)
+                if (path_key(package.parent) != path_key(anchor / "runtime/packages")
+                        or path_key(Path(sys.executable).parent) != path_key(anchor / "runtime")):
+                    raise WindowsInstallationError("COM_DEPLOYMENT_CARRIER_MISMATCH")
+                subtree = ("state", "com-cache")
+            else:
+                anchor = current_profile_directory()
+                requested = ("management", path_key(anchor))
+                subtree = (".emh-com-cache",)
+            with ProcessHandle(os.getpid()) as process:
+                native = process.identity()
+            with path_guard(anchor):
+                slot = anchor
+                for component in (*subtree, "pywin32-312-cp311", carrier_sha,
+                                  "pid-%d-ct-%d" % (native["pid"], native["creation_time"])):
+                    slot = slot / component
+                    if not os.path.lexists(slot):
+                        protect_new_directory(slot)
+                    with path_guard(slot):
+                        pass
+                with path_guard(slot):
+                    # Execute the already guarded package image, rather than
+                    # re-resolving a finder after the source preflight.
+                    import importlib.util
+                    spec = importlib.util.spec_from_file_location("win32com",
+                        package / "__init__.py", submodule_search_locations=[str(package)])
+                    win32com = importlib.util.module_from_spec(spec)
+                    if "win32com" in sys.modules:
+                        raise WindowsInstallationError("COM_CLIENT_PREIMPORT_CONFLICT")
+                    try:
+                        with _com_bootstrap_imports():
+                            sys.modules["win32com"] = win32com
+                            spec.loader.exec_module(win32com)
+                            _com_registry_preflight(package)
+                            generated = sys.modules.get("win32com.gen_py")
+                            if (sys.modules.get("win32com") is not win32com
+                                    or path_key(win32com.__file__) != path_key(package / "__init__.py")
+                                    or [path_key(p) for p in win32com.__path__] !=
+                                    [path_key(package), path_key(package.parent / "win32comext")]
+                                    or generated is None or getattr(generated, "__file__", None)
+                                    or any(not key.startswith("__") for key in vars(generated))):
+                                raise WindowsInstallationError("COM_SOURCE_IMPORT_CONFLICT")
+                            win32com.__gen_path__ = str(slot)
+                            generated.__path__ = [str(slot)]
+                    except BaseException:
+                        generated = getattr(win32com, "gen_py", None)
+                        if (generated is not None
+                                and sys.modules.get("win32com.gen_py") is generated
+                                and not getattr(generated, "__file__", None)
+                                and all(key.startswith("__") for key in vars(generated))):
+                            del sys.modules["win32com.gen_py"]
+                        if sys.modules.get("win32com") is win32com:
+                            del sys.modules["win32com"]
+                        raise
+            _CACHE_CONTEXT = {"realm": requested, "slot": str(slot),
+                              "carrier_sha256": carrier_sha, "process": native,
+                              "source_package": str(package)}
+            return dict(_CACHE_CONTEXT)
+
+
+@contextmanager
+def com_thread_scope():
+    """Own one COM initialization on the calling worker, including S_FALSE.
+
+    Initialize before importing pywin32 (whose first import can itself initialize
+    a thread). Never swallow apartment conflicts or balance a failed call.
+    COM objects must be created, used and released inside this scope.
+    """
+    if os.name != "nt":
+        yield
+        return
+    ole = ctypes.OleDLL("ole32")
+    initialize = ole.CoInitializeEx
+    initialize.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    initialize.restype = ctypes.c_long
+    uninitialize = ole.CoUninitialize
+    uninitialize.argtypes = []
+    uninitialize.restype = None
+    # OleDLL raises on failing HRESULTs, including RPC_E_CHANGED_MODE.
+    initialize(None, 2)  # COINIT_APARTMENTTHREADED
+    try:
+        yield
+    finally:
+        uninitialize()
 
 
 class ProcessNotRunning(WindowsInstallationError):
@@ -183,6 +461,149 @@ def same_file_identity(requested, expected):
     return os.path.samestat(requested_info, expected_info)
 
 
+def monotonic_file_identity(path, *, directory=False):
+    """Read a file/directory identity and NTFS change-journal epoch by handle.
+
+    A missing or unsupported USN is not replaced with mtime: W1 then has no
+    proof that an in-place same-byte rewrite did not occur.
+    """
+    import win32file
+    handle = None
+    try:
+        handle = win32file.CreateFile(str(path), 0, 7, None, 3,
+                                      0x02000000, None)
+        info = win32file.GetFileInformationByHandle(handle)
+        if bool(info[0] & 0x10) != directory or info[0] & 0x400:
+            raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+        return _handle_monotonic_identity(handle, info)
+    except WindowsInstallationError:
+        raise
+    except Exception as exc:
+        raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE") from exc
+    finally:
+        if handle is not None:
+            handle.Close()
+
+
+def _handle_monotonic_identity(handle, info):
+    """NTFS file identity and USN from the *same* already-open object."""
+    import struct
+    import win32file
+    raw = win32file.DeviceIoControl(handle, 0x000900eb,
+                                    struct.pack("<HH", 2, 3), 4096)
+    if len(raw) < 48:
+        raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+    length, major, minor = struct.unpack_from("<IHH", raw)
+    if length > len(raw) or minor != 0 or major not in (2, 3):
+        raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+    offset = 24 if major == 2 else 40
+    if length < offset + 8:
+        raise WindowsInstallationError("W1_SOURCE_IDENTITY_UNAVAILABLE")
+    return {"volume": info[4], "file_index": (info[8] << 32) | info[9],
+            "usn": struct.unpack_from("<q", raw, offset)[0]}
+
+
+def _handle_no_alternate_streams(handle, *, allow_empty=False):
+    """Fail closed unless the NTFS object has only its unnamed data stream."""
+    import struct
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    query = kernel.GetFileInformationByHandleEx
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    query.restype = wintypes.BOOL
+    buffer = ctypes.create_string_buffer(64 * 1024)
+    if not query(int(handle), 7, buffer, len(buffer)):  # FileStreamInfo
+        if allow_empty and ctypes.get_last_error() == 38:  # directory with no streams
+            return
+        raise WindowsInstallationError("RECOVERY_STREAM_CENSUS_UNAVAILABLE")
+    offset = 0
+    names = []
+    while True:
+        if offset + 24 > len(buffer):
+            raise WindowsInstallationError("RECOVERY_STREAM_CENSUS_INVALID")
+        next_offset, name_bytes = struct.unpack_from("<II", buffer.raw, offset)
+        if name_bytes < 2 or name_bytes % 2 or offset + 24 + name_bytes > len(buffer):
+            raise WindowsInstallationError("RECOVERY_STREAM_CENSUS_INVALID")
+        names.append(buffer.raw[offset + 24:offset + 24 + name_bytes].decode("utf-16-le"))
+        if next_offset == 0:
+            break
+        if next_offset < 24 + name_bytes or offset + next_offset <= offset:
+            raise WindowsInstallationError("RECOVERY_STREAM_CENSUS_INVALID")
+        offset += next_offset
+    if names != ["::$DATA"]:
+        raise WindowsInstallationError("RECOVERY_ALTERNATE_DATA_STREAM_REJECTED")
+
+
+def assert_no_alternate_streams(path):
+    """Read-only stream census for every selected artifact member/directory."""
+    import win32file
+    handle = win32file.CreateFile(str(path), 0, 7, None, 3, 0x02000000, None)
+    try:
+        _handle_no_alternate_streams(handle, allow_empty=Path(path).is_dir())
+    finally:
+        handle.Close()
+
+
+def recovery_extra_file(path, *, expected=None, delete=False):
+    """Observe or unlink one exact .pyc by a single restrictive Windows handle.
+
+    This is deliberately limited to the selected-artifact recovery extra class;
+    the caller derives its root from the live selection and holds path guards.
+    No path-based unlink follows the checked handle.
+    """
+    import hashlib
+    import win32file
+    path = Path(path)
+    if (path.suffix.lower() != ".pyc" or "__pycache__" not in path.parts):
+        raise WindowsInstallationError("RECOVERY_EXTRA_PATH_INVALID")
+    access = 0x80000000 | (0x10000 if delete else 0)
+    try:
+        handle = win32file.CreateFile(str(path), access, 0 if delete else 1,
+                                      None, 3, 0x00200000, None)
+    except Exception as exc:
+        if getattr(exc, "winerror", None) in (32, 33):
+            raise WindowsInstallationError("RECOVERY_FILE_SHARING_BLOCKED") from exc
+        raise
+    try:
+        info = win32file.GetFileInformationByHandle(handle)
+        if info[0] & (0x10 | 0x400) or info[7] != 1:
+            raise WindowsInstallationError("RECOVERY_EXTRA_NONREGULAR_OR_LINKED")
+        _handle_no_alternate_streams(handle)
+        identity_before = _handle_monotonic_identity(handle, info)
+        size = win32file.GetFileSize(handle)
+        if size > 64 * 1024 * 1024:
+            raise WindowsInstallationError("RECOVERY_EXTRA_TOO_LARGE")
+        value = hashlib.sha256()
+        remaining = size
+        while remaining:
+            _code, chunk = win32file.ReadFile(handle, min(remaining, 1024 * 1024))
+            if not chunk:
+                raise WindowsInstallationError("RECOVERY_EXTRA_SHORT_READ")
+            value.update(chunk)
+            remaining -= len(chunk)
+        identity_after = _handle_monotonic_identity(handle, win32file.GetFileInformationByHandle(handle))
+        if identity_after != identity_before:
+            raise WindowsInstallationError("RECOVERY_EXTRA_CHANGED_DURING_READ")
+        observed = {"size": size, "sha256": value.hexdigest(),
+                    "identity": {key: str(identity_after[key]) for key in (
+                        "volume", "file_index", "usn")}}
+        if expected is not None and observed != expected:
+            raise WindowsInstallationError("RECOVERY_EXTRA_CHANGED")
+        if delete:
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            function = kernel.SetFileInformationByHandle
+            function.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            function.restype = wintypes.BOOL
+            disposition = ctypes.c_ubyte(1)
+            if not function(int(handle), 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
+                error = ctypes.get_last_error()
+                if error in (32, 33):
+                    raise WindowsInstallationError("RECOVERY_FILE_SHARING_BLOCKED")
+                raise WindowsInstallationError("RECOVERY_HANDLE_DELETE_FAILED")
+        return observed
+    finally:
+        handle.Close()
+
+
 def current_sid():
     import win32api
     import win32security
@@ -212,6 +633,24 @@ def current_profile_directory():
 def path_key(path):
     # Do not resolve away a reparse point before checking it.
     return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def task_path_key(value, *, optional=False):
+    """Task configuration identity, never the observer's effective directory."""
+    if optional and value in (None, ""):
+        return None
+    if (not isinstance(value, str) or not value or value != value.strip()
+            or "%" in value or "\x00" in value
+            or not ntpath.isabs(value) or not ntpath.splitdrive(value)[0]):
+        raise WindowsInstallationError("TASK_PATH_CONFIGURATION_INVALID")
+    return ntpath.normcase(ntpath.normpath(value))
+
+
+def task_directory_key(value, legacy_context=None):
+    stable = task_path_key(value, optional=True)
+    if stable is None and legacy_context is not None:
+        return task_path_key(legacy_context)
+    return stable
 
 
 def account_sid(value):
@@ -342,18 +781,20 @@ def dependency_file_guard(path):
     handle = None
     with path_guard(path.parent):
         try:
-            handle = win32file.CreateFile(
-                str(path), 0x80000000, 0x1, None, 3,
-                0x80 | 0x00200000, None)
-            assert_regular(path)
-            for item in path_chain(path):
-                assert_acl(item, ancestor=item != path)
+            try:
+                handle = win32file.CreateFile(
+                    str(path), 0x80000000, 0x1, None, 3,
+                    0x80 | 0x00200000, None)
+                assert_regular(path)
+                for item in path_chain(path):
+                    assert_acl(item, ancestor=item != path)
+            except WindowsInstallationError:
+                raise
+            except Exception as exc:
+                raise WindowsInstallationError(
+                    "DEPENDENCY_FILE_GUARD_UNAVAILABLE") from exc
+            # Exceptions from the guarded caller are not guard setup failures.
             yield handle
-        except WindowsInstallationError:
-            raise
-        except Exception as exc:
-            raise WindowsInstallationError(
-                "DEPENDENCY_FILE_GUARD_UNAVAILABLE") from exc
         finally:
             if handle is not None:
                 handle.Close()
@@ -432,6 +873,7 @@ class ProcessHandle:
 
 
 def process_details(pid, *, project=None):
+    ensure_cache_context()
     import win32com.client
     wmi = win32com.client.GetObject("winmgmts:")
     rows = list(wmi.ExecQuery(
@@ -445,6 +887,7 @@ def process_details(pid, *, project=None):
 
 
 def boot_identity():
+    ensure_cache_context()
     import win32com.client
     rows = list(win32com.client.GetObject("winmgmts:").ExecQuery(
         "SELECT LastBootUpTime FROM Win32_OperatingSystem"))
@@ -459,6 +902,7 @@ def writer_process_rows(candidate_pids):
         raise WindowsInstallationError("WRITER_CANDIDATE_PID_INVALID")
     if not candidate_pids:
         return []
+    ensure_cache_context()
     import win32com.client
     where = " OR ".join("ProcessId=%d" % pid for pid in sorted(set(candidate_pids)))
     return [{"pid": int(row.ProcessId),
@@ -855,6 +1299,7 @@ def task_identity(xml):
 
 class Scheduler:
     def __init__(self):
+        ensure_cache_context()
         import win32com.client
         self.service = win32com.client.Dispatch("Schedule.Service")
         self.service.Connect()
@@ -925,12 +1370,21 @@ class Scheduler:
         definition.XmlText = xml
         return self.describe(definition)
 
+    def identity_pair(self, name, historical_context):
+        task = self.task(name)
+        if task is None:
+            raise WindowsInstallationError("TASK_DESCRIPTOR_UNKNOWN")
+        definition, descriptor = task.Definition, task.GetSecurityDescriptor(5)
+        return {"stable_identity": self.describe(definition, descriptor)["identity"],
+                "legacy_identity": self.describe(definition, descriptor,
+                    _legacy_context=historical_context)["identity"]}
+
     @staticmethod
     def security_descriptor():
         return "O:%sD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;%s)" % (current_sid(), current_sid())
 
     @staticmethod
-    def describe(definition, security_descriptor=None):
+    def describe(definition, security_descriptor=None, *, _legacy_context=None):
         import win32security as security
         descriptor = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
             security_descriptor or Scheduler.security_descriptor(), 1)
@@ -966,9 +1420,9 @@ class Scheduler:
                 "principal": account_sid(definition.Principal.UserId),
                 "logon_type": definition.Principal.LogonType,
                 "run_level": definition.Principal.RunLevel,
-                "actions": [{"type": action.Type, "path": path_key(action.Path),
+                "actions": [{"type": action.Type, "path": task_path_key(action.Path),
                              "arguments": split_command('"placeholder" ' + action.Arguments)[1:],
-                             "cwd": path_key(action.WorkingDirectory)} for action in actions]}
+                             "cwd": task_directory_key(action.WorkingDirectory, _legacy_context)} for action in actions]}
         settings = definition.Settings
         # Scheduler rewrites XML defaults, element order and account spelling on
         # Enabled assignment. Compare normalized API semantics, not that XML.

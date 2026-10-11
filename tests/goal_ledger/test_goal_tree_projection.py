@@ -8,6 +8,13 @@ PROJECT_ID = "project:engineering-memory"
 class FakeLedger:
     def __init__(self, records):
         self.records = records
+        self.sequence_by_revision = {
+            (record.get("candidate") or {}).get("canonical_refs", {}).get(
+                "canonical_revision"): index + 1
+            for index, record in enumerate(records)
+            if (record.get("candidate") or {}).get("canonical_refs", {}).get(
+                "canonical_revision")
+        }
 
     def projection_inputs(self, project_id=None):
         return [record for record in self.records

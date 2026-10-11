@@ -377,3 +377,11 @@ stack trace and no raw credential. Setup does not auto-delete, reset Canonical,
 rewrite a conflicting Registry, silently rebind identity, rotate credentials,
 rebuild source, or make Health green outside an existing Genesis/Resume
 contract.
+
+## Selected installation first-write increment
+
+The explicit operation-bound Setup write admission and its current-state,
+control CAS, recovery and FULL conversion boundaries are specified in
+[EMH_SETUP_FIRST_WRITE_CONTRACT_V1](EMH_SETUP_FIRST_WRITE_CONTRACT_V1.md).
+This is a development candidate; Setup read readiness alone does not establish
+that write admission or prove production activation.

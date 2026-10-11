@@ -182,17 +182,45 @@ def _artifact_fixture(tmp_path, *, extra=None, legacy=False, mutate=None, descri
 def test_manifest_is_exact_windows_cp311_binary_input_contract():
     manifest = _manifest()
     builder._validate_manifest(manifest)
+    assert manifest["generation_contract"] == {
+        "artifact_contract": builder.generation_convergence.ARTIFACT_CONTRACT_VERSION,
+        "recovery_protocol": builder.generation_convergence.recovery_protocol_contract(),
+        "state_compatibility": builder.generation_convergence.DEFAULT_STATE_COMPATIBILITY,
+    }
     assert manifest["profile"] == "WINDOWS_X64_CP311_PRIVATE_RUNTIME"
     assert manifest["python"]["version"] == "3.11.9"
     assert manifest["python"]["sha256"] == (
         "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b")
-    assert len(manifest["application_files"]) == 92
-    assert {"console/console_runtime/installation.py",
+@pytest.mark.parametrize("attack", ["missing", "unknown-state", "missing-recovery"])
+def test_generation_build_input_capabilities_fail_closed(attack):
+    manifest = _manifest()
+    if attack == "missing":
+        del manifest["generation_contract"]
+    elif attack == "unknown-state":
+        manifest["generation_contract"]["state_compatibility"][
+            "canonical_journal_format"] = "UNKNOWN"
+    else:
+        del manifest["generation_contract"]["recovery_protocol"]
+    with pytest.raises(builder.DistributionBuildError):
+        builder._validate_manifest(manifest)
+    assert len(manifest["application_files"]) == 108
+    assert "console/console_runtime/management_defender_origin.py" in {row["path"] for row in manifest["application_files"]}
+    assert {"runtime/atomic_files.py",
+            "console/console_runtime/committed_upgrade.py",
+            "console/console_runtime/upgrade_successor.py",
+            "console/console_runtime/unbound_first_request.py",
+            "console/console_runtime/native_startup_diagnostics.py",
+            "console/console_runtime/installation.py",
+            "console/console_runtime/rollout_handoff.py",
+            "console/console_runtime/fenced_successor.py",
+            "console/console_runtime/task_identity_compat.py",
             "console/console_runtime/candidate_store_maintenance.py",
             "console/console_runtime/windows_installation.py",
             "console/console_runtime/artifact_verification.py",
             "console/console_runtime/generation_convergence.py",
-            "console/console_runtime/tunnel_resident.py"}.issubset(
+            "console/console_runtime/tunnel_resident.py",
+            "console/console_runtime/legacy_tunnel_transport.py",
+            "console/legacy_tunnel_launcher.py"}.issubset(
                 {item["path"] for item in manifest["application_files"]})
     assert len(manifest["dependencies"]) == 33
     assert all(item["artifact_filename"].endswith(".whl")

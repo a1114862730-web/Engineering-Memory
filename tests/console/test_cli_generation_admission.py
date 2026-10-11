@@ -133,6 +133,44 @@ def test_exact_selected_local_cli_runtime_is_admitted(tmp_path):
     assert result["write_policy"] == generations.LOCAL_CLI_WRITE_POLICY
 
 
+def test_windowed_interpreter_requires_separately_proven_resident(tmp_path):
+    _, values = _admission_values(tmp_path)
+    values.update(executable=values["selected_install_root"] / "pythonw.exe",
+                  require_cli_launcher=False)
+    assert not generations.classify_local_cli_ingress(**values)["production_write_ingress_allowed"]
+    assert generations.classify_local_cli_ingress(**values, resident_process_proven=True)["production_write_ingress_allowed"]
+    values["carrier_root"] = tmp_path / "wrong-runtime"
+    assert not generations.classify_local_cli_ingress(**values, resident_process_proven=True)["production_write_ingress_allowed"]
+
+
+@pytest.mark.parametrize("fault", [None, "pid", "creation_time", "owner_sid", "executable", "stale_incarnation", "exited", "control_changed"])
+def test_resident_proof_binds_current_process_not_transport(tmp_path, monkeypatch, fault):
+    from types import SimpleNamespace
+    executable = tmp_path / "pythonw.exe"
+    identity = {"pid": 123, "creation_time": 456, "owner_sid": "SID-FIXTURE",
+                "executable": str(executable)}
+    expected = dict(identity)
+    if fault in expected:
+        expected[fault] = "DIFFERENT"
+    observed = {"status": "OWNERSHIP_CONFLICT" if fault == "stale_incarnation" else "RUNNING",
+                "process": expected}
+    record = {"revision": 1}
+    manager = SimpleNamespace(observe_v2=lambda _: observed,
+                              read=lambda: {"revision": 2} if fault == "control_changed" else record)
+    class ProcessFixture:
+        def __init__(self, pid): pass
+        def identity(self): return identity
+        def exited(self): return fault == "exited"
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+    monkeypatch.setattr(installation.windows, "ProcessHandle", ProcessFixture)
+    if fault is None:
+        installation._require_resident_process_binding(manager, record, executable)
+    else:
+        with pytest.raises(installation.InstallationError, match="RESIDENT_PROCESS_BINDING_MISMATCH"):
+            installation._require_resident_process_binding(manager, record, executable)
+
+
 def test_pre_correction_guard_only_counterexample_becomes_post_denial(tmp_path):
     contract, values = _admission_values(tmp_path)
     newer_runtime = _artifact_contract("4")
@@ -267,7 +305,7 @@ def _force_selected_old_source_new(monkeypatch, tmp_path):
     }
 
     class SyntheticInstallation:
-        def __init__(self, control_root):
+        def __init__(self, control_root, *, scheduler=None):
             self.root = Path(control_root)
 
         def read(self):
@@ -321,7 +359,9 @@ def test_every_cli_receipt_route_crosses_generation_gate_without_canonical_effec
             "goal_id": "GOAL-CLI-GENERATION",
             "task_id": "PRODUCE-SUBMIT",
             "actor": "WEB_CHATGPT",
-            "actor_role": "ORCHESTRATOR",
+            # This denial probe has no source-edit facts to ingest. Avoid
+            # capturing the unrelated checkout/test-output dirty inventory.
+            "actor_role": "READ_ONLY_REVIEWER",
             "receipt_type": "CONSTRUCTION",
             "outcome": {"result": "PASS", "resulting_state": {"status": "TEST"}},
         }
@@ -331,7 +371,9 @@ def test_every_cli_receipt_route_crosses_generation_gate_without_canonical_effec
         assert main(["produce-receipt", "--task-result", str(task_path),
                      "--output", str(output_path), "--repo-root", str(ROOT),
                      "--submit"]) == 2
-        body = json.loads(capsys.readouterr().out)["gateway"]
+        produced = json.loads(capsys.readouterr().out)
+        assert "gateway" in produced, produced
+        body = produced["gateway"]
 
     assert body["ingestion_status"] == "REJECTED"
     assert body["reason_code"] == "CLI_RUNTIME_GENERATION_MISMATCH"

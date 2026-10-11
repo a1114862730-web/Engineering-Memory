@@ -1,0 +1,80 @@
+{
+  "schema": "EMH_P6_B1_W1_W2_TAXONOMY_FORWARD_AMENDMENT_V1",
+  "issued_by": "PROJECT_OWNER",
+  "status": "AUTHORITATIVE_FOR_P6_B1_TAXONOMY_ONLY",
+  "owner_ruling_receipt": "EFR-B23E46E1A37D8028211BD59C0296A05E",
+  "effective_phase": "P6-B1",
+  "source_head": "6561110e863d60bdf373bd530f8803401128f2a2",
+  "precedence": "FORWARD_ONLY_AFTER_C4_AND_B0_CLOSEOUT",
+  "historical_C4_overlay": {
+    "file": "c4_operator_adjudication_overlay.json",
+    "sha256": "60B9461E171C34AA6A1E139600B264DC7BE3DC80B575F726865D1F341E726420",
+    "historically_valid": true,
+    "reopened": false,
+    "taxonomy_target": {
+      "production": 29,
+      "bootstrap": 1,
+      "reserved_denied": 2,
+      "enum_members": 32,
+      "anti_intent_runtime_members": 0
+    }
+  },
+  "historical_B0_C4_plus_owner_migration_target": {
+    "production": 30,
+    "bootstrap": 1,
+    "reserved_denied": 2,
+    "enum_members": 33,
+    "anti_intent_runtime_members": 0
+  },
+  "forward_P6_B1_target": {
+    "production": 32,
+    "bootstrap": 1,
+    "reserved_denied": 2,
+    "enum_members": 35,
+    "anti_intent_runtime_members": 0
+  },
+  "allowed_delta": {
+    "added_members": [
+      "W2_ACCEPTED_CONTROL_ESTABLISH",
+      "W2_ACCEPTED_CONTROL_REFRESH"
+    ],
+    "removed_members": [],
+    "renamed_members": [],
+    "other_taxonomy_expansion": false
+  },
+  "base_head_runtime_members_in_declaration_order": [
+    "CONTROL_RECORD_INITIAL_ESTABLISH",
+    "V1_TO_V2_GUARD_ESTABLISH",
+    "V2_MIGRATION_INTENT_OPEN",
+    "V2_MIGRATION_INTENT_COMMIT_TO_V3",
+    "V2_ROLLOUT_PREPARE",
+    "V2_ROLLOUT_WRITER_SUPPRESSION",
+    "V2_WRITER_CHECKPOINT",
+    "V2_ROLLOUT_COLD_RECOVERED",
+    "V2_ROLLOUT_TASK_MIGRATED",
+    "V2_ROLLOUT_ACTIVATE",
+    "V2_ROLLOUT_FIRST_WRITE_ADMISSION",
+    "V2_FIRST_WRITE_ATTEMPT_BIND",
+    "V2_ROLLOUT_CONTAIN",
+    "V2_CONTROL_RECOVERY",
+    "V2_ROLLOUT_LAUNCH_READY",
+    "V2_LEGACY_MODE_PUBLISH",
+    "V2_CONTROL_RECOVERY_REQUIRED",
+    "V2_CONTROLLER_STORE_FLATTEN_BIND",
+    "V2_NONROLLOUT_LAUNCH_COMPLETE",
+    "V2_WRITER_SUPPRESSION_PUBLISH",
+    "V2_TASK_FLATTEN_BIND",
+    "V2_TASK_FLATTEN_RELEASE",
+    "V2_TASK_FLATTEN_RECOVERY",
+    "V2_GUARD_MODE_UPDATE",
+    "V2_TRANSFER_REQUEST",
+    "V2_TRANSFER_SELECT",
+    "V2_TRANSFER_RESUME",
+    "V2_TRANSFER_ABORT",
+    "V2_TRANSFER_UNINSTALL",
+    "V2_TRANSFER_STOP",
+    "V2_APPLICATION_SELECT",
+    "V2_ROLLBACK_PREPARE",
+    "V2_ROLLBACK_EXECUTE"
+  ]
+}

@@ -1222,3 +1222,31 @@ def test_real_startup_action_failure_retry(tmp_path):
             time.sleep(.1)
         scheduler.delete(name, identity)
         assert scheduler.observe(name) is None
+
+@pytest.mark.parametrize('body_error', [KeyError('SystemRoot'), RuntimeError('PRODUCT_BODY_FAILURE')])
+def test_dependency_guard_preserves_caller_exception(tmp_path, monkeypatch, body_error):
+    import win32file
+    closed=[]
+    class Handle:
+        def Close(self):closed.append(True)
+    monkeypatch.setattr(windows,'path_guard',lambda p:nullcontext())
+    monkeypatch.setattr(windows,'assert_regular',lambda p:None)
+    monkeypatch.setattr(windows,'assert_acl',lambda *a,**k:None)
+    monkeypatch.setattr(win32file,'CreateFile',lambda *a:Handle())
+    with pytest.raises(type(body_error)) as caught:
+        with windows.dependency_file_guard(tmp_path/'dependency.exe'):
+            raise body_error
+    assert caught.value is body_error
+    assert closed==[True]
+
+
+def test_dependency_guard_own_setup_error_remains_guard_failure(tmp_path, monkeypatch):
+    import win32file
+    error=OSError('isolated open failure')
+    monkeypatch.setattr(windows,'path_guard',lambda p:nullcontext())
+    def fail(*args):raise error
+    monkeypatch.setattr(win32file,'CreateFile',fail)
+    with pytest.raises(windows.WindowsInstallationError,match='DEPENDENCY_FILE_GUARD_UNAVAILABLE') as caught:
+        with windows.dependency_file_guard(tmp_path/'dependency.exe'):
+            pytest.fail('guard admitted after failed setup')
+    assert caught.value.__cause__ is error

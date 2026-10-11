@@ -1,0 +1,23 @@
+{
+  "schema": "EMH_ROLLOUT_SUCCESS_FINALIZATION_TAXONOMY_FORWARD_AMENDMENT_V1",
+  "authority_receipt": "EFR-CD90F8335A874B0929F9E68F802A8175",
+  "predecessor": {
+    "file": "selected_artifact_recovery_taxonomy_forward_amendment.json",
+    "sha256": "1ed8ee73d8acc11ccc15e60bc5221083662b636e84e98cf94c138d8feb6c46e6",
+    "historical_pass_reopened": false
+  },
+  "forward_delta": {
+    "added_members": [
+      "V2_ROLLOUT_SUCCESS_FINALIZE"
+    ],
+    "removed_members": [],
+    "renamed_members": []
+  },
+  "forward_target": {
+    "production": 36,
+    "bootstrap": 1,
+    "reserved_denied": 2,
+    "enum_members": 39,
+    "anti_intent_runtime_members": 0
+  }
+}

@@ -1,0 +1,140 @@
+{
+ "C1_no_implementation_dependent_skip": {
+  "forbids": [
+   "pytest.skip",
+   "pytest.mark.skipif on implementation facts",
+   "try/except ImportError guards that downgrade the assertion",
+   "hasattr probes that silently turn an assertion into a no-op"
+  ],
+  "rule": "no test may be skipped, xfailed or conditionally deselected because of the implementation under test; a test that cannot run is a FAIL"
+ },
+ "C2_expected_authority_from_frozen_artifact": {
+  "forbids": [
+   "_source_classes()",
+   "_WRITE_INTENT_POLICY lookups",
+   "any candidate-side classifier",
+   "set intersection used as an equality check"
+  ],
+  "rule": "expected authority must be read from the frozen C4 lockfile cells, never computed by candidate helpers",
+  "source": "out/c4_lockfile.json runtime_intent_contract + out/c4_branch_spec.json rows"
+ },
+ "C3_per_branch_exact_target": {
+  "rule": "each branch asserts its own exact (intent, source_class, target_class) triple; never an `in`/subset/intersection check against a set of acceptable targets"
+ },
+ "C4_validation_layer_attribution": {
+  "required_fields": [
+   "pre_state_valid",
+   "proposal_valid",
+   "expected_decision_layer",
+   "expected_reason",
+   "observed_decision_layer",
+   "observed_reason"
+  ],
+  "rule": "a refused write must name which layer refused it and why, so a rejection can never be attributed to the wrong gate"
+ },
+ "applies_to": "PHASE B construction of the C4 branch authority",
+ "artifact": "EMH_C4_TEST_CONTRACT_V1",
+ "frozen_expectations_source": {
+  "branch_spec": "out/c4_branch_spec.json",
+  "lockfile": "out/c4_lockfile.json",
+  "row_count": 76
+ },
+ "required_regressions": [
+  {
+   "detail": "rollout stages activation_pending / rollback_pre_write / rollback_post_write each produce V2_ROLLOUT -> V2_ROLLOUT through V2_CONTROLLER_STORE_FLATTEN_BIND",
+   "id": "R-4049-STAGES"
+  },
+  {
+   "detail": "start/intent at 4049 derives V2_LEGACY_PENDING -> V2_RECOVERY",
+   "id": "R-4049-START"
+  },
+  {
+   "detail": "transfer/{intent,selected} at 4049 derive V2_LEGACY_PENDING -> V2_RECOVERY",
+   "id": "R-4049-TRANSFER"
+  },
+  {
+   "detail": "a rollout stage outside the three frozen stages is refused at 4024-4026 before any save",
+   "id": "R-4049-WRONG-STAGE"
+  },
+  {
+   "detail": "re-entering the flatten arm with guard.operation already bound must not be treated as a fresh bind",
+   "id": "R-4049-OPERATION-ALREADY-BOUND"
+  },
+  {
+   "detail": "all 12 rows of the 4057 matrix reproduce their exact target; the LEGACY_ACTIVE non-rollout rows must be V2_RECOVERY -> V2_LEGACY_ACTIVE, never V2_RECOVERY -> V2_RECOVERY",
+   "id": "R-4057-ALL-12"
+  },
+  {
+   "detail": "all 4108 rows reproduce their exact target and the rollout stage mapping (V2_WRITABLE -> waiting_g3, LEGACY_ACTIVE -> legacy_ready)",
+   "id": "R-4108-ALL"
+  },
+  {
+   "detail": "the 4149 write keeps intent V2_TRANSFER_RESUME, retains pending and binds current to the authoritative pending target",
+   "id": "R-4149-TRANSFER-INTENT"
+  },
+  {
+   "detail": "a start pending is refused by 4140 before the lock",
+   "id": "R-4149-START-DENIED"
+  },
+  {
+   "detail": "a rollout pending is refused by 4140 before the lock",
+   "id": "R-4149-ROLLOUT-DENIED"
+  },
+  {
+   "detail": "4140 admits kind == transfer only; the frozen stage for this branch is intent -> selected",
+   "id": "R-4149-WRONG-STAGE"
+  },
+  {
+   "detail": "recover_control exposes exactly four branches (3012 rollout/non-rollout, 3023 rollout/non-rollout) with their exact targets",
+   "id": "R-3012-3023-FOUR-BRANCHES"
+  },
+  {
+   "detail": "every window group in lockfile.window_coverage has at least one row and each row reproduces its exact (source -> target)",
+   "id": "R-4156-EVERY-WINDOW"
+  },
+  {
+   "detail": "release_floor advances from authoritative.pending.target.release_order only",
+   "id": "R-FLOOR-EXACT-BINDING"
+  },
+  {
+   "detail": "str, bool and None (and float) floor operands are refused",
+   "id": "R-FLOOR-TYPES"
+  },
+  {
+   "detail": "a floor lower than the authoritative pending target release_order is refused",
+   "id": "R-FLOOR-LOWER"
+  },
+  {
+   "detail": "a floor equal to the target release_order is refused",
+   "id": "R-FLOOR-EQUAL"
+  },
+  {
+   "detail": "a floor above the target release_order is refused",
+   "id": "R-FLOOR-ABOVE"
+  },
+  {
+   "detail": "intent=\"V2_TRANSFER_RESUME\" (a raw string) is rejected: the WriteIntent member is mandatory",
+   "id": "R-WRITEINTENT-RAW-STRING"
+  },
+  {
+   "detail": "array deltas keep leaf identity per index; an equal-length array is compared element by element",
+   "id": "R-ARRAY-DELTA-PER-INDEX"
+  },
+  {
+   "detail": "an array length change is reported as a node-level delta, never smeared across indices",
+   "id": "R-ARRAY-LENGTH-CHANGE"
+  },
+  {
+   "detail": "bootstrap CONTROL_RECORD_INITIAL_ESTABLISH cannot mint a generation; the F9 generation fuse is retained and ABSENT -> V2 stays denied",
+   "id": "R-BOOTSTRAP-F9"
+  },
+  {
+   "detail": "cell authority must be decided on the exact (intent, source_class, target_class) triple, never on the (intent, source_class) pair: a pair whose frozen ALLOW cells carry a different target is PAIR_ALLOW_TARGET_MISMATCH and is NOT FROZEN_C3_ALLOW",
+   "id": "R-CELL-AUTHORITY-IS-TRIPLE"
+  },
+  {
+   "detail": "write_shape (frozen witness anchor, writer, mutated field set) must be reported separately from cell authority; a frozen-ALLOW triple may still be DIFFERS_FROM_WITNESS (e.g. the 4057 LEGACY_ACTIVE rollout release of guard/operation, the 3012 anchor, the 3712 completion) and a non-ALLOW triple may still match the witness shape",
+   "id": "R-WRITE-SHAPE-IS-A-SECOND-AXIS"
+  }
+ ]
+}

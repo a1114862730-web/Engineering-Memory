@@ -7,6 +7,7 @@ cannot be decoded, normalized, or base64-expanded before storage.
 
 import hashlib
 import json
+import mmap
 import os
 import tempfile
 import unittest
@@ -62,7 +63,7 @@ class _StatWithoutIdentity:
 
 
 class _MutatingReadHandle:
-    """Mutate an unread part of a file after the first successful read."""
+    """Mutate a file after the first successful read."""
 
     def __init__(self, handle, mutate):
         self._handle = handle
@@ -635,41 +636,194 @@ class TestEvidenceStoreFileIntake(unittest.TestCase):
                 self.assertFalse(self._object_dir(digest).exists())
                 self._assert_no_temporary_objects()
 
-    def test_source_mutation_during_stream_is_rejected_without_object(self):
+    def test_source_mutations_at_read_boundary_are_rejected_without_object(self):
+        # The injected handle deliberately omits the Windows share guard. The
+        # writer runs synchronously after the first read, without sleeps or a
+        # scheduler race, so the byte/path recheck is independently tested.
         raw = b"0123456789abcdef"
-        source = self.sources / "mutated-during-stream.bin"
+        mutations = {
+            # Change the already-read prefix so the second pass must differ,
+            # even when the physical metadata is restored below.
+            "same-size": lambda source: source.write_bytes(b"Z123456789abcdef"),
+            "truncate-rewrite": lambda source: source.write_bytes(b"short"),
+            "replace-by-rename": lambda source: os.replace(
+                self._replacement_file(source), source),
+            "delete-recreate": self._delete_and_recreate_source,
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                source = self.sources / (label + ".bin")
+                source.write_bytes(raw)
+                digest = _sha256(raw)
+                before = source.stat()
+                reached = {"read": False, "write_attempted": False,
+                           "mutated": False}
+
+                def at_first_read(path):
+                    handle = open(path, "rb", buffering=0)
+                    reached["read"] = True
+                    def run_writer():
+                        reached["write_attempted"] = True
+                        mutate(source)
+                        if label == "same-size":
+                            os.utime(source, ns=(before.st_atime_ns,
+                                                 before.st_mtime_ns))
+                        reached["mutated"] = True
+                    return _MutatingReadHandle(handle, run_writer)
+
+                with mock.patch("ingestion.evidence_store._CHUNK_BYTES", 4), \
+                     mock.patch("ingestion.evidence_store._open_source_for_ingest",
+                                side_effect=at_first_read, create=True), \
+                     mock.patch.object(self.store, "_publish_stage",
+                                       wraps=self.store._publish_stage) as publish:
+                    with self.assertRaises(EvidenceError) as rejected:
+                        self.store.store_file(
+                            source, expected_sha256=digest,
+                            metadata=_metadata(label + ".bin"),
+                            stored_at=STORED_AT)
+
+                self.assertEqual(str(rejected.exception),
+                                 "SOURCE_CHANGED_DURING_INGEST")
+                publish.assert_not_called()
+                self.assertTrue(reached["read"])
+                self.assertTrue(reached["write_attempted"])
+                if label in ("same-size", "truncate-rewrite") or os.name != "nt":
+                    self.assertTrue(reached["mutated"])
+                else:
+                    # Windows denies rename/unlink against the still-open
+                    # handle; refusal is required even when the attack fails.
+                    self.assertFalse(reached["mutated"])
+                if label == "same-size":
+                    after = source.stat()
+                    for field in ("st_size", "st_mtime_ns", "st_dev", "st_ino"):
+                        self.assertEqual(getattr(after, field),
+                                         getattr(before, field), field)
+                    self.assertEqual(source.read_bytes(), b"Z123456789abcdef")
+                self.assertFalse(self._object_dir(digest).exists())
+                changed = {"same-size": b"Z123456789abcdef",
+                           "truncate-rewrite": b"short",
+                           "replace-by-rename": b"replacement object",
+                           "delete-recreate": b"new object"}[label]
+                self.assertFalse(self._object_dir(_sha256(changed)).exists())
+                self._assert_no_temporary_objects()
+
+    def test_unread_tail_with_same_metadata_rejects_exact_digest_without_publish(self):
+        # As in the read-boundary test, bypass only the Windows sharing guard.
+        # Both passes see the changed, previously unread tail; preserve actual
+        # metadata with os.utime so only the expected content digest rejects it.
+        raw = b"0123456789abcdef"
+        changed = b"0123456789abcdeZ"
+        source = self.sources / "unread-stable.bin"
         source.write_bytes(raw)
-        digest = _sha256(raw)
-        real_open = open
-        wrapped = {"done": False}
+        before = source.stat()
+        expected = _sha256(raw)
+        observed = _sha256(changed)
+        reached = {"mutated": False}
 
-        def mutate_unread_tail():
-            with real_open(source, "r+b") as fh:
-                fh.seek(-1, os.SEEK_END)
-                fh.write(b"Z")
-                fh.flush()
-                os.fsync(fh.fileno())
+        def at_first_read(path):
+            handle = open(path, "rb", buffering=0)
 
-        def controlled_open(path, mode="r", *args, **kwargs):
-            handle = real_open(path, mode, *args, **kwargs)
-            if (not wrapped["done"] and mode == "rb"
-                    and os.path.normcase(os.fspath(path))
-                    == os.path.normcase(str(source))):
-                wrapped["done"] = True
-                return _MutatingReadHandle(handle, mutate_unread_tail)
-            return handle
+            def mutate():
+                source.write_bytes(changed)
+                os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+                reached["mutated"] = True
+
+            return _MutatingReadHandle(handle, mutate)
 
         with mock.patch("ingestion.evidence_store._CHUNK_BYTES", 4), \
-             mock.patch("ingestion.evidence_store.open",
-                        side_effect=controlled_open, create=True):
+             mock.patch("ingestion.evidence_store._open_source_for_ingest",
+                        side_effect=at_first_read), \
+             mock.patch.object(self.store, "_publish_stage",
+                               wraps=self.store._publish_stage) as publish:
+            with self.assertRaises(EvidenceError) as rejected:
+                self.store.store_file(
+                    source, expected_sha256=expected,
+                    metadata=_metadata("unread-stable.bin"), stored_at=STORED_AT)
+
+        self.assertTrue(reached["mutated"])
+        after = source.stat()
+        for field in ("st_size", "st_mtime_ns", "st_dev", "st_ino"):
+            self.assertEqual(getattr(after, field), getattr(before, field), field)
+        self.assertEqual(source.read_bytes(), changed)
+        self.assertEqual(str(rejected.exception),
+                         "EXPECTED_SHA256_MISMATCH: expected=%s observed=%s" %
+                         (expected, observed))
+        publish.assert_not_called()
+        self.assertFalse(self._object_dir(expected).exists())
+        self.assertFalse(self._object_dir(observed).exists())
+        self._assert_no_temporary_objects()
+
+    def _replacement_file(self, source):
+        replacement = source.with_suffix(".replacement")
+        replacement.write_bytes(b"replacement object")
+        return replacement
+
+    @staticmethod
+    def _delete_and_recreate_source(source):
+        source.unlink()
+        source.write_bytes(b"new object")
+
+    def test_path_rebinding_before_open_is_rejected(self):
+        for label in ("replace-by-rename", "delete-recreate"):
+            with self.subTest(label=label):
+                source = self.sources / ("before-open-" + label + ".bin")
+                raw = b"source version A"
+                source.write_bytes(raw)
+                digest = _sha256(raw)
+                from ingestion import evidence_store
+                real_open_source = evidence_store._open_source_for_ingest
+                called = {"done": False}
+
+                def rebind_then_open(path):
+                    called["done"] = True
+                    if label == "replace-by-rename":
+                        os.replace(self._replacement_file(source), source)
+                    else:
+                        self._delete_and_recreate_source(source)
+                    return real_open_source(path)
+
+                with mock.patch("ingestion.evidence_store._open_source_for_ingest",
+                                side_effect=rebind_then_open):
+                    with self.assertRaisesRegex(
+                            EvidenceError, "SOURCE_CHANGED_DURING_INGEST"):
+                        self.store.store_file(
+                            source, expected_sha256=digest,
+                            metadata=_metadata(source.name), stored_at=STORED_AT)
+                self.assertTrue(called["done"])
+                self.assertFalse(self._object_dir(digest).exists())
+                self._assert_no_temporary_objects()
+
+    @unittest.skipUnless(os.name == "nt", "Windows mandatory sharing contract")
+    def test_existing_writer_blocks_source_admission(self):
+        source = self.sources / "held-writer.bin"
+        raw = b"stable bytes"
+        source.write_bytes(raw)
+        digest = _sha256(raw)
+        with open(source, "r+b"):
             with self.assertRaises(EvidenceError):
                 self.store.store_file(
-                    source,
-                    expected_sha256=digest,
-                    metadata=_metadata("mutated-during-stream.bin"),
-                    stored_at=STORED_AT,
-                )
+                    source, expected_sha256=digest,
+                    metadata=_metadata("held-writer.bin"),
+                    stored_at=STORED_AT)
+        self.assertFalse(self._object_dir(digest).exists())
+        self._assert_no_temporary_objects()
 
+    @unittest.skipUnless(os.name == "nt", "Windows mandatory sharing contract")
+    def test_existing_writable_mapping_blocks_source_admission(self):
+        source = self.sources / "held-mapping.bin"
+        raw = b"mapping source bytes"
+        source.write_bytes(raw)
+        digest = _sha256(raw)
+        with open(source, "r+b") as writer:
+            view = mmap.mmap(writer.fileno(), 0, access=mmap.ACCESS_WRITE)
+        try:
+            with self.assertRaises(EvidenceError):
+                self.store.store_file(
+                    source, expected_sha256=digest,
+                    metadata=_metadata("held-mapping.bin"),
+                    stored_at=STORED_AT)
+        finally:
+            view.close()
         self.assertFalse(self._object_dir(digest).exists())
         self._assert_no_temporary_objects()
 

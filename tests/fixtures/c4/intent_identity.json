@@ -1,0 +1,103 @@
+{
+ "added_intents": [
+  "V2_CONTROLLER_STORE_FLATTEN_BIND",
+  "V2_NONROLLOUT_LAUNCH_COMPLETE"
+ ],
+ "baseline_rollout_phase_sites": {
+  "2200": "recover-cold -> V2_ROLLOUT_COLD_RECOVERED",
+  "2245": "migrate-controller-task -> V2_ROLLOUT_TASK_MIGRATED",
+  "2279": "activate -> V2_ROLLOUT_ACTIVATE",
+  "2296": "admit-first-write -> V2_ROLLOUT_FIRST_WRITE_ADMISSION",
+  "2302": "contain -> V2_ROLLOUT_CONTAIN",
+  "divergence": "D7-C3-ROLLOUT-PHASE-LABELS"
+ },
+ "candidate_save_line": {
+  "3012": 3605,
+  "3023": 3616,
+  "3691": 4284,
+  "3712": 4316,
+  "4049": 4653,
+  "4057": 4661,
+  "4108": 4712,
+  "4149": 4753,
+  "4156": 4760
+ },
+ "candidate_side_current_intent": {
+  "3012": "WriteIntent.V2_CONTROL_RECOVERY",
+  "3023": "WriteIntent.V2_CONTROL_RECOVERY",
+  "3691": "WriteIntent.V2_TRANSFER_RESUME",
+  "3712": "WriteIntent.V2_TRANSFER_RESUME",
+  "4049": "WriteIntent.V2_ROLLOUT_ACTIVATE",
+  "4057": "WriteIntent.V2_LEGACY_MODE_PUBLISH",
+  "4108": "WriteIntent.V2_ROLLOUT_LAUNCH_READY",
+  "4149": "WriteIntent.V2_ROLLOUT_TASK_SELECT",
+  "4156": "WriteIntent.V2_CONTROL_RECOVERY_REQUIRED"
+ },
+ "removed_intents": [
+  "V2_ROLLOUT_TASK_SELECT"
+ ],
+ "site_to_intent": {
+  "3012": "V2_CONTROL_RECOVERY",
+  "3023": "V2_CONTROL_RECOVERY",
+  "3691": "V2_TRANSFER_RESUME",
+  "3712": "V2_TRANSFER_RESUME",
+  "4049": "V2_CONTROLLER_STORE_FLATTEN_BIND",
+  "4057": "V2_LEGACY_MODE_PUBLISH",
+  "4108": {
+   "non_rollout": "V2_NONROLLOUT_LAUNCH_COMPLETE",
+   "rollout": "V2_ROLLOUT_LAUNCH_READY"
+  },
+  "4149": "V2_TRANSFER_RESUME",
+  "4156": "V2_CONTROL_RECOVERY_REQUIRED"
+ },
+ "v2_rollout_activate_note": {
+  "divergence": "the task text asserts 2873; the activate-phase save is 2856 and 2873 is admit-first-write. The literal activation intent is at candidate 4653 (baseline 4049). See D6-ROLLOUT-ACTIVATE-ANCHOR.",
+  "dynamic_save_sites": {
+   "2777": {
+    "intent": "V2_ROLLOUT_COLD_RECOVERED",
+    "phase": "recover-cold",
+    "phase_guard_line": 2759
+   },
+   "2822": {
+    "intent": "V2_ROLLOUT_TASK_MIGRATED",
+    "phase": "migrate-controller-task",
+    "phase_guard_line": 2781
+   },
+   "2856": {
+    "intent": "V2_ROLLOUT_ACTIVATE",
+    "phase": "activate",
+    "phase_guard_line": 2824
+   },
+   "2873": {
+    "intent": "V2_ROLLOUT_FIRST_WRITE_ADMISSION",
+    "phase": "admit-first-write",
+    "phase_guard_line": 2857
+   },
+   "2879": {
+    "intent": "V2_ROLLOUT_CONTAIN",
+    "phase": "contain",
+    "phase_guard_line": 2875
+   }
+  },
+  "literal_save_intents": [
+   4653
+  ],
+  "phase_guard_evidence": {
+   "2777": "if phase == \"recover-cold\": (candidate 2759)",
+   "2822": "if phase == \"migrate-controller-task\": (candidate 2781)",
+   "2856": "if phase == \"activate\": (candidate 2824)",
+   "2873": "elif phase == \"admit-first-write\": (candidate 2857)",
+   "2879": "elif phase == \"contain\": (candidate 2875)"
+  }
+ },
+ "zero_caller_check": {
+  "callers_after_correction": 0,
+  "candidate_literal_save_sites_before_correction": [
+   4753
+  ],
+  "enum_membership_after_correction": 0,
+  "evidence": "candidate.py 4753 manager.save(fresh, intent=WriteIntent.V2_ROLLOUT_TASK_SELECT) is the only save site; the C4 freeze re-identifies it as V2_TRANSFER_RESUME",
+  "intent": "V2_ROLLOUT_TASK_SELECT",
+  "policy_consumers_after_correction": 0
+ }
+}

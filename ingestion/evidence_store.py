@@ -16,6 +16,7 @@ authorized contracts (for example BinaryEvidenceFileIntake and
 EMH_EVIDENCE_SET_V1).
 """
 from datetime import datetime, timezone
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -114,6 +115,45 @@ def _lstat_path(path, *, kind, missing_ok=False):
             or not expected(value.st_mode)):
         raise EvidenceError("%s must not be a symlink or reparse point" % kind)
     return value
+
+
+def _open_source_for_ingest(path):
+    """Hold a Windows read handle that excludes writers and path replacement.
+
+    The Windows reference runtime must prove that the source cannot change
+    between the handle identity check and publication. Python's ordinary
+    ``open`` shares write access, so metadata checks alone cannot make
+    that claim for a same-size write with an unchanged timestamp.
+    """
+    if os.name != "nt":
+        # Other platforms have not passed the native product capability gate.
+        # Retain their existing behavior without claiming a mandatory lease.
+        return open(path, "rb")
+
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.HANDLE)
+    create_file.restype = wintypes.HANDLE
+    handle = create_file(os.fsdecode(path), 0x80000000, 0x00000001,
+                         None, 3, 0, None)  # GENERIC_READ, SHARE_READ, OPEN_EXISTING
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+        raise
+    try:
+        return os.fdopen(fd, "rb", buffering=0)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _read_stable_regular_file(path, *, kind, collect=False,
@@ -301,32 +341,49 @@ class EvidenceStore:
                 "source must be a non-symlink regular file") from exc
 
         stage = self._new_stage()
+        source_guard = ExitStack()
         size = 0
         digest = hashlib.sha256()
         try:
             staged_source = os.path.join(stage, "source.bin")
             try:
-                with open(source_path, "rb") as source_fh:
-                    opened = os.fstat(source_fh.fileno())
-                    if (not stat.S_ISREG(opened.st_mode)
-                            or _is_reparse_point(opened)
-                            or not _same_source_state(before_path, opened)):
-                        raise EvidenceError("SOURCE_CHANGED_DURING_INGEST")
-                    with open(staged_source, "xb") as target_fh:
-                        while True:
-                            chunk = source_fh.read(_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            digest.update(chunk)
-                            target_fh.write(chunk)
-                            size += len(chunk)
-                        target_fh.flush()
-                        os.fsync(target_fh.fileno())
-                    after_handle = os.fstat(source_fh.fileno())
+                source_fh = source_guard.enter_context(
+                    _open_source_for_ingest(source_path))
+                opened = os.fstat(source_fh.fileno())
+                if (not stat.S_ISREG(opened.st_mode)
+                        or _is_reparse_point(opened)
+                        or not _same_source_state(before_path, opened)):
+                    raise EvidenceError("SOURCE_CHANGED_DURING_INGEST")
+                with open(staged_source, "xb") as target_fh:
+                    while True:
+                        chunk = source_fh.read(_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        target_fh.write(chunk)
+                        size += len(chunk)
+                    target_fh.flush()
+                    os.fsync(target_fh.fileno())
+                # A second read catches changes that reached this handle on
+                # platforms without mandatory sharing exclusion.
+                # The source guard stays held through final publication.
+                source_fh.seek(0)
+                reread_hash = hashlib.sha256()
+                reread_size = 0
+                while True:
+                    chunk = source_fh.read(_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    reread_hash.update(chunk)
+                    reread_size += len(chunk)
+                if (reread_size != size
+                        or reread_hash.digest() != digest.digest()):
+                    raise EvidenceError("SOURCE_CHANGED_DURING_INGEST")
+                after_handle = os.fstat(source_fh.fileno())
             except EvidenceError:
                 raise
             except OSError as exc:
-                raise EvidenceError("source streaming ingest failed: %s" % exc) from exc
+                raise EvidenceError("SOURCE_CHANGED_DURING_INGEST") from exc
 
             try:
                 after_path = _lstat_path(source_path, kind="source file")
@@ -367,8 +424,11 @@ class EvidenceStore:
                 stage, content_hash, size, normalized_metadata,
                 strict_metadata)
         finally:
-            if os.path.isdir(stage):
-                shutil.rmtree(stage)
+            try:
+                source_guard.close()
+            finally:
+                if os.path.isdir(stage):
+                    shutil.rmtree(stage)
 
     # ---- strict object verification ----
     def verify_object(self, content_hash, *, expected_size=None):

@@ -280,10 +280,12 @@ def _probe_private_runtime(pythonw, install_root):
 
 
 def _selected_action(roots, action):
-    from .installation import Installation, InstallationError
+    from .installation import Installation, InstallationError, require_no_migration_intent
     manager = Installation()
     try:
         record = manager.read()
+        if action != "status":
+            require_no_migration_intent(record)
         if not record or not record["current"]:
             raise InstallationError("INSTALLATION_SELECTION_REQUIRED")
         if record["current"]["roots"] != roots.as_dict():

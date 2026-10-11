@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
 from console_runtime import artifact_verification as artifact
+from console_runtime import generation_convergence as generations
 from console_runtime import windows_installation as windows
 
 
@@ -138,6 +139,46 @@ def test_byte_recomputation_does_not_trust_manifest_agreement():
         artifact.verify_application_identity(manifest,lambda name:b'forged',required=True)
 
 
+def test_generation_contract_is_bound_to_recomputed_application_bytes(tmp_path):
+    payload = {
+        "python.exe": b"synthetic", "pythonw.exe": b"synthetic",
+        "console/emh.py": b"entry",
+        "console/console_runtime/gateway_lifecycle.py": b"gateway-lifecycle",
+        "console/console_runtime/installation.py": b"installation",
+        "console/console_runtime/server.py": b"server",
+        "console/console_runtime/resident.py": b"resident",
+        "console/console_runtime/tunnel_resident.py": b"tunnel",
+    }
+    files = [{"path": name, "size": len(raw), "sha256": artifact.digest_bytes(raw)}
+             for name, raw in sorted(payload.items())]
+    application_paths = sorted(payload)
+    identity = artifact.application_identity(files)
+    source = {"repository": "Engineering-Memory", "commit": "a" * 40,
+              "tree": "b" * 40}
+    contract = generations.build_artifact_contract(
+        source=source, files=files, application_identity=identity)
+    manifest = {"runtime_manifest_version": "EMH_PRIVATE_RUNTIME_MATERIALIZED_V1",
+        "source": source, "files": files, "application_paths": application_paths,
+        "application_identity": identity, "production_generation_contract": contract}
+    raw = json.dumps(manifest, sort_keys=True).encode()
+    archive = tmp_path / "generation.zip"
+    with zipfile.ZipFile(archive, "w") as packed:
+        for name, content in payload.items():
+            packed.writestr(name, content)
+        packed.writestr("runtime-manifest.json", raw)
+    verified = artifact.verify_archive(
+        archive, archive_sha256=artifact.digest_file(archive),
+        manifest_sha256=artifact.digest_bytes(raw), require_application_identity=True)
+    with zipfile.ZipFile(archive) as packed:
+        assert artifact.verify_generation_contract(
+            verified, packed.read, require_v2=True) == contract
+        forged = dict(verified)
+        forged["application_identity"] = dict(verified["application_identity"])
+        forged["application_identity"]["subtree_sha256"] = "f" * 64
+        with pytest.raises(artifact.ArtifactVerificationError):
+            artifact.verify_generation_contract(forged, packed.read, require_v2=True)
+
+
 def test_baseline_v1_reader_accepts_extended_shape_without_claiming_new_check(tmp_path):
     import subprocess,types
     baseline='29f97c0a6677c3b6afd47310638b357b0b3903c3'
@@ -185,7 +226,9 @@ def test_external_anchor_not_self_report(tiny_artifact):
 @pytest.mark.skipif(os.name != "nt", reason="real Windows ACL and path handles")
 def test_protected_materialization_and_launch_revalidation(tiny_artifact):
     archive, digest, manifest_digest = tiny_artifact
-    root = Path.home() / (".emh-r6-disposable-" + uuid.uuid4().hex)
+    task_root = Path(os.environ["EMH_SC_TEST_ROOT"]).resolve(strict=True)
+    with windows.path_guard(task_root):
+        root = task_root / "ctl" / ("v-" + uuid.uuid4().hex)
     windows.protect_new_directory(root)
     try:
         target = artifact.materialize(archive, archive_sha256=digest,
@@ -198,7 +241,8 @@ def test_protected_materialization_and_launch_revalidation(tiny_artifact):
         with windows.path_guard(target), pytest.raises(artifact.ArtifactVerificationError, match="MEMBER_CHANGED"):
             artifact.verify_directory(target, manifest_sha256=manifest_digest)
     finally:
-        assert root.parent == Path.home() and root.name.startswith(".emh-r6-disposable-")
+        assert root.resolve(strict=True).parent == task_root / "ctl"
+        assert root.name.startswith("v-")
         windows.assert_regular(root)
         shutil.rmtree(root)
 
@@ -219,7 +263,9 @@ def test_broad_modify_acl_rejected(tmp_path):
 
 @pytest.mark.skipif(os.name != "nt", reason="real Windows replacement and reparse guards")
 def test_ancestor_replacement_and_reparse_are_rejected():
-    root = Path.home() / (".emh-r6-disposable-" + uuid.uuid4().hex)
+    task_root = Path(os.environ["EMH_SC_TEST_ROOT"]).resolve(strict=True)
+    with windows.path_guard(task_root):
+        root = task_root / "ctl" / ("v-" + uuid.uuid4().hex)
     windows.protect_new_directory(root)
     parent, leaf, link = root / "parent", root / "parent" / "leaf", root / "link"
     try:
@@ -233,7 +279,8 @@ def test_ancestor_replacement_and_reparse_are_rejected():
             with windows.path_guard(link):
                 pass
     finally:
-        assert root.parent == Path.home() and root.name.startswith(".emh-r6-disposable-")
+        assert root.resolve(strict=True).parent == task_root / "ctl"
+        assert root.name.startswith("v-")
         if link.is_symlink():
             link.unlink()
         windows.assert_regular(root)

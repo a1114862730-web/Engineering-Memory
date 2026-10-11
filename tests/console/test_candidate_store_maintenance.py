@@ -10,13 +10,17 @@ import tarfile
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_candidate_store_write_fence import plant_control  # noqa: E402  C2A helper
+
 
 def test_m7_real_b9c_private_runtime_roundtrip(tmp_path, monkeypatch):
     import shutil
     import uuid
     from contextlib import contextmanager
     from console_runtime import installation as install
-    from test_candidate_store_write_fence import make_control, writable, create
+    from test_candidate_store_write_fence import (make_control, writable, create,
+                                                  plant_control)
     from console_runtime.candidate_store import CandidateStore
     archive = os.environ.get("EMH_M7_B9C_ARCHIVE")
     if not archive:
@@ -208,32 +212,50 @@ def test_durable_flatten_crash_recovery(tmp_path, monkeypatch, stage, expected):
     from types import SimpleNamespace
     from console_runtime import installation as install
     from test_candidate_store_write_fence import make_control
+    from test_c2b_write_intent_regressions import _post_bind_flatten_state
     manager, path, _ = make_control(tmp_path, monkeypatch)
-    record = manager.establish_guard()
-    record["pending"] = {"id": "f" * 32, "kind": "stop", "before": record["current"],
-        "target": record["current"], "stage": "intent", "retirement": {}}
-    manager.save(record)
+    manager.establish_guard()
     raw = b'{"candidate_id":"B"}\n{"candidate_id":"A"}\n'
-    if stage == "equal_digest":
-        raw = maintenance.flatten_bytes(raw)
     path.write_bytes(raw)
+    # `flatten_selected` opens with `block_writes()`, whose publish is the FIRST write of the
+    # transaction and is lawful only from a non-recovery state -- the frozen table gives
+    # V2_WRITER_SUPPRESSION_PUBLISH no source class in V2_RECOVERY.  The fixture therefore
+    # performs that real write first, then plants the POST-BIND state on top of it, which is
+    # exactly what the product holds at the crash point.
+    #
+    # C2B note: this suite's subject is the CANDIDATE STORE's durable flatten and its crash
+    # recovery, not the write-intent transition that produces the crash point.  Under C2B
+    # that transition is DENIED from a bound state (a second bind must fail closed), so the
+    # crash-point image is planted at the reader boundary instead of re-driven through
+    # `flatten_selected`.  The fact that the REAL bind produces exactly this image is pinned
+    # separately, in test_c2b_write_intent_regressions.py.
+    manager.block_writes()
+    record = manager.read()
+    if stage == "equal_digest":
+        # The store already holds the flattened payload, so the committed effect is
+        # EFFECT_ALREADY_SATISFIED and the crash must be classified as such.
+        raw = maintenance.flatten_bytes(raw)
+        path.write_bytes(raw)
+    pending, binding = _post_bind_flatten_state(manager, path)
+    record["pending"] = pending
+    record["guard"]["operation"] = binding
+    record["guard"]["revision"] += 1
+    plant_control(manager, record)
     monkeypatch.setattr(manager, "_retained_owner", lambda *args: None)
     monkeypatch.setattr(manager, "observe_v2", lambda _: {"status": "INSTALLED_STOPPED"})
-    class Crash(BaseException):
-        pass
-    original = maintenance.replace_flattened
-    def interrupted(path, **kwargs):
-        # Actual persisted and reread operation, before any replacement syscall.
-        operation = manager.read()["guard"]["operation"]
-        assert operation == kwargs["operation"]
-        if stage in ("after_replace", "unknown"):
-            original(path, **kwargs)
+    if stage in ("after_replace", "unknown"):
+        # The crash point is AFTER the store replacement, so the fixture performs the real
+        # one -- through the real function, holding the real store lock -- and then either
+        # leaves the committed bytes or corrupts them.
+        class _Held:
+            held = True
+            data_dir = str(path.parent / (".%s.lock" % path.name))
+        with manager.locked():
+            maintenance.replace_flattened(path,
+                before=binding["before"], payload=maintenance.flatten_bytes(raw),
+                operation=binding, retained_lock=_Held())
         if stage == "unknown":
             path.write_bytes(b'unexpected bytes')
-        raise Crash(stage)
-    monkeypatch.setattr(maintenance, "replace_flattened", interrupted)
-    with pytest.raises(Crash):
-        manager.flatten_selected(runtime_owner=object(), controller_identity={})
     recovered = install.Installation(manager.root, scheduler=SimpleNamespace(observe=lambda _: {
         "identity": record["current"]["task_identity"], "enabled": False, "instances": [], "state": 3}))
     monkeypatch.setattr(install.windows, "listener_pids", lambda _: [])

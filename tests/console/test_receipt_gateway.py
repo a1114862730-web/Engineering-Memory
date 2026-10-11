@@ -1619,6 +1619,93 @@ def test_goal_closeout_machine_commit_closes_goal_tree(receipt_world):
     assert history["result"]["root_lifecycle"] == "CLOSED"
 
 
+def test_goal_lifecycle_correction_requires_high_local_review(receipt_world):
+    gateway = receipt_world["gateway"]
+    goal_id = "GOAL-HIGH-CORRECTION-TEST"
+    navigation = make_receipt(gateway)
+    navigation.update({
+        "goal_id": goal_id, "task_id": "GLC-NAVIGATION",
+        "receipt_type": "MAINLINE_NAVIGATION", "decisions": [],
+        "outcome": {"result": "PASS", "resulting_state": {
+            "active_goal": goal_id, "lane_state": "ACTIONABLE",
+            "current_phase": "GLC-TEST", "latest_decision": "GLC test",
+            "next_action": "REVIEW", "blockers": [],
+        }},
+    })
+    assert gateway.submit_engineering_receipt(navigation)["candidate_status"] \
+        == "APPROVED"
+    closeout = make_receipt(gateway)
+    closeout.update({"goal_id": goal_id, "task_id": "GLC-CLOSE",
+                     "receipt_type": "GOAL_CLOSEOUT", "decisions": []})
+    closed = gateway.submit_engineering_receipt(closeout)
+    assert closed["candidate_status"] == "APPROVED"
+    target_candidate = gateway.write_loop.store.get(closed["candidate_id"])
+    correction = make_receipt(gateway)
+    correction.update({
+        "goal_id": goal_id, "task_id": "GLC-CORRECT",
+        "receipt_type": "POLICY_RECONCILIATION",
+        "extensions": {"goal_lifecycle_correction": {
+            "schema": "EMH_GOAL_LIFECYCLE_CORRECTION_V1",
+            "action": "INVALIDATE_ERRONEOUS_CLOSEOUT",
+            "target": {
+                "receipt_id": closed["receipt_id"],
+                "candidate_id": closed["candidate_id"],
+                "canonical_revision": target_candidate["canonical_refs"][
+                    "canonical_revision"],
+            },
+            "expected_state_before": "CLOSED", "resulting_state": "ACTIVE",
+        }},
+    })
+    staged = gateway.submit_engineering_receipt(correction)
+    assert staged["ingestion_status"] == "REVIEW_REQUIRED"
+    assert staged["canonical_effect"] == "NONE_PENDING_HUMAN_REVIEW"
+    assert staged["approval_policy"]["authority_impact"] == "HIGH"
+    candidate = gateway.write_loop.store.get(staged["candidate_id"])
+    assert candidate["status"] == "READY_FOR_REVIEW"
+    assert candidate["normalize_params"]["authority_level"] == \
+        "AUTHORITATIVE_RULING"
+    refused = gateway.memory_work(action="approve", request={
+        "project_id": "project:sandbox-alpha",
+        "candidate_id": staged["candidate_id"],
+    })
+    assert refused["status"] == "REQUIRE_CONFIRMATION"
+    assert gateway.write_loop.store.get(staged["candidate_id"])["status"] == \
+        "READY_FOR_REVIEW"
+    # Simulate the existing local digest-confirmed Console approval boundary.
+    approved = gateway.write_loop.approve(
+        staged["candidate_id"],
+        candidate_digest_confirm=candidate["candidate_digest"],
+        review_packet_digest_confirm=candidate["review_packet_digest"],
+        approved_by="LOCAL_HUMAN_TEST")
+    assert approved["status"] == "APPROVED"
+    assert gateway.goal_projection._forest(
+        "project:sandbox-alpha")["nodes"][goal_id]["lifecycle_status"] \
+        == "ACTIVE"
+    reopened = project_from_gateway(
+        gateway, recall={}, project_id="project:sandbox-alpha",
+        canonical_revision=approved["canonical_refs"]["canonical_revision"])
+    assert reopened["projection"]["active_goal"]["value"] == goal_id
+    later = make_receipt(gateway)
+    later.update({"goal_id": goal_id, "task_id": "GLC-RECLOSE",
+                  "receipt_type": "GOAL_CLOSEOUT", "decisions": []})
+    assert gateway.submit_engineering_receipt(later)["candidate_status"] \
+        == "APPROVED"
+    stale = make_receipt(gateway)
+    stale.update({"goal_id": goal_id, "task_id": "GLC-STALE",
+                  "receipt_type": "POLICY_RECONCILIATION",
+                  "extensions": correction["extensions"]})
+    rejected = gateway.submit_engineering_receipt(stale)
+    assert rejected["ingestion_status"] == "REJECTED"
+    assert rejected["reason_code"] == "TARGET_NOT_CURRENT_EFFECTIVE_CLOSEOUT"
+    assert rejected["candidate_id"] is None
+    closed_again = project_from_gateway(
+        gateway, recall={}, project_id="project:sandbox-alpha",
+        canonical_revision=rejected["canonical_revision"])
+    assert closed_again["projection"]["active_goal"]["value"] != goal_id
+    assert closed_again["projection"]["inert_navigation"][0]["reason_code"] \
+        == "NAVIGATION_INERT:GOAL_EFFECTIVELY_CLOSED"
+
+
 def test_live_receipt_chain_closeout_cuts_off_current_context_goal(receipt_world):
     gateway = receipt_world["gateway"]
     goal_a = "GOAL-CURRENT-CONTEXT-A"

@@ -92,6 +92,24 @@ def _requires_cli_generation_admission(args):
     return False
 
 
+def _migration_read_only_cli(args):
+    """Closed installed-CLI read surface while a V3 migration intent is active."""
+    if args.command in ("status", "projects", "rooms", "bootstrap", "search",
+                        "context", "validate-receipt"):
+        return True
+    if args.command == "candidate":
+        return args.candidate_action in ("list", "show")
+    if args.command == "actor":
+        return args.actor_action in ("list", "show")
+    if args.command == "project":
+        return args.project_action == "list-actors"
+    if args.command == "transport-principal":
+        return args.transport_principal_action in ("list", "inspect")
+    if args.command == "local-connector":
+        return args.local_connector_action == "status"
+    return False
+
+
 def _require_cli_generation_admission():
     from console_runtime import generation_convergence as generations
     from console_runtime import installation
@@ -228,7 +246,10 @@ def cmd_setup_run(args):
             roots, project_id=args.project_id, working_dir=args.working_dir,
             actor_id=args.actor_id, actor_role=args.actor_role,
             credential=credential,
-            installation_control_root=args.installation_control_root)
+            installation_control_root=args.installation_control_root,
+            write_admission=({"operation_id": args.write_operation_id,
+                              "expected_control_sha256": args.expected_control_sha256}
+                             if args.write_operation_id or args.expected_control_sha256 else None))
         exit_code = 0
     except SetupProductError as exc:
         exit_code = exc.exit_code
@@ -1007,6 +1028,8 @@ def build_parser():
         "run", help="单一路径初始化/续跑并验证 EMH Ready")
     setup_run.add_argument("--state-root", required=True)
     setup_run.add_argument("--installation-control-root", default=None)
+    setup_run.add_argument("--write-operation-id", default=None)
+    setup_run.add_argument("--expected-control-sha256", default=None)
     setup_run.add_argument("--install-root", default=None)
     setup_run.add_argument("--resource-root", default=None)
     setup_run.add_argument("--data-root", default=None)
@@ -1305,9 +1328,11 @@ def main(argv=None):
         "EMH_DISCOVERY_LOCATOR")}
     try:
         if args.command not in ("setup", "preflight", "discover", "gateway-lifecycle"):
-            from console_runtime.installation import selected_cli_routes, InstallationError
+            from console_runtime.installation import (
+                selected_cli_routes, selected_cli_migration_mode, InstallationError)
             try:
-                _SELECTED_ROOT_ROUTES = selected_cli_routes(Path(__file__).resolve().parents[1])
+                with selected_cli_migration_mode(_migration_read_only_cli(args)):
+                    _SELECTED_ROOT_ROUTES = selected_cli_routes(Path(__file__).resolve().parents[1])
             except InstallationError as exc:
                 print(json.dumps({"status": "BLOCKED", "reason_code": exc.code}))
                 return 2

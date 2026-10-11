@@ -128,6 +128,19 @@ def _validate_manifest(manifest: dict) -> None:
         raise DistributionBuildError("unsupported runtime manifest version")
     if manifest.get("profile") != "WINDOWS_X64_CP311_PRIVATE_RUNTIME":
         raise DistributionBuildError("wrong platform input")
+    generation = manifest.get("generation_contract")
+    if (not isinstance(generation, dict) or set(generation) != {
+            "artifact_contract", "recovery_protocol", "state_compatibility"}
+            or generation["artifact_contract"]
+            != generation_convergence.ARTIFACT_CONTRACT_VERSION
+            or generation["recovery_protocol"]
+            != generation_convergence.recovery_protocol_contract()):
+        raise DistributionBuildError("generation contract input invalid")
+    try:
+        generation_convergence.validate_state_compatibility(
+            generation["state_compatibility"])
+    except generation_convergence.GenerationConvergenceError as exc:
+        raise DistributionBuildError(exc.code) from exc
     seen = set()
     for section in ("application_files", "schemas"):
         entries = manifest.get(section)
@@ -801,7 +814,9 @@ def build_runtime_artifact(*, source_root, expected_commit, expected_tree,
             runtime_manifest["production_generation_contract"] = \
                 generation_convergence.build_artifact_contract(
                     source=source, files=runtime_manifest["files"],
-                    application_identity=runtime_manifest["application_identity"])
+                    application_identity=runtime_manifest["application_identity"],
+                    state_compatibility=manifest["generation_contract"][
+                        "state_compatibility"])
         except generation_convergence.GenerationConvergenceError as exc:
             raise DistributionBuildError(exc.code) from exc
         runtime_manifest_bytes = _json_bytes(runtime_manifest)

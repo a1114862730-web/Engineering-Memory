@@ -362,11 +362,14 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                external_dependencies=None, external_dependency_root=None,
                expected_generation=None, selected_runtime_root=None,
                carrier_manifest_sha256=None, bundled_cloudflared=None,
-               doctor=False):
+               doctor=False, installation_control_root=None):
     if not PROFILE_PATTERN.fullmatch(profile or ""):
         raise RuntimeError("tunnel profile is invalid")
     if not CREDENTIAL_TARGET_PATTERN.fullmatch(actor_credential_target or ""):
         raise RuntimeError("actor credential target is invalid")
+    from .same_selection_recovery import admit_entry
+    permit = admit_entry("tunnel", control_root=installation_control_root,
+        run_root=run_dir, selected_runtime_root=selected_runtime_root)
     _validate_carrier_generation(expected_generation, selected_runtime_root)
     # Metadata equality is not runtime identity: prove the actual materialized
     # carrier bytes before any dependency execution, child spawn or MATCH
@@ -401,6 +404,8 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
         with guarded_external_dependencies(
                 dependencies,
                 dependency_root=external_dependency_root):
+            if permit:
+                permit.check()
             actor_credential = read_generic_credential(actor_credential_target)
             environment = os.environ.copy()
             environment.pop("CONTROL_PLANE_API_KEY", None)
@@ -441,12 +446,14 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                 else:
                     # Bind before spawn so there is no CreateProcess-to-Assign race.
                     # The child inherits job membership, but never the job handle.
-                    _bind_current_process_to_kill_on_close_job()
-                    process = subprocess.Popen(
-                        command,
-                        env=environment, stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        creationflags=flags, close_fds=True)
+                    from contextlib import nullcontext
+                    with permit.guarded() if permit else nullcontext():
+                        _bind_current_process_to_kill_on_close_job()
+                        process = subprocess.Popen(
+                            command,
+                            env=environment, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=flags, close_fds=True)
                     # Observe the accepted child incarnation from the OS; neither
                     # pid nor path is ever trusted from the caller.  Publication
                     # happens only after a complete identity is observed.
@@ -485,7 +492,9 @@ def main(argv=None):
     parser.add_argument("--actor-credential-target",
                         default=DEFAULT_ACTOR_CREDENTIAL_TARGET)
     parser.add_argument("--run-dir", required=True)
+    parser.add_argument("--installation-control-root", default=None)
     parser.add_argument("--selected-runtime-root", required=True)
+    parser.add_argument("--control-root", required=True)
     parser.add_argument("--expected-generation", required=True)
     parser.add_argument("--carrier-manifest-sha256", required=True)
     parser.add_argument("--bundled-cloudflared", required=True,
@@ -496,6 +505,17 @@ def main(argv=None):
     parser.add_argument("--doctor", action="store_true")
     args = parser.parse_args(argv)
     try:
+        from .windows_installation import ensure_cache_context, path_guard
+        from .installation import read_record, require_no_migration_intent, RECORD, _roots
+        control = Path(args.control_root)
+        with path_guard(control):
+            record = require_no_migration_intent(read_record(control / RECORD))
+            selected = record and record.get("current")
+            if (not selected or _path_key(_roots(selected).install_root) !=
+                    _path_key(args.selected_runtime_root)
+                    or selected["artifact"]["manifest_sha256"] != args.carrier_manifest_sha256):
+                raise RuntimeError("TUNNEL_SELECTED_CONTROL_MISMATCH")
+            ensure_cache_context(control_root=control)
         dependencies = [json.loads(item) for item in args.external_dependency]
         bundled_cloudflared = json.loads(args.bundled_cloudflared)
         code = run_tunnel(args.tunnel_client, args.profile,
@@ -507,6 +527,7 @@ def main(argv=None):
                           selected_runtime_root=args.selected_runtime_root,
                           carrier_manifest_sha256=args.carrier_manifest_sha256,
                           bundled_cloudflared=bundled_cloudflared,
+                          installation_control_root=args.installation_control_root,
                           doctor=args.doctor)
     except Exception as exc:
         _log(args.run_dir, "FAILED", error_code=type(exc).__name__)

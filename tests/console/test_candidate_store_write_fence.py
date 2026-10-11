@@ -35,9 +35,42 @@ def make_control(tmp_path, monkeypatch):
     monkeypatch.setattr(install.windows, "current_sid", lambda: "synthetic-owner")
     monkeypatch.setattr(install.windows, "path_guard", lambda path: nullcontext())
     monkeypatch.setenv("EMH_CONTROL_ROOT", str(root))
-    install.atomic_record(root / install.RECORD, record)
     manager = install.Installation(root, scheduler=object())
+    # C2A: the control record is only persisted by its sole sanctioned writer,
+    # which asserts that this execution context owns the installation lock.
+    with manager.locked():
+        manager.save(record, intent=install.WriteIntent.CONTROL_RECORD_INITIAL_ESTABLISH)
     return manager, run / "candidates.jsonl", record
+
+
+def plant_control(manager, record, *, intent=None, **kwargs):
+    """Plant a control-record IMAGE for setup.
+
+    C2B note: these suites need control records in states that no single product
+    transition produces (an arbitrary guard mode, a frozen revision, a synthetic
+    pending).  Routing such a plant through the sanctioned writer is impossible by
+    design now that the writer enforces transition authority -- and it was always the
+    wrong seam, because these tests then exercise the CANDIDATE STORE, not the writer.
+
+    So the default plants the image directly.  That is not a weakened contract:
+
+    * the C2A capability is untouched -- this helper never obtains, forges or
+      monkeypatches it, and `atomic_record` still refuses a direct authoritative write
+      (the frozen C2A suite proves it);
+    * a caller that DOES want the sanctioned writer passes `intent=...`, and the write
+      then goes through `save()` with all of C2B's authority checks intact.
+
+    Writer-level behaviour is covered by the C2A suite, the C2B policy/attack suites and
+    the real-CLI migration suite.
+    """
+    if intent is not None:
+        with manager.locked():
+            return manager.save(record, intent=intent, **kwargs)
+    manager.root.mkdir(parents=True, exist_ok=True)
+    body = json.dumps(record, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8") + b"\n"
+    (manager.root / install.RECORD).write_bytes(body)
+    return record
 
 
 @pytest.fixture
@@ -46,9 +79,15 @@ def control(tmp_path, monkeypatch):
 
 
 def writable(manager):
+    """A V2 record in V2_WRITABLE, for suites whose SUBJECT is the Candidate Store.
+
+    C2B: `establish_guard()` is a real product transition and still runs through the
+    sanctioned writer; the mode override on top of it is a synthetic setup state that no
+    single transition produces, so the resulting image is planted (see plant_control).
+    """
     record = manager.establish_guard()
     record["guard"]["mode"] = "V2_WRITABLE"
-    manager.save(record)
+    plant_control(manager, record)
     return record
 
 
@@ -67,7 +106,8 @@ def open_first_write(manager, path, fingerprint="f" * 64):
         "retirement": {"first_write": {"rollout_operation_id": "e" * 32,
             "expected_request_fingerprint": fingerprint, "bound_attempt_id": None,
             "receipt_id": None, "before_store_token": install.first_write_token(path)}}}
-    manager.save(record)
+    # C2B: a synthetic rollout state that no single transition produces -- image plant.
+    plant_control(manager, record)
     return record
 
 
@@ -433,7 +473,10 @@ def test_blocked_modes_deny_before_data_io(control, monkeypatch, mode):
     create(module.CandidateStore(path))
     before = path.read_bytes()
     record["guard"]["mode"] = mode
-    manager.save(record)
+    # C2B: this parametrisation walks the record into three modes, only one of which a single
+    # product transition produces from here -- so the fixture plants the image rather than
+    # asking the writer to authorize a transition the product does not have.
+    plant_control(manager, record)
     store = module.CandidateStore(path)
     monkeypatch.setattr(store, "_load", lambda: pytest.fail("load before precheck"))
     with pytest.raises(install.InstallationError, match="PRODUCTION_WRITE_BLOCKED"):
@@ -478,7 +521,8 @@ def test_block_after_precheck_prevents_recovery_compaction_and_business(control,
     record = manager.read()
     record["guard"]["mode"] = "WRITE_BLOCKED"
     record["guard"]["revision"] += 1
-    manager.save(record)
+    # C2B: fenced-record setup for the concurrency probe -- image plant.
+    plant_control(manager, record)
     proceed.set()
     thread.join(5)
     assert not thread.is_alive()
@@ -500,8 +544,8 @@ def test_admitted_writer_drains_only_after_same_lock_released(control, monkeypat
         old_truncate()
     monkeypatch.setattr(store, "_truncate_partial_tail", pause_after_admission)
     save = manager.save
-    def publish(record):
-        save(record)
+    def publish(record, **kwargs):
+        save(record, **kwargs)
         published.set()
     monkeypatch.setattr(manager, "save", publish)
     def writer():

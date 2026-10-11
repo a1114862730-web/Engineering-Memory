@@ -21,6 +21,8 @@ from .actor_project_bindings import ActorProjectBindings
 from .actor_registry import ActorRegistry, ENABLED
 from .contracts import receipt_candidate_type, receipt_semantic_profile
 from .goal_ledger import GoalLedgerStore
+from .goal_projection import (CorrectionTargetError, canonical_sequences,
+                             correction_token, validate_correction_target)
 from .handoff_snapshot import HandoffSnapshotStore
 from .projects import (SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
                        SUBMISSION_SCOPE_PROJECT, SUBMISSION_SCOPES,
@@ -261,6 +263,61 @@ class ReceiptGateway:
             }
         return result
 
+    def _check_receipt_semantics(self, receipt, *, transport, transport_actor):
+        self._validate_registered_actor(receipt)
+        self._validate_transport_actor(transport_actor, transport)
+        return self._validate_observation(receipt)
+
+    def preflight(self, raw_receipt, *, transport_actor, project_roots=(), working_dir=None):
+        """Effect-free current semantic checks. No authentication or permission is issued."""
+        from ingestion.sensitivity import classify_structured_source, SEMANTIC_INVALID_INPUT
+        receipt, digest = normalize_receipt(raw_receipt)
+        self._check_receipt_semantics(receipt, transport="MCP", transport_actor=transport_actor)
+        if transport_actor is None:
+            raise ReceiptValidationError("ACTOR_CREDENTIAL_REQUIRED", "sender identity is required")
+        if "producer_operation" in (receipt.get("extensions") or {}):
+            from .submission_identity import operation_is_internal
+            if not operation_is_internal(receipt):
+                raise ReceiptValidationError("PRODUCER_OPERATION_MACHINE_OWNED", "internal operation required")
+        payload = canonical_json(receipt).encode("utf-8")
+        if len(payload) > 256 * 1024:
+            raise ReceiptValidationError("RECEIPT_TOO_LARGE", "request exceeds limit")
+        profile, known = receipt_semantic_profile(receipt["receipt_type"])
+        if not known:
+            raise ReceiptValidationError("RECEIPT_TYPE_UNKNOWN", "unknown semantic profile")
+        structured = classify_structured_source(receipt, project_roots=list(project_roots))
+        textual = classify_source_content(payload.decode("utf-8"), project_roots=list(project_roots))
+        if any(value["decision"] in (SEMANTIC_SECRET_BLOCKED, SEMANTIC_INVALID_INPUT)
+               for value in (structured, textual)):
+            raise ReceiptValidationError("SECRET_BLOCKED", "semantic preflight refused")
+        project, _, scope, before, _, _ = self._resolve_binding(receipt["project_id"], SUBMISSION_SCOPE_PROJECT)
+        if not self.actor_project_bindings.check(transport_actor, project["project_id"]):
+            raise ReceiptValidationError("ACTOR_NOT_BOUND", "sender is not bound to project")
+        if receipt["baseline"].get("revision") not in (None, before["revision"]):
+            raise ReceiptValidationError("BASELINE_REVISION_CONFLICT", "baseline changed")
+        if correction_token(receipt) is not None:
+            self._validate_correction_target(receipt)
+        git = self._verify_git(receipt, project["project_id"], working_dir=working_dir)
+        if git["status"] not in ("VERIFIED", "NOT_APPLICABLE"):
+            raise ReceiptValidationError("GIT_EVIDENCE_CONFLICT", "Git evidence is incomplete or conflicting")
+        policy = self._bind_policy_actor(self.policy.evaluate("receipt.submit", scope=scope), transport_actor)
+        if policy["decision"] != "ALLOW":
+            raise ReceiptValidationError("POLICY_" + policy["decision"], "submission policy refused")
+        approval = self._bind_policy_actor(self.policy.evaluate(
+            "candidate.approve", scope={"authority_scope": scope["authority_scope"]},
+            authority_impact="HIGH" if correction_token(receipt) else "ROUTINE",
+            evidence_complete=True), transport_actor)
+        if approval["decision"] != "ALLOW":
+            raise ReceiptValidationError("POLICY_" + approval["decision"], "promotion policy requires review")
+        return {"status": "RECEIPT_PREFLIGHT_PASS", "rule_version": "EMH_RECEIPT_SEMANTIC_PREFLIGHT_V1",
+            "receipt_id": receipt["receipt_id"], "receipt_digest": digest,
+            "request_fingerprint": hashlib.sha256(payload).hexdigest(), "request_bytes": len(payload),
+            "canonical_revision": before["revision"], "transport_actor": transport_actor,
+            "candidate_type": profile.candidate_type, "git_status": git["status"],
+            "sensitivity_classification": structured["classification"],
+            "mutation_performed": False, "authority_issued": False,
+            "network_authentication_verified": False}
+
     def _submit(self, raw_receipt, *, transport="MCP",
                 submission_scope=SUBMISSION_SCOPE_PROJECT,
                 transport_actor=None, working_dir=None,
@@ -286,7 +343,8 @@ class ReceiptGateway:
                     "console/console_runtime/receipt_producer.py":
                         receipt_producer.__file__,
                 },
-                require_cli_launcher=str(transport).upper() == "CLI")
+                require_cli_launcher=str(transport).upper() == "CLI",
+                request_preflight=True)
         except InstallationError as exc:
             body = self._base(
                 transport_status=TRANSPORT_OK,
@@ -337,9 +395,8 @@ class ReceiptGateway:
                 if not operation_is_internal(receipt):
                     raise ReceiptValidationError("PRODUCER_OPERATION_MACHINE_OWNED",
                         "operation identity is issued only by the Producer")
-            self._validate_registered_actor(receipt)
-            self._validate_transport_actor(transport_actor, transport)
-            observation = self._validate_observation(receipt)
+            observation = self._check_receipt_semantics(
+                receipt, transport=transport, transport_actor=transport_actor)
         except ReceiptValidationError as exc:
             body = self._base(
                 receipt=receipt, digest=digest,
@@ -474,6 +531,15 @@ class ReceiptGateway:
             }
             return body
 
+        if correction_token(receipt) is not None:
+            try:
+                self._validate_correction_target(receipt)
+            except (ReceiptValidationError, CorrectionTargetError) as exc:
+                return self._audited_no_write(
+                    receipt, digest, project, scope, before,
+                    INGESTION_REJECTED, exc.code, transport,
+                    transport_actor=transport_actor)
+
         stage_started = time.perf_counter()
         if telemetry is not None:
             telemetry["_active_detail"] = ("git_validation_ms", stage_started)
@@ -546,6 +612,8 @@ class ReceiptGateway:
                 project_id=receipt["project_id"],
                 source_revision=receipt["receipt_id"],
                 source_filename=receipt["receipt_id"] + ".json",
+                authority_level=("AUTHORITATIVE_RULING"
+                                 if correction_token(receipt) else None),
                 note="ENGINEERING_FACT_RECEIPT_V1",
                 observed_at=(None if observation is None else
                              observation["observed_at"]),
@@ -595,7 +663,8 @@ class ReceiptGateway:
                     self.policy.evaluate(
                         "candidate.approve",
                         scope={"authority_scope": scope["authority_scope"]},
-                        authority_impact="ROUTINE",
+                        authority_impact=("HIGH" if correction_token(receipt)
+                                          else "ROUTINE"),
                         evidence_complete=git_verification.get("status") in (
                             "VERIFIED", "NOT_APPLICABLE")),
                     transport_actor)
@@ -1069,6 +1138,14 @@ class ReceiptGateway:
     def _candidate_type(receipt):
         return receipt_candidate_type(receipt)
 
+    def _validate_correction_target(self, receipt):
+        """Refuse a correction unless its exact target is the live closeout."""
+        records = self.goal_ledger.receipt_inputs(receipt["project_id"])
+        validate_correction_target(
+            receipt,
+            [(item["receipt"], item["candidate"]) for item in records],
+            canonical_sequences(self.data_dir))
+
     def _validate_registered_actor(self, receipt):
         partner = self.actor_registry.show(receipt.get("actor"))
         if partner["onboarding_status"] != ENABLED:
@@ -1218,6 +1295,9 @@ class ReceiptGateway:
                 receipt["outcome"].get("resulting_state")),
             "git_verification_status=%s" % git_verification["status"],
         ]
+        if correction_token(receipt) is not None:
+            head.append("goal_lifecycle_correction=%s" % canonical_json(
+                correction_token(receipt)))
         observation = (receipt.get("extensions") or {}).get("observation")
         if observation is not None:
             head.extend([
