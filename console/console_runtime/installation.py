@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from functools import wraps
 import argparse
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -841,9 +842,39 @@ def atomic_record(path, body, *, control_write_capability=None, record_root=None
             temporary.unlink()
 
 
+def _open_record_for_read(path):
+    """Repeat only a bounded read-open denied by Windows file sharing.
+
+    The CRT reports sharing/deletion races as EACCES without a Win32 code.
+    Persistent denial remains an error; no permission or state is changed.
+    A successful open owns one snapshot, even if a later publisher replaces it.
+    """
+    path = Path(path).absolute()
+    first = None
+    deadline = None
+    for attempt in range(9):
+        if first is not None and time.monotonic() >= deadline:
+            raise first
+        try:
+            return path.open('rb')
+        except PermissionError as exc:
+            native = getattr(exc, 'winerror', None)
+            retryable = (native in (5, 32, 33) if native is not None
+                         else exc.errno == errno.EACCES)
+            if os.name != 'nt' or not retryable:
+                raise
+            if first is None:
+                first, deadline = exc, time.monotonic() + 1.0
+            remaining = deadline - time.monotonic()
+            if attempt == 8 or remaining <= 0:
+                raise first
+            time.sleep(min(.025 * (2 ** attempt), .2, remaining))
+    raise first
+
+
 def read_record(path):
     try:
-        with Path(path).open('rb') as handle:
+        with _open_record_for_read(path) as handle:
             raw = handle.read(MAX_CONTROL_RECORD_BYTES + 1)
     except FileNotFoundError:
         return None
