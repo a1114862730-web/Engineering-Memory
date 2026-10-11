@@ -373,7 +373,9 @@ def test_tools_list_makes_contract_first_and_receipt_first_discoverable(
         assert set(contract_schema["properties"]["section"]["enum"]) == \
             set(WRITE_CONTRACT_SECTIONS)
         receipt_schema = tools["emh_submit_engineering_receipt"].inputSchema
-        assert set(receipt_schema["properties"]) == {"receipt"}
+        assert set(receipt_schema["properties"]) == {"receipt", "status_only"}
+        assert receipt_schema["properties"]["status_only"]["default"] is False
+        assert receipt_schema["properties"]["status_only"]["type"] == "boolean"
         assert "submission_scope" not in receipt_schema["properties"]
         assert "room_id" not in receipt_schema["properties"]
 

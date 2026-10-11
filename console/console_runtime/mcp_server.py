@@ -1637,6 +1637,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode,
         root_routes=root_routes, read_only=True)
     execution = _GatewayExecution()
+    from .receipt_delivery import ReceiptDelivery
+    receipt_delivery = ReceiptDelivery()
     runtime_diagnostics = McpRuntimeDiagnostics(projection_restore_enabled)
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -1910,7 +1912,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "requires no project or chat context."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
-    @execution.run()
+    @execution.run(read=True)
     def emh_write_contract(
             ctx: Context,
             section: WriteContractSection = "INDEX") -> dict[str, Any]:
@@ -1919,7 +1921,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             body = _observe_tool_call(
                 "emh_write_contract",
                 lambda: _stamp_transport_actor(
-                    gateway.write_contract(section), actor_id))
+                    read_gateway.write_contract(section), actor_id))
         except GatewayError as exc:
             body = _access_failure(exc)
         return _bounded_write_contract_result(
@@ -1960,14 +1962,29 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                       "MANUAL mode retains the review boundary."),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
-    @execution.run()
+    @execution.run(read=lambda values: values.get("status_only") is True)
     def emh_submit_engineering_receipt(receipt: dict,
-                                       ctx: Context) -> dict[str, Any]:
-        return authenticated_call(
+                                       ctx: Context,
+                                       status_only: bool = False) -> dict[str, Any]:
+        if status_only:
+            def confirmed(actor):
+                result = receipt_delivery.query(read_gateway, receipt, actor)
+                unresolved = result.get("result_state") in ("UNKNOWN", "UNRESOLVED", "PROCESSING", "CONFIRMING")
+                return {"receipt_result_query_version": "EMH_RECEIPT_RESULT_QUERY_V1",
+                        "query_status": "PENDING" if unresolved else "RESOLVED",
+                        "result": result}
+            return authenticated_call(
+                "emh_submit_engineering_receipt", ctx,
+                confirmed,
+                read=True)
+        result = authenticated_call(
             "emh_submit_engineering_receipt", ctx,
-            lambda actor: submit_receipt_input(
-                gateway, receipt, transport="MCP", transport_actor=actor),
+            lambda actor: receipt_delivery.invoke(receipt, actor, lambda: submit_receipt_input(
+                gateway, receipt, transport="MCP", transport_actor=actor)),
             production_write=True, setup_receipt=True)
+        actor = (result.get("actor") or {}).get("actor_id") if isinstance(result, dict) else None
+        receipt_delivery.remember(receipt, actor, result)
+        return result
 
     @mcp.tool(
         name="emh_relation_work", structured_output=True,

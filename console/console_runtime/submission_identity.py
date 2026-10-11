@@ -221,7 +221,7 @@ def _recover(gateway, identity, fingerprint, *, initializing=False):
     return matches[0] if matches else None
 
 
-def _proof(gateway, receipt, candidate):
+def _proof(gateway, receipt, candidate, *, result_query=False):
     # A ledger row is only a locator. Bind it to the validated original envelope
     # before consulting commit evidence; prepared bytes alone are not a commit.
     ingestion_id = _ingestion_id(candidate)
@@ -248,12 +248,18 @@ def _proof(gateway, receipt, candidate):
         if {ev["payload"]["entity_id"] for ev in events} != expected:
             return None
     _normalized, digest = normalize_receipt(receipt)
-    result = gateway.receipts._base(
+    # Result queries use only the pure formatter, never initialize the writer.
+    if result_query:
+        from .receipt_gateway import ReceiptGateway
+        format_result = ReceiptGateway._base
+    else:
+        format_result = gateway.receipts._base
+    result = format_result(
         receipt=receipt, digest=digest, project={"project_id": receipt["project_id"]},
         room={"room_id": candidate["room_id"]}, candidate=candidate,
         canonical_revision=checkpoint["canonical_revision"], transport_status="OK",
-        ingestion_status="ACCEPTED", reason_code="IDEMPOTENT_REPLAY",
-        idempotent_replay=True, canonical_effect="EXISTING_CANONICAL")
+        ingestion_status="ACCEPTED", reason_code=("COMMITTED_RESULT_CONFIRMED" if result_query else "IDEMPOTENT_REPLAY"),
+        idempotent_replay=not result_query, canonical_effect="EXISTING_CANONICAL")
     result['candidate_created'] = False
     return result
 

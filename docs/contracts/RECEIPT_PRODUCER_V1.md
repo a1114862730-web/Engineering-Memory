@@ -98,6 +98,25 @@ tools/produce_emh_receipt.ps1 `
 
 ## Authenticated MCP operation retry
 
+### Read-only result query (preferred after a lost response)
+
+The existing `emh_submit_engineering_receipt` tool accepts `status_only=true`
+with the unchanged original `receipt` argument. This capability is explicitly
+advertised as `EMH_RECEIPT_RESULT_QUERY_V1` in the live Producer contract. It is
+an authenticated, current-project-membership-checked read, not a retry. It uses
+the separate read lane and preserves the original Actor/Project/key/payload
+binding. Full Receipts use their validated exact identity; keyed Producer
+requests use the existing operation identity and payload fingerprint.
+
+The live server may return its bounded retained actual response, including an
+explicit rejection. After expiry or restart, a committed answer requires the
+existing verified Receipt/envelope, Candidate, ingestion report and Journal
+checkpoint evidence. The result is `COMMITTED_RESULT_CONFIRMED`, not a replay.
+An unavailable ledger is not initialized; a missing request, damaged evidence
+or a lost rejection reply with no retained result is not invented as success or
+zero effect. The existing same-key retry contract below is unchanged, but the
+connector's automatic confirmation never invokes that mutation-capable retry.
+
 `submission_key` is optional and is supported only on authenticated MCP Producer
 input. Create and persist a non-secret identifier before the first attempt (8–128
 ASCII letters/digits with `.`, `_`, `:`, or `-` separators), then resend the same

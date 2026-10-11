@@ -4,7 +4,7 @@
 
 The Generic Local STDIO Connector is a transport-only adapter from a local
 STDIO MCP client to the existing authenticated Streamable HTTP EMH Gateway.
-It does not define EMH tools, interpret tool arguments, authenticate Actors,
+It does not define EMH tools, interpret arbitrary tool arguments, authenticate Actors,
 grant Project membership, submit Receipts outside the existing Gateway, or
 write Canonical state.
 
@@ -104,8 +104,9 @@ protocol versions need not be equal. `tools/list` is obtained dynamically from
 the Gateway, including pagination. No EMH tool is declared manually by the
 connector.
 
-`tools/call` is forwarded without connector-owned input-schema or business
-interpretation. A legal upstream `CallToolResult` is returned as the same typed
+`tools/call` is forwarded without connector-owned input-schema or general business
+interpretation. The bounded Receipt delivery exception below only requests an
+existing result; it never submits another write. A legal upstream `CallToolResult` is returned as the same typed
 result, preserving `content`, `structuredContent`, `isError` and the semantic
 body. The connector introduces no application-layer automatic retry.
 
@@ -122,6 +123,49 @@ the connector returns:
 
 Existing Receipt idempotency and exact readback are the recovery path. The
 connector never guesses whether a tool is a read or a write.
+
+### Receipt result confirmation
+
+For the exact tool `emh_submit_engineering_receipt`, a full Receipt or Producer
+input carrying a stable submission_key can be confirmed after a missing response.
+The original write is dispatched once. Before querying, the connector requires
+live `RECEIPT_PRODUCER` advertisement of `EMH_RECEIPT_RESULT_QUERY_V1`,
+`read_only=true`, and `resubmit=false`. It must not send a status flag to an older
+server, whose argument parser might ignore the flag and execute another write.
+
+The query is the same tool with the unchanged `receipt` and `status_only=true`.
+Its response is a versioned query envelope: `query_status=RESOLVED` contains
+the actual application result body, while `PENDING` contains the observation.
+A failed authentication or failed query without this envelope is not the
+original write's outcome. The connector unwraps only a verified-version
+`RESOLVED` envelope; it never translates a failed query into a rejected write.
+The server authenticates every query and rechecks project membership. It uses a
+separate read worker so a long write does not block observation. It does not
+compile a Receipt, acquire write ownership, initialize an operation ledger,
+approve a Candidate, submit, or retry the original write. Other tools and unkeyed
+legacy Producer inputs do not gain an automatic replay path.
+
+The live server retains at most 128 replies of at most 32KiB each for 600 seconds.
+Entries bind authenticated Actor, Project, stable operation identity and full
+caller-input fingerprint. Active writes are not expired or taken over. Retention
+is a delivery aid containing the actual result of the original call, including
+rejections; it is not durable commit authority. A missing, oversized or expired
+reply requires read-only proof from the existing Receipt/Candidate/ingestion
+report/verified Journal checkpoint chain. A saved operational response alone is
+not proof after server restart. Recovery of a committed result is labeled
+`COMMITTED_RESULT_CONFIRMED`, with `idempotent_replay=false`.
+
+After a dispatched uncertainty, confirmation has a 60-second total budget and
+0.5-second intervals between completed queries. This is separate from the
+existing 30-second transport deadline. Cancellation propagates. The first actual
+terminal application result is returned without rewriting success, rejection, review or
+other application semantics. `PROCESSING` and `CONFIRMING` are observations, not
+successful commits. If the budget expires, the returned diagnostic retains the
+last observed state and a digest of the original input; the caller retains the
+original Receipt/key for later read-only confirmation. No raw input or arbitrary
+caller key is echoed into transport diagnostics. No record found, a dropped
+query reply, or a cache miss is never
+reported as proof that the original write was not received.
 
 `NOT_SENT` is reserved for failure before the requested tool call begins.
 Errors while leaving the HTTP or MCP session do not prove that a dispatched

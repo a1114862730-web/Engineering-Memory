@@ -68,6 +68,11 @@ EXPECTED_CRITICAL_INPUT_SCHEMAS = {
                 "title": "Receipt",
                 "type": "object",
             },
+            "status_only": {
+                "default": False,
+                "title": "Status Only",
+                "type": "boolean",
+            },
         },
         "required": ["receipt"],
         "title": "emh_submit_engineering_receiptArguments",
@@ -560,10 +565,10 @@ def test_mcp_tool_error_log_omits_exception_message(
     mcp, _gateway = _server(gateway_world)
     sentinel = "SUPER_SECRET_ERROR_MESSAGE_DO_NOT_LOG_482910"
 
-    def fail(_section="FULL"):
+    def fail(_self, _section="FULL"):
         raise ValueError(sentinel)
 
-    monkeypatch.setattr(_gateway, "write_contract", fail)
+    monkeypatch.setattr(type(_gateway), "write_contract", fail)
     caplog.set_level(logging.INFO, logger="emh.mcp")
 
     async def run():

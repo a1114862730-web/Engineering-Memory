@@ -164,6 +164,18 @@ def _receipt_producer_contract():
     return {
         "input_version": PRODUCER_INPUT_VERSION,
         "same_tool": "emh_submit_engineering_receipt",
+        "result_confirmation": {
+            "version": "EMH_RECEIPT_RESULT_QUERY_V1",
+            "request": {"receipt": "UNCHANGED_ORIGINAL_INPUT", "status_only": True},
+            "read_only": True,
+            "response": {"receipt_result_query_version": "EMH_RECEIPT_RESULT_QUERY_V1",
+                         "query_status": "RESOLVED_OR_PENDING", "result": "ORIGINAL_RESULT_OR_OBSERVATION"},
+            "identity": "AUTHENTICATED_ACTOR_PROJECT_AND_FULL_RECEIPT_OR_KEYED_PRODUCER",
+            "resubmit": False,
+            "live_reply": "BOUNDED_PROCESS_LOCAL_ORIGINAL_RESULT",
+            "after_restart": "EXISTING_RECEIPT_AND_VERIFIED_COMMIT_EVIDENCE",
+            "missing_result": "NOT_PROOF_OF_NO_EFFECT",
+        },
         "request_shape": {"receipt": _producer_input_example()},
         "required_fields": sorted(PRODUCER_REQUIRED_FIELDS),
         "optional_fields": sorted(PRODUCER_OPTIONAL_FIELDS),

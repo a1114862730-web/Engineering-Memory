@@ -1,10 +1,12 @@
 """Generic STDIO MCP connector to the authenticated loopback EMH Gateway."""
 import argparse
+import hashlib
 from contextlib import asynccontextmanager
 from datetime import timedelta
 import json
 from pathlib import Path
 import sys
+import time
 from urllib.parse import urlsplit
 
 import anyio
@@ -96,11 +98,14 @@ class GatewayProxy:
 
     def __init__(self, *, endpoint, credential, profile,
                  http_client_factory=_no_redirect_client,
-                 carrier_attestation=None):
+                 carrier_attestation=None, confirmation_seconds=60,
+                 confirmation_interval=0.5):
         self.endpoint = endpoint
         self.credential = credential
         self.profile = profile
         self.http_client_factory = http_client_factory
+        self.confirmation_seconds = confirmation_seconds
+        self.confirmation_interval = confirmation_interval
         self.carrier_attestation = (runtime_manifest_attestation()
                                     if carrier_attestation is None
                                     else carrier_attestation)
@@ -159,7 +164,7 @@ class GatewayProxy:
         async with self._session() as session:
             return await session.list_tools(cursor=cursor)
 
-    async def call_tool(self, name, arguments):
+    async def _call_once(self, name, arguments):
         call_started = False
         result = None
         try:
@@ -195,6 +200,65 @@ class GatewayProxy:
                 "reason_code": "UPSTREAM_PROTOCOL_INVALID",
             })
         return result
+
+    async def call_tool(self, name, arguments):
+        result = await self._call_once(name, arguments)
+        body = _semantic_body(result)
+        if (name != "emh_submit_engineering_receipt" or not isinstance(arguments, dict)
+                or arguments.get("status_only") is True
+                or not isinstance(body, dict) or body.get("result_state") != "UNKNOWN"):
+            return result
+        source = arguments.get("receipt")
+        if not isinstance(source, dict) or not (source.get("receipt_version") == "EMH_ENGINEERING_FACT_RECEIPT_V1" or source.get("submission_key")):
+            return result
+        # Never send a status flag to an old server: older input parsers might
+        # ignore unknown fields and accidentally execute a second submission.
+        deadline = time.monotonic() + self.confirmation_seconds
+        try:
+            with anyio.move_on_after(max(0, deadline-time.monotonic())) as negotiation:
+                contract = await self._call_once("emh_write_contract", {"section": "RECEIPT_PRODUCER"})
+                contract_body = _semantic_body(contract) or {}
+                capability = ((contract_body.get("result") or {}).get("receipt_producer") or {}).get("result_confirmation") or {}
+                supported = (not contract.isError and contract_body.get("status") == "OK"
+                             and capability.get("version") == "EMH_RECEIPT_RESULT_QUERY_V1"
+                             and capability.get("read_only") is True
+                             and capability.get("resubmit") is False)
+            if negotiation.cancel_called or not supported:
+                return result
+        except LocalConnectorError:
+            return result
+        last = result
+        confirmation_status = "DEADLINE_REACHED"
+        while time.monotonic() < deadline:
+            with anyio.move_on_after(max(0, deadline-time.monotonic())) as query_scope:
+                observed = await self._call_once(name, {"receipt": source, "status_only": True})
+            if query_scope.cancel_called:
+                break
+            confirmation = _semantic_body(observed) or {}
+            if (observed.isError or confirmation.get("receipt_result_query_version") != "EMH_RECEIPT_RESULT_QUERY_V1"
+                    or not isinstance(confirmation.get("result"), dict)):
+                # A rejected/failed query says nothing about the earlier write.
+                # Never present a query authentication failure as its outcome.
+                confirmation_status = "QUERY_UNAVAILABLE"
+                break
+            original = confirmation["result"]
+            if confirmation.get("query_status") == "RESOLVED":
+                return CallToolResult(content=[TextContent(type="text", text=json.dumps(original, ensure_ascii=False))],
+                                      structuredContent=original, isError=False)
+            state = original.get("result_state")
+            if state in ("PROCESSING", "CONFIRMING", "UNRESOLVED"):
+                last = _error_result(original)
+            await anyio.sleep(min(self.confirmation_interval, max(0, deadline-time.monotonic())))
+        last_body = _semantic_body(last) or {}
+        return _error_result({
+            "result_state": last_body.get("result_state", "UNKNOWN"),
+            "reason_code": last_body.get("reason_code", "UPSTREAM_RESULT_UNKNOWN"),
+            "automatic_retry": False,
+            "confirmation": {"status": confirmation_status, "read_only": True,
+                             "request_digest": hashlib.sha256(json.dumps(
+                                 source, sort_keys=True, ensure_ascii=False,
+                                 separators=(",", ":")).encode("utf8")).hexdigest()},
+        })
 
 
 def build_proxy_server(proxy, *, initialized_event=None):

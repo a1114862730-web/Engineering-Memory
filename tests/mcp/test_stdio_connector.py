@@ -43,6 +43,82 @@ PROFILE = LocalConnectorProfile(
 )
 
 
+
+def _confirmation_contract():
+    return CallToolResult(content=[],structuredContent={"status":"OK","result":{"receipt_producer":{
+        "result_confirmation":{"version":"EMH_RECEIPT_RESULT_QUERY_V1","read_only":True,"resubmit":False}}}})
+
+
+@pytest.mark.parametrize("available",[False,True])
+def test_receipt_confirmation_negotiates_and_never_replays(available):
+    calls=[]
+    original={"receipt":{"producer_input_version":"EMH_RECEIPT_PRODUCER_INPUT_V1","submission_key":"fixture-key-0001"}}
+    final=CallToolResult(content=[TextContent(type="text",text="actual rejection")],
+        structuredContent={"ingestion_status":"REJECTED","reason_code":"FIXTURE_REJECTION"},isError=True)
+    class Session:
+        async def call_tool(self,name,args):
+            calls.append((name,args))
+            if name=="emh_write_contract":
+                return _confirmation_contract() if available else CallToolResult(content=[],structuredContent={"status":"OK","result":{}})
+            if args.get("status_only") is True:
+                return CallToolResult(content=[], structuredContent={"receipt_result_query_version":"EMH_RECEIPT_RESULT_QUERY_V1",
+                    "query_status":"RESOLVED","result":final.structuredContent})
+            raise RuntimeError("lost reply")
+    proxy=SessionProxy(Session())
+    result=anyio.run(lambda:proxy.call_tool("emh_submit_engineering_receipt",original))
+    assert sum(name=="emh_submit_engineering_receipt" and args.get("status_only") is not True for name,args in calls)==1
+    if available:
+        assert result.structuredContent == final.structuredContent
+        assert calls[-1][1]=={"receipt":original["receipt"],"status_only":True}
+    else:
+        assert result.structuredContent["result_state"]=="UNKNOWN"
+        assert len(calls)==2
+
+
+def test_processing_confirmation_is_bounded_and_not_labeled_success():
+    calls=[]
+    class Session:
+        async def call_tool(self,name,args):
+            calls.append((name,args))
+            if name=="emh_write_contract":return _confirmation_contract()
+            if args.get("status_only") is True:
+                return CallToolResult(content=[],structuredContent={"receipt_result_query_version":"EMH_RECEIPT_RESULT_QUERY_V1",
+                    "query_status":"PENDING","result":{"result_state":"PROCESSING","reason_code":"RECEIPT_PROCESSING"}})
+            raise RuntimeError("lost")
+    proxy=SessionProxy(Session())
+    proxy.confirmation_seconds=.04
+    proxy.confirmation_interval=.01
+    start=time.monotonic()
+    result=anyio.run(lambda:proxy.call_tool("emh_submit_engineering_receipt",
+        {"receipt":{"submission_key":"bounded-fixture-key"}}))
+    assert time.monotonic()-start<1
+    assert result.structuredContent["result_state"]=="PROCESSING"
+    assert result.structuredContent["confirmation"]["status"]=="DEADLINE_REACHED"
+    assert sum(name=="emh_submit_engineering_receipt" and args.get("status_only") is not True for name,args in calls)==1
+
+
+
+@pytest.mark.parametrize("query_reply", [
+    {"status":"ACTOR_DISABLED","result":{"reason_code":"ACTOR_DISABLED"}},
+    {"result_state":"NOT_SENT","reason_code":"UPSTREAM_UNAVAILABLE"},
+])
+def test_failed_query_cannot_be_reported_as_the_original_write_outcome(query_reply):
+    class Session:
+        async def call_tool(self,name,args):
+            if name=="emh_write_contract":return _confirmation_contract()
+            if args.get("status_only") is True:
+                return CallToolResult(content=[],structuredContent=query_reply)
+            raise RuntimeError("original reply lost")
+    proxy=SessionProxy(Session())
+    result=anyio.run(lambda:proxy.call_tool("emh_submit_engineering_receipt",
+        {"receipt":{"submission_key":"synthetic-sensitive-key-do-not-echo"}}))
+    assert result.structuredContent["result_state"]=="UNKNOWN"
+    assert result.structuredContent["reason_code"]=="UPSTREAM_RESULT_UNKNOWN"
+    assert result.structuredContent["confirmation"]["status"]=="QUERY_UNAVAILABLE"
+    assert "synthetic-sensitive-key-do-not-echo" not in result.model_dump_json()
+    assert len(result.structuredContent["confirmation"]["request_digest"])==64
+
+
 def _tool(name):
     return Tool(name=name, description=name, inputSchema={
         "type": "object", "additionalProperties": True})
