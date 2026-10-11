@@ -12,6 +12,8 @@ canonical identity 不依赖文件名/offset/segment id：事件 digest 不含�
 import json
 import os
 
+from .atomic_files import replace_synced_file
+
 from .envelope import (
     EVENT_TYPES, EVENT_SCHEMA_VERSION, PRODUCERS, REQUIRED_ENVELOPE_FIELDS,
     OPTIONAL_ENVELOPE_FIELDS, RUNTIME_COUNTER_MAX, SEQUENCE_MIN,
@@ -56,7 +58,7 @@ def _atomic_write(path, data):
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    replace_synced_file(tmp, path)
 
 
 def _empty_head():

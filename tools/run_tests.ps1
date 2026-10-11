@@ -49,7 +49,8 @@ try {
         Invoke-CheckedPython -Arguments @(
             "-m", "pytest", "-p", "no:cacheprovider",
             "tests/console/test_material_mainline.py",
-            "tests/runtime/test_readmodel_publish_gate.py"
+            "tests/runtime/test_readmodel_publish_gate.py",
+            "tests/runtime/test_readmodel_windows_rename.py"
         )
     }
 
@@ -78,6 +79,7 @@ try {
                 Sort-Object Name | ForEach-Object FullName
         ) + @(
             (Resolve-Path -LiteralPath "tests/runtime/test_readmodel_publish_gate.py").Path
+            (Resolve-Path -LiteralPath "tests/runtime/test_readmodel_windows_rename.py").Path
         )
         Invoke-CheckedPython -Arguments (@(
             "-m", "pytest", "-p", "no:cacheprovider"

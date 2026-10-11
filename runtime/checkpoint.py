@@ -14,6 +14,8 @@ Commit 流程：temp 写 -> fsync -> 原子 rename -> durable checkpoint exists
 import json
 import os
 
+from .atomic_files import replace_synced_file
+
 from .ids import CHK_ID_RE, new_checkpoint_id
 from .envelope import COUNTER_MIN, RUNTIME_COUNTER_MAX
 from .jcs import canonical_json, jcs_sha256_hex
@@ -50,7 +52,7 @@ def _atomic_write(path, data):
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    replace_synced_file(tmp, path)
 
 
 class CheckpointStore:

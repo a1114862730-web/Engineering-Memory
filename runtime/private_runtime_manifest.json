@@ -125,6 +125,7 @@
     {"path": "runtime/ids.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "runtime/jcs.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "runtime/journal.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "runtime/atomic_files.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "runtime/readmodel_builder.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "runtime/schema_gate.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "runtime/sqlite_projection.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
