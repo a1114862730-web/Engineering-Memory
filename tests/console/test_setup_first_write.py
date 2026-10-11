@@ -996,7 +996,8 @@ def test_old_guard_reader_refuses_new_authority(world,monkeypatch):
     import subprocess
     manager,_,_=world
     _enable(world,monkeypatch)
-    source=subprocess.run(["git","show","HEAD:console/console_runtime/installation.py"],
+    # Immutable pre-setup source; HEAD also contains setup after the first commit.
+    source=subprocess.run(["git","show","a7b8a0d:console/console_runtime/installation.py"],
         cwd=ROOT,check=True,stdout=subprocess.PIPE).stdout.decode("utf-8")
     function=next(n for n in ast.parse(source).body
                   if isinstance(n,ast.FunctionDef) and n.name=="validate_guard")

@@ -228,6 +228,53 @@ def test_diagnostic_exception_chain_does_not_disclose_messages():
     assert "private" not in json.dumps(chain)
 
 
+def test_defender_is_dedicated_and_never_a_generic_system_dll(monkeypatch, tmp_path):
+    from console_runtime import management_defender_origin as defender
+    a = m.Admission(tmp_path)
+    assert 'mpoav.dll' not in m.DEPENDENCIES
+    observed = []
+    def reject(stack, path):
+        observed.append(path)
+        m.fail('REGISTERED_DEFENDER_SOURCE_REQUIRED')
+    monkeypatch.setattr(defender, 'Origin', reject)
+    try:
+        with pytest.raises(w.WindowsInstallationError, match='REGISTERED_DEFENDER_SOURCE_REQUIRED'):
+            a._pin(a.system / 'MpOav.dll')
+        assert observed == [a.system / 'MpOav.dll']
+    finally:
+        a.stack.close()
+
+
+@pytest.mark.parametrize('fault', ['source', 'mapping'])
+def test_cached_defender_object_rechecks_authority_and_mapping(monkeypatch, tmp_path, fault):
+    a = m.Admission(tmp_path)
+    path = tmp_path.parent / 'MpOav.dll'
+    identity = {'final_path': w.path_key(path), 'volume': 1, 'file_index': 2, 'size': 3}
+    class Origin:
+        def check(self):
+            if fault == 'source': m.fail('DEFENDER_SOURCE_CHANGED')
+    class Mapping:
+        def check(self, raw):
+            if fault == 'mapping': m.fail('DEFENDER_MAPPED_CODE_MISMATCH')
+    a.defender = (w.path_key(path), Origin(), Mapping(), b'file')
+    a.verified[w.path_key(path)] = (identity, object())
+    monkeypatch.setattr(m, '_identity', lambda _: identity)
+    monkeypatch.setattr(m, 'loaded_images', lambda: [path])
+    monkeypatch.setattr(m.artifacts, 'verify_directory', lambda *_a, **_k: {'files': []})
+    with pytest.raises(m.AdmissionError, match='DEFENDER_'):
+        with a:
+            pytest.fail('cached object became permanent authority')
+
+
+def test_absent_defender_never_resolves_registry_or_loads_provider(monkeypatch, tmp_path):
+    from console_runtime import management_defender_origin as defender
+    monkeypatch.setattr(defender, 'source_snapshot', lambda *_: pytest.fail('absent provider consulted'))
+    monkeypatch.setattr(m, 'loaded_images', lambda: [])
+    monkeypatch.setattr(m.artifacts, 'verify_directory', lambda *_a, **_k: {'files': []})
+    with m.Admission(tmp_path) as admission:
+        assert admission.defender is None
+
+
 def test_preflight_never_enters_writer_and_run_rechecks(handoff_world, monkeypatch, tmp_path):
     world, card = handoff_world
     manager, store, *_ = world

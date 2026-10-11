@@ -16,7 +16,7 @@ import uuid
 from . import windows_installation as windows
 from . import artifact_verification as artifacts
 
-VERSION = "EMH_HANDOFF_WINDOWS_X64_IMAGES_V2"
+VERSION = "EMH_HANDOFF_WINDOWS_X64_IMAGES_V3"
 # Product-maintained purposes, not generated from the current process census.
 GROUPS = {
     # Native Windows application-compatibility helper observed before EMH
@@ -242,6 +242,7 @@ class Admission:
         self.carrier = Path(carrier)
         self.stack = ExitStack()
         self.verified = {}
+        self.defender = None
         self.system = system_directory()
         self.trust = WindowsTrust()
         self.manifest_sha256 = manifest_sha256
@@ -259,6 +260,8 @@ class Admission:
 
     def _pin(self, path):
         name = path.name.lower()
+        if name == "mpoav.dll":
+            return self._pin_defender(path)
         expected = self.system / "wbem" / name if name in WBEM else self.system / name
         if name not in DEPENDENCIES or windows.path_key(path) != windows.path_key(expected):
             fail("MANAGEMENT_SYSTEM_IMAGE_NOT_ADMITTED")
@@ -274,6 +277,29 @@ class Admission:
             fail("MANAGEMENT_IMAGE_IDENTITY_CHANGED")
         return {**identity, "sha256": hashlib.sha256(raw).hexdigest(), "machine": "AMD64",
                 "purpose": DEPENDENCIES[name], **trust}, handle
+
+    def _pin_defender(self, path):
+        from . import management_defender_origin as defender
+        if self.defender is not None:
+            fail("MANAGEMENT_DEFENDER_MULTIPLE_OBJECTS")
+        origin = defender.Origin(self.stack, path)
+        handle = self.stack.enter_context(windows.dependency_file_guard(path))
+        identity = _identity(handle)
+        if identity["final_path"] != origin.snapshot["path"] or not 0 < identity["size"] <= defender.MAX_IMAGE:
+            fail("MANAGEMENT_DEFENDER_PHYSICAL_SOURCE_MISMATCH")
+        raw = path.read_bytes()
+        if pe_machine(raw) != 0x8664:
+            fail("MANAGEMENT_IMAGE_ARCHITECTURE_MISMATCH")
+        trust = self.trust.verify(path, handle)
+        mapping = defender.Mapping(self.stack, path)
+        mapped = mapping.check(raw)
+        origin.check()
+        if _identity(handle) != identity:
+            fail("MANAGEMENT_IMAGE_IDENTITY_CHANGED")
+        self.defender = (windows.path_key(path), origin, mapping, raw)
+        return {**identity, "sha256": hashlib.sha256(raw).hexdigest(), "machine": "AMD64",
+                "purpose": "management_wmi_defender_amsi", "registration_sha256": origin.digest,
+                **trust, **mapped}, handle
 
     def check(self):
         manifest = artifacts.verify_directory(self.carrier,
@@ -306,6 +332,10 @@ class Admission:
                                 k: self.verified[key][0][k] for k in ("final_path", "volume", "file_index", "size")}:
                             fail("MANAGEMENT_IMAGE_IDENTITY_CHANGED")
                         row.update(self.verified[key][0])
+                        if self.defender is not None and key == self.defender[0]:
+                            _, origin, mapping, raw = self.defender
+                            origin.check()
+                            row.update(mapping.check(raw))
                     row["status"] = "PASS"
                 except Exception as exc:
                     row.update(status="REFUSE", reason_code=getattr(exc, "code", "MANAGEMENT_IMAGE_VERIFICATION_UNKNOWN"),

@@ -121,6 +121,83 @@ def prove(manager, record, source_digest):
     if manager._first_write_effect(record) != "ATTEMPT_BOUND_PRODUCT_EFFECT":
         error("ROLLOUT_COMPLETION_CANONICAL_REQUIRED")
     permit = pending["retirement"]["first_write"]
+    committed = committed_receipt(manager, record, permit)
+    result = {"version": VERSION, **bound, "operation_id": pending["id"],
+        "project_id": committed["project_id"], "attempt_id": permit["bound_attempt_id"],
+        "receipt_id": permit["receipt_id"], "request_fingerprint": permit["expected_request_fingerprint"],
+        "candidate_id": committed["candidate_id"], "canonical_refs": committed["canonical_refs"],
+        "source_control_sha256": source_digest, "source_revision": guard["revision"],
+        "committed_revision": guard["revision"] + 1}
+    validate(result)
+    return result
+
+
+def transition(before, after):
+    """Pure policy relation; a matching field allowlist alone cannot open writes."""
+    proof = after.get("rollout_completion")
+    validate(proof)
+    pending = before.get("pending")
+    if (before.get("rollout_completion") or not pending
+            or pending.get("kind") != "rollout" or pending.get("stage") != "first_write_attempt_bound"
+            or before["guard"]["mode"] != "WRITE_BLOCKED"
+            or before["guard"]["operation"] is not None
+            or proof["operation_id"] != pending["id"]
+            or proof["source_revision"] != before["guard"]["revision"]):
+        error("ROLLOUT_COMPLETION_TRANSITION_INVALID")
+    expected = copy.deepcopy(before)
+    expected["pending"] = None
+    expected["guard"]["mode"] = "V2_WRITABLE"
+    expected["guard"]["revision"] += 1
+    expected["rollout_completion"] = proof
+    if expected != after:
+        error("ROLLOUT_COMPLETION_TRANSITION_INVALID")
+
+
+def finalize(manager, operation_id, expected_revision, expected_control_sha256):
+    from . import installation as i
+    with lifetime(manager):
+        with manager.locked(timeout=10):
+            record = manager.read()
+            completion = record.get("rollout_completion") if record else None
+            if completion:
+                validate(completion)
+                if (completion["operation_id"] != operation_id
+                        or completion["source_revision"] != expected_revision
+                        or completion["source_control_sha256"] != expected_control_sha256
+                        or any(completion[k] != v for k, v in binding(manager, record).items())):
+                    error("ROLLOUT_COMPLETION_REPLAY_BINDING_CHANGED")
+                manager._carrier(record["guard"]["controller"])
+                return {"status": "ALREADY_FINALIZED", "mutation_performed": False,
+                    "current_write_mode": record["guard"]["mode"], "completion": completion}
+            if (not record or not record.get("pending") or record["pending"]["id"] != operation_id
+                    or record["guard"]["revision"] != expected_revision
+                    or i.artifacts.digest_file(manager.root / i.RECORD) != expected_control_sha256):
+                error("CONTROL_DIGEST_CONFLICT")
+            with manager.store_exclusive(record) as lock:
+                token = _STORE.set(lock)
+                try:
+                    proof = prove(manager, record, expected_control_sha256)
+                    proposed = copy.deepcopy(record)
+                    proposed["pending"] = None
+                    proposed["guard"]["mode"] = "V2_WRITABLE"
+                    proposed["guard"]["revision"] += 1
+                    proposed["rollout_completion"] = proof
+                    manager.save(proposed, intent=i.WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE,
+                                 expected_control_sha256=expected_control_sha256)
+                    return {"status": "ROLLOUT_FINALIZED", "mutation_performed": True,
+                        "current_write_mode": "V2_WRITABLE", "completion": proof}
+                finally:
+                    _STORE.reset(token)
+
+
+def committed_receipt(manager, record, permit):
+    """Physical approved receipt/journal proof shared by two distinct lifecycles."""
+    from . import installation as i
+    from .candidate_store import CandidateStore
+    from .candidate_store_maintenance import observe_store
+    from .canonical import CanonicalSession
+    from ingestion.receipt import load_receipt
+    guard = record["guard"]
     if (observe_store(guard["production"]["path"])["file_identity"]
             != permit["before_store_token"]["store_file_identity"]):
         error("ROLLOUT_COMPLETION_STORE_IDENTITY_CHANGED")
@@ -184,69 +261,5 @@ def prove(manager, record, source_digest):
         room = session.active_project_room(candidate["project_id"])
         if not room or room["room_id"] != candidate["room_id"]:
             error("ROLLOUT_COMPLETION_PROJECT_BINDING_INVALID")
-    result = {"version": VERSION, **bound, "operation_id": pending["id"],
-        "project_id": candidate["project_id"], "attempt_id": permit["bound_attempt_id"],
-        "receipt_id": permit["receipt_id"], "request_fingerprint": permit["expected_request_fingerprint"],
-        "candidate_id": candidate["candidate_id"], "canonical_refs": copy.deepcopy(refs),
-        "source_control_sha256": source_digest, "source_revision": guard["revision"],
-        "committed_revision": guard["revision"] + 1}
-    validate(result)
-    return result
-
-
-def transition(before, after):
-    """Pure policy relation; a matching field allowlist alone cannot open writes."""
-    proof = after.get("rollout_completion")
-    validate(proof)
-    pending = before.get("pending")
-    if (before.get("rollout_completion") or not pending
-            or pending.get("kind") != "rollout" or pending.get("stage") != "first_write_attempt_bound"
-            or before["guard"]["mode"] != "WRITE_BLOCKED"
-            or before["guard"]["operation"] is not None
-            or proof["operation_id"] != pending["id"]
-            or proof["source_revision"] != before["guard"]["revision"]):
-        error("ROLLOUT_COMPLETION_TRANSITION_INVALID")
-    expected = copy.deepcopy(before)
-    expected["pending"] = None
-    expected["guard"]["mode"] = "V2_WRITABLE"
-    expected["guard"]["revision"] += 1
-    expected["rollout_completion"] = proof
-    if expected != after:
-        error("ROLLOUT_COMPLETION_TRANSITION_INVALID")
-
-
-def finalize(manager, operation_id, expected_revision, expected_control_sha256):
-    from . import installation as i
-    with lifetime(manager):
-        with manager.locked(timeout=10):
-            record = manager.read()
-            completion = record.get("rollout_completion") if record else None
-            if completion:
-                validate(completion)
-                if (completion["operation_id"] != operation_id
-                        or completion["source_revision"] != expected_revision
-                        or completion["source_control_sha256"] != expected_control_sha256
-                        or any(completion[k] != v for k, v in binding(manager, record).items())):
-                    error("ROLLOUT_COMPLETION_REPLAY_BINDING_CHANGED")
-                manager._carrier(record["guard"]["controller"])
-                return {"status": "ALREADY_FINALIZED", "mutation_performed": False,
-                    "current_write_mode": record["guard"]["mode"], "completion": completion}
-            if (not record or not record.get("pending") or record["pending"]["id"] != operation_id
-                    or record["guard"]["revision"] != expected_revision
-                    or i.artifacts.digest_file(manager.root / i.RECORD) != expected_control_sha256):
-                error("CONTROL_DIGEST_CONFLICT")
-            with manager.store_exclusive(record) as lock:
-                token = _STORE.set(lock)
-                try:
-                    proof = prove(manager, record, expected_control_sha256)
-                    proposed = copy.deepcopy(record)
-                    proposed["pending"] = None
-                    proposed["guard"]["mode"] = "V2_WRITABLE"
-                    proposed["guard"]["revision"] += 1
-                    proposed["rollout_completion"] = proof
-                    manager.save(proposed, intent=i.WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE,
-                                 expected_control_sha256=expected_control_sha256)
-                    return {"status": "ROLLOUT_FINALIZED", "mutation_performed": True,
-                        "current_write_mode": "V2_WRITABLE", "completion": proof}
-                finally:
-                    _STORE.reset(token)
+    return {"candidate_id": candidate["candidate_id"], "project_id": candidate["project_id"],
+            "canonical_refs": copy.deepcopy(refs)}

@@ -21,3 +21,6 @@
 *.psd1 text eol=crlf
 *.cmd text eol=crlf
 *.bat text eol=crlf
+
+# This historical fixture was signed over CRLF bytes; preserve its pinned image.
+tests/fixtures/c4/unbound-first-request-forward-taxonomy-v1.json text eol=crlf

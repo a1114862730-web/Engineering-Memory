@@ -38,8 +38,8 @@ CLASS_ORDER = ["V1", "V1_UNINSTALLED", "V2_ROLLOUT", "V2_COMMITTED", "V2_LEGACY_
                "V2_BLOCKED", "V2_RECOVERY", "V2_LEGACY_ACTIVE", "V2_UNINSTALLED",
                "V2_UNREACHABLE_GUARD", "V3_PRISTINE", "V3_AUTHORITY_BEARING"]
 
-HISTORICAL_MEMBER_COUNT = 42
-HISTORICAL_PRODUCTION_COUNT = 39
+HISTORICAL_MEMBER_COUNT = 67
+HISTORICAL_PRODUCTION_COUNT = 64
 SETUP_INTENTS = frozenset(("V1_SETUP_WRITE_ESTABLISH", "V2_SETUP_WRITE_PROMOTE_FULL"))
 FORWARD_INTENTS = frozenset(("V2_SETUP_FORWARD_PREPARE", "V2_SETUP_FORWARD_ADVANCE"))
 RUNTIME_MEMBER_COUNT = HISTORICAL_MEMBER_COUNT + 2 + 2
@@ -78,7 +78,19 @@ RUNTIME_MEMBER_NAMES = frozenset((
     "V1_SELECTED_ARTIFACT_RECOVERY_CLEAR", "V2_ROLLOUT_SUCCESS_FINALIZE", "V2_ROLLBACK_PREPARE", "V2_ROLLBACK_EXECUTE",
     "V2_NO_EFFECT_HANDOFF_FENCE", "V2_NO_EFFECT_HANDOFF_PREPARE",
     "V2_FENCED_HANDOFF_SUCCESSOR",
+    "V2_RESTART_POLICY_ENROL", "V2_RESTART_POLICY_REVOKE", "V2_RESTART_BEGIN",
+    "V2_RESTART_ADVANCE", "V2_RESTART_ACCEPT", "V2_RESTART_FAIL", "V2_RESTART_STABLE_RESET",
 ))
+
+UPGRADE_OVERLAY = json.loads((ROOT / "tests/fixtures/c4/committed-v2-upgrade-forward-taxonomy-v1.json").read_bytes())
+assert RUNTIME_MEMBER_NAMES == frozenset(UPGRADE_OVERLAY["base_members_in_order"])
+RUNTIME_MEMBER_NAMES |= frozenset(UPGRADE_OVERLAY["added_members"])
+SUCCESSOR_OVERLAY = json.loads((ROOT / "tests/fixtures/c4/tasks-ready-successor-forward-taxonomy-v1.json").read_bytes())
+assert RUNTIME_MEMBER_NAMES == frozenset(SUCCESSOR_OVERLAY["base_members_in_order"])
+RUNTIME_MEMBER_NAMES |= frozenset(SUCCESSOR_OVERLAY["added_members"])
+CORRECTION_OVERLAY = json.loads((ROOT / "tests/fixtures/c4/unbound-first-request-forward-taxonomy-v1.json").read_bytes())
+assert RUNTIME_MEMBER_NAMES == frozenset(CORRECTION_OVERLAY["base_members_in_order"])
+RUNTIME_MEMBER_NAMES |= frozenset(CORRECTION_OVERLAY["added_members"])
 
 #: (intent, source class, target class) triples the C4 branch table must authorize.  Every one
 #: comes from a frozen C4 row that `policy_authority_current_enum` marks FROZEN_C3_ALLOW, or

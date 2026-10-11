@@ -69,13 +69,13 @@ def _deny(intent, before, after, code):
 
 def test_exact_three_member_forward_taxonomy_and_23_fences():
     assert install.RUNTIME_TAXONOMY_TARGET == {
-        "production": 43, "bootstrap": 1, "reserved_denied": 2,
-        "enum_members": 46, "anti_intent_runtime_members": 0}
+        "production": 68, "bootstrap": 1, "reserved_denied": 2,
+        "enum_members": 71, "anti_intent_runtime_members": 0}
     from test_c2b_write_intent_transition_policy import RUNTIME_MEMBER_NAMES
     assert {m.name for m in install.RUNTIME_WRITE_INTENTS} - RUNTIME_MEMBER_NAMES == {
         "V1_SETUP_WRITE_ESTABLISH", "V2_SETUP_WRITE_PROMOTE_FULL",
         "V2_SETUP_FORWARD_PREPARE", "V2_SETUP_FORWARD_ADVANCE"}
-    assert len(RUNTIME_MEMBER_NAMES) == 42
+    assert len(RUNTIME_MEMBER_NAMES) == 67
     assert {member.name for member in install.RECOVERY_WRITE_INTENTS} == {
         "V1_SELECTED_ARTIFACT_RECOVERY_OPEN",
         "V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE",
@@ -115,8 +115,17 @@ def test_all_35_old_members_refuse_recovery_and_unknown_pending_at_policy():
         try:
             install.authorize_control_write(member, before, after)
         except install.InstallationError as exc:
-            assert exc.code in ("WRITE_INTENT_RECOVERY_KIND_REQUIRES_RECOVERY_INTENT",
-                                "WRITE_INTENT_RESERVED_DENIED")
+            if member.name in install.correction.INTENTS:
+                assert exc.code in ("UNBOUND_PRIVATE_AUTHORITY_REQUIRED", "UPGRADE_RECORD_INVALID")
+            elif member.name in install.successor.INTENTS:
+                assert exc.code in ("SUCCESSOR_PRIVATE_AUTHORITY_REQUIRED", "UPGRADE_RECORD_INVALID")
+            elif member.name in install.upgrade.INTENTS:
+                assert exc.code in ("UPGRADE_RESERVATION_INVALID", "UPGRADE_RECORD_INVALID")
+            elif member.name in install.restart.INTENTS:
+                assert exc.code == "RESTART_TRANSITION_INVALID"
+            else:
+                assert exc.code in ("WRITE_INTENT_RECOVERY_KIND_REQUIRES_RECOVERY_INTENT",
+                                    "WRITE_INTENT_RESERVED_DENIED")
         else:
             pytest.fail(member.name)
     _deny(install.WriteIntent.V2_TRANSFER_REQUEST, _record(),

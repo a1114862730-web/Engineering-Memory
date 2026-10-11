@@ -1,0 +1,13 @@
+{
+  "version": "EMH_COMMITTED_V2_UPGRADE_FIXTURE_MANIFEST_V1",
+  "files": [
+    {
+      "path": "committed-v2-upgrade-forward-taxonomy-v1.json",
+      "sha256": "8bef340de2acb1f336e0500e4927450b518b892bba741bbf7da5a307648c2c9b"
+    },
+    {
+      "path": "b4a-restart-forward-taxonomy-v1.json",
+      "sha256": "0b8084b2835d7d8a32e7741cc5d71fa6d9973dc370b3442bb3784336952516c3"
+    }
+  ]
+}
