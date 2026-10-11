@@ -177,3 +177,49 @@ def test_upgrade_capacity_is_checked_before_source_is_retired(source, monkeypatc
     with pytest.raises(i.InstallationError, match='UPGRADE_CONTROL_CAPACITY_INSUFFICIENT'):
         u.preflight(manager, card)
     assert (manager.root / i.RECORD).read_bytes() == before
+
+
+def test_completed_history_survives_real_ordinary_compaction(completed_enrolled, monkeypatch):
+    from console_runtime import candidate_store as cs
+    from console_runtime.candidate_store_maintenance import observe_store
+    manager, path, gateway, _, canonical, _ = completed_enrolled
+    record = manager.read()
+    control = (manager.root / i.RECORD).read_bytes()
+    original = observe_store(path)['file_identity']
+    monkeypatch.setattr(cs, '_COMPACTION_DELTA_RECORDS', 1)
+    # The real ordinary Gateway write triggers the product compaction writer.
+    ordinary = gateway.submit_engineering_receipt(
+        make_receipt(gateway, task_id='UNIFIED-AFTER-COMPACTION'), transport='CLI')
+    assert ordinary['ingestion_status'] == 'ACCEPTED'
+    exact(gateway, ordinary, canonical)
+    assert observe_store(path)['file_identity'] != original
+    assert u.terminal_history(manager, record) == record['upgrade']['completion']
+    assert (manager.root / i.RECORD).read_bytes() == control
+    # The first-write finalizer still refuses replacement before completion.
+    with pytest.raises(i.InstallationError, match='ROLLOUT_COMPLETION_STORE_IDENTITY_CHANGED'):
+        i.finalization.committed_receipt(manager, record, record['upgrade']['first_write'])
+
+
+@pytest.mark.parametrize('attack', ['incomplete', 'permit', 'completion', 'source', 'partial_tail'])
+def test_historical_receipt_still_requires_exact_completed_evidence(completed_enrolled, attack):
+    manager, _, _, _, canonical, _ = completed_enrolled
+    record = copy.deepcopy(manager.read())
+    permit = copy.deepcopy(record['upgrade']['first_write'])
+    if attack == 'incomplete':
+        record['upgrade']['stage'] = 'ATTEMPT_BOUND'
+        record['pending'] = u.pending_for(record['upgrade'])
+        record['guard']['mode'] = 'WRITE_BLOCKED'
+    elif attack == 'permit':
+        permit['receipt_id'] = 'EFR-' + 'F' * 32
+    elif attack == 'completion':
+        record['upgrade']['completion']['success']['candidate_id'] = 'CAND-FORGED'
+    elif attack == 'source':
+        source = canonical / 'ingestion/evidence' / permit['expected_request_fingerprint'] / 'source.bin'
+        source.write_bytes(source.read_bytes() + b' ')
+    else:
+        from pathlib import Path
+        store = Path(record['guard']['production']['path'])
+        with store.open('ab') as stream:
+            stream.write(b'{')
+    with pytest.raises(i.InstallationError):
+        i.finalization.historical_committed_receipt(manager, record, permit)

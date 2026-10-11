@@ -59,3 +59,17 @@ Before host activation: official full, immutable source/build identities, exact
 current host readback and original-reader bridge compatibility, fresh formal
 upgrade preflight, and bound first-request identity. Host activation and Guest
 deployment remain distinct. New source is not evidence that R6 already runs it.
+# Completed history after ordinary compaction
+
+The live first-write finalizer still requires the exact admitted physical file.
+Completed upgrade history instead proves the original approved Candidate, immutable
+receipt bytes, ingestion approval, bound checkpoint, journal events and Canonical
+provenance against the retained completion. It also rejects a file replacement during
+that read. This matches the existing completed-rollout proof responsibility: ordinary
+CandidateStore compaction may atomically replace a file while preserving every fact.
+
+The host preflight observed a different inode under both original and new private
+Python 3.11.9 readers. The actual historical replacement cause remains unproven.
+A real isolated ordinary write with a bounded compaction threshold proves the product
+counterexample; it does not retroactively attribute the host replacement to compaction.
+No in-flight check, historical record, authority field or Canonical writer is changed.

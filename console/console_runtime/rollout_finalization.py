@@ -191,16 +191,45 @@ def finalize(manager, operation_id, expected_revision, expected_control_sha256):
 
 
 def committed_receipt(manager, record, permit):
-    """Physical approved receipt/journal proof shared by two distinct lifecycles."""
+    """In-flight first write: the admitted physical file must still be the same."""
+    from .candidate_store_maintenance import observe_store
+    if (observe_store(record["guard"]["production"]["path"])["file_identity"]
+            != permit["before_store_token"]["store_file_identity"]):
+        error("ROLLOUT_COMPLETION_STORE_IDENTITY_CHANGED")
+    return _committed_receipt_evidence(manager, record, permit)
+
+
+def historical_committed_receipt(manager, record, permit):
+    """A completed receipt survives ordinary atomic CandidateStore compaction.
+
+    Completion and every durable evidence anchor remain mandatory. The original
+    admitted inode remains historical evidence, never a claim about today's inode.
+    """
+    from . import committed_upgrade as upgrade
+    from .candidate_store_maintenance import observe_store, PURE_LEGACY, VALID_CHAIN
+    u = upgrade.validate(record)
+    if u["stage"] != "COMPLETE" or permit != u["first_write"]:
+        error("ROLLOUT_HISTORICAL_COMPLETION_REQUIRED")
+    path = record["guard"]["production"]["path"]
+    before = observe_store(path)
+    if before["physical_class"] not in (PURE_LEGACY, VALID_CHAIN):
+        error("ROLLOUT_HISTORICAL_STORE_UNVERIFIED")
+    actual = _committed_receipt_evidence(manager, record, permit)
+    completion = u["completion"]["success"]
+    if any(actual[k] != completion[k] for k in ("candidate_id", "project_id", "canonical_refs")):
+        error("ROLLOUT_HISTORICAL_COMPLETION_CHANGED")
+    if observe_store(path) != before:
+        error("ROLLOUT_COMPLETION_STORE_IDENTITY_CHANGED")
+    return actual
+
+
+def _committed_receipt_evidence(manager, record, permit):
+    """Common exact approved Candidate, source, journal and provenance proof."""
     from . import installation as i
     from .candidate_store import CandidateStore
-    from .candidate_store_maintenance import observe_store
     from .canonical import CanonicalSession
     from ingestion.receipt import load_receipt
     guard = record["guard"]
-    if (observe_store(guard["production"]["path"])["file_identity"]
-            != permit["before_store_token"]["store_file_identity"]):
-        error("ROLLOUT_COMPLETION_STORE_IDENTITY_CHANGED")
     candidates = CandidateStore(guard["production"]["path"], read_only=True).by_receipt_id(permit["receipt_id"])
     if len(candidates) != 1:
         error("ROLLOUT_COMPLETION_CANDIDATE_BINDING_INVALID")

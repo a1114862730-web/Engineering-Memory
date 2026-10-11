@@ -409,7 +409,7 @@ def terminal_history(manager, record):
             or c["request_fingerprint"] != u["card"]["first_request"]["request_fingerprint"]):
         error("UPGRADE_TERMINAL_BINDING_CHANGED")
     # Shared physical committed-receipt proof; no synthetic rollout record.
-    actual = i.finalization.committed_receipt(manager, record, u["first_write"])
+    actual = i.finalization.historical_committed_receipt(manager, record, u["first_write"])
     if any(c[k] != actual[k] for k in ("candidate_id", "project_id", "canonical_refs")):
         error("UPGRADE_TERMINAL_CANONICAL_CHANGED")
     return u["completion"]

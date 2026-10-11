@@ -120,7 +120,10 @@ def test_all_35_old_members_refuse_recovery_and_unknown_pending_at_policy():
             elif member.name in install.successor.INTENTS:
                 assert exc.code in ("SUCCESSOR_PRIVATE_AUTHORITY_REQUIRED", "UPGRADE_RECORD_INVALID")
             elif member.name in install.upgrade.INTENTS:
-                assert exc.code in ("UPGRADE_RESERVATION_INVALID", "UPGRADE_RECORD_INVALID")
+                if member.name == install.upgrade.INTENTS[0]:
+                    assert exc.code == "UPGRADE_SOURCE_OUTSIDE_SUPPORT"
+                else:
+                    assert exc.code in ("UPGRADE_RESERVATION_INVALID", "UPGRADE_RECORD_INVALID")
             elif member.name in install.restart.INTENTS:
                 assert exc.code == "RESTART_TRANSITION_INVALID"
             else:
