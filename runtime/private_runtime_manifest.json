@@ -66,6 +66,7 @@
     {"path": "console/console_runtime/projects.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/readmodel_artifact.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/recall.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/receipt_delivery.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/receipt_gateway.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/receipt_producer.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/receipt_schema.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
