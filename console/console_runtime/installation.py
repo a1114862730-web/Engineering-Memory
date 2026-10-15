@@ -736,7 +736,7 @@ def control_record_limit(value):
         if (version == upgrade.VERSION and isinstance(previous, dict)
                 and previous.get("stage") == "COMPLETE"):
             return MAX_CONTROL_RECORD_BYTES
-        if version in (successor.VERSION, correction.VERSION):
+        if version in (upgrade.NORMAL_VERSION, successor.VERSION, correction.VERSION):
             return MAX_CONTROL_RECORD_BYTES
     return 128 * 1024
 
@@ -2103,6 +2103,8 @@ class WriteIntent(object, metaclass=_SealedWriteIntentMeta):
     V2_SETUP_WRITE_PROMOTE_FULL = None
     V2_SETUP_FORWARD_PREPARE = None
     V2_SETUP_FORWARD_ADVANCE = None
+    V2_NORMAL_UPGRADE_RESERVE = None
+    V2_NORMAL_UPGRADE_BIND = None
 
     # --- reserved-denied: present so the frozen rollback writers are
     #     explicitly annotated, but the policy ALWAYS denies them.  C2B does
@@ -2187,7 +2189,13 @@ _WRITE_INTENT_DECLARATION = (
     "V2_SETUP_WRITE_PROMOTE_FULL",
     "V2_SETUP_FORWARD_PREPARE",
     "V2_SETUP_FORWARD_ADVANCE",
+    "V2_NORMAL_UPGRADE_RESERVE",
+    "V2_NORMAL_UPGRADE_BIND",
 )
+# Separate extension; the historical 73-intent taxonomy remains identifiable.
+from . import normal_target_handoff as normal_compat
+_HISTORICAL_WRITE_INTENT_DECLARATION = _WRITE_INTENT_DECLARATION
+_WRITE_INTENT_DECLARATION += normal_compat.INTENTS[:1]
 for _name in _WRITE_INTENT_DECLARATION:
     WriteIntent.define(_name)
 WriteIntent.seal()
@@ -2208,10 +2216,10 @@ WRITE_INTENT_CLASSES = {
 }
 #: W2 adds two closed, accepted-baseline-only production intents.
 RUNTIME_TAXONOMY_TARGET = {
-    "production": 68,
+    "production": 71,
     "bootstrap": 1,
     "reserved_denied": 2,
-    "enum_members": 71,
+    "enum_members": 74,
     "anti_intent_runtime_members": 0,
 }
 if (len(RUNTIME_WRITE_INTENTS) != RUNTIME_TAXONOMY_TARGET["enum_members"]
@@ -3234,6 +3242,23 @@ for _upgrade_name in upgrade.INTENTS:
     }]
 del _upgrade_name
 
+_WRITE_INTENT_POLICY[WriteIntent.V2_NORMAL_COMPAT_BIND] = [{
+    "sources": ("V2_LEGACY_PENDING",), "target": "V2_ROLLOUT",
+    "projection": ("pending", "current", "guard/controller", "guard/generation",
+                   "guard/production", "guard/revision"),
+    "relationship": "EXACT_PRIVATE_LAB_NORMAL_TARGET_HANDOFF",
+}]
+
+for _normal_name in upgrade.NORMAL_INTENTS:
+    _WRITE_INTENT_POLICY[getattr(WriteIntent, _normal_name)] = [{
+        "sources": ("V2_SETUP_WRITABLE",) if _normal_name == upgrade.NORMAL_INTENTS[0] else ("V2_LEGACY_PENDING",),
+        "target": "V2_LEGACY_PENDING" if _normal_name == upgrade.NORMAL_INTENTS[0] else "V2_UPGRADE",
+        "projection": ("pending", "guard/local_write", "guard/mode", "guard/revision")
+            if _normal_name == upgrade.NORMAL_INTENTS[0] else upgrade.PROJECTIONS[upgrade.INTENTS[1]],
+        "relationship": "NORMAL_UPGRADE_EXACT_RECONSTRUCTION",
+    }]
+del _normal_name
+
 for _successor_name in successor.INTENTS:
     _WRITE_INTENT_POLICY[getattr(WriteIntent, _successor_name)] = [{
         "sources": ("V2_UPGRADE",), "target": "V2_UPGRADE",
@@ -3254,6 +3279,10 @@ del _correction_name
 def authorize_control_write(intent, authoritative_record, proposed_record):
     if not isinstance(intent, WriteIntent) or intent not in RUNTIME_WRITE_INTENTS:
         raise InstallationError("WRITE_INTENT_UNKNOWN")
+    if intent.name in normal_compat.INTENTS:
+        return normal_compat.transition(intent.name, authoritative_record, proposed_record)
+    if intent.name in upgrade.NORMAL_INTENTS:
+        return upgrade.normal_transition(intent.name, authoritative_record, proposed_record)
     if intent.name in correction.INTENTS:
         return correction.transition(intent.name, authoritative_record, proposed_record)
     if intent.name in successor.INTENTS:
@@ -4896,7 +4925,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         """
         if _owned_control_lock(self.root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
-        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE or isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS + successor.INTENTS + correction.INTENTS) and expected_control_sha256 is None:
+        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE or isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS + upgrade.NORMAL_INTENTS + successor.INTENTS + correction.INTENTS + normal_compat.INTENTS) and expected_control_sha256 is None:
             raise InstallationError("CONTROL_DIGEST_CONFLICT")
         if intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN:
             pending = value.get("pending")
@@ -4950,7 +4979,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if expected_control_sha256 is None:
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
             restart.writer_proof(self, authoritative, value, intent.name)
-        if isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS:
+        if isinstance(intent, WriteIntent) and intent.name in normal_compat.INTENTS:
+            normal_compat.writer_proof(self, authoritative, value, intent.name)
+        if isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS + upgrade.NORMAL_INTENTS:
             upgrade.writer_proof(self, authoritative, value, intent.name)
         if isinstance(intent, WriteIntent) and intent.name in successor.INTENTS:
             successor.writer_proof(self, authoritative, value, intent.name)
@@ -5021,6 +5052,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("CONTROL_RECORD_TOO_LARGE")
         intended_sha = artifacts.digest_bytes(intended)
         handoff.verify_execution_images()
+        normal_compat.prepare_owner_control_commit(self, intent, expected_control_sha256, intended)
         if deadline is not None and time.monotonic() >= deadline:
             raise InstallationError("CONTROL_WRITE_DEADLINE_EXCEEDED")
         atomic_record(path, value, record_root=self.root,
@@ -6442,6 +6474,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         optional source fingerprint is only a compare-and-reject condition.
         """
         original = require_no_migration_intent(self.read())
+        if original and original.get("version") == VERSION_V2:
+            raise InstallationError("V2_APPLICATION_SELECTION_REQUIRED")
         record = original or {"version": VERSION, "owner_sid": windows.current_sid(),
                                      "current": None, "pending": None, "release_floor": 0}
         if record["pending"] is not None:
@@ -7689,9 +7723,10 @@ def main(argv=None):
         "recovery-execute", "recovery-resume", "recovery-status",
         "initialize-setup-writes", "promote-setup-writes", "prepare-setup-full",
         "advance-setup-full", "setup-full-status",
-        "upgrade-plan", "upgrade-preflight", "upgrade-apply", "upgrade-resume", "upgrade-status", "upgrade-finalize",
+        "upgrade-plan", "upgrade-preflight", "upgrade-apply", "upgrade-resume", "upgrade-status", "upgrade-finalize", "upgrade-verify",
         "upgrade-successor-plan", "upgrade-successor-preflight", "upgrade-successor-apply", "upgrade-successor-resume", "upgrade-successor-status",
         "upgrade-unbound-plan", "upgrade-unbound-preflight", "upgrade-unbound-apply", "upgrade-unbound-resume", "upgrade-unbound-status",
+        "owner-policy-init", "owner-task-approve", "owner-task-continue", "owner-task-inspect", "owner-task-revoke", "owner-task-forward",
         "restart-policy-status", "restart-policy-enrol", "restart-policy-revoke"))
     parser.add_argument("--project-id")
     parser.add_argument("--host-contract", help="Existing FULL host contract JSON; live proof still required")
@@ -7724,8 +7759,21 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--projection-restore", action="store_true")
     parser.add_argument("--legacy-maintenance-approval", help="Explicit observed-owner and authorization_ref JSON; never graceful")
+    parser.add_argument("--owner-mode", choices=("PERSONAL_LOCAL", "ENTERPRISE"))
+    parser.add_argument("--owner-task-id")
+    parser.add_argument("--owner-effect", action="append", choices=("RESERVE_SOURCE", "BIND_TARGET"))
+    parser.add_argument("--owner-phase", choices=("RESERVE_SOURCE", "BIND_TARGET"), default="RESERVE_SOURCE")
+    parser.add_argument("--first-use-seconds", type=int, default=3600)
+    parser.add_argument("--allow-no-effect-forward", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.action.startswith("owner-"):
+            from . import normal_owner_authority as personal
+            if args.action != "owner-policy-init" and args.owner_mode is not None:
+                raise InstallationError("OWNER_MODE_IS_INSTALLATION_POLICY")
+            result = personal.cli(args)
+            print(json.dumps(result, ensure_ascii=True))
+            return 0
         if args.action == "run":
             run_selected(args.control_root, args.selection_id)
             return 0
@@ -7878,7 +7926,8 @@ def main(argv=None):
         if getattr(exc, "security_side_effect", None):
             result.update(activation_allowed=False, security_side_effect=exc.security_side_effect,
                           automatic_restore_descriptor=False)
-        _record_run_failure(args, exc, result)
+        if not args.action.startswith("owner-"):
+            _record_run_failure(args, exc, result)
         print(json.dumps(result))
         return 2
     except Exception as exc:
@@ -7886,7 +7935,8 @@ def main(argv=None):
                   "error_type": type(exc).__name__}
         if getattr(exc, "management_diagnostics", None) is not None:
             result["management_diagnostics"] = exc.management_diagnostics
-        _record_run_failure(args, exc, result)
+        if not args.action.startswith("owner-"):
+            _record_run_failure(args, exc, result)
         print(json.dumps(result))
         return 2
 

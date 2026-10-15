@@ -235,7 +235,7 @@ def test_control_replace_preserves_earlier_caller_deadline(tmp_path, monkeypatch
 
 
 @pytest.fixture
-def forward_runtime(tmp_path, monkeypatch):
+def forward_runtime(tmp_path, monkeypatch, request):
     """Run the actual controller and readers over explicit Scheduler/process facts.
 
     No guard, completion, convergence, launch record or control result is mocked.
@@ -248,6 +248,24 @@ def forward_runtime(tmp_path, monkeypatch):
     from console_runtime import tunnel_resident
     world, tunnel = forward_world(tmp_path, monkeypatch)
     manager, roots, _ = world
+    normal_card = None
+    if getattr(request, "param", None) == "normal-upgrade":
+        from test_committed_v2_upgrade import prepare_normal_runtime
+        normal_card = prepare_normal_runtime(world, tunnel, monkeypatch)
+        roots = install._setup_roots(manager.read()["current"])
+        gateway = OrchestratorGateway(root_routes=roots, delegation_mode="CONFIRM_ON_HIGH_IMPACT")
+        world = manager, roots, gateway
+        tunnel = copy.deepcopy(manager.read()["upgrade"]["tunnel"])
+        from console_runtime import receipt_gateway
+        original_ingress = receipt_gateway.require_local_cli_write_generation
+        def selected_ingress(path, **kwargs):
+            # Synthetic selected-process observations; the real predicate runs.
+            return original_ingress(path, carrier_root=roots.install_root,
+                executable=roots.install_root / "python.exe",
+                launcher=roots.install_root / "console/emh.py",
+                module_origins={n: roots.install_root / n for n in install.generations.LOCAL_CLI_MODULES},
+                require_cli_launcher=True, request_preflight=True)
+        monkeypatch.setattr(receipt_gateway, "require_local_cli_write_generation", selected_ingress)
     selected = manager.read()["current"]
     owner_pid, child_pid, client_pid = os.getpid(), 987601, 987602
     owner = {"pid": owner_pid, "creation_time": 1001,
@@ -335,7 +353,8 @@ def forward_runtime(tmp_path, monkeypatch):
 
     manager.scheduler.start = start
     try:
-        yield world, tunnel, errors
+        yield ({"world": world, "tunnel": tunnel, "errors": errors, "normal_card": normal_card}
+               if normal_card is not None else (world, tunnel, errors))
     finally:
         stop.set()
         for thread in threads:

@@ -17,6 +17,9 @@ from runtime.writer_lock import WriterLock, WriterAlreadyActiveError
 
 VERSION = "EMH_COMMITTED_V2_UPGRADE_V1"
 CARD_VERSION = "EMH_COMMITTED_V2_UPGRADE_CARD_V1"
+NORMAL_VERSION = "EMH_NORMAL_V2_UPGRADE_V1"
+NORMAL_CARD_VERSION = "EMH_NORMAL_V2_UPGRADE_CARD_V1"
+NORMAL_INTENTS = ("V2_NORMAL_UPGRADE_RESERVE", "V2_NORMAL_UPGRADE_BIND")
 INTENTS = ("V2_UPGRADE_RESERVE", "V2_UPGRADE_BIND", "V2_UPGRADE_TASKS_READY",
            "V2_UPGRADE_SPAWN", "V2_UPGRADE_READ_READY", "V2_UPGRADE_ADMIT",
            "V2_UPGRADE_ATTEMPT_BIND", "V2_UPGRADE_CLOSE", "V2_UPGRADE_FINALIZE",
@@ -29,6 +32,7 @@ FIELDS = {"version", "card", "card_digest", "operation_id", "stage", "target",
 CARD_FIELDS = {"schema", "nonce", "owner_sid", "control_root", "source_control_sha256",
                "source_record", "carrier", "release_order", "first_request", "authorization_ref"}
 _AUTHORITY = ContextVar("committed_upgrade_authority", default=None)
+NORMAL_FIELDS = CARD_FIELDS | {"normal_source"}
 PROJECTIONS = {
     INTENTS[0]: ("pending", "guard/mode", "guard/revision", "restart_policy"),
     INTENTS[1]: ("upgrade", "pending", "current", "guard/controller", "guard/generation", "guard/revision", "restart_policy"),
@@ -67,12 +71,231 @@ def operation(card):
     return control_digest(card)[:32]
 
 
+def normal_source(source):
+    """A separate closed steady NORMAL domain; never infer a FULL history."""
+    from . import installation as i
+    i.validate_control_record_structure(source)
+    i.validate_setup_write_authority(source)
+    if any(k in source for k in ("migration", "upgrade", "rollout_completion",
+                                "rollout_handoff", "setup_full_completion", "restart_policy")):
+        error("NORMAL_UPGRADE_SOURCE_OUTSIDE_SUPPORT")
+    return source
+
+
+def normal_history(manager, source, expected=None):
+    """Stable semantic history, independent of later CandidateStore inodes."""
+    from . import installation as i
+    from .candidate_store import CandidateStore
+    from .canonical import CanonicalSession
+    normal_source(source)
+    authority = source["guard"]["local_write"]
+    if i._setup_root_identities(manager.root, source["current"]) != authority["root_identities"]:
+        error("NORMAL_UPGRADE_ROOT_IDENTITY_CHANGED")
+    roots = i._setup_roots(source["current"])
+    state = i._setup_state(source["current"], authority["initial_state"]["project_id"])
+    if any(state[k] != authority["initial_state"][k] for k in ("room_id", "genesis_event_digest")):
+        error("NORMAL_UPGRADE_GENESIS_CHANGED")
+    candidates = CandidateStore(roots.candidate_store_path, read_only=True).all()
+    indexed = {c["candidate_id"]: c for c in candidates}
+    if len(indexed) != len(candidates):
+        error("NORMAL_UPGRADE_CANDIDATE_DUPLICATE")
+    with CanonicalSession(str(roots.canonical_root)) as session:
+        session.require_current_projection()
+        events = session.engine.journal.events
+        if not events or events[0]["event_digest"] != authority["initial_state"]["genesis_event_digest"]:
+            error("NORMAL_UPGRADE_GENESIS_CHANGED")
+        if expected is None:
+            selected = candidates
+            prefix = {"sequence": len(events), "digest": events[-1]["event_digest"]}
+        else:
+            if (not isinstance(expected, dict) or set(expected) != {"prefix", "candidates"}
+                    or not isinstance(expected["candidates"], list)):
+                error("NORMAL_UPGRADE_HISTORY_INVALID")
+            prefix = expected["prefix"]
+            if (not isinstance(prefix, dict) or set(prefix) != {"sequence", "digest"}
+                    or type(prefix["sequence"]) is not int or prefix["sequence"] < 1
+                    or prefix["sequence"] > len(events)
+                    or events[prefix["sequence"] - 1]["event_digest"] != prefix["digest"]):
+                error("NORMAL_UPGRADE_JOURNAL_PREFIX_CHANGED")
+            selected = []
+            for binding in expected["candidates"]:
+                if (not isinstance(binding, dict) or set(binding) != {
+                        "candidate_id", "receipt_id", "request_fingerprint", "candidate_digest", "committed"}
+                        or binding["candidate_id"] not in indexed):
+                    error("NORMAL_UPGRADE_HISTORY_CANDIDATE_MISSING")
+                selected.append(indexed[binding["candidate_id"]])
+    bindings = []
+    for c in sorted(selected, key=lambda c: c["candidate_id"]):
+        packet = c.get("review_packet") or {}
+        fingerprint = packet.get("source_content_hash")
+        if c.get("status") != "APPROVED" or not i.artifacts.valid_digest(fingerprint):
+            error("NORMAL_UPGRADE_UNFINISHED_BUSINESS")
+        raw = (roots.canonical_root / "ingestion" / "evidence" / fingerprint / "source.bin").read_bytes()
+        receipt = json.loads(raw)
+        rid = receipt.get("receipt_id")
+        if not isinstance(rid, str) or not rid.startswith("EFR-"):
+            error("NORMAL_UPGRADE_SOURCE_RECEIPT_INVALID")
+        permit = {"receipt_id": rid, "expected_request_fingerprint": fingerprint}
+        proof = i.finalization._committed_receipt_evidence(manager, source, permit)
+        if proof["candidate_id"] != c["candidate_id"] or proof["project_id"] != state["project_id"]:
+            error("NORMAL_UPGRADE_HISTORY_BINDING_CHANGED")
+        bindings.append({"candidate_id": c["candidate_id"], "receipt_id": rid,
+                         "request_fingerprint": fingerprint,
+                         "candidate_digest": control_digest(c), "committed": proof})
+    result = {"prefix": prefix, "candidates": bindings}
+    if expected is not None and result != expected:
+        error("NORMAL_UPGRADE_HISTORY_CHANGED")
+    return result
+
+
+def normal_tasks(manager, source, tunnel):
+    """Actual present/absent roles; an old generation is never manufactured."""
+    from . import installation as i
+    xml = task_xml(manager, source["current"], tunnel)
+    names = {"gateway": source["current"]["task_name"], "console": i.CONSOLE_TASK,
+             "tunnel": i.TUNNEL_TASK}
+    roles = {}
+    for role, name in names.items():
+        actual = manager.scheduler.observe(name)
+        expected = (source["current"]["task_identity"] if role == "gateway"
+                    else manager.scheduler.plan(xml[role])["identity"])
+        if (role == "gateway" and actual is None or actual is not None and (
+                actual.get("identity") != expected or type(actual.get("enabled")) is not bool
+                or type(actual.get("state")) is not int or not isinstance(actual.get("instances"), list))):
+            error("NORMAL_UPGRADE_SOURCE_TASK_CHANGED")
+        roles[role] = {"name": name, "identity": expected if actual is not None else None}
+    legacy = {}
+    for name in ("EMH-Console-Watchdog", "EMH-Console-Autostart", "EMH-MCP-Tunnel"):
+        if name in names.values():
+            continue
+        task = manager.scheduler.observe(name)
+        if task and (task.get("enabled") or task.get("instances") or task.get("state") in (2, 4)):
+            error("NORMAL_UPGRADE_LEGACY_WRITER_ACTIVE")
+        legacy[name] = task["identity"] if task else None
+    return {"roles": roles, "legacy_tasks": legacy}
+
+
+def normal_source_plan(manager, tunnel):
+    """Read-only exact-card input. It does not issue execution authority."""
+    from . import installation as i
+    source = normal_source(manager.read())
+    manager._verify(source["current"])
+    return {"history": normal_history(manager, source),
+            **normal_tasks(manager, source, tunnel), "tunnel": copy.deepcopy(tunnel),
+            "runtime": normal_observation(manager, source)}
+
+
+def validate_normal_card(card):
+    from . import installation as i
+    if (set(card) != NORMAL_FIELDS or not i._identifier(card.get("nonce"))
+            or not isinstance(card.get("authorization_ref"), str) or not card["authorization_ref"]
+            or not Path(card["control_root"]).is_absolute()
+            or not i.artifacts.valid_digest(card["source_control_sha256"])):
+        error("NORMAL_UPGRADE_CARD_INVALID")
+    source = normal_source(card["source_record"])
+    n = card["normal_source"]
+    if (source["owner_sid"] != card["owner_sid"] or type(card["release_order"]) is not int
+            or card["release_order"] <= source["release_floor"]
+            or not isinstance(n, dict) or set(n) != {"history", "roles", "legacy_tasks", "tunnel", "runtime"}
+            or not isinstance(n["roles"], dict) or set(n["roles"]) != {"gateway", "console", "tunnel"}):
+        error("NORMAL_UPGRADE_CARD_INVALID")
+    for role, binding in n["roles"].items():
+        if (not isinstance(binding, dict) or set(binding) != {"name", "identity"}
+                or not isinstance(binding["name"], str) or not binding["name"]
+                or binding["identity"] is not None and not i.artifacts.valid_digest(binding["identity"])):
+            error("NORMAL_UPGRADE_CARD_INVALID")
+    if (n["roles"]["gateway"] != {"name": source["current"]["task_name"], "identity": source["current"]["task_identity"]}
+            or n["roles"]["console"]["name"] != i.CONSOLE_TASK or n["roles"]["tunnel"]["name"] != i.TUNNEL_TASK
+            or not isinstance(n["history"], dict) or not isinstance(n["history"].get("candidates"), list)
+            or not isinstance(n["runtime"], dict) or n["runtime"].get("status") not in ("RUNNING", "INSTALLED_STOPPED")
+            or card["nonce"] == source["guard"]["local_write"]["operation_id"]):
+        error("NORMAL_UPGRADE_CARD_INVALID")
+    request = card["first_request"]
+    if (not isinstance(request, dict) or set(request) != {"receipt_id", "request_fingerprint"}
+            or not isinstance(request["receipt_id"], str) or not request["receipt_id"].startswith("EFR-")
+            or not i.artifacts.valid_digest(request["request_fingerprint"])):
+        error("UPGRADE_NEW_REQUEST_REQUIRED")
+    excluded = n["history"].get("candidates", [])
+    if (request["receipt_id"] in {b["receipt_id"] for b in excluded}
+            or request["request_fingerprint"] in {b["request_fingerprint"] for b in excluded}
+            or request["request_fingerprint"] == source["guard"]["local_write"]["source_control_sha256"]):
+        error("UPGRADE_NEW_REQUEST_REQUIRED")
+    c = card["carrier"]
+    if (not isinstance(c, dict) or set(c) != {"source_root", "source_commit", "source_tree", "archive_path",
+            "archive_sha256", "manifest_sha256", "descriptor_path", "descriptor_sha256"}
+            or any(not i.artifacts.valid_digest(c[k]) for k in ("archive_sha256", "manifest_sha256", "descriptor_sha256"))
+            or c["archive_sha256"] == source["current"]["artifact"]["archive_sha256"]):
+        error("UPGRADE_CARRIER_CARD_INVALID")
+    return card
+
+
+def is_normal(card):
+    return card.get("schema") == NORMAL_CARD_VERSION
+
+
+def normal_observation(manager, source):
+    """Stopped with Task enabled is supported, but not already retired."""
+    from . import installation as i
+    observed = manager.observe_v2(source)
+    if observed.get("status") not in ("RUNNING", "INSTALLED_STOPPED"):
+        error("NORMAL_UPGRADE_SOURCE_RUNTIME_UNKNOWN")
+    task = manager.scheduler.observe(source["current"]["task_name"])
+    if (not task or task["identity"] != source["current"]["task_identity"]
+            or bool(task["instances"] or task["state"] in (2, 4)) != (observed["status"] == "RUNNING")):
+        error("NORMAL_UPGRADE_SOURCE_RUNTIME_UNKNOWN")
+    result = {"status": observed["status"]}
+    if observed["status"] == "RUNNING":
+        for role in ("controller", "process"):
+            i.validate_process(observed.get(role))
+            if observed[role]["owner_sid"] != source["owner_sid"]:
+                error("NORMAL_UPGRADE_SOURCE_RUNTIME_UNKNOWN")
+            result[role] = copy.deepcopy(observed[role])
+        if not i._identifier(observed.get("incarnation")):
+            error("NORMAL_UPGRADE_SOURCE_RUNTIME_UNKNOWN")
+        result["incarnation"] = observed["incarnation"]
+    return result
+
+
+def reservation_image(source, card, observed):
+    after = retirement_image(source)
+    if is_normal(card):
+        after["guard"].pop("local_write")
+    retirement = ({"process": observed["process"], "incarnation": observed["incarnation"]}
+                  if observed["status"] == "RUNNING" else {})
+    after["pending"] = {"id": operation(card), "kind": "stop", "stage": "intent",
+                        "before": source["current"], "target": source["current"], "retirement": retirement}
+    after["guard"].update(mode="WRITE_BLOCKED", revision=source["guard"]["revision"] + 1)
+    return after
+
+
+def normal_transition(name, before, after):
+    from . import installation as i
+    if name == NORMAL_INTENTS[0]:
+        normal_source(before)
+        pending = after.get("pending") or {}
+        if (pending.get("kind") != "stop" or pending.get("stage") != "intent"
+                or pending.get("before") != before["current"] or pending.get("target") != before["current"]
+                or not i._identifier(pending.get("id"))):
+            error("UPGRADE_RESERVATION_INVALID")
+        expected = copy.deepcopy(before)
+        expected["guard"].pop("local_write")
+        expected["guard"].update(mode="WRITE_BLOCKED", revision=before["guard"]["revision"] + 1)
+        expected["pending"] = copy.deepcopy(pending)
+        if after != expected:
+            error("UPGRADE_TRANSITION_INVALID")
+        i.validate_control_record_structure(after)
+    elif name == NORMAL_INTENTS[1] and is_normal(after.get("upgrade", {}).get("card", {})):
+        transition(INTENTS[1], before, after, normal_bind=True)
+    else:
+        error("NORMAL_UPGRADE_EDGE_INVALID")
+
+
 def supported_source(source, control_root=None):
     """Existing writable completion; an in-flight or revoked source is excluded."""
     from . import installation as i, restart_policy as p
     if (not isinstance(source, dict) or source.get("version") != i.VERSION_V2
             or source.get("pending") is not None or "migration" in source
-            or not source.get("rollout_completion")
+            or not source.get("rollout_completion") and (source.get("upgrade") or {}).get("stage") != "COMPLETE"
             or source.get("guard", {}).get("mode") != "V2_WRITABLE"
             or source["guard"].get("operation") is not None):
         error("UPGRADE_SOURCE_OUTSIDE_SUPPORT")
@@ -99,8 +322,24 @@ def retirement_image(source):
     return result
 
 
+def _reject_fixed_target_lab_card(card):
+    if isinstance(card, dict) and card.get("schema") == "EMH_NORMAL_FIXED_TARGET_PRIVATE_PERSONAL_CARD_V1":
+        error("PERSONAL_MANAGEMENT_LOCAL_ENTRY_REQUIRED")
+    # The fixed-target LAB card is a distinct management/target contract.
+    # Production upgrade entrances must not reinterpret it as an old carrier.
+    if isinstance(card, dict) and card.get("schema") == "EMH_NORMAL_FIXED_TARGET_LAB_CARD_V1":
+        from .normal_target_handoff import production_request
+        production_request(card)
+    if isinstance(card, dict) and card.get("schema") == "EMH_NORMAL_E821_OWNER_REQUEST_V1":
+        from .normal_target_handoff import production_request
+        production_request(card)
+
+
 def validate_card(card):
+    _reject_fixed_target_lab_card(card)
     from . import installation as i
+    if isinstance(card, dict) and card.get("schema") == NORMAL_CARD_VERSION:
+        return validate_normal_card(card)
     from . import upgrade_successor as successor
     from . import unbound_first_request as correction
     if isinstance(card, dict) and card.get("schema") == correction.CARD_VERSION:
@@ -124,13 +363,16 @@ def validate_card(card):
     if (not isinstance(request, dict) or set(request) != {"receipt_id", "request_fingerprint"}
             or not isinstance(request["receipt_id"], str) or not request["receipt_id"].startswith("EFR-")
             or not i.artifacts.valid_digest(request["request_fingerprint"])
-            or request["receipt_id"] == source["rollout_completion"]["receipt_id"]
-            or request["request_fingerprint"] == source["rollout_completion"]["request_fingerprint"]):
+            or source.get("rollout_completion") and (
+                request["receipt_id"] == source["rollout_completion"]["receipt_id"]
+                or request["request_fingerprint"] == source["rollout_completion"]["request_fingerprint"])):
         error("UPGRADE_NEW_REQUEST_REQUIRED")
     previous = source
     while "upgrade" in previous:
         old = previous["upgrade"]["card"]
         if any(request[k] == old["first_request"][k] for k in request):
+            error("UPGRADE_NEW_REQUEST_REQUIRED")
+        if is_normal(old) and any(request[k] == b[k] for b in old["normal_source"]["history"]["candidates"] for k in request):
             error("UPGRADE_NEW_REQUEST_REQUIRED")
         previous = old["source_record"]
     c = card["carrier"]
@@ -167,6 +409,12 @@ def bridge(record, card):
     comparison["pending"] = None
     comparison["guard"]["mode"] = source["guard"]["mode"]
     comparison["guard"]["revision"] = source["guard"]["revision"]
+    if is_normal(card):
+        runtime = card["normal_source"]["runtime"]
+        retirement = {"process": runtime["process"], "incarnation": runtime["incarnation"]} if runtime["status"] == "RUNNING" else {}
+        if pending["retirement"] != retirement:
+            return False
+        comparison["guard"]["local_write"] = copy.deepcopy(source["guard"]["local_write"])
     return comparison == retirement_image(source)
 
 
@@ -198,15 +446,16 @@ def validate(record):
     u = record.get("upgrade")
     from . import upgrade_successor as successor
     from . import unbound_first_request as correction
-    if not isinstance(u, dict) or set(u) != FIELDS or u["version"] not in (VERSION, successor.VERSION, correction.VERSION):
+    if not isinstance(u, dict) or set(u) != FIELDS or u["version"] not in (VERSION, NORMAL_VERSION, successor.VERSION, correction.VERSION):
         error("UPGRADE_RECORD_INVALID")
     card = validate_card(u["card"])
-    if ((u["version"] == successor.VERSION) != (card["schema"] == successor.CARD_VERSION)
+    if ((u["version"] == NORMAL_VERSION) != is_normal(card)
+            or (u["version"] == successor.VERSION) != (card["schema"] == successor.CARD_VERSION)
             or (u["version"] == correction.VERSION) != (card["schema"] == correction.CARD_VERSION)):
         error("UPGRADE_RECORD_VERSION_INVALID")
     if (u["card_digest"] != control_digest(card) or u["operation_id"] != operation(card)
             or u["stage"] not in STAGES or record["owner_sid"] != card["owner_sid"]
-            or record.get("rollout_completion") != card["source_record"]["rollout_completion"]
+            or record.get("rollout_completion") != card["source_record"].get("rollout_completion")
             or record.get("rollout_handoff") != card["source_record"].get("rollout_handoff")
             or record["current"] != u["target"] or record["guard"]["controller"] != u["target"]
             or record["guard"]["generation"] != u["generation"]
@@ -273,7 +522,7 @@ def revised(before, *, stage=None):
     return after
 
 
-def transition(name, before, after):
+def transition(name, before, after, *, normal_bind=False):
     """Closed exact reconstruction. Physical proof remains inside the writer."""
     from . import installation as i
     if name == INTENTS[0]:
@@ -288,6 +537,8 @@ def transition(name, before, after):
         expected["guard"].update(mode="WRITE_BLOCKED", revision=before["guard"]["revision"] + 1)
     elif name == INTENTS[1]:
         u = validate(after)
+        if is_normal(u["card"]) and not normal_bind:
+            error("NORMAL_UPGRADE_OWN_INTENT_REQUIRED")
         if not bridge(before, u["card"]) or u["stage"] != "TARGET_BOUND" or any(
                 u[k] is not None for k in ("attempt", "first_write", "completion")):
             error("UPGRADE_RESERVATION_CHANGED")
@@ -380,6 +631,9 @@ def commit(manager, after, name):
 
 def source_history(manager, card):
     from . import restart_policy as p
+    if is_normal(card):
+        validate_normal_card(card)
+        return normal_history(manager, card["source_record"], card["normal_source"]["history"])
     from . import upgrade_successor as successor
     from . import unbound_first_request as correction
     if card["schema"] == correction.CARD_VERSION:
@@ -430,6 +684,21 @@ def target_plan(manager, card):
         error("UPGRADE_DISTINCT_TARGET_REQUIRED")
     manifest = i.artifacts.verify_directory(root, manifest_sha256=carrier["manifest_sha256"],
                                             require_application_identity=True)
+    if is_normal(card):
+        old = i.artifacts.verify_directory(i._roots(source["current"]).install_root,
+            manifest_sha256=source["current"]["artifact"]["manifest_sha256"], require_application_identity=True)
+        if manifest["production_generation_contract"]["state_compatibility"] != old["production_generation_contract"]["state_compatibility"]:
+            error("UPGRADE_STATE_COMPATIBILITY_UNPROVEN")
+        n = card["normal_source"]
+        tunnel = copy.deepcopy(n["tunnel"])
+        tunnel["expected_generation"] = manifest["production_generation_contract"]["generation_id"]
+        xml = task_xml(manager, target, tunnel)
+        tasks = {role: {"name": binding["name"], "identity": manager.scheduler.plan(xml[role])["identity"]}
+                 for role, binding in n["roles"].items()}
+        target["task_identity"] = tasks["gateway"]["identity"]
+        generation = manager._generation_contract(target, controller_artifact=target["artifact"],
+            tasks=tasks, tunnel=tunnel, legacy_tasks=n["legacy_tasks"])
+        return target, generation, tunnel
     old_g = source["guard"]["generation"]
     new_contract = manifest["production_generation_contract"]
     if new_contract["state_compatibility"] != old_g["artifact_contract"]["state_compatibility"]:
@@ -460,6 +729,7 @@ def target_plan(manager, card):
 
 
 def preflight(manager, card):
+    _reject_fixed_target_lab_card(card)
     from . import installation as i, restart_policy as p
     validate_card(card)
     record = manager.read()
@@ -468,17 +738,24 @@ def preflight(manager, card):
         error("UPGRADE_INSTALLATION_BINDING_CHANGED")
     if record != card["source_record"] or i.artifacts.digest_file(manager.root / i.RECORD) != card["source_control_sha256"]:
         error("UPGRADE_SOURCE_CHANGED")
-    p.task_bindings(manager, record)
-    source_history(manager, card)
-    if manager.observe_v2(record)["status"] != "RUNNING" or manager.production_generation_status(record)["status"] != "CONVERGED":
-        error("UPGRADE_SOURCE_NOT_CONVERGED")
+    if is_normal(card):
+        if normal_source_plan(manager, card["normal_source"]["tunnel"]) != card["normal_source"]:
+            error("NORMAL_UPGRADE_SOURCE_PROOF_CHANGED")
+        observed = normal_observation(manager, record)
+    else:
+        p.task_bindings(manager, record)
+        source_history(manager, card)
+        if manager.observe_v2(record)["status"] != "RUNNING" or manager.production_generation_status(record)["status"] != "CONVERGED":
+            error("UPGRADE_SOURCE_NOT_CONVERGED")
+        observed = manager.observe_v2(record)
+    from .candidate_store import CandidateStore
+    store = CandidateStore(record["guard"]["production"]["path"], read_only=True)
+    request = card["first_request"]
+    if store.by_receipt_id(request["receipt_id"]) or any(
+            (c.get("review_packet") or {}).get("source_content_hash") == request["request_fingerprint"] for c in store.all()):
+        error("UPGRADE_NEW_REQUEST_REQUIRED")
     target, generation, tunnel = target_plan(manager, card)
-    observed = manager.observe_v2(record)
-    reserved = retirement_image(record)
-    reserved["pending"] = {"id": operation(card), "kind": "stop", "stage": "intent",
-        "before": record["current"], "target": record["current"],
-        "retirement": {"process": observed["process"], "incarnation": observed["incarnation"]}}
-    reserved["guard"].update(mode="WRITE_BLOCKED", revision=record["guard"]["revision"] + 1)
+    reserved = reservation_image(record, card, observed)
     bound = bound_image(reserved, card, target, generation, tunnel)
     # Reject before stopping any owner. The bridge keeps the source version's
     # existing size domain; the target reserves 64 KiB for completion/restart.
@@ -501,8 +778,20 @@ def assert_retired(manager, record, card):
     from . import installation as i
     manager._assert_no_runtime_owner()
     source = card["source_record"]
-    for role, expected in source["guard"]["generation"]["tasks"].items():
+    if is_normal(card):
+        for name, identity in card["normal_source"]["legacy_tasks"].items():
+            actual = manager.scheduler.observe(name)
+            if (identity is None and actual is not None or identity is not None and (
+                    not actual or actual["identity"] != identity or actual["enabled"]
+                    or actual["instances"] or actual["state"] in (2, 4))):
+                error("UPGRADE_SOURCE_TASK_NOT_RETIRED")
+    roles = card["normal_source"]["roles"] if is_normal(card) else source["guard"]["generation"]["tasks"]
+    for role, expected in roles.items():
         actual = manager.scheduler.observe(expected["name"])
+        if expected["identity"] is None:
+            if actual is not None:
+                error("UPGRADE_SOURCE_TASK_NOT_RETIRED")
+            continue
         if (not actual or actual["identity"] != expected["identity"] or actual["enabled"]
                 or actual["instances"] or actual["state"] in (2, 4)):
             error("UPGRADE_SOURCE_TASK_NOT_RETIRED")
@@ -569,18 +858,22 @@ def completion_proof(manager, record, raw_digest):
 
 def writer_proof(manager, before, after, name):
     from . import installation as i
-    if name in INTENTS[:2]:
+    if name in INTENTS[:2] + NORMAL_INTENTS:
         auth = _AUTHORITY.get()
         if not auth or auth[0] != manager.root.resolve() or auth[2] != i._execution_identity():
             error("UPGRADE_PRIVATE_AUTHORITY_REQUIRED")
         card = auth[1]
+        if name in INTENTS[:2] and is_normal(card):
+            error("NORMAL_UPGRADE_OWN_INTENT_REQUIRED")
         qualify(manager, card, child=True)
-        if name == INTENTS[0]:
+        if name in (INTENTS[0], NORMAL_INTENTS[0]):
+            if is_normal(card):
+                manager._require_setup_locks(before)
             preflight(manager, card)
             if after["pending"]["id"] != operation(card):
                 error("UPGRADE_RESERVATION_CHANGED")
-            observed = manager.observe_v2(before)
-            if after["pending"]["retirement"] != {"process": observed["process"], "incarnation": observed["incarnation"]}:
+            observed = normal_observation(manager, before) if is_normal(card) else manager.observe_v2(before)
+            if after != reservation_image(before, card, observed):
                 error("UPGRADE_RETIREMENT_BINDING_CHANGED")
             return
         assert_retired(manager, before, card)
@@ -633,9 +926,14 @@ def writer_proof(manager, before, after, name):
 
 
 def reserve(manager, card):
+    _reject_fixed_target_lab_card(card)
     from . import installation as i
     with authority(manager, card), manager.locked(timeout=10):
         record = manager.read()
+        if is_normal(card):
+            with manager._setup_write_exclusive(record):
+                preflight(manager, card)
+                return commit(manager, reservation_image(record, card, normal_observation(manager, record)), NORMAL_INTENTS[0])
         preflight(manager, card)
         observed = manager.observe_v2(record)
         after = copy.deepcopy(record)
@@ -647,17 +945,41 @@ def reserve(manager, card):
 
 
 def retire_and_bind(manager, card):
+    _reject_fixed_target_lab_card(card)
     from . import installation as i
     with manager.locked(timeout=10):
         record = manager.read()
         if not bridge(record, card):
             error("UPGRADE_RESERVATION_CHANGED")
-        manager.suppress_task(record["guard"]["controller"]["task_name"])
+        if is_normal(card):
+            for expected in card["normal_source"]["roles"].values():
+                actual = manager.scheduler.observe(expected["name"])
+                if expected["identity"] is None:
+                    if actual is not None:
+                        error("NORMAL_UPGRADE_SOURCE_TASK_CHANGED")
+                elif not actual or actual["identity"] != expected["identity"]:
+                    error("NORMAL_UPGRADE_SOURCE_TASK_CHANGED")
+                else:
+                    manager.scheduler.enable(expected["name"], expected["identity"], False)
+        else:
+            manager.suppress_task(record["guard"]["controller"]["task_name"])
     # The source controller observes a normal stop, performs its original
     # graceful child retirement, and releases its native runtime owner.
     def stopped():
         task = manager.scheduler.observe(card["source_record"]["guard"]["controller"]["task_name"])
-        return bool(task and not task["instances"] and task["state"] not in (2, 4))
+        if not (task and task["identity"] == card["source_record"]["current"]["task_identity"]
+                and not task["instances"] and task["state"] not in (2, 4)):
+            return False
+        if is_normal(card):
+            for binding in card["normal_source"]["roles"].values():
+                actual = manager.scheduler.observe(binding["name"])
+                if binding["identity"] is None:
+                    if actual is not None:
+                        return False
+                elif (not actual or actual["identity"] != binding["identity"] or actual["enabled"]
+                      or actual["instances"] or actual["state"] in (2, 4)):
+                    return False
+        return True
     if not i._wait(stopped, 40):
         error("UPGRADE_SOURCE_EXIT_TIMEOUT")
     with authority(manager, card), manager.locked(timeout=10):
@@ -682,13 +1004,13 @@ def retire_and_bind(manager, card):
             try:
                 target, generation, tunnel = target_plan(manager, card)
                 after = bound_image(record, card, target, generation, tunnel)
-                return commit(manager, after, INTENTS[1])
+                return commit(manager, after, NORMAL_INTENTS[1] if is_normal(card) else INTENTS[1])
             finally:
                 journal.release()
 
 
 def bound_image(record, card, target, generation, tunnel):
-    u = {"version": VERSION, "card": copy.deepcopy(card), "card_digest": control_digest(card),
+    u = {"version": NORMAL_VERSION if is_normal(card) else VERSION, "card": copy.deepcopy(card), "card_digest": control_digest(card),
         "operation_id": operation(card), "stage": "TARGET_BOUND", "target": copy.deepcopy(target),
         "generation": copy.deepcopy(generation), "tunnel": copy.deepcopy(tunnel), "attempt": None,
         "first_write": None, "completion": None}
@@ -709,8 +1031,13 @@ def migrate_tasks(manager, card):
         manager._assert_no_runtime_owner()
         xml = task_xml(manager, u["target"], u["tunnel"])
         for role, target in u["generation"]["tasks"].items():
-            old = card["source_record"]["guard"]["generation"]["tasks"][role]
+            old = card["normal_source"]["roles"][role] if is_normal(card) else card["source_record"]["guard"]["generation"]["tasks"][role]
             observed = manager.scheduler.observe(target["name"])
+            if is_normal(card) and old["identity"] is None and observed is None:
+                if manager.scheduler.plan(xml[role])["identity"] != target["identity"]:
+                    error("UPGRADE_TASK_EFFECT_UNKNOWN")
+                manager.scheduler.register(target["name"], xml[role], expected_identity=None)
+                continue
             if (not observed or observed["identity"] not in (old["identity"], target["identity"])
                     or observed["enabled"] or observed["instances"] or observed["state"] in (2, 4)
                     or manager.scheduler.plan(xml[role])["identity"] != target["identity"]):
@@ -788,6 +1115,7 @@ def retire_owned_child(manager, application, identity, runtime, intent, child):
 
 
 def admit(manager, card):
+    _reject_fixed_target_lab_card(card)
     from . import installation as i
     with manager.locked(timeout=10):
         record = manager.read()
@@ -806,6 +1134,7 @@ def admit(manager, card):
 
 
 def finalize(manager, card):
+    _reject_fixed_target_lab_card(card)
     from . import installation as i
     with i.finalization.lifetime(manager), manager.locked(timeout=10):
         record = manager.read()
@@ -986,12 +1315,117 @@ class EntryPermit:
             time.sleep(.1)
 
 
+def _verify_runtime_snapshot(manager, record):
+    """Read the existing observers and their concrete identities, without effects."""
+    from . import installation as i
+    generation = record["guard"]["generation"]
+    tasks = {role: manager.scheduler.observe(binding["name"])
+             for role, binding in generation["tasks"].items()}
+    paths = [manager.root / name for name in
+             (i.RUNTIME_RECORD_V2, i.RUNTIME_RECORD, i.LAUNCH_INTENT)]
+    paths.append(i._roots(record["current"]).runtime_root / i.TUNNEL_RUNTIME_ATTESTATION)
+    files = {str(path): i.artifacts.digest_file(path) if path.is_file() else None
+             for path in paths}
+    runtime = manager.observe_v2(record)
+    convergence = manager.production_generation_status(record)
+    if (not isinstance(runtime, dict) or runtime.get("status") not in
+            ("RUNNING", "INSTALLED_STOPPED", "OWNERSHIP_CONFLICT")
+            or not isinstance(convergence, dict) or convergence.get("status") not in
+            ("CONVERGED", "NOT_READY")
+            or "selected_generation" not in convergence or "carriers" not in convergence
+            or convergence.get("observation_errors")):
+        error("UPGRADE_RUNTIME_EVIDENCE_MISSING")
+    return {"tasks": tasks, "files": files, "runtime": runtime,
+            "convergence": convergence}
+
+
+def _verify_write_surface(record):
+    """An observed condition, never a write permit or a repair operation."""
+    mode = record["guard"]["mode"]
+    ready = (mode == "V2_WRITABLE" and record["pending"] is None
+             and record["guard"].get("operation") is None
+             and (record.get("restart_policy") is None
+                  or record["restart_policy"]["enabled"]))
+    return {"status": "CURRENT_WRITE_READY" if ready else
+            "CURRENT_WRITE_BLOCKED" if mode == "WRITE_BLOCKED" else "CURRENT_WRITE_NOT_READY",
+            "mode": mode, "pending_present": record["pending"] is not None,
+            "operation_present": record["guard"].get("operation") is not None,
+            "observed_ready": bool(ready)}
+
+
+def verify(manager, card):
+    _reject_fixed_target_lab_card(card)
+    """Verify history separately from a bounded, consistent current observation."""
+    from . import installation as i
+    validate_card(card)
+    started = time.monotonic()
+    raw_before = i.artifacts.digest_file(manager.root / i.RECORD)
+    record = manager.read()
+    u = validate(record)
+    if u["card"] != card:
+        error("UPGRADE_CARD_CHANGED")
+    manager._verify(record["current"])
+    completion = terminal_history(manager, record)
+    snapshot = {"status": "UNKNOWN", "control_sha256": raw_before}
+    runtime = {"status": "UNKNOWN", "reason_code": "UPGRADE_RUNTIME_OBSERVATION_FAILED"}
+    try:
+        first = _verify_runtime_snapshot(manager, record)
+        second = _verify_runtime_snapshot(manager, record)
+        stable = first == second
+        snapshot.update(status="STABLE" if stable else "CHANGED",
+                        runtime_identity_sha256=control_digest(second))
+        observation, convergence = second["runtime"], second["convergence"]
+        converged = (observation["status"] == "RUNNING"
+                     and convergence["status"] == "CONVERGED"
+                     and isinstance(convergence["selected_generation"], dict)
+                     and all(convergence["selected_generation"].get(role) ==
+                             record["guard"]["generation"]["generation_id"]
+                             for role in ("gateway", "console", "tunnel", "local_cli")))
+        runtime = {"status": "CURRENT_RUNTIME_CONVERGED" if converged else
+                   "CURRENT_RUNTIME_NOT_CONVERGED",
+                   "runtime_status": observation["status"],
+                   "generation_status": convergence["status"],
+                   "selected_generation": convergence["selected_generation"],
+                   "reason_code": convergence.get("reason_code") or observation.get("reason")}
+    except Exception as exc:
+        runtime.update(exception_type=type(exc).__name__,
+                       observation_reason_code=getattr(exc, "code", None))
+    # Preserve physical/history safety refusals, including corruption during observation.
+    manager._verify(record["current"])
+    if terminal_history(manager, record) != completion:
+        error("UPGRADE_TERMINAL_CANONICAL_CHANGED")
+    raw_after = i.artifacts.digest_file(manager.root / i.RECORD)
+    snapshot["control_sha256_after"] = raw_after
+    if raw_after != raw_before:
+        snapshot["status"] = "CHANGED"
+    write_surface = _verify_write_surface(record)
+    unknown = snapshot["status"] != "STABLE" or runtime["status"] == "UNKNOWN"
+    usable = (not unknown and runtime["status"] == "CURRENT_RUNTIME_CONVERGED"
+              and write_surface["observed_ready"])
+    return {"status": "UPGRADE_VERIFIED" if usable else
+            "UPGRADE_VERIFICATION_UNKNOWN" if unknown else "UPGRADE_CURRENT_UNAVAILABLE",
+            "verified_ok": usable,
+            "verification_scope": "HISTORY_AND_ARTIFACT_ONLY" if unknown else "CURRENT_OBSERVATION",
+            "operation_id": u["operation_id"], "completion": completion,
+            "history": {"status": "HISTORY_VERIFIED"},
+            "artifact": {"status": "CURRENT_ARTIFACT_VERIFIED",
+                         "selection_id": record["current"]["selection_id"]},
+            "runtime": runtime, "write_surface": write_surface, "snapshot": snapshot,
+            "current_write_mode": record["guard"]["mode"], "mutation_performed": False,
+            "observation_window_seconds": time.monotonic() - started}
+
+
 def status(manager, card):
+    _reject_fixed_target_lab_card(card)
     record = manager.read()
     if bridge(record, card):
         return {"status": "SOURCE_RETIREMENT_RESERVED", "operation_id": operation(card),
                 "next_action": "upgrade-resume", "mutation_performed": False}
     u = record.get("upgrade")
+    if is_normal(card) and u is None:
+        return {"status": "BLOCKED", "reason_code": "NORMAL_UPGRADE_RESERVATION_CHANGED",
+                "operation_id": operation(card), "current_write_mode": record["guard"]["mode"],
+                "mutation_performed": False, "next_action": "INDEPENDENT_EFFECT_RECONCILIATION"}
     if not u or u.get("card_digest") != control_digest(card):
         error("UPGRADE_OPERATION_NOT_FOUND")
     validate(record)
@@ -1002,9 +1436,12 @@ def status(manager, card):
 
 
 def resume(manager, card):
+    _reject_fixed_target_lab_card(card)
     from . import installation as i
     mutation_performed = False
     record = manager.read()
+    if is_normal(card) and not bridge(record, card) and "upgrade" not in record:
+        error("NORMAL_UPGRADE_RESERVATION_CHANGED")
     if bridge(record, card):
         retire_and_bind(manager, card)
         mutation_performed = True
@@ -1089,6 +1526,11 @@ def qualify(manager, card, *, child):
     """Recheck the exact artifact on both sides of the selection transition."""
     import sys
     from . import installation as i, selected_artifact_recovery as carrier
+    if is_normal(card):
+        from . import normal_owner_authority as personal
+        managed = personal.qualify_management_projection(manager, card, child=child)
+        if managed is not None:
+            return managed
     record = manager.read()
     if record["current"]["artifact"]["archive_sha256"] != card["carrier"]["archive_sha256"]:
         return carrier.qualify_carrier(manager, record, card["carrier"], child=child,
@@ -1174,6 +1616,8 @@ def child_action(manager, path, raw_digest, action):
                 return status(manager, card)
             if action == "upgrade-finalize":
                 return finalize(manager, card)
+            if action == "upgrade-verify":
+                return verify(manager, card)
             reserved = False
             if action == "upgrade-apply":
                 record = manager.read()

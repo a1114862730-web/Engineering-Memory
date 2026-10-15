@@ -6,6 +6,59 @@ import json
 import subprocess
 from pathlib import Path
 import pytest
+from test_management_owner_admission import carrier_interface_world
+
+
+def test_carrier_old_normal_qualification_still_reads_original_route():
+    from console_runtime import normal_owner_authority as personal
+    from types import SimpleNamespace
+    hits=[]
+    def read():
+        hits.append('legacy-read');raise RuntimeError('LEGACY_QUALIFICATION_ROUTE')
+    assert personal._ACTIVE.get() is None
+    with pytest.raises(RuntimeError,match='LEGACY_QUALIFICATION_ROUTE'):
+        u.qualify(SimpleNamespace(read=read),{'schema':u.NORMAL_CARD_VERSION},child=False)
+    assert hits==['legacy-read']
+
+
+@pytest.mark.parametrize('management_bound',[False,True])
+def test_carrier_private_context_model_cannot_bypass_real_runtime(carrier_interface_world,management_bound):
+    """Context structure is modeled; actual qualification must still refuse."""
+    from console_runtime import normal_owner_authority as personal, normal_target_handoff as h
+    from types import SimpleNamespace
+    manager,card=carrier_interface_world
+    task={'task_id':'a'*32,'card':card,'card_digest':u.control_digest(card),'effects':['RESERVE_SOURCE']}
+    store=SimpleNamespace(manager=manager,held=True,task=lambda _id:task)
+    execution=i._execution_identity()
+    active=personal._ACTIVE.set((store,task,'RESERVE_SOURCE',execution))
+    bound=None
+    if management_bound:
+        bound=personal._MANAGEMENT.set({'manager':manager,'card':card,'execution':execution,'physical':personal.physical(manager.root),
+            'proof':{'model_only':True,'not_qualified':True}})
+    try:
+        with pytest.raises(i.InstallationError,match='PERSONAL_PRIVATE_MANAGEMENT_RUNTIME_REQUIRED' if management_bound else 'PERSONAL_MANAGEMENT_CONTEXT_CHANGED'):
+            u.qualify(manager,h.normal_projection(card),child=True)
+    finally:
+        personal._ACTIVE.reset(active)
+        if bound is not None:personal._MANAGEMENT.reset(bound)
+
+
+def test_carrier_projection_model_is_bound_to_full_card(carrier_interface_world):
+    from console_runtime import normal_owner_authority as personal,normal_target_handoff as handoff
+    from types import SimpleNamespace
+    manager,card=carrier_interface_world
+    task={'task_id':'a'*32,'card':card,'card_digest':u.control_digest(card),'effects':['RESERVE_SOURCE']}
+    execution=i._execution_identity();store=SimpleNamespace(manager=manager,held=True,task=lambda _id:task)
+    active=personal._ACTIVE.set((store,task,'RESERVE_SOURCE',execution))
+    bound=personal._MANAGEMENT.set({'manager':manager,'card':card,'execution':execution,'physical':personal.physical(manager.root),'proof':{'model_only':True}})
+    try:
+        projected=handoff.normal_projection(card);projected['nonce']='0'*32
+        with pytest.raises(i.InstallationError,match='PERSONAL_MANAGEMENT_PROJECTION_CHANGED'):
+            u.qualify(manager,projected,child=True)
+    finally:
+        personal._ACTIVE.reset(active);personal._MANAGEMENT.reset(bound)
+import sys
+ROOT = Path(__file__).resolve().parents[2]
 from console_runtime import installation as i, committed_upgrade as u
 from test_rollout_finalization import world, submit_first
 
@@ -462,3 +515,728 @@ def test_zero_effect_request_resumes_same_operation_and_real_receipt(upgrade_rea
     assert (manager.root / i.RECORD).read_bytes() == terminal_bytes
     from test_rollout_finalization import exact
     exact(gateway, result, canonical)
+
+class NormalScheduler:
+    """Synthetic Task service only. Product XML identities and transitions are real."""
+    def __init__(self):
+        self.tasks, self.calls = {}, []
+
+    def plan(self, xml):
+        return {"identity": hashlib.sha256(xml.encode()).hexdigest()}
+
+    def observe(self, name):
+        return copy.deepcopy(self.tasks.get(name))
+
+    def register(self, name, xml, expected_identity=None):
+        import xml.etree.ElementTree as ET
+        if (self.tasks.get(name) or {}).get("identity") != expected_identity:
+            raise i.InstallationError("TASK_OWNERSHIP_CONFLICT")
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        actions = []
+        for action in ET.fromstring(xml).findall("t:Actions/t:Exec", ns):
+            actions.append({"path": action.findtext("t:Command", namespaces=ns),
+                "arguments": i.windows.split_command('"placeholder" ' + action.findtext("t:Arguments", "", ns))[1:]})
+        self.calls.append(("register", name))
+        self.tasks[name] = {"identity": self.plan(xml)["identity"], "enabled": False,
+                            "state": 3, "instances": [], "xml": xml, "actions": actions}
+
+    def enable(self, name, identity, enabled):
+        if (self.tasks.get(name) or {}).get("identity") != identity:
+            raise i.InstallationError("TASK_OWNERSHIP_CONFLICT")
+        self.calls.append(("enable", name))
+        self.tasks[name]["enabled"] = enabled
+
+    def start(self, name, identity):
+        assert self.tasks[name]["identity"] == identity and self.tasks[name]["enabled"]
+        self.calls.append(("start", name))
+        self.tasks[name].update(state=4, instances=[{"engine_pid": 700 + len(self.calls)}])
+
+
+def normal_card_world(world, tunnel, monkeypatch):
+    """Real NORMAL authority, two real Receipts, manifests and history; OS carrier is a fixture."""
+    import shutil
+    manager, roots, gateway = world
+    source = manager.read()
+    old = Path(source["current"]["roots"]["install_root"])
+    target_hash = hashlib.sha256(b"isolated-normal-target").hexdigest()
+    target = manager.root / "artifacts" / target_hash
+    shutil.copytree(old, target)
+    manifest = json.loads((target / "runtime-manifest.json").read_bytes())
+    manifest["source"] = {"repository": "Engineering-Memory", "commit": "e" * 40, "tree": "f" * 40}
+    manifest["production_generation_contract"] = i.generations.build_artifact_contract(
+        source=manifest["source"], files=manifest["files"], application_identity=manifest["application_identity"])
+    raw = json.dumps(manifest, sort_keys=True).encode()
+    (target / "runtime-manifest.json").write_bytes(raw)
+    scheduler = NormalScheduler()
+    scheduler.tasks[source["current"]["task_name"]] = {
+        "identity": source["current"]["task_identity"], "enabled": True, "state": 3, "instances": []}
+    manager.scheduler = scheduler
+    monkeypatch.setattr(i.windows, "Scheduler", lambda: scheduler)
+    # Only the private executable/module/image qualification is substituted. The
+    # actual source artifact directory, NORMAL proof, writer and history are not.
+    monkeypatch.setattr(u, "qualify", lambda *_a, **_k: {"qualification": "ISOLATED_CARRIER_SUBSTITUTE"})
+    from tools.sqlite_restore_lab import receipt_for
+    from console_runtime.receipt_schema import normalize_receipt
+    from runtime.jcs import canonical_json
+    receipt = receipt_for("normal-target-first")
+    normalized, _ = normalize_receipt(receipt)
+    card = {"schema": u.NORMAL_CARD_VERSION, "nonce": "d" * 32, "owner_sid": source["owner_sid"],
+        "control_root": str(manager.root), "source_control_sha256": i.artifacts.digest_file(manager.root / i.RECORD),
+        "source_record": source, "carrier": {"source_root": str(ROOT), "source_commit": "e" * 40,
+            "source_tree": "f" * 40, "archive_path": str(manager.root / "synthetic.zip"),
+            "archive_sha256": target_hash, "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+            "descriptor_path": str(manager.root / "synthetic-descriptor.json"), "descriptor_sha256": "d" * 64},
+        "release_order": source["release_floor"] + 1,
+        "first_request": {"receipt_id": normalized["receipt_id"],
+            "request_fingerprint": hashlib.sha256(canonical_json(normalized).encode()).hexdigest()},
+        "authorization_ref": "ISOLATED_NORMAL_VERTICAL_SLICE",
+        "normal_source": u.normal_source_plan(manager, tunnel)}
+    return card, receipt
+
+
+def prepare_normal_runtime(world, tunnel, monkeypatch):
+    card, receipt = normal_card_world(world, tunnel, monkeypatch)
+    manager = world[0]
+    u.reserve(manager, card)
+    u.retire_and_bind(manager, card)
+    u.migrate_tasks(manager, card)
+    return card, receipt
+
+
+@pytest.fixture
+def normal_source_world(tmp_path, monkeypatch):
+    from test_setup_first_write import forward_world
+    world, tunnel = forward_world(tmp_path, monkeypatch)
+    card, receipt = normal_card_world(world, tunnel, monkeypatch)
+    return world, tunnel, card, receipt
+
+
+def test_normal_reserve_is_atomic_and_consumes_only_bound_local_authority(normal_source_world):
+    world, _, card, _ = normal_source_world
+    manager = world[0]
+    old = manager.read()
+    assert manager.scheduler.observe(old["current"]["task_name"])["enabled"]
+    assert u.preflight(manager, card)["mutation_performed"] is False
+    u.reserve(manager, card)
+    new = manager.read()
+    assert u.bridge(new, card) and "local_write" not in new["guard"]
+    assert new["current"] == old["current"] and new["guard"]["production"] == old["guard"]["production"]
+    assert new["guard"]["mode"] == "WRITE_BLOCKED" and new["pending"]["retirement"] == {}
+    assert "rollout_completion" not in new and "generation" not in new["guard"]
+    assert card["source_record"]["guard"]["local_write"] == old["guard"]["local_write"]
+
+
+@pytest.mark.parametrize("attack", ["owner", "nonce", "history", "old_request", "roles", "runtime"])
+def test_normal_card_or_source_change_is_zero_write(normal_source_world, attack):
+    world, _, card, _ = normal_source_world
+    manager = world[0]
+    before = (manager.root / i.RECORD).read_bytes()
+    card = copy.deepcopy(card)
+    if attack == "owner": card["owner_sid"] = "foreign-owner"
+    elif attack == "nonce": card["nonce"] = card["source_record"]["guard"]["local_write"]["operation_id"]
+    elif attack == "history": card["normal_source"]["history"]["prefix"]["digest"] = "e" * 64
+    elif attack == "old_request":
+        old = card["normal_source"]["history"]["candidates"][0]
+        card["first_request"] = {k: old[k] for k in ("receipt_id", "request_fingerprint")}
+    elif attack == "roles": card["normal_source"]["roles"]["console"]["name"] = "foreign-task"
+    else: card["normal_source"]["runtime"]["status"] = "UNKNOWN"
+    with pytest.raises(i.InstallationError):
+        u.reserve(manager, card)
+    assert (manager.root / i.RECORD).read_bytes() == before
+
+
+def test_normal_retirement_requires_disabled_tasks_and_absent_roles(normal_source_world):
+    world, _, card, _ = normal_source_world
+    manager = world[0]
+    u.reserve(manager, card)
+    with pytest.raises(i.InstallationError, match="UPGRADE_SOURCE_TASK_NOT_RETIRED"):
+        u.assert_retired(manager, manager.read(), card)
+    u.retire_and_bind(manager, card)
+    assert manager.read()["upgrade"]["stage"] == "TARGET_BOUND"
+    assert not manager.scheduler.observe(card["source_record"]["current"]["task_name"])["enabled"]
+    manager.scheduler.tasks[i.CONSOLE_TASK] = {"identity": "f" * 64, "enabled": False, "state": 3, "instances": []}
+    before = (manager.root / i.RECORD).read_bytes()
+    with pytest.raises(i.InstallationError, match="UPGRADE_TASK_EFFECT_UNKNOWN"):
+        u.migrate_tasks(manager, card)
+    assert (manager.root / i.RECORD).read_bytes() == before
+
+
+def test_normal_real_d9_reader_and_manager_consume_reservation_without_revival(normal_source_world, tmp_path):
+    """Execute the complete frozen d9 package; only its OS Task/identity observations are synthetic."""
+    import io, tarfile, os
+    world, _, card, _ = normal_source_world
+    manager = world[0]
+    u.reserve(manager, card)
+    source = tmp_path / "d9"
+    source.mkdir()
+    archive = subprocess.check_output(["git", "archive", "d9d42ec77a143a1d6b1c5add3d684323baa3a2ac",
+                                       "console/console_runtime", "runtime", "ingestion", "schema"])
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        for item in tar.getmembers():
+            assert (source / item.name).resolve().is_relative_to(source.resolve())
+        tar.extractall(source, filter="data")
+    driver = source / "old-manager-test.py"
+    driver.write_text("""import contextlib,json,pathlib,sys,hashlib
+from console_runtime import installation as old
+root=pathlib.Path(sys.argv[1])
+raw=json.loads((root/old.RECORD).read_bytes())
+old.windows.current_sid=lambda:raw['owner_sid']
+old.windows.path_guard=lambda *_a,**_k:contextlib.nullcontext()
+old.windows.listener_pids=lambda _p:[]
+class Tasks:
+ def __init__(self): self.row={'identity':raw['current']['task_identity'],'enabled':True,'state':3,'instances':[]}
+ def observe(self,name): return dict(self.row)
+ def enable(self,name,identity,value):
+  if identity!=self.row['identity']: raise RuntimeError('TASK_IDENTITY_CHANGED')
+  self.row['enabled']=value
+manager=old.Installation(root,scheduler=Tasks())
+observed=manager.read()
+result=manager._resume_v2(timeout=1,expected_operation_id=observed['pending']['id'])
+after=manager.read()
+print(json.dumps({'result':result,'pending':after['pending'],'mode':after['guard']['mode'],
+ 'module':old.__file__,'source_hash':hashlib.sha256(pathlib.Path(old.__file__).read_bytes()).hexdigest()}))
+""", encoding="utf-8")
+    env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "PATH") if k in os.environ}
+    env.update(PYTHONPATH=str(source / "console") + os.pathsep + str(source),
+               PYTHONDONTWRITEBYTECODE="1", TMP=str(tmp_path), TEMP=str(tmp_path))
+    run = subprocess.run([sys.executable, "-B", str(driver), str(manager.root)], cwd=source,
+                         env=env, capture_output=True, text=True, timeout=25)
+    assert run.returncode == 0, run.stderr
+    evidence = json.loads(run.stdout)
+    assert Path(evidence["module"]).resolve() == source / "console/console_runtime/installation.py"
+    assert evidence["source_hash"] == "df3f29a0312ae2d41b2b2146050281eeca08ad4c1fe57e8ce8e498c48be855e2"
+    assert evidence["result"]["status"] == "INSTALLED_STOPPED"
+    assert evidence["pending"] is None and evidence["mode"] == "WRITE_BLOCKED"
+    before = (manager.root / i.RECORD).read_bytes()
+    assert u.status(manager, card)["status"] == "BLOCKED"
+    for action in (u.reserve, u.resume, u.retire_and_bind):
+        with pytest.raises(i.InstallationError):
+            action(manager, card)
+        assert (manager.root / i.RECORD).read_bytes() == before
+    assert "local_write" not in manager.read()["guard"] and "upgrade" not in manager.read()
+
+
+@pytest.mark.parametrize("cut", ["before", "after"])
+def test_normal_reserve_response_loss_reads_same_operation(normal_source_world, monkeypatch, cut):
+    world, _, card, _ = normal_source_world
+    manager = world[0]
+    save = manager.save
+    def interrupted(record, **kw):
+        if kw["intent"] == i.WriteIntent.V2_NORMAL_UPGRADE_RESERVE:
+            if cut == "after": save(record, **kw)
+            raise RuntimeError("NORMAL_RESERVE_RESPONSE_LOSS")
+        return save(record, **kw)
+    monkeypatch.setattr(manager, "save", interrupted)
+    with pytest.raises(RuntimeError, match="NORMAL_RESERVE_RESPONSE_LOSS"):
+        u.reserve(manager, card)
+    monkeypatch.setattr(manager, "save", save)
+    if cut == "before":
+        assert manager.read() == card["source_record"]
+        u.reserve(manager, card)
+    assert u.bridge(manager.read(), card)
+    assert manager.read()["pending"]["id"] == u.operation(card)
+
+
+def test_normal_history_survives_append_and_compaction(normal_source_world, monkeypatch):
+    from tools.sqlite_restore_lab import receipt_for
+    from console_runtime import candidate_store as stores
+    world, _, card, _ = normal_source_world
+    manager, roots, gateway = world
+    monkeypatch.setattr(stores, "_COMPACTION_DELTA_RECORDS", 1)
+    result = gateway.receipts.submit(receipt_for("normal-later-business"), transport="CLI")
+    assert result["ingestion_status"] == "ACCEPTED"
+    assert u.source_history(manager, card) == card["normal_source"]["history"]
+    assert stores.CandidateStore(roots.candidate_store_path, read_only=True).all()
+    assert u.source_history(manager, card) == card["normal_source"]["history"]
+    before = (manager.root / i.RECORD).read_bytes()
+    with pytest.raises(i.InstallationError, match="NORMAL_UPGRADE_SOURCE_PROOF_CHANGED"):
+        u.reserve(manager, card)
+    assert (manager.root / i.RECORD).read_bytes() == before
+
+
+from test_setup_first_write import forward_runtime
+
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+def test_normal_vertical_actual_controller_gateway_terminal_and_ordinary_history(forward_runtime, monkeypatch):
+    from test_setup_first_write import _full_readback
+    from tools.sqlite_restore_lab import receipt_for
+    from console_runtime import candidate_store as stores
+    f = forward_runtime
+    manager, roots, gateway = f["world"]
+    card, receipt = f["normal_card"]
+    source_history = copy.deepcopy(card["normal_source"]["history"])
+    assert u.resume(manager, card)["status"] == "ADMISSION_OPEN"
+    result = gateway.receipts.submit(receipt, transport="CLI")
+    _full_readback(roots, gateway, result)
+    assert manager.read()["guard"]["mode"] == "WRITE_BLOCKED"
+    assert u.finalize(manager, card)["status"] == "UPGRADE_FINALIZED"
+    completed = manager.read()
+    assert completed["upgrade"]["version"] == u.NORMAL_VERSION and "rollout_completion" not in completed
+    assert completed["pending"] is None and completed["guard"]["mode"] == "V2_WRITABLE"
+    assert u.terminal_history(manager, completed) == completed["upgrade"]["completion"]
+    original = (manager.root / i.RECORD).read_bytes()
+    assert u.finalize(manager, card)["status"] == "ALREADY_FINALIZED"
+    assert (manager.root / i.RECORD).read_bytes() == original
+    before_store = i.first_write_token(str(roots.candidate_store_path))
+    monkeypatch.setattr(stores, "_COMPACTION_DELTA_RECORDS", 1)
+    ordinary = gateway.receipts.submit(receipt_for("after-normal-upgrade"), transport="CLI")
+    _full_readback(roots, gateway, ordinary)
+    assert i.first_write_token(str(roots.candidate_store_path))["store_file_identity"] != before_store["store_file_identity"]
+    assert u.source_history(manager, card) == source_history
+    assert u.terminal_history(manager, manager.read()) == completed["upgrade"]["completion"]
+    assert u.supported_source(manager.read()) == manager.read()
+    # A real NORMAL descendant is the next source. Read qualification still
+    # consumes the original semantic history after current-store compaction.
+    import shutil
+    next_card = card_for(manager)
+    next_card["nonce"] = "9" * 32
+    next_root = manager.root / "artifacts" / next_card["carrier"]["archive_sha256"]
+    shutil.copytree(roots.install_root, next_root)
+    manifest = json.loads((next_root / "runtime-manifest.json").read_bytes())
+    manifest["source"] = {"repository": "Engineering-Memory", "commit": "1" * 40, "tree": "2" * 40}
+    manifest["production_generation_contract"] = i.generations.build_artifact_contract(
+        source=manifest["source"], files=manifest["files"], application_identity=manifest["application_identity"])
+    raw = json.dumps(manifest, sort_keys=True).encode()
+    (next_root / "runtime-manifest.json").write_bytes(raw)
+    next_card["carrier"]["manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+    assert u.preflight(manager, next_card)["status"] == "UPGRADE_PREFLIGHT_PASS"
+    for previous in (source_history["candidates"][0], card["first_request"],
+                     {"receipt_id": ordinary["receipt_id"], "request_fingerprint": "c" * 64}):
+        replay = copy.deepcopy(next_card)
+        replay["first_request"] = {k: previous[k] for k in ("receipt_id", "request_fingerprint")}
+        before = (manager.root / i.RECORD).read_bytes()
+        with pytest.raises(i.InstallationError, match="UPGRADE_NEW_REQUEST_REQUIRED"):
+            u.preflight(manager, replay)
+        assert (manager.root / i.RECORD).read_bytes() == before
+    manager.block_writes()
+    before = (manager.root / i.RECORD).read_bytes()
+    assert u.finalize(manager, card)["current_write_mode"] == "WRITE_BLOCKED"
+    assert (manager.root / i.RECORD).read_bytes() == before
+
+def normal_running_observations(manager, monkeypatch):
+    """Real source observation predicate; runtime files and Windows processes are OS inputs."""
+    source = manager.read()
+    selected = source["current"]
+    owner = {"pid": 101, "creation_time": 1001,
+        "executable": str(i._roots(selected).install_root / "pythonw.exe"), "owner_sid": source["owner_sid"]}
+    child = {**owner, "pid": 102, "creation_time": 1002}
+    incarnation = "e" * 32
+    runtime = {"version": i.VERSION_V2, "controller": owner, "application": child,
+        "incarnation": incarnation, "control_root": str(manager.root),
+        "selection_id": selected["selection_id"], "launch_control_revision": 1,
+        "controller_artifact": selected["artifact"], "application_artifact": selected["artifact"]}
+    intent = {"operation_id": "f" * 32, "selection_id": selected["selection_id"],
+        "application_artifact": selected["artifact"], "launch_incarnation": incarnation,
+        "expected_child_spec": i.child_launch_spec(selected, manager.root, incarnation),
+        "controller_identity": owner, "control_revision": 1, "status": "LAUNCH_COMPLETE"}
+    legacy = {"version": i.VERSION, "selection_id": selected["selection_id"],
+              "incarnation": incarnation, "process": child}
+    for name, value in ((i.RUNTIME_RECORD_V2, runtime), (i.LAUNCH_INTENT, intent), (i.RUNTIME_RECORD, legacy)):
+        i.atomic_record(manager.root / name, value)
+    spec = i.controller_launch_spec(selected, manager.root)
+    manager.scheduler.tasks[selected["task_name"]].update(state=4, instances=[{"engine_pid": 101}],
+        actions=[{"path": spec[0], "arguments": spec[1:]}])
+    alive = [True]
+    class Process:
+        def __init__(self, pid): self.pid, self.sid = pid, source["owner_sid"]
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def exited(self): return not alive[0]
+        def identity(self): return copy.deepcopy(owner if self.pid == 101 else child)
+    monkeypatch.setattr(i.windows, "ProcessHandle", Process)
+    monkeypatch.setattr(i.windows, "listener_pids", lambda _p: [102] if alive[0] else [])
+    monkeypatch.setattr(i.windows, "process_details", lambda pid: {
+        "parent_pid": 999 if pid == 101 else 101,
+        "argv": spec if pid == 101 else i.child_launch_spec(selected, manager.root, incarnation)})
+    return alive
+
+
+def test_normal_running_source_bound_cooperative_retirement(normal_source_world, monkeypatch):
+    world, _, card, _ = normal_source_world
+    manager = world[0]
+    alive = normal_running_observations(manager, monkeypatch)
+    assert manager.observe_v2(manager.read())["status"] == "RUNNING"
+    card = copy.deepcopy(card)
+    card["normal_source"]["runtime"] = u.normal_observation(manager, manager.read())
+    u.reserve(manager, card)
+    assert manager.read()["pending"]["retirement"]["incarnation"] == card["normal_source"]["runtime"]["incarnation"]
+    original = manager.scheduler.enable
+    def cooperative_exit(name, identity, value):
+        original(name, identity, value)
+        if name == card["source_record"]["current"]["task_name"] and value is False:
+            assert u.bridge(manager.read(), card)
+            alive[0] = False
+            manager.scheduler.tasks[name].update(state=3, instances=[])
+            for file in (i.RUNTIME_RECORD_V2, i.RUNTIME_RECORD, i.LAUNCH_INTENT):
+                (manager.root / file).unlink()
+    monkeypatch.setattr(manager.scheduler, "enable", cooperative_exit)
+    u.retire_and_bind(manager, card)
+    assert manager.read()["upgrade"]["stage"] == "TARGET_BOUND"
+
+
+@pytest.mark.parametrize("attack", ["task", "late-reader", "runtime-owner", "pending", "retirement"])
+def test_normal_retirement_drift_never_binds(normal_source_world, monkeypatch, attack):
+    world, _, card, _ = normal_source_world
+    manager = world[0]
+    u.reserve(manager, card)
+    if attack == "task":
+        manager.scheduler.tasks[card["source_record"]["current"]["task_name"]]["identity"] = "f" * 64
+    elif attack == "late-reader":
+        manager.scheduler.tasks[i.CONSOLE_TASK] = {"identity": "f" * 64, "enabled": False, "state": 3, "instances": []}
+    elif attack == "runtime-owner":
+        monkeypatch.setattr(manager, "_assert_no_runtime_owner", lambda: u.error("RUNTIME_OWNER_STILL_ACTIVE"))
+    else:
+        from test_installation_consistency import plant
+        record = manager.read()
+        if attack == "pending": record["pending"] = None
+        else: record["pending"]["retirement"] = {"process": {
+            "pid": 102, "creation_time": 1002, "executable": str(manager.root / "foreign.exe"),
+            "owner_sid": record["owner_sid"]}, "incarnation": "a" * 32}
+        plant(manager, record)
+    before = (manager.root / i.RECORD).read_bytes()
+    with pytest.raises(i.InstallationError):
+        u.retire_and_bind(manager, card)
+    assert (manager.root / i.RECORD).read_bytes() == before
+
+
+@pytest.mark.parametrize("cut", ["before", "after"])
+def test_normal_task_response_loss_has_no_duplicate_effect(normal_source_world, monkeypatch, cut):
+    world, _, card, _ = normal_source_world
+    manager = world[0]
+    u.reserve(manager, card)
+    u.retire_and_bind(manager, card)
+    register = manager.scheduler.register
+    hit = []
+    def lost(name, xml, expected_identity=None):
+        if not hit:
+            hit.append(name)
+            if cut == "after": register(name, xml, expected_identity)
+            raise RuntimeError("NORMAL_TASK_RESPONSE_LOSS")
+        return register(name, xml, expected_identity)
+    monkeypatch.setattr(manager.scheduler, "register", lost)
+    with pytest.raises(RuntimeError, match="NORMAL_TASK_RESPONSE_LOSS"):
+        u.migrate_tasks(manager, card)
+    monkeypatch.setattr(manager.scheduler, "register", register)
+    u.migrate_tasks(manager, card)
+    assert manager.read()["upgrade"]["stage"] == "TASKS_READY"
+    assert len([c for c in manager.scheduler.calls if c == ("register", hit[0])]) == 1
+
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+@pytest.mark.parametrize("cut", ["before", "after"])
+def test_normal_terminal_response_loss_preserves_one_effect(forward_runtime, monkeypatch, cut):
+    manager, roots, gateway = forward_runtime["world"]
+    card, receipt = forward_runtime["normal_card"]
+    u.resume(manager, card)
+    result = gateway.receipts.submit(receipt, transport="CLI")
+    assert result["ingestion_status"] == "ACCEPTED", result
+    assert manager.first_write_effect(manager.read()) == "ATTEMPT_BOUND_PRODUCT_EFFECT"
+    save = manager.save
+    def lost(record, **kw):
+        if kw["intent"] == i.WriteIntent.V2_UPGRADE_FINALIZE:
+            if cut == "after": save(record, **kw)
+            raise RuntimeError("NORMAL_TERMINAL_RESPONSE_LOSS")
+        return save(record, **kw)
+    monkeypatch.setattr(manager, "save", lost)
+    with pytest.raises(RuntimeError, match="NORMAL_TERMINAL_RESPONSE_LOSS"):
+        u.finalize(manager, card)
+    monkeypatch.setattr(manager, "save", save)
+    assert u.finalize(manager, card)["status"] == ("UPGRADE_FINALIZED" if cut == "before" else "ALREADY_FINALIZED")
+    assert len(gateway.write_loop.store.by_receipt_id(result["receipt_id"])) == 1
+    assert u.verify(manager, card)["mutation_performed"] is False
+
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+def test_normal_wrong_request_revocation_and_late_finalizer(forward_runtime):
+    from tools.sqlite_restore_lab import receipt_for
+    manager, roots, gateway = forward_runtime["world"]
+    card, receipt = forward_runtime["normal_card"]
+    u.resume(manager, card)
+    assert gateway.receipts.submit(receipt_for("foreign-normal-first"), transport="CLI")["ingestion_status"] == "REJECTED"
+    manager.block_writes()
+    before = (manager.root / i.RECORD).read_bytes()
+    assert u.resume(manager, card)["status"] == "REVOKED"
+    with pytest.raises(i.InstallationError):
+        u.finalize(manager, card)
+    assert (manager.root / i.RECORD).read_bytes() == before
+
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+def test_normal_restart_enrol_uses_actual_new_terminal(forward_runtime):
+    from console_runtime import restart_policy as p
+    manager, roots, gateway = forward_runtime["world"]
+    card, receipt = forward_runtime["normal_card"]
+    u.resume(manager, card)
+    assert gateway.receipts.submit(receipt, transport="CLI")["ingestion_status"] == "ACCEPTED"
+    u.finalize(manager, card)
+    completed = manager.read()
+    assert p.configure(manager, "enrol", i.artifacts.digest_file(manager.root / i.RECORD))["status"] == "ENROLLED"
+    assert p.terminal_history(manager, manager.read()) == completed["upgrade"]["completion"]
+
+def test_normal_planner_and_executor_share_v2_transfer_refusal(normal_source_world):
+    world, _, card, _ = normal_source_world
+    manager = world[0]
+    s = manager.read()["current"]
+    proposal = dict(archive=card["carrier"]["archive_path"],
+        archive_sha256=card["carrier"]["archive_sha256"],
+        manifest_sha256=card["carrier"]["manifest_sha256"], layout=s["layout"],
+        data_root=s["roots"]["data_root"], run_root=s["roots"]["runtime_root"],
+        config_root=s["roots"]["config_root"], release_order=card["release_order"],
+        replaces=s["artifact"]["archive_sha256"])
+    plan = manager.plan_transfer(**proposal)
+    assert plan["status"] == "BLOCKED" and plan["reason_code"] == "V2_APPLICATION_SELECTION_REQUIRED"
+    assert plan["installation_mutation"] is False
+    with pytest.raises(i.InstallationError, match="V2_APPLICATION_SELECTION_REQUIRED"):
+        manager.select(**proposal)
+    assert u.preflight(manager, card)["status"] == "UPGRADE_PREFLIGHT_PASS"
+
+
+def test_normal_forward_taxonomy_is_exact_and_preserves_predecessor():
+    value = json.loads((ROOT / "tests/fixtures/c4/normal-v2-upgrade-forward-taxonomy-v1.json").read_bytes())
+    names = [x.name for x in i.RUNTIME_WRITE_INTENTS]
+    assert value["target_members_in_order"] == names[:73]
+    assert value["base_members_in_order"] == names[:71]
+    assert names[71:73] == value["added_members"] == list(u.NORMAL_INTENTS)
+    assert names[73:] == ["V2_NORMAL_COMPAT_BIND"]
+    assert value["target"] == {**i.RUNTIME_TAXONOMY_TARGET, "production": 70, "enum_members": 73}
+    assert i._WRITE_INTENT_POLICY[i.WriteIntent.V2_NORMAL_UPGRADE_RESERVE][0]["sources"] == ("V2_SETUP_WRITABLE",)
+    assert i._WRITE_INTENT_POLICY[i.WriteIntent.V2_NORMAL_UPGRADE_BIND][0]["sources"] == ("V2_LEGACY_PENDING",)
+
+
+# Exact correction oracle: real flows over declared OS/carrier fixtures.
+import os
+from test_setup_first_write import forward_runtime
+
+def _correction_sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+def _correction_snapshot(manager, roots):
+    files = {}
+    for p in sorted(manager.root.rglob("*")):
+        if p.is_file() and not p.name.endswith((".lock", ".lck")) and "writer" not in p.name.lower():
+            files[p.relative_to(manager.root).as_posix()] = {
+                "bytes": p.stat().st_size, "sha256": _correction_sha(p.read_bytes())}
+    for base, prefix in ((roots.data_root, "DATA"), (roots.run_root, "RUN"), (roots.config_root, "CONFIG")):
+        for p in sorted(base.rglob("*")):
+            if p.is_file() and not p.name.endswith((".lock", ".lck")) and "writer" not in p.name.lower():
+                files[prefix + "/" + p.relative_to(base).as_posix()] = {
+                    "bytes": p.stat().st_size, "sha256": _correction_sha(p.read_bytes())}
+    return {"files": files, "control_sha256": _correction_sha((manager.root / i.RECORD).read_bytes()),
+            "tasks": copy.deepcopy(manager.scheduler.tasks), "scheduler_calls": list(manager.scheduler.calls)}
+
+def _correction_complete(forward_runtime):
+    manager, roots, gateway = forward_runtime["world"]
+    card, receipt = forward_runtime["normal_card"]
+    u.resume(manager, card)
+    result = gateway.receipts.submit(receipt, transport="CLI")
+    assert result["ingestion_status"] == "ACCEPTED", result
+    finalized = u.finalize(manager, card)
+    assert finalized["status"] == "UPGRADE_FINALIZED", finalized
+    assert not forward_runtime["errors"], forward_runtime["errors"]
+    return manager, roots, card, result
+
+def _correction_case(request, manager, roots, card, before, injected, injection):
+    out = None
+    exc = None
+    try:
+        out = u.verify(manager, card)
+    except Exception as e:
+        exc = {"type": type(e).__name__, "code": getattr(e, "code", None)}
+    after = _correction_snapshot(manager, roots)
+    evidence = {"test_id": request.node.nodeid, "phase": os.environ.get("EMH_CORRECTION_PHASE"),
+        "source": {"path": u.__file__, "sha256": _correction_sha(Path(u.__file__).read_bytes())},
+        "oracle": "direct verify return; current success requires history+artifact+runtime+write+stable",
+        "injection": injection, "before_injection": before, "after_injection_before_verify": injected,
+        "actual_return": out, "actual_exception": exc, "after_verify": after,
+        "os_substitutes": ["synthetic Task/process/listener/ACL/native dependency/carrier inputs"],
+        "real_layers": ["Installation.save/authorize/transition/CAS/lock", "real manifests/runtime records",
+                        "real Receipt/Candidate/Canonical/history/convergence"],
+        "excluded_transient_files": "writer locks and .lock/.lck; control/runtime/business are included",
+        "not_covered": ["Native", "release", "old d9 recovery", "full second upgrade", "R6"]}
+    folder = os.environ.get("EMH_CORRECTION_EVIDENCE")
+    if folder:
+        p = Path(folder) / ("CASE-" + _correction_sha(request.node.nodeid.encode())[:16] + ".json")
+        p.write_text(json.dumps(evidence, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    return out, exc, after
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+def test_verify_correction_V01_healthy(forward_runtime, request):
+    manager, roots, card, _ = _correction_complete(forward_runtime)
+    before = _correction_snapshot(manager, roots)
+    result, exc, after = _correction_case(request, manager, roots, card, before, before, "NONE")
+    assert exc is None
+    assert result["verified_ok"] is True
+    assert result["status"] == "UPGRADE_VERIFIED"
+    assert result["verification_scope"] == "CURRENT_OBSERVATION"
+    assert result["history"]["status"] == "HISTORY_VERIFIED"
+    assert result["artifact"]["status"] == "CURRENT_ARTIFACT_VERIFIED"
+    assert result["runtime"]["status"] == "CURRENT_RUNTIME_CONVERGED"
+    assert result["write_surface"]["status"] == "CURRENT_WRITE_READY"
+    assert result["snapshot"]["status"] == "STABLE"
+    assert after == before
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+def test_verify_correction_V02_stopped(forward_runtime, monkeypatch, request):
+    manager, roots, card, _ = _correction_complete(forward_runtime)
+    before = _correction_snapshot(manager, roots)
+    task = manager.scheduler.tasks[manager.read()["current"]["task_name"]]
+    task.update(state=3, instances=[])
+    for name in (i.RUNTIME_RECORD_V2, i.RUNTIME_RECORD, i.LAUNCH_INTENT):
+        (manager.root / name).unlink(missing_ok=True)
+    monkeypatch.setattr(i.windows, "listener_pids", lambda _port: [])
+    injected = _correction_snapshot(manager, roots)
+    result, exc, after = _correction_case(request, manager, roots, card, before, injected,
+                                        "Synthetic service stop: Task stopped/no instances; actual isolated runtime files removed")
+    assert exc is None
+    assert result["status"] != "UPGRADE_VERIFIED", "Stopped runtime must not be overall success"
+    assert result["verified_ok"] is False
+    assert result["history"]["status"] == "HISTORY_VERIFIED"
+    assert result["runtime"]["status"] == "CURRENT_RUNTIME_NOT_CONVERGED"
+    assert result["runtime"]["runtime_status"] == "INSTALLED_STOPPED"
+    assert after == injected
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+def test_verify_correction_V03_write_blocked(forward_runtime, request):
+    manager, roots, card, _ = _correction_complete(forward_runtime)
+    before = _correction_snapshot(manager, roots)
+    manager.block_writes()
+    injected = _correction_snapshot(manager, roots)
+    result, exc, after = _correction_case(request, manager, roots, card, before, injected,
+                                        "Explicit synthetic operator block_writes BEFORE verify; not a verify effect")
+    assert exc is None
+    assert result["status"] != "UPGRADE_VERIFIED", "Historical proof is not current write permission"
+    assert result["verified_ok"] is False
+    assert result["history"]["status"] == "HISTORY_VERIFIED"
+    assert result["write_surface"]["status"] == "CURRENT_WRITE_BLOCKED"
+    assert result["current_write_mode"] == "WRITE_BLOCKED"
+    assert after == injected
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+@pytest.mark.parametrize("fault", ["task_identity", "runtime_incarnation"])
+def test_verify_correction_V04_identity(forward_runtime, fault, request):
+    manager, roots, card, _ = _correction_complete(forward_runtime)
+    before = _correction_snapshot(manager, roots)
+    if fault == "task_identity":
+        manager.scheduler.tasks[i.CONSOLE_TASK]["identity"] = "9" * 64
+    else:
+        path = manager.root / i.RUNTIME_RECORD_V2
+        raw = json.loads(path.read_bytes()); raw["incarnation"] = "9" * 32
+        path.write_bytes(json.dumps(raw).encode())
+    injected = _correction_snapshot(manager, roots)
+    result, exc, after = _correction_case(request, manager, roots, card, before, injected, fault)
+    assert exc is None
+    assert result["status"] != "UPGRADE_VERIFIED", "Identity drift must not be overall success"
+    assert result["verified_ok"] is False
+    assert result["history"]["status"] == "HISTORY_VERIFIED"
+    assert result["runtime"]["status"] == "CURRENT_RUNTIME_NOT_CONVERGED"
+    assert after == injected
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+@pytest.mark.parametrize("fault", ["timeout", "missing_evidence", "task_observer_error"])
+def test_verify_correction_V05_observer(forward_runtime, fault, monkeypatch, request):
+    manager, roots, card, _ = _correction_complete(forward_runtime)
+    before = _correction_snapshot(manager, roots)
+    if fault == "timeout":
+        def unavailable(*_a, **_kw): raise TimeoutError("synthetic observation timeout")
+        monkeypatch.setattr(manager, "production_generation_status", unavailable)
+    elif fault == "missing_evidence":
+        monkeypatch.setattr(manager, "production_generation_status", lambda *_a, **_kw: {})
+    else:
+        observe = manager.scheduler.observe
+        def unavailable(name):
+            if name == i.CONSOLE_TASK: raise OSError("synthetic Task observer refusal")
+            return observe(name)
+        monkeypatch.setattr(manager.scheduler, "observe", unavailable)
+    injected = _correction_snapshot(manager, roots)
+    result, exc, after = _correction_case(request, manager, roots, card, before, injected, fault)
+    assert exc is None
+    assert result["status"] != "UPGRADE_VERIFIED", "Observer failure/missing evidence must not be success"
+    assert result["verified_ok"] is False
+    assert result["status"] == "UPGRADE_VERIFICATION_UNKNOWN"
+    assert result["runtime"]["status"] == "UNKNOWN"
+    assert result["history"]["status"] == "HISTORY_VERIFIED"
+    assert after == injected
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+@pytest.mark.parametrize("fault", ["artifact", "history"])
+def test_verify_correction_V06_corruption(forward_runtime, fault, request):
+    manager, roots, card, _ = _correction_complete(forward_runtime)
+    before = _correction_snapshot(manager, roots)
+    path = (roots.install_root / "console/console_runtime/installation.py" if fault == "artifact"
+            else roots.canonical_root / "events.jsonl")
+    path.write_bytes(path.read_bytes() + b"CORRECTION_EXPLICIT_CORRUPTION")
+    injected = _correction_snapshot(manager, roots)
+    result, exc, after = _correction_case(request, manager, roots, card, before, injected, fault)
+    assert result is None
+    assert exc is not None
+    assert exc["type"] in ("ArtifactVerificationError", "InstallationError", "JournalCorrupted", "JournalIntegrityError")
+    assert after == injected
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+@pytest.mark.parametrize("fault", ["raw_control", "runtime_identity", "task_instance"])
+def test_verify_correction_V07_changes_during_observation(forward_runtime, fault, monkeypatch, request):
+    manager, roots, card, _ = _correction_complete(forward_runtime)
+    before = _correction_snapshot(manager, roots)
+    actual_observer = manager.observe_v2
+    fired = []
+    def changed(*a, **kw):
+        value = actual_observer(*a, **kw)
+        if not fired:
+            if fault == "raw_control":
+                path = manager.root / i.RECORD
+                path.write_bytes(path.read_bytes() + b" ")
+            elif fault == "runtime_identity":
+                path = manager.root / i.RUNTIME_RECORD_V2
+                raw = json.loads(path.read_bytes()); raw["incarnation"] = "9" * 32
+                path.write_bytes(json.dumps(raw).encode())
+            else:
+                manager.scheduler.tasks[i.CONSOLE_TASK]["instances"][0]["engine_pid"] += 1
+            fired.append(_correction_snapshot(manager, roots))
+        return value
+    monkeypatch.setattr(manager, "observe_v2", changed)
+    injection = {"kind": fault, "window": "after real observation, during verify", "fired": fired}
+    result, exc, after = _correction_case(request, manager, roots, card, before, before, injection)
+    assert exc is None
+    assert fired, "verify must actually perform the observation"
+    assert result["verified_ok"] is False
+    assert result["status"] == "UPGRADE_VERIFICATION_UNKNOWN"
+    assert result["snapshot"]["status"] == "CHANGED"
+    assert after == fired[-1], "Only explicit injected change is permitted"
+
+@pytest.mark.parametrize("forward_runtime", ["normal-upgrade"], indirect=True)
+def test_verify_correction_V08_repeat_no_effect(forward_runtime, request):
+    manager, roots, card, _ = _correction_complete(forward_runtime)
+    before = _correction_snapshot(manager, roots)
+    outputs = []
+    for _ in range(3):
+        result, exc, after = _correction_case(request, manager, roots, card, before, before, "REPEATED_READ_ONLY")
+        assert exc is None
+        outputs.append(result)
+        assert result["verified_ok"] is True
+        assert result["mutation_performed"] is False
+        assert after == before
+    assert all(x["operation_id"] == outputs[0]["operation_id"] for x in outputs)
+
+
+@pytest.mark.parametrize("branch", ["reserve", "bind"])
+def test_normal_real_writer_positive(normal_source_world, branch):
+    manager = normal_source_world[0][0]
+    card = normal_source_world[2]
+    original = (manager.root / i.RECORD).read_bytes()
+    u.reserve(manager, card)
+    reserved = (manager.root / i.RECORD).read_bytes()
+    assert reserved != original
+    assert u.bridge(manager.read(), card)
+    if branch == "bind":
+        u.retire_and_bind(manager, card)
+        assert manager.read()["upgrade"]["stage"] == "TARGET_BOUND"
+    evidence = {"branch": branch, "intent": "V2_NORMAL_UPGRADE_" + branch.upper(),
+        "original_control_sha256": hashlib.sha256(original).hexdigest(),
+        "reserved_control_sha256": hashlib.sha256(reserved).hexdigest(),
+        "final_control_sha256": hashlib.sha256((manager.root / i.RECORD).read_bytes()).hexdigest(),
+        "source": {"installation": i.__file__, "upgrade": u.__file__}}
+    folder = os.environ.get("EMH_CORRECTION_EVIDENCE")
+    if folder:
+        (Path(folder) / ("NORMAL-" + branch + ".json")).write_text(
+            json.dumps(evidence, indent=2), encoding="utf-8")

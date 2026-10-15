@@ -1316,6 +1316,11 @@ def build_parser():
 def main(argv=None):
     global _SELECTED_ROOT_ROUTES
     values = list(sys.argv[1:] if argv is None else argv)
+    if values and values[0] == "normal-target-handoff":
+        # Construction provides a LAB API only. No production execution switch.
+        print(json.dumps({"status": "BLOCKED", "reason_code":
+            "LAB_QUALIFIED_PERMIT_NOT_PRODUCTION_AUTHORITY", "mutation_performed": False}))
+        return 2
     if values and values[0] == "installation":
         from console_runtime.installation import main as installation_main
         return installation_main(values[1:])

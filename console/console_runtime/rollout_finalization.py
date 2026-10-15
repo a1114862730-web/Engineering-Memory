@@ -283,6 +283,8 @@ def _committed_receipt_evidence(manager, record, permit):
         memory = entities.get(refs["memory_id"], {})
         provenance = entities.get(refs.get("provenance_id"), {})
         if (memory.get("room_id") != candidate["room_id"]
+                or memory.get("claim") != candidate.get("claim")
+                or (candidate.get("review_packet") or {}).get("source_content_hash") != permit["expected_request_fingerprint"]
                 or refs.get("provenance_id") not in memory.get("provenance_refs", [])
                 or provenance.get("content_hash") != permit["expected_request_fingerprint"]
                 or provenance.get("source_revision") != permit["receipt_id"]):

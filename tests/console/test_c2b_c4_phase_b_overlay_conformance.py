@@ -158,6 +158,11 @@ def test_the_vendored_authority_fixtures_match_their_manifest():
     assert entries, "the manifest is empty"
     listed = set(entries)
     present = {path.name for path in FIXTURES.glob("*.json")}
+    normal = _load("normal-v2-upgrade-forward-taxonomy-v1.json")
+    assert normal["history_manifest"]["sha256"] == hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
+    assert normal["history_manifest"]["mutation"] == "NONE"
+    assert normal["target_members_in_order"] == [m.name for m in install.RUNTIME_WRITE_INTENTS]
+    present.remove("normal-v2-upgrade-forward-taxonomy-v1.json")
     assert listed == present, "manifest and fixtures disagree: %s" % (
         sorted(listed ^ present),)
     for name, digest in sorted(entries.items()):
@@ -267,8 +272,12 @@ def test_the_runtime_taxonomy_retains_c4_and_adds_owner_migration_edges(overlay)
     correction = _load("unbound-first-request-forward-taxonomy-v1.json")
     assert all_names[:65] == correction["base_members_in_order"]
     assert all_names[:67] == correction["target_members_in_order"]
-    assert all_names[67:] == ["V1_SETUP_WRITE_ESTABLISH", "V2_SETUP_WRITE_PROMOTE_FULL",
+    assert all_names[67:71] == ["V1_SETUP_WRITE_ESTABLISH", "V2_SETUP_WRITE_PROMOTE_FULL",
                               "V2_SETUP_FORWARD_PREPARE", "V2_SETUP_FORWARD_ADVANCE"]
+    normal = _load("normal-v2-upgrade-forward-taxonomy-v1.json")
+    assert all_names[:71] == normal["base_members_in_order"]
+    assert all_names[71:] == normal["added_members"]
+    assert all_names == normal["target_members_in_order"]
     assert correction["predecessor"]["sha256"] == hashlib.sha256(
         (FIXTURES / "tasks-ready-successor-forward-taxonomy-v1.json").read_bytes()).hexdigest()
     assert all_names[:42] == restart["base_members_in_order"]
@@ -290,14 +299,16 @@ def test_the_runtime_taxonomy_retains_c4_and_adds_owner_migration_edges(overlay)
         "production": 39, "enum_members": 42}
     assert correction["target"] == {"production": 64, "bootstrap": 1,
         "reserved_denied": 2, "enum_members": 67, "anti_intent_runtime_members": 0}
-    assert install.RUNTIME_TAXONOMY_TARGET == {"production": 68, "bootstrap": 1,
-        "reserved_denied": 2, "enum_members": 71, "anti_intent_runtime_members": 0}
+    assert normal["base_members_in_order"][-4:] == setup_names + forward_names
+    assert normal["target"] == {"production": 70, "bootstrap": 1,
+        "reserved_denied": 2, "enum_members": 73, "anti_intent_runtime_members": 0}
+    assert install.RUNTIME_TAXONOMY_TARGET == normal["target"]
     assert [member.name for member in members] == (historical_names[:-2] + new_names
                                                     + historical_names[-2:])
     reserved = [member for member in members
                 if not install._WRITE_INTENT_POLICY[member][0]["sources"]]
     assert len(reserved) == final["reserved_denied"]
-    assert len(install.WRITE_INTENT_CLASSES["RUNTIME_PRODUCTION_INTENT"]) == 68
+    assert len(install.WRITE_INTENT_CLASSES["RUNTIME_PRODUCTION_INTENT"]) == normal["target"]["production"]
     names = {member.name for member in members}
     assert "V2_TO_PRISTINE_V3_MIGRATION" not in names
     assert {"V2_MIGRATION_INTENT_OPEN", "V2_MIGRATION_INTENT_COMMIT_TO_V3"} <= names

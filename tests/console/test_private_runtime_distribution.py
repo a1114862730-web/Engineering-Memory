@@ -23,6 +23,23 @@ def _manifest():
     return json.loads((REPOSITORY / builder.MANIFEST_PATH).read_text(encoding="utf-8"))
 
 
+def test_carrier_manifest_is_exact_three_module_increment():
+    # Frozen 109-member repair baseline, canonically hashed once independently.
+    # This literal pins all baseline fields without a historical checkout/plugin.
+    current=_manifest()
+    added={'console/console_runtime/'+n+'.py' for n in ('normal_owner_authority','normal_target_handoff','owner_forward_permit')}
+    assert len(current['application_files'])==112
+    additions=[x for x in current['application_files'] if x['path'] in added]
+    assert {x['path'] for x in additions}==added and len(additions)==3
+    assert all(x=={'path':x['path'],'source_identity_rule':'GIT_BLOB_AT_SOURCE_COMMIT'} for x in additions)
+    reduced=copy.deepcopy(current)
+    reduced['application_files']=[x for x in current['application_files'] if x['path'] not in added]
+    assert len(reduced['application_files'])==109
+    canonical=json.dumps(reduced,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()
+    assert hashlib.sha256(canonical).hexdigest()=="0c1e55c4674222478e3f300441b60f979620bf5e17e74f9bd1b7bd2454699626"
+    assert len(current['schemas'])==13
+
+
 def _zip_info(name, executable=False):
     info = zipfile.ZipInfo(name, builder.FIXED_ZIP_TIME)
     info.create_system = 3
@@ -203,7 +220,7 @@ def test_generation_build_input_capabilities_fail_closed(attack):
         del manifest["generation_contract"]["recovery_protocol"]
     with pytest.raises(builder.DistributionBuildError):
         builder._validate_manifest(manifest)
-    assert len(manifest["application_files"]) == 108
+    assert len(manifest["application_files"]) == 112
     assert "console/console_runtime/management_defender_origin.py" in {row["path"] for row in manifest["application_files"]}
     assert {"runtime/atomic_files.py",
             "console/console_runtime/committed_upgrade.py",

@@ -147,7 +147,8 @@ def transition(name, before, after):
     if name == INTENTS[0]:
         if (before["pending"] is not None or before["guard"]["operation"] is not None
                 or before["guard"]["mode"] != "V2_WRITABLE" or "migration" in before
-                or p is not None or not before.get("rollout_completion")):
+                or p is not None or not (before.get("rollout_completion")
+                    or (before.get("upgrade") or {}).get("stage") == "COMPLETE")):
             error("RESTART_ENROL_PRECONDITION")
         expected = {"version": VERSION, "policy_id": q["policy_id"], "enabled": True,
             "epoch": 1, "binding": binding(before, q["binding"]["installation_root"]),
