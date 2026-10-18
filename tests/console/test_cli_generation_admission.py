@@ -29,6 +29,76 @@ ROLE_PATHS = (
 )
 
 
+@pytest.mark.parametrize("explicit", [True, False])
+def test_cli_control_root_reaches_original_route_selection(tmp_path, monkeypatch, explicit):
+    import console.emh as cli
+    root = tmp_path / "explicit-control"
+    root.mkdir()
+    if explicit: monkeypatch.setenv("EMH_CONTROL_ROOT", str(root))
+    else: monkeypatch.delenv("EMH_CONTROL_ROOT", raising=False)
+    observed, dispatched = [], []
+    original = installation.selected_cli_routes
+    def observe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        observed.append((kwargs.get("control_root"), result))
+        return result
+    monkeypatch.setattr(installation, "selected_cli_routes", observe)
+    # Keep actual CLI parsing and actual route selection. The health renderer
+    # alone is replaced to avoid opening the unrelated daily Host data root.
+    monkeypatch.setattr(cli, "cmd_status", lambda args: dispatched.append(True) or 0)
+    assert cli.main(["status"]) == 0
+    assert observed == [(str(root) if explicit else None, None)]
+    assert dispatched == [True]
+
+
+@pytest.mark.parametrize("value,expected", [("", "CONTROL_ROOT_INVALID"),
+    ("relative-control", "ABSOLUTE_CONTROL_ROOT_REQUIRED"),
+    ("missing", "CONTROL_ROOT_NOT_FOUND")])
+def test_cli_control_root_invalid_input_refuses_before_dispatch(tmp_path, monkeypatch, capsys, value, expected):
+    import console.emh as cli
+    if value == "missing": value = str(tmp_path / "missing-control")
+    monkeypatch.setenv("EMH_CONTROL_ROOT", value)
+    dispatched = []
+    monkeypatch.setattr(cli, "cmd_status", lambda args: dispatched.append(True) or 0)
+    assert cli.main(["status"]) == 2
+    assert json.loads(capsys.readouterr().out)["reason_code"] == expected
+    assert not dispatched
+
+
+@pytest.mark.parametrize("fault", [None, "owner", "selected-artifact", "pending"])
+def test_cli_selected_routes_keep_original_installation_guards(tmp_path, monkeypatch, fault):
+    import os
+    for key in ("EMH_INSTALL_ROOT", "EMH_RESOURCE_ROOT", "EMH_DATA_ROOT", "EMH_RUNTIME_ROOT",
+                "EMH_CONFIG_ROOT", "EMH_CANONICAL_ROOT", "EMH_RUN_DIR", "EMH_READMODEL_DIR",
+                "EMH_DISCOVERY_LOCATOR"):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+    from tests.console.test_setup_first_write import forward_world
+    world, _ = forward_world(tmp_path, monkeypatch, business=False)
+    monkeypatch.setattr(installation.windows, "ensure_cache_context", lambda **kwargs: None)
+    manager, roots, _gateway = world
+    record = manager.read()
+    if fault == "owner": record["owner_sid"] = "different-owner"
+    elif fault == "selected-artifact":
+        record["current"]["artifact"]["manifest_sha256"] = "9" * 64
+    elif fault == "pending":
+        # A genuine lifecycle intent is used; it must not be mistaken for
+        # ordinary CLI write permission by route selection.
+        monkeypatch.setattr(manager, "observe", lambda selected: {"status": "INSTALLED_STOPPED"})
+        monkeypatch.setattr(manager, "resume", lambda **kw: {"test_pause": True})
+        manager.request("stop")
+        record = manager.read()
+    if fault in ("owner", "selected-artifact"):
+        (manager.root / installation.RECORD).write_text(json.dumps(record), encoding="utf-8")
+    before = (manager.root / installation.RECORD).read_bytes()
+    if fault:
+        with pytest.raises(installation.InstallationError):
+            installation.selected_cli_routes(roots.install_root, control_root=manager.root)
+    else:
+        result = installation.selected_cli_routes(roots.install_root, control_root=manager.root)
+        assert result.data_root == roots.data_root and result.install_root == roots.install_root
+    assert (manager.root / installation.RECORD).read_bytes() == before
+
+
 def _artifact_contract(source="a"):
     return generations.build_artifact_contract(
         source={"repository": "Engineering-Memory", "commit": source * 40,

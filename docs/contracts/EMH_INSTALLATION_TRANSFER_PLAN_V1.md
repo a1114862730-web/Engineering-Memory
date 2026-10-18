@@ -112,3 +112,41 @@ second Installation writer or repair control JSON.
 NORMAL local migration uses the explicit local card and existing retirement,
 reserve/bind, first-request and recovery machinery. New deployment contracts
 need a newly qualified runtime; frozen e821/76a/d9 retain their exact contracts.
+
+## Selected Setup local-write lifecycle
+
+The exact `guard.local_write` subtype uses its original V1 same-process runtime
+identity under V2 control. It does not imply a controller-child generation or a
+persisted LOCAL_CORE deployment contract. The amended start/stop connection is
+specified in `EMH_SETUP_FIRST_WRITE_CONTRACT_V1.md`.
+
+Only existing start/stop pending and REQUEST/STOP/RESUME intents are used. An
+immutable RAW source proof, bound by the existing operation ID, preserves the
+original local authority while the ordinary old-reader-compatible V2 guard is
+WRITE_BLOCKED. Sole-writer, lifetime lock, store locks, RAW CAS, selected artifact,
+Owner/root and data evidence remain required. No general transfer, uninstall,
+new generation, flattening or Owner authority is granted to this subtype.
+
+The formal management entry is the qualified private runtime's actual
+`console/emh.py installation stop --control-root <exact-root>` (and the existing
+status/plan/resume/start actions). It uses its original Installation API and
+private COM cache scope. A reviewed successor manager may retire an exactly
+verified old same-process runtime without pretending that its own code is the
+old selected application. The management artifact and the selected application
+remain distinct, with exact member manifests and loading identity independently
+checked. New bytes are not applied to an existing Task/control before their
+required artifact qualification.
+
+An existing frozen application must actually accept the pending and its
+operation-bound graceful request. This format check is separate from Native
+retirement. Neither disabling a Task nor a format-only test proves process exit.
+After a qualified normal retirement, the old artifact and complete data/history
+remain. Restart of the amended local subtype requires a qualified runtime that
+implements this contract; do not silently restart an old interpreter as if it
+had acquired that capability.
+
+For installed ordinary CLI routing, the explicit `EMH_CONTROL_ROOT` is carried
+into the original selected-root verifier. Empty, relative or nonexistent values
+fail closed; absence preserves default discovery. Existing artifact/Owner/root,
+pending and migration-read-only checks are retained. Cache scope binding uses
+the existing qualified-root API, not a HOME alias, ACL bypass or shared cache.

@@ -49,7 +49,7 @@ class ForwardScheduler:
         self.tasks[name].update(state=4, instances=[{"engine_pid": 700 + len(self.calls)}])
 
 
-def forward_world(tmp_path, monkeypatch, *, business=True):
+def forward_world(tmp_path, monkeypatch, *, business=True, admit=True):
     from tests.console.test_generation_convergence import _host_contract
     artifact = tmp_path / "control" / "artifacts" / ("a" * 64)
     payload = {name: ("synthetic " + name).encode() for name in (
@@ -77,7 +77,8 @@ def forward_world(tmp_path, monkeypatch, *, business=True):
     world = new_world(tmp_path, monkeypatch, selected_manifest=hashlib.sha256(raw).hexdigest(),
                       planned_tasks=True)
     manager, roots, gateway = world
-    _enable(world, monkeypatch)
+    if admit:
+        _enable(world, monkeypatch)
     if business:
         for n in range(2):
             _full_readback(roots, gateway, gateway.receipts.submit(
@@ -908,6 +909,246 @@ def test_v1_genesis_reproduces_guard_refusal(world):
     assert len((roots.canonical_root/"events.jsonl").read_text().splitlines())==1
 
 
+@pytest.fixture
+def local_lifecycle(tmp_path, monkeypatch):
+    """Synthetic OS facts; real runtime dispatcher, control writer and pipeline.
+
+    Scheduler, ProcessHandle/SID/ACL, executable observation and the server's
+    blocking run adapter are substituted. No control/admission/lock/CAS success
+    result is replaced. The adapter only publishes its actual stop identity.
+    """
+    import os
+    from console_runtime import gateway_lifecycle, mcp_server
+    world, _ = forward_world(tmp_path, monkeypatch, business=False, admit=False)
+    manager, roots, gateway = world
+    selection = manager.read()["current"]
+    live = {"alive": False, "identity": None, "stop_identity": None, "serial": 0}
+
+    class Process:
+        def __init__(self, pid):
+            if not live["alive"] or live["identity"]["pid"] != pid:
+                raise install.windows.ProcessNotRunning()
+            self.pid = pid
+            self.sid = "synthetic-owner"
+            self.executable = str(roots.install_root / "pythonw.exe")
+
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def identity(self): return copy.deepcopy(live["identity"])
+        def exited(self, milliseconds=0):
+            if milliseconds and install.matching_stop_request(
+                    roots.run_root / "gateway-stop.request", live["stop_identity"]):
+                live["alive"] = False
+                manager.scheduler.tasks[selection["task_name"]].update(state=3, instances=[])
+                for path in (manager.root / install.RUNTIME_RECORD,
+                             roots.run_root / "gateway-stop.request", Path(selection["locator_path"])):
+                    path.unlink(missing_ok=True)
+            return not live["alive"]
+
+    class Scheduler(ForwardScheduler):
+        def assert_folder_boundary(self): pass
+        def start(self, name, identity):
+            super().start(name, identity)
+            live["serial"] += 1
+            live["alive"] = True
+            live["identity"] = {"pid": os.getpid(), "creation_time": 1000 + live["serial"],
+                "executable": str(roots.install_root / "pythonw.exe"), "owner_sid": "synthetic-owner"}
+            self.tasks[name].update(actions=[{"path": live["identity"]["executable"],
+                "arguments": ["selected-task"]}], instances=[{"engine_pid": os.getpid()}])
+            import threading
+            def dispatch():
+                try:
+                    install.run_selected(manager.root, selection["selection_id"])
+                except BaseException as exc:
+                    live.setdefault("errors", []).append(exc)
+            thread = threading.Thread(target=dispatch)
+            thread.start()
+            live.setdefault("threads", []).append(thread)
+
+    def serve(**kwargs):
+        live["stop_identity"] = copy.deepcopy(kwargs["stop_identity"])
+        Path(selection["locator_path"]).write_text(json.dumps({
+            "gateway": "http://127.0.0.1:%d/mcp" % selection["port"],
+            "cli_entry": str(roots.install_root / "console/emh.py")}), encoding="utf-8")
+        return {"test_adapter": "SERVER_RUN_RECORDED_NOT_NATIVE"}
+
+    scheduler = Scheduler()
+    scheduler.tasks[selection["task_name"]] = {"identity": selection["task_identity"],
+        "enabled": True, "state": 3, "instances": []}
+    manager.scheduler = scheduler
+    monkeypatch.setattr(install.windows, "Scheduler", lambda: scheduler)
+    monkeypatch.setattr(install.windows, "ProcessHandle", Process)
+    monkeypatch.setattr(install.windows, "ensure_cache_context", lambda **kw: None)
+    monkeypatch.setattr(install.windows, "process_details", lambda pid: {"argv": ["pythonw", "selected-task"]})
+    monkeypatch.setattr(install.windows, "listener_pids", lambda port: [live["identity"]["pid"]] if live["alive"] else [])
+    monkeypatch.setattr(install.windows, "writer_lock_active", lambda path: live["alive"])
+    monkeypatch.setattr(mcp_server, "read_discovery_locator", lambda **kw: json.loads(Path(selection["locator_path"]).read_bytes()))
+    monkeypatch.setattr(gateway_lifecycle, "run", serve)
+    monkeypatch.setattr(sys, "executable", str(roots.install_root / "pythonw.exe"))
+    # Real V1 dispatcher emits its own incarnation before the real Setup CAS.
+    scheduler.start(selection["task_name"], selection["task_identity"])
+    live["threads"][-1].join(5)
+    assert not live.get("errors"), live.get("errors")
+    _enable(world, monkeypatch)
+    return world, live
+
+
+def test_setup_local_live_v1_identity_is_not_controller_child(local_lifecycle):
+    world, live = local_lifecycle
+    manager = world[0]
+    result = manager.observe(manager.read()["current"])
+    assert result["status"] == "RUNNING", result
+    assert result["process"] == live["identity"]
+    assert not (manager.root / install.RUNTIME_RECORD_V2).exists()
+    assert not (manager.root / install.LAUNCH_INTENT).exists()
+
+
+def test_setup_local_stop_restart_and_two_real_receipts(local_lifecycle, record_property):
+    world, live = local_lifecycle
+    manager, roots, gateway = world
+    authority = copy.deepcopy(manager.read()["guard"]["local_write"])
+    receipts = [gateway.receipts.submit(receipt_for("local-life-first"), transport="CLI")]
+    _full_readback(roots, gateway, receipts[0])
+    assert manager.request("stop")["status"] == "INSTALLED_STOPPED"
+    stopped = manager.read()
+    assert stopped["pending"] is None and stopped["guard"]["local_write"] == authority
+    assert not live["alive"] and not manager.scheduler.observe(stopped["current"]["task_name"])["instances"]
+    assert manager.request("start")["status"] == "RUNNING"
+    assert live["alive"] and manager.read()["guard"]["local_write"] == authority
+    receipts.append(gateway.receipts.submit(receipt_for("local-life-second"), transport="CLI"))
+    _full_readback(roots, gateway, receipts[-1])
+    assert manager.request("stop")["status"] == "INSTALLED_STOPPED"
+    record_property("local_lifecycle_evidence", {"receipts": receipts,
+        "final_control": manager.read(), "actual": ["run_selected", "Installation.save",
+            "authorize_control_write", "RAW_CAS", "WriterLock", "matching_stop_request",
+            "ReceiptGateway", "Source/Candidate/Canonical_full_readback"],
+        "substitutions": ["OS/Scheduler/ProcessHandle/SID/ACL", "sys.executable", "server blocking adapter"]})
+
+
+@pytest.mark.parametrize("evidence", ["mixed-child", "mixed-launch", "wrong-selection", "wrong-process", "missing-locator"])
+def test_setup_local_runtime_identity_refuses_mixed_or_wrong(local_lifecycle, evidence):
+    world, live = local_lifecycle
+    manager = world[0]
+    before = (manager.root / install.RECORD).read_bytes()
+    if evidence in ("mixed-child", "mixed-launch"):
+        path = manager.root / (install.RUNTIME_RECORD_V2 if evidence == "mixed-child" else install.LAUNCH_INTENT)
+        path.write_text('{}', encoding='utf-8')
+    elif evidence == "missing-locator":
+        Path(manager.read()["current"]["locator_path"]).unlink()
+    else:
+        runtime = json.loads((manager.root / install.RUNTIME_RECORD).read_bytes())
+        if evidence == "wrong-selection": runtime["selection_id"] = "9" * 32
+        else: runtime["process"]["creation_time"] += 1
+        install.atomic_record(manager.root / install.RUNTIME_RECORD, runtime)
+    assert manager.observe(manager.read()["current"])["status"] == "OWNERSHIP_CONFLICT"
+    with pytest.raises(install.InstallationError): manager.request("stop")
+    assert (manager.root / install.RECORD).read_bytes() == before
+
+
+@pytest.mark.parametrize("cut", ["before-control", "after-control", "after-start"])
+def test_setup_local_start_response_loss_never_replays(local_lifecycle, monkeypatch, cut):
+    world, live = local_lifecycle
+    manager = world[0]
+    assert manager.request("stop")["status"] == "INSTALLED_STOPPED"
+    original = manager.save
+    starts_before = len([v for v in manager.scheduler.calls if v[0] == "start"])
+    def save(value, **kwargs):
+        is_open = kwargs['intent'] == install.WriteIntent.V2_TRANSFER_REQUEST
+        if is_open and cut == "before-control": raise RuntimeError("before-control")
+        answer = original(value, **kwargs)
+        if is_open and cut == "after-control": raise RuntimeError("after-control")
+        return answer
+    monkeypatch.setattr(manager, "save", save)
+    original_start = manager.scheduler.start
+    def start(*args):
+        original_start(*args)
+        if cut == "after-start": raise RuntimeError("after-start")
+    monkeypatch.setattr(manager.scheduler, "start", start)
+    with pytest.raises(RuntimeError, match=cut): manager.request("start")
+    monkeypatch.setattr(manager, "save", original)
+    record = manager.read()
+    if cut == "before-control":
+        assert record["pending"] is None
+        assert len([v for v in manager.scheduler.calls if v[0] == "start"]) == starts_before
+    elif cut == "after-control":
+        raw = (manager.root / install.RECORD).read_bytes()
+        with pytest.raises(install.InstallationError, match="SETUP_START_EFFECT_UNKNOWN_NO_REPLAY"):
+            manager.resume(timeout=0, expected_operation_id=record["pending"]["id"])
+        assert (manager.root / install.RECORD).read_bytes() == raw
+        assert len([v for v in manager.scheduler.calls if v[0] == "start"]) == starts_before
+    else:
+        assert manager.resume(timeout=3, expected_operation_id=record["pending"]["id"])["status"] == "RUNNING"
+        assert len([v for v in manager.scheduler.calls if v[0] == "start"]) == starts_before + 1
+
+
+@pytest.mark.parametrize("fault", ["proof-bytes", "proof-missing", "root", "authority"])
+def test_setup_local_source_proof_tamper_has_no_new_effect(local_lifecycle, monkeypatch, fault):
+    world, live = local_lifecycle
+    manager = world[0]
+    original_resume = manager.resume
+    monkeypatch.setattr(manager, "resume", lambda **kw: {"test_pause": True})
+    manager.request("stop")
+    monkeypatch.setattr(manager, "resume", original_resume)
+    record = manager.read()
+    proof = manager.root / "setup-lifecycle-operations" / record["pending"]["id"] / "source.json"
+    if fault == "proof-missing": proof.unlink()
+    else:
+        value = json.loads(proof.read_bytes())
+        if fault == "proof-bytes": value["nonce"] = "9" * 32
+        elif fault == "root": value["control_root"]["inode"] += 1
+        else:
+            source = json.loads(bytes.fromhex(value["source_raw"]))
+            source["guard"]["local_write"]["operation_id"] = "9" * 32
+            value["source_raw"] = json.dumps(source).encode().hex()
+        proof.write_text(json.dumps(value), encoding="utf-8")
+    raw = (manager.root / install.RECORD).read_bytes()
+    calls = list(manager.scheduler.calls)
+    with pytest.raises((install.InstallationError, FileNotFoundError)):
+        manager.resume(timeout=0, expected_operation_id=record["pending"]["id"])
+    assert (manager.root / install.RECORD).read_bytes() == raw
+    assert manager.scheduler.calls == calls
+
+
+def test_setup_local_transition_and_writer_cannot_forge_authority(local_lifecycle):
+    from console_runtime import rollout_finalization
+    world, live = local_lifecycle
+    manager = world[0]
+    original = manager.read()
+    forged = copy.deepcopy(original)
+    forged["guard"]["revision"] += 1
+    forged["guard"]["local_write"]["operation_id"] = "9" * 32
+    raw = (manager.root / install.RECORD).read_bytes()
+    with rollout_finalization.lifetime(manager), manager.locked(), manager._setup_write_exclusive(original):
+        with pytest.raises(install.InstallationError):
+            manager.save(forged, intent=install.WriteIntent.V2_TRANSFER_RESUME,
+                         expected_control_sha256=hashlib.sha256(raw).hexdigest())
+    assert (manager.root / install.RECORD).read_bytes() == raw
+
+
+def test_setup_local_proof_parent_alias_refuses_before_directory_creation(local_lifecycle, monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    world, _live = local_lifecycle
+    manager = world[0]
+    outside_control = tmp_path / "owned-but-outside-control"
+    outside_control.mkdir()
+    parent = manager.root / "setup-lifecycle-operations"
+    parent.symlink_to(outside_control, target_is_directory=True)
+    @contextmanager
+    def reject_reparse(path):
+        path = Path(path)
+        if any(p.is_symlink() for p in (path, *path.parents)):
+            raise install.InstallationError("REPARSE_POINT_NOT_ALLOWED")
+        yield
+    # Explicit OS reparse guard model, denying aliases rather than replacing
+    # any product authorization/writer result with success.
+    monkeypatch.setattr(install.windows, "path_guard", reject_reparse)
+    raw = (manager.root / install.RECORD).read_bytes()
+    with pytest.raises(install.InstallationError, match="REPARSE_POINT_NOT_ALLOWED"):
+        manager.request("stop")
+    assert list(outside_control.iterdir()) == []
+    assert (manager.root / install.RECORD).read_bytes() == raw
+
+
 def test_setup_full_lifecycle_boundary_counterexample(world, monkeypatch):
     """A preserved counterexample, not successful FULL reachability."""
     manager, roots, gateway = world
@@ -917,9 +1158,8 @@ def test_setup_full_lifecycle_boundary_counterexample(world, monkeypatch):
             receipt_for("lifecycle-boundary-" + str(n)), transport="CLI"))
     before = (manager.root / install.RECORD).read_bytes()
     selected = manager.read()["current"]
-    monkeypatch.setattr(manager, "observe", lambda _: {"status":"INSTALLED_STOPPED"})
-    with pytest.raises(install.InstallationError, match="SETUP_WRITE_AUTHORITY_INVALID"):
-        manager.request("start")
+    with pytest.raises(install.InstallationError, match="SETUP_LIFECYCLE_ACTION_NOT_SUPPORTED"):
+        manager.request("uninstall")
     assert (manager.root / install.RECORD).read_bytes() == before
     with pytest.raises(install.InstallationError, match="EXPECTED_V1_BINDING_CONFLICT"):
         manager.prepare_v2_rollout(operation_id="f"*32,

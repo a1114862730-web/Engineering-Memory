@@ -26,7 +26,7 @@ Windows 的控制记录原子替换若遇到访问/共享/锁拒绝（5/32/33）
 
 ## FULL 前向边界
 
-旧路径反例保留：request("start") 仍拒绝 local_write 的任意 pending/WRITE_BLOCKED；prepare_v2_rollout 仍只接受原 V1 来源；原 recover-cold/activate/first-write 仍要求 PURE_LEGACY。新流程不借用旧出生证明、不 flatten、不修改旧全局 store token validator。
+旧版本的反例保留在原冻结证据中：request("start") 曾因 local_write 不允许 pending/WRITE_BLOCKED 而拒绝。下述本地生命周期增量仅修正该明确子类型的 start/stop；prepare_v2_rollout 仍只接受原 V1 来源，原 recover-cold/activate/first-write 仍要求 PURE_LEGACY。不借用旧出生证明、不 flatten、不修改旧全局 store token validator。
 
 新流程只接受同一 Installation、相同 Owner/selection/制品/根、已存在业务且每个 Candidate 已 APPROVED 并带 Canonical 引用的完整 V2 链。尚无首笔业务的 Genesis 明确返回 SETUP_FORWARD_BUSINESS_CHAIN_REQUIRED，不混入此流程。当前版本不更换制品或根；制品升级仍走独立正式生命周期。
 
@@ -55,3 +55,23 @@ setup_full 控制器出错后，恢复分支若无法取得控制锁，不得以
 ## 当前验证与限制
 
 本候选测试将 OS ACL/SID、Scheduler/进程/版本探测及选定 CLI 进程观察替换为显式 fixture。前向贯通使用真实制品目录字节校验、原 run_controller、运行记录写入/读回、guard、convergence、末端提交与业务链；没有 mock CONVERGED 或拼接 control。控制提交后 exit97 使用真实子进程；新效果边界还使用显式响应丢失注入，具体覆盖以最终测试证据为准。隔离通过不等于真实 R6、三角色部署、制品构建、生产激活或父 Goal 完成。
+
+## local_write本地运行生命周期增量
+
+控制版本与进程协议分别判断。local_write稳态仍是现有V2控制，但其选定Gateway沿原同进程V1 incarnation协议运行，不因version=V2推断已有controller-child。普通完整V2/controller路径不变。完整PID、创建时间、映像、Owner、Task/action/instance、selection/incarnation、监听及locator均须匹配；混合V1/V2运行记录、缺失或不匹配的证据不能报RUNNING。启动窗口内locator尚未发布也保持拒绝状态，不默认健康。
+
+现有Installation.request("stop"/"start")与resume承接该子类型。uninstall及制品/根切换不在本增量内。仅使用已有V2_TRANSFER_REQUEST、V2_TRANSFER_STOP、V2_TRANSFER_RESUME的三个窄分支；不新增控制版本、intent、Owner许可或另一控制writer，原C4分支保持。运行中再次请求start只返回已核验状态，不创建重复操作。
+
+旧冻结读取器对guard.local_write要求pending=null/V2_WRITABLE，同时对retirement字段集也严格关闭。因此不能伪造V2运行记录，不能把local_write连同pending直接留下，也不能将授权塞入旧retirement。正式连接如下：
+
+1. request先持有既有first-write-scope生命周期锁，然后Installation锁、Candidate与Canonical非阻塞排他锁，核实当前Owner、选定制品/根、完整数据、原始control字节和实际运行身份。
+2. 在同一受保护control根的setup-lifecycle-operations/<operation_id>/source.json，以独占创建、flush/fsync保存实际RAW源前像、随机nonce、kind及控制根路径/物理身份。operation_id为该完整规范化证据SHA-256的128位前缀；该文件是被操作身份承诺的不可变证据，不是单独的许可或第二selected状态。证据生产者为同一Installation请求入口，消费者为该入口的写入证明、观察和resume；不能用自填JSON恢复权限。
+3. 唯一save在原锁/CAS下移出guard.local_write，提交既有V2 WRITE_BLOCKED及普通start/stop pending，retirement保持旧格式的空对象或process/incarnation。存储的真实源前像没有变成虚构历史。普通写入在该期间由原guard拒绝。
+4. stop经原_retire产生operation-bound graceful request，重新核对完整进程身份并等待退出、Task无实例/端口和runtime-owner释放；没有强杀、Task强制Stop或直写stop/control旁路。确认后仅由唯一save恢复原local_write，revision单调增加，源/数据/Owner/制品/根不变。
+5. start的持久pending先于enable/start，只有首次request能发起该效果。resume只观察原操作，绝不重复start；未观察到准确RUNNING则返回SETUP_START_EFFECT_UNKNOWN_NO_REPLAY并保留pending/阻写。新的运行实例由真实run_selected产生新的V1 incarnation，不能复用旧进程身份。确认后同样经原save恢复稳态权限，不重复Genesis。
+
+所有恢复都复验源证据摘要、控制根物理身份、当前pending/selection/guard的精确关系、当前制品和原Room/Genesis/数据完整性。证据丢失、篡改、跨根或状态变化不获得恢复权限；失效文件不被覆盖或自动补造。控制写入前异常且源RAW保持时先查实际效果；pending仍在则以其原ID plan/resume，启动UNKNOWN不重放。响应丢失而pending已清除时，通过同一根的status、当前RAW、源证明与实际Task/进程回读确认终态，不重新发起该操作，也不将后续不同状态冒称原操作的独立历史证明。
+
+运行/停止的管理权限沿用受保护Installation与真实Owner边界；业务准入的_carrier与既有Ingress检查不放宽。新管理解释器可经原Installation入口管理已验证的旧选定制品，但自身载体字节必须先获精确资格核验；它不能冒充旧选定解释器。旧载体能读取停止pending是必要条件，不代表旧载体已经支持新的local_write再次启动。新字节用于既有现场前仍经过该次精确载体核验。
+
+普通安装CLI通过显式非空绝对EMH_CONTROL_ROOT传递到原selected_cli_routes；未设置保持原默认规则，空/相对/不存在根拒绝。原Owner、选定制品、数据/物理根及迁移只读检查保留。显式已有根先用无Scheduler的原Installation读取验证，再经原ensure_cache_context绑定该根的私有COM缓存，避免默认共享缓存；不改HOME或关闭ACL准入。

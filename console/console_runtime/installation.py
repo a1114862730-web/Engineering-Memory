@@ -1433,6 +1433,90 @@ def _require_setup_write_current(manager, record):
     return authority
 
 
+def _setup_lifecycle_source(record, *, control_root=None):
+    """Read an existing authority, never mint it from a new caller assertion.
+
+    The old reader accepts only its original pending/retirement shape. The
+    operation ID commits to an immutable RAW source proof outside that record;
+    this evidence is not another selected-state authority or control writer.
+    """
+    if not isinstance(record, dict):
+        return None
+    guard = record.get("guard") or {}
+    if "local_write" in guard:
+        validate_setup_write_authority(record)
+        return record
+    if record.get("version") != VERSION_V2:
+        return None
+    pending = record.get("pending")
+    if (control_root is None or not isinstance(pending, dict)
+            or pending.get("kind") not in ("start", "stop")):
+        return None
+    if not _identifier(pending.get("id")):
+        raise InstallationError("SETUP_LIFECYCLE_OPERATION_INVALID")
+    directory = Path(control_root) / "setup-lifecycle-operations" / pending["id"]
+    if not directory.exists():
+        if directory.parent.exists() and "generation" not in guard:
+            raise InstallationError("SETUP_LIFECYCLE_SOURCE_PROOF_MISSING")
+        return None
+    path = directory / "source.json"
+    _plain_path(path)
+    with windows.path_guard(path):
+        if not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size > 2 * MAX_CONTROL_RECORD_BYTES + 4096:
+            raise InstallationError("SETUP_LIFECYCLE_SOURCE_PROOF_MISSING")
+        try:
+            proof = json.loads(path.read_bytes())
+            if (set(proof) != {"proof_version", "nonce", "kind", "control_root", "source_raw"}
+                    or proof["proof_version"] != "EMH_SETUP_LIFECYCLE_SOURCE_V1"
+                    or not _identifier(proof["nonce"]) or proof["kind"] != pending["kind"]
+                    or proof["control_root"] != _setup_control_identity(control_root)
+                    or artifacts.digest_bytes(_canonical_record_bytes(proof))[:32] != pending["id"]):
+                raise ValueError("unbound proof")
+            source = json.loads(bytes.fromhex(proof["source_raw"]))
+        except (ValueError, KeyError, TypeError, UnicodeError) as exc:
+            raise InstallationError("SETUP_LIFECYCLE_SOURCE_PROOF_INVALID") from exc
+    validate_setup_write_authority(source)
+    expected = copy.deepcopy(source)
+    expected["pending"] = copy.deepcopy(pending)
+    del expected["guard"]["local_write"]
+    expected["guard"].update(mode="WRITE_BLOCKED", revision=source["guard"]["revision"] + 1)
+    if (record != expected or pending["stage"] != "intent"
+            or pending["before"] != source["current"] or pending["target"] != source["current"]):
+        raise InstallationError("SETUP_LIFECYCLE_SOURCE_PROOF_INVALID")
+    return source
+
+
+def _setup_control_identity(root):
+    with windows.path_guard(root):
+        info = Path(root).stat()
+        return {"path": str(Path(root)), "device": info.st_dev, "inode": info.st_ino}
+
+
+def _setup_lifecycle_transition(intent, before, after):
+    pending, proposed = before["pending"], after["pending"]
+    expected = copy.deepcopy(before)
+    if intent == WriteIntent.V2_TRANSFER_REQUEST:
+        if (_setup_lifecycle_source(before) is None or pending is not None
+                or proposed is None or proposed["kind"] not in ("start", "stop")
+                or proposed["before"] != before["current"] or proposed["target"] != before["current"]
+                or proposed["stage"] != "intent"):
+            raise InstallationError("SETUP_LIFECYCLE_OPERATION_INVALID")
+        expected["pending"] = copy.deepcopy(proposed)
+        del expected["guard"]["local_write"]
+        expected["guard"]["mode"] = "WRITE_BLOCKED"
+    elif (pending is not None and proposed is None
+          and ((intent == WriteIntent.V2_TRANSFER_STOP and pending["kind"] == "stop")
+               or (intent == WriteIntent.V2_TRANSFER_RESUME and pending["kind"] == "start"))):
+        validate_setup_write_authority(after)
+        expected["pending"] = None
+        expected["guard"].update(mode="V2_WRITABLE", local_write=copy.deepcopy(after["guard"]["local_write"]))
+    else:
+        raise InstallationError("SETUP_LIFECYCLE_OPERATION_INVALID")
+    expected["guard"]["revision"] = before["guard"]["revision"] + 1
+    if expected != after:
+        raise InstallationError("SETUP_LIFECYCLE_AUTHORITY_CHANGED")
+
+
 def _setup_forward_source(record):
     """Reconstruct only the bound source for the unchanged steady validator."""
     source = copy.deepcopy(record)
@@ -1828,6 +1912,12 @@ def selected_cli_routes(carrier_root, *, control_root=None, migration_read_only=
     carrier = Path(carrier_root)
     if not (carrier / "runtime-manifest.json").is_file():
         return None
+    if control_root is not None:
+        # Validate the existing Owner-bound record without constructing the
+        # default Scheduler, then use its original private COM cache API.
+        probe = Installation(control_root, scheduler=object())
+        probe.read()
+        windows.ensure_cache_context(control_root=probe.root)
     installation = Installation(control_root)
     with windows.path_guard(installation.root):
         record = installation.read()
@@ -2914,6 +3004,21 @@ for _intent, _branches in _WRITE_INTENT_POLICY.items():
             _branch["proposed_pending_kinds"] = _LEGACY_PENDING_KINDS
 del _intent, _branches, _index, _branch
 
+# Narrow local lifecycle amendment; historical C4 branches and intent prefix
+# remain unchanged. The relationship is an exact reconstruction, not a union
+# of the older transfer projections or a new control writer.
+_setup_lifecycle_fields = ("/pending", "/guard", "/guard/mode", "/guard/revision")
+for _intent, _sources, _target, _kinds in (
+        (WriteIntent.V2_TRANSFER_REQUEST, ("V2_SETUP_WRITABLE",), "V2_LEGACY_PENDING", (None,)),
+        (WriteIntent.V2_TRANSFER_STOP, ("V2_LEGACY_PENDING",), "V2_SETUP_WRITABLE", ("stop",)),
+        (WriteIntent.V2_TRANSFER_RESUME, ("V2_LEGACY_PENDING",), "V2_SETUP_WRITABLE", ("start",))):
+    _WRITE_INTENT_POLICY[_intent].append({
+        "sources": _sources, "target": _target,
+        "projection": ("pending", "guard/local_write", "guard/mode", "guard/revision"),
+        "fields": _setup_lifecycle_fields, "pending_kinds": _kinds,
+        "operation": ("none",), "relationship": "SETUP_LOCAL_LIFECYCLE"})
+del _intent, _sources, _target, _kinds, _setup_lifecycle_fields
+
 #: `continue_v2_rollout` reaches one save site from several writing phases, so the
 #: intent is resolved from the phase the caller declared -- never from the guard
 #: mode, which a rollout's own stage machine may legitimately have moved.
@@ -3483,6 +3588,9 @@ def _authorize_legacy_control_write(intent, authoritative_record, proposed_recor
     if len(matched) > 1:
         raise InstallationError("WRITE_INTENT_BRANCH_AMBIGUOUS")
     branch = matched[0]
+
+    if branch.get("relationship") == "SETUP_LOCAL_LIFECYCLE":
+        _setup_lifecycle_transition(intent, authoritative_record, proposed_record)
 
     if intent in RECOVERY_WRITE_INTENTS:
         try:
@@ -4998,6 +5106,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
         # Authoritative pre-state: read the record from disk, not from the caller.
         authoritative = read_record(path)
+        if intent in (WriteIntent.V2_TRANSFER_REQUEST, WriteIntent.V2_TRANSFER_STOP,
+                      WriteIntent.V2_TRANSFER_RESUME) and any(
+                "local_write" in (r or {}).get("guard", {})
+                for r in (authoritative, value)):
+            if expected_control_sha256 is None:
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+            self._prove_setup_lifecycle_write(authoritative, value, intent)
         if intent in (WriteIntent.V1_SETUP_WRITE_ESTABLISH,
                       WriteIntent.V2_SETUP_WRITE_PROMOTE_FULL,
                       WriteIntent.V2_SETUP_FORWARD_PREPARE,
@@ -6480,8 +6595,16 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
 
     def observe(self, selection):
         record = self.read()
-        if record and record["version"] == VERSION_V2:
+        local = _setup_lifecycle_source(record, control_root=self.root)
+        if record and record["version"] == VERSION_V2 and local is None:
             return self.observe_v2(record)
+        if local is not None and (
+                selection != record["current"]
+                or read_lifecycle_record(self.root / RUNTIME_RECORD_V2) is not None
+                or read_lifecycle_record(self.root / LAUNCH_INTENT) is not None):
+            return {"status": "OWNERSHIP_CONFLICT", "reason": "SETUP_RUNTIME_FORMAT_CONFLICT"}
+        if local is not None:
+            self._verify(selection)
         if selection is None:
             return {"status": "NOT_INSTALLED"}
         validate_selection(selection)
@@ -6510,6 +6633,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 matched = (
                     handle.identity() == runtime["process"] and not handle.exited()
                     and handle.sid == windows.current_sid()
+                    and (local is None or windows.path_key(handle.executable) == windows.path_key(
+                        _roots(selection).install_root / "pythonw.exe"))
                     and len(action) == 1 and action[0]["path"] == handle.executable
                     and details["argv"][1:] == action[0]["arguments"]
                     and len(task["instances"]) == 1
@@ -6517,7 +6642,12 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     and listeners == [handle.pid])
                 if matched:
                     from .mcp_server import read_discovery_locator
-                    locator = read_discovery_locator(locator_path=Path(selection["locator_path"]))
+                    try:
+                        locator = read_discovery_locator(locator_path=Path(selection["locator_path"]))
+                    except (OSError, ValueError):
+                        if local is not None:
+                            return {"status": "OWNERSHIP_CONFLICT", "reason": "LOCATOR_NOT_READY"}
+                        raise
                     if (locator.get("gateway") != "http://127.0.0.1:%d/mcp" % selection["port"]
                             or windows.path_key(locator.get("cli_entry", "")) != windows.path_key(
                                 Path(selection["roots"]["install_root"]) / "console" / "emh.py")):
@@ -6784,6 +6914,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
     def request(self, kind):
         if kind not in ("start", "stop", "uninstall"):
             raise InstallationError("ACTION_INVALID")
+        if _setup_lifecycle_source(self.read(), control_root=self.root) is not None:
+            return self._request_setup_lifecycle(kind)
         revoked_upgrade = None
         if kind == "stop":
             with self.locked():
@@ -6815,6 +6947,153 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 record["guard"]["revision"] += 1
             self.save(record, intent=WriteIntent.V2_TRANSFER_REQUEST)
         return self.resume(expected_operation_id=record["pending"]["id"])
+
+    def _prove_setup_lifecycle_write(self, before, after, intent):
+        finalization.require_lease(self)
+        self._require_setup_locks(before)
+        _setup_lifecycle_transition(intent, before, after)
+        source = _setup_lifecycle_source(before, control_root=self.root)
+        if source is None:
+            raise InstallationError("SETUP_LIFECYCLE_AUTHORITY_REQUIRED")
+        # Management start/stop already uses the Owner-bound Installation
+        # interface. Verify selected bytes and retained data; do not pretend a
+        # successor management interpreter is the old selected interpreter.
+        self._verify(source["current"])
+        authority = source["guard"]["local_write"]
+        if _setup_root_identities(self.root, source["current"]) != authority["root_identities"]:
+            raise InstallationError("SETUP_WRITE_ROOT_IDENTITY_CHANGED")
+        state = _setup_state(source["current"], authority["initial_state"]["project_id"])
+        if any(state[k] != authority["initial_state"][k] for k in ("room_id", "genesis_event_digest")):
+            raise InstallationError("SETUP_WRITE_GENESIS_BINDING_CHANGED")
+        observed = self.observe(source["current"])
+        if intent == WriteIntent.V2_TRANSFER_REQUEST:
+            proved = _setup_lifecycle_source(after, control_root=self.root)
+            if proved != before:
+                raise InstallationError("SETUP_LIFECYCLE_SOURCE_PROOF_INVALID")
+            if observed["status"] not in ("RUNNING", "INSTALLED_STOPPED"):
+                raise InstallationError("OWNERSHIP_CONFLICT")
+            expected = {k: observed[k] for k in ("process", "incarnation") if k in observed}
+            actual = after["pending"]["retirement"]
+            if expected != actual:
+                raise InstallationError("RETIREMENT_INCARNATION_CONFLICT")
+        elif before["pending"]["kind"] == "stop":
+            if observed["status"] != "INSTALLED_STOPPED":
+                raise InstallationError("RETIREMENT_NOT_CONFIRMED")
+            self._assert_no_runtime_owner()
+        elif observed["status"] != "RUNNING":
+            raise InstallationError("TARGET_NOT_VERIFIED_MAINTENANCE_FORWARD_REPAIR")
+        if intent != WriteIntent.V2_TRANSFER_REQUEST:
+            restored = copy.deepcopy(source)
+            restored["guard"]["revision"] = before["guard"]["revision"] + 1
+            if restored != after:
+                raise InstallationError("SETUP_LIFECYCLE_AUTHORITY_CHANGED")
+
+    def _persist_setup_lifecycle_source(self, kind):
+        """Immutable operation evidence, committed by its 128-bit operation ID."""
+        if _owned_control_lock(self.root) is None:
+            raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
+        finalization.require_lease(self)
+        with _open_record_for_read(self.root / RECORD) as handle:
+            raw = handle.read(MAX_CONTROL_RECORD_BYTES + 1)
+        if len(raw) > MAX_CONTROL_RECORD_BYTES:
+            raise InstallationError("CONTROL_RECORD_TOO_LARGE")
+        source = json.loads(raw)
+        validate_setup_write_authority(source)
+        self._require_setup_locks(source)
+        proof = {"proof_version": "EMH_SETUP_LIFECYCLE_SOURCE_V1", "nonce": uuid.uuid4().hex,
+            "kind": kind, "control_root": _setup_control_identity(self.root), "source_raw": raw.hex()}
+        payload = _canonical_record_bytes(proof)
+        operation_id = artifacts.digest_bytes(payload)[:32]
+        directory = self.root / "setup-lifecycle-operations" / operation_id
+        with windows.path_guard(self.root):
+            if not directory.parent.exists():
+                directory.parent.mkdir()
+            with windows.path_guard(directory.parent):
+                directory.mkdir()
+                with windows.path_guard(directory):
+                    with (directory / "source.json").open("xb") as handle:
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+        return operation_id
+
+    def _request_setup_lifecycle(self, kind):
+        if kind not in ("start", "stop"):
+            raise InstallationError("SETUP_LIFECYCLE_ACTION_NOT_SUPPORTED")
+        with finalization.lifetime(self), self.locked():
+            record = self.read()
+            if record["pending"] is not None:
+                raise InstallationError("PENDING_OPERATION_REQUIRES_RESUME")
+            observed = self.observe(record["current"])
+            if observed["status"] not in ("RUNNING", "INSTALLED_STOPPED"):
+                raise InstallationError("OWNERSHIP_CONFLICT")
+            if kind == "start" and observed["status"] == "RUNNING":
+                return observed
+            raw = artifacts.digest_file(self.root / RECORD)
+            proposal = copy.deepcopy(record)
+            retirement = {k: observed[k] for k in ("process", "incarnation") if k in observed}
+            del proposal["guard"]["local_write"]
+            proposal["pending"] = {"id": None, "kind": kind,
+                "before": copy.deepcopy(record["current"]), "target": copy.deepcopy(record["current"]),
+                "stage": "intent", "retirement": retirement}
+            proposal["guard"].update(mode="WRITE_BLOCKED", revision=record["guard"]["revision"] + 1)
+            with self._setup_write_exclusive(record):
+                proposal["pending"]["id"] = self._persist_setup_lifecycle_source(kind)
+                self.save(proposal, intent=WriteIntent.V2_TRANSFER_REQUEST, expected_control_sha256=raw)
+            if kind == "start":
+                # The durable pending is the dispatch intent. Only this first
+                # request may dispatch; resume never repeats an unobserved start.
+                self._assert_no_runtime_owner()
+                self._verify_stores(record["current"])
+                self.scheduler.enable(record["current"]["task_name"], record["current"]["task_identity"], True)
+                self.scheduler.start(record["current"]["task_name"], record["current"]["task_identity"])
+        return self.resume(expected_operation_id=proposal["pending"]["id"])
+
+    def _resume_setup_lifecycle(self, *, timeout, expected_operation_id):
+        deadline = time.monotonic() + 30 + timeout + 5
+        with finalization.lifetime(self):
+            with self.locked(deadline=deadline):
+                record = self.read()
+                if _setup_lifecycle_source(record, control_root=self.root) is None:
+                    raise InstallationError("SETUP_LIFECYCLE_AUTHORITY_REQUIRED")
+                pending = record["pending"]
+                if expected_operation_id is not None and (
+                        not pending or pending["id"] != expected_operation_id):
+                    raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
+                if not pending:
+                    return self.observe(record["current"])
+                if pending["kind"] == "stop":
+                    decision = self._decide_recovery(record, expected_operation_id=expected_operation_id)
+                    if decision["status"] == "BLOCKED":
+                        raise InstallationError(decision["reason_code"])
+                    self._retire(pending, max(0, min(timeout, deadline - time.monotonic())))
+                    self._assert_no_runtime_owner()
+                    fresh = self.read()
+                    if fresh != record:
+                        raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
+                    proposal = _setup_lifecycle_source(fresh, control_root=self.root)
+                    proposal["guard"]["revision"] = fresh["guard"]["revision"] + 1
+                    with self._setup_write_exclusive(fresh):
+                        self.save(proposal, intent=WriteIntent.V2_TRANSFER_STOP,
+                            expected_control_sha256=artifacts.digest_file(self.root / RECORD), deadline=deadline)
+                    return self.observe(proposal["current"])
+                task = self.scheduler.observe(record["current"]["task_name"])
+                if not task or task["identity"] != record["current"]["task_identity"]:
+                    raise InstallationError("TASK_OWNERSHIP_CONFLICT")
+                handoff_sha = artifacts.digest_file(self.root / RECORD)
+            if not _wait_before(lambda: self.observe(record["current"])["status"] == "RUNNING",
+                                min(deadline, time.monotonic() + timeout)):
+                raise InstallationError("SETUP_START_EFFECT_UNKNOWN_NO_REPLAY")
+            with self.locked(deadline=deadline):
+                fresh = self.read()
+                if fresh != record or artifacts.digest_file(self.root / RECORD) != handoff_sha:
+                    raise InstallationError("CONTROL_DIGEST_CONFLICT")
+                proposal = _setup_lifecycle_source(fresh, control_root=self.root)
+                proposal["guard"]["revision"] = fresh["guard"]["revision"] + 1
+                with self._setup_write_exclusive(fresh):
+                    self.save(proposal, intent=WriteIntent.V2_TRANSFER_RESUME,
+                              expected_control_sha256=handoff_sha, deadline=deadline)
+                return self.observe(proposal["current"])
 
     def abort(self):
         with self.locked():
@@ -6992,6 +7271,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             preparing(mutated=True)
             return result
         initial = require_v1_or_v2_control(self.read())
+        if _setup_lifecycle_source(initial, control_root=self.root) is not None:
+            return self._resume_setup_lifecycle(timeout=timeout, expected_operation_id=expected_operation_id)
         if (initial and initial["pending"] and initial["pending"]["kind"]
                 == SELECTED_ARTIFACT_RECOVERY_KIND):
             raise InstallationError("USE_DEDICATED_SELECTED_ARTIFACT_RECOVERY")
@@ -7755,7 +8036,8 @@ def run_selected(control_root, selection_id):
             starting()
             selection = record and record["current"]
             pending = record and record["pending"]
-            if record and record["version"] == VERSION_V2:
+            local_source = _setup_lifecycle_source(record, control_root=installation.root)
+            if record and record["version"] == VERSION_V2 and local_source is None:
                 controller = record["guard"]["controller"]
                 if controller["selection_id"] != selection_id:
                     raise InstallationError("RUNTIME_NOT_SELECTED_OR_FENCED")
@@ -7766,7 +8048,8 @@ def run_selected(control_root, selection_id):
                 return run_controller(installation, record)
             if (not selection or selection["selection_id"] != selection_id
                     or pending and not (pending["kind"] == "transfer"
-                                        and pending["stage"] == "selected")):
+                                        and pending["stage"] == "selected")
+                    and not (local_source is not None and pending["kind"] == "start")):
                 raise InstallationError("RUNTIME_NOT_SELECTED_OR_FENCED")
             roots = _roots(selection)
             if windows.path_key(sys.executable) != windows.path_key(roots.install_root / "pythonw.exe"):
@@ -7880,6 +8163,11 @@ def main(argv=None):
         if args.action == "run":
             run_selected(args.control_root, args.selection_id)
             return 0
+        if args.control_root is not None and args.action in ("start", "stop", "resume", "plan", "status"):
+            probe = Installation(args.control_root, scheduler=object())
+            record = probe.read()
+            if _setup_lifecycle_source(record, control_root=probe.root) is not None:
+                windows.ensure_cache_context(control_root=probe.root)
         installation = (Installation(args.control_root, scheduler=object())
                         if args.action == "initialize-setup-writes" else Installation(args.control_root))
         if args.action == "initialize-setup-writes":

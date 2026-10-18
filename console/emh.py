@@ -1337,7 +1337,16 @@ def main(argv=None):
                 selected_cli_routes, selected_cli_migration_mode, InstallationError)
             try:
                 with selected_cli_migration_mode(_migration_read_only_cli(args)):
-                    _SELECTED_ROOT_ROUTES = selected_cli_routes(Path(__file__).resolve().parents[1])
+                    control_root = os.environ.get("EMH_CONTROL_ROOT")
+                    if control_root is not None:
+                        if not control_root or control_root.strip() != control_root:
+                            raise InstallationError("CONTROL_ROOT_INVALID")
+                        if not Path(control_root).is_absolute():
+                            raise InstallationError("ABSOLUTE_CONTROL_ROOT_REQUIRED")
+                        if not Path(control_root).is_dir():
+                            raise InstallationError("CONTROL_ROOT_NOT_FOUND")
+                    _SELECTED_ROOT_ROUTES = selected_cli_routes(
+                        Path(__file__).resolve().parents[1], control_root=control_root)
             except InstallationError as exc:
                 print(json.dumps({"status": "BLOCKED", "reason_code": exc.code}))
                 return 2
