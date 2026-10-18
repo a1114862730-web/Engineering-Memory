@@ -19,6 +19,7 @@ VERSION = "EMH_COMMITTED_V2_UPGRADE_V1"
 CARD_VERSION = "EMH_COMMITTED_V2_UPGRADE_CARD_V1"
 NORMAL_VERSION = "EMH_NORMAL_V2_UPGRADE_V1"
 NORMAL_CARD_VERSION = "EMH_NORMAL_V2_UPGRADE_CARD_V1"
+NORMAL_LOCAL_CARD_VERSION = "EMH_NORMAL_V2_UPGRADE_LOCAL_CARD_V2"
 NORMAL_INTENTS = ("V2_NORMAL_UPGRADE_RESERVE", "V2_NORMAL_UPGRADE_BIND")
 INTENTS = ("V2_UPGRADE_RESERVE", "V2_UPGRADE_BIND", "V2_UPGRADE_TASKS_READY",
            "V2_UPGRADE_SPAWN", "V2_UPGRADE_READ_READY", "V2_UPGRADE_ADMIT",
@@ -148,9 +149,16 @@ def normal_history(manager, source, expected=None):
     return result
 
 
-def normal_tasks(manager, source, tunnel):
+def normal_tasks(manager, source, tunnel, *, deployment_profile=None):
     """Actual present/absent roles; an old generation is never manufactured."""
     from . import installation as i
+    local_core = deployment_profile == "LOCAL_CORE"
+    if deployment_profile is not None and not local_core:
+        error("DEPLOYMENT_PROFILE_INVALID")
+    if local_core and tunnel is not None:
+        error("LOCAL_CORE_REMOTE_CONFIGURATION_CONFLICT")
+    if not local_core and not isinstance(tunnel, dict):
+        error("NORMAL_UPGRADE_TUNNEL_CONFIGURATION_REQUIRED")
     xml = task_xml(manager, source["current"], tunnel)
     names = {"gateway": source["current"]["task_name"], "console": i.CONSOLE_TASK,
              "tunnel": i.TUNNEL_TASK}
@@ -158,7 +166,12 @@ def normal_tasks(manager, source, tunnel):
     for role, name in names.items():
         actual = manager.scheduler.observe(name)
         expected = (source["current"]["task_identity"] if role == "gateway"
+                    else (actual or {}).get("identity") if local_core
                     else manager.scheduler.plan(xml[role])["identity"])
+        if local_core and role != "gateway" and actual is not None and (
+                actual.get("enabled") is not False or actual.get("instances") != []
+                or type(actual.get("state")) is not int or actual["state"] in (2, 4)):
+            error("LOCAL_CORE_OPTIONAL_WRITER_NOT_RETIRED")
         if (role == "gateway" and actual is None or actual is not None and (
                 actual.get("identity") != expected or type(actual.get("enabled")) is not bool
                 or type(actual.get("state")) is not int or not isinstance(actual.get("instances"), list))):
@@ -175,25 +188,32 @@ def normal_tasks(manager, source, tunnel):
     return {"roles": roles, "legacy_tasks": legacy}
 
 
-def normal_source_plan(manager, tunnel):
+def normal_source_plan(manager, tunnel, *, deployment_profile=None):
     """Read-only exact-card input. It does not issue execution authority."""
     from . import installation as i
     source = normal_source(manager.read())
     manager._verify(source["current"])
     return {"history": normal_history(manager, source),
-            **normal_tasks(manager, source, tunnel), "tunnel": copy.deepcopy(tunnel),
+            **normal_tasks(manager, source, tunnel, deployment_profile=deployment_profile), "tunnel": copy.deepcopy(tunnel),
             "runtime": normal_observation(manager, source)}
 
 
 def validate_normal_card(card):
     from . import installation as i
-    if (set(card) != NORMAL_FIELDS or not i._identifier(card.get("nonce"))
+    local_core = card.get("schema") == NORMAL_LOCAL_CARD_VERSION
+    fields = NORMAL_FIELDS | {"deployment_profile"} if local_core else NORMAL_FIELDS
+    if (set(card) != fields or local_core and card.get("deployment_profile") != "LOCAL_CORE"
+            or not i._identifier(card.get("nonce"))
             or not isinstance(card.get("authorization_ref"), str) or not card["authorization_ref"]
             or not Path(card["control_root"]).is_absolute()
             or not i.artifacts.valid_digest(card["source_control_sha256"])):
         error("NORMAL_UPGRADE_CARD_INVALID")
     source = normal_source(card["source_record"])
     n = card["normal_source"]
+    if local_core and (not isinstance(n, dict) or n.get("tunnel") is not None):
+        error("LOCAL_CORE_REMOTE_CONFIGURATION_CONFLICT")
+    if not local_core and isinstance(n, dict) and not isinstance(n.get("tunnel"), dict):
+        error("NORMAL_UPGRADE_CARD_INVALID")
     if (source["owner_sid"] != card["owner_sid"] or type(card["release_order"]) is not int
             or card["release_order"] <= source["release_floor"]
             or not isinstance(n, dict) or set(n) != {"history", "roles", "legacy_tasks", "tunnel", "runtime"}
@@ -230,7 +250,7 @@ def validate_normal_card(card):
 
 
 def is_normal(card):
-    return card.get("schema") == NORMAL_CARD_VERSION
+    return card.get("schema") in (NORMAL_CARD_VERSION, NORMAL_LOCAL_CARD_VERSION)
 
 
 def normal_observation(manager, source):
@@ -338,7 +358,7 @@ def _reject_fixed_target_lab_card(card):
 def validate_card(card):
     _reject_fixed_target_lab_card(card)
     from . import installation as i
-    if isinstance(card, dict) and card.get("schema") == NORMAL_CARD_VERSION:
+    if isinstance(card, dict) and is_normal(card):
         return validate_normal_card(card)
     from . import upgrade_successor as successor
     from . import unbound_first_request as correction
@@ -670,6 +690,8 @@ def terminal_history(manager, record):
 
 
 def task_xml(manager, target, tunnel):
+    if tunnel is None:
+        return {"gateway": manager._xml(target)}
     return {"gateway": manager._xml(target), "console": manager._console_xml(target),
             "tunnel": manager._tunnel_xml(target, tunnel)}
 
@@ -691,6 +713,16 @@ def target_plan(manager, card):
             error("UPGRADE_STATE_COMPATIBILITY_UNPROVEN")
         n = card["normal_source"]
         tunnel = copy.deepcopy(n["tunnel"])
+        if card["schema"] == NORMAL_LOCAL_CARD_VERSION:
+            xml = task_xml(manager, target, None)
+            tasks = {"gateway": {"name": n["roles"]["gateway"]["name"],
+                "identity": manager.scheduler.plan(xml["gateway"])["identity"]}}
+            target["task_identity"] = tasks["gateway"]["identity"]
+            generation = manager._generation_contract(target,
+                controller_artifact=target["artifact"], tasks=tasks, tunnel=None,
+                legacy_tasks=n["legacy_tasks"], deployment_profile="LOCAL_CORE",
+                inactive_tasks={r: copy.deepcopy(n["roles"][r]) for r in ("console", "tunnel")})
+            return target, generation, None
         tunnel["expected_generation"] = manifest["production_generation_contract"]["generation_id"]
         xml = task_xml(manager, target, tunnel)
         tasks = {role: {"name": binding["name"], "identity": manager.scheduler.plan(xml[role])["identity"]}
@@ -705,6 +737,16 @@ def target_plan(manager, card):
         # minimum readable generation is artifact-bound and may advance; this
         # smallest domain presently requires the same explicit format contract.
         error("UPGRADE_STATE_COMPATIBILITY_UNPROVEN")
+    if i.generations.deployment_profile(old_g) == "LOCAL_CORE":
+        xml = task_xml(manager, target, None)
+        tasks = {"gateway": {"name": old_g["tasks"]["gateway"]["name"],
+            "identity": manager.scheduler.plan(xml["gateway"])["identity"]}}
+        target["task_identity"] = tasks["gateway"]["identity"]
+        generation = manager._generation_contract(target,
+            controller_artifact=target["artifact"], tasks=tasks, tunnel=None,
+            legacy_tasks=old_g["legacy_tasks"], deployment_profile="LOCAL_CORE",
+            inactive_tasks=copy.deepcopy(old_g["inactive_tasks"]))
+        return target, generation, None
     task = manager.scheduler.observe(old_g["tasks"]["tunnel"]["name"])
     if not task or len(task["actions"]) != 1:
         error("UPGRADE_TUNNEL_TASK_INVALID")
@@ -739,7 +781,8 @@ def preflight(manager, card):
     if record != card["source_record"] or i.artifacts.digest_file(manager.root / i.RECORD) != card["source_control_sha256"]:
         error("UPGRADE_SOURCE_CHANGED")
     if is_normal(card):
-        if normal_source_plan(manager, card["normal_source"]["tunnel"]) != card["normal_source"]:
+        if normal_source_plan(manager, card["normal_source"]["tunnel"],
+                deployment_profile=card.get("deployment_profile")) != card["normal_source"]:
             error("NORMAL_UPGRADE_SOURCE_PROOF_CHANGED")
         observed = normal_observation(manager, record)
     else:
@@ -1375,18 +1418,24 @@ def verify(manager, card):
         snapshot.update(status="STABLE" if stable else "CHANGED",
                         runtime_identity_sha256=control_digest(second))
         observation, convergence = second["runtime"], second["convergence"]
+        required_roles = (("gateway", "local_cli") if
+            i.generations.deployment_profile(record["guard"]["generation"]) == "LOCAL_CORE"
+            else ("gateway", "console", "tunnel", "local_cli"))
         converged = (observation["status"] == "RUNNING"
                      and convergence["status"] == "CONVERGED"
                      and isinstance(convergence["selected_generation"], dict)
                      and all(convergence["selected_generation"].get(role) ==
                              record["guard"]["generation"]["generation_id"]
-                             for role in ("gateway", "console", "tunnel", "local_cli")))
+                             for role in required_roles))
         runtime = {"status": "CURRENT_RUNTIME_CONVERGED" if converged else
                    "CURRENT_RUNTIME_NOT_CONVERGED",
                    "runtime_status": observation["status"],
                    "generation_status": convergence["status"],
                    "selected_generation": convergence["selected_generation"],
                    "reason_code": convergence.get("reason_code") or observation.get("reason")}
+        if "readiness" in convergence:
+            runtime["readiness"] = copy.deepcopy(convergence["readiness"])
+            runtime["deployment_profile"] = convergence["deployment_profile"]
     except Exception as exc:
         runtime.update(exception_type=type(exc).__name__,
                        observation_reason_code=getattr(exc, "code", None))
@@ -1483,6 +1532,8 @@ def resume(manager, card):
     # Gateway read-ready precedes Console, which precedes Tunnel. Role entry
     # waits only for its predecessors, never for the G3 containing itself.
     for role in ("console", "tunnel"):
+        if role not in manager.read()["guard"]["generation"]["tasks"]:
+            continue
         with manager.locked(timeout=10):
             record = manager.read()
             if not own_pending(record) or record["upgrade"]["card"] != card:

@@ -61,11 +61,10 @@ def save_control(manager, record, *, create=False):
 
 def _acl_qualified_base():
     """Return a base directory that passes the REAL guard, or None."""
-    candidates = [QUALIFICATION_BASE]
-    try:
-        candidates.append(install.windows.current_profile_directory())
-    except Exception:  # noqa: BLE001
-        pass
+    explicit = os.environ.get("MCA_TEST_ROOT")
+    # The runner owns this new root. Never fall back to the actual user's
+    # profile merely because a relocated source test lacks a qualified base.
+    candidates = [Path(explicit)] if explicit else [QUALIFICATION_BASE]
     for candidate in candidates:
         if candidate.exists():
             try:
@@ -84,9 +83,9 @@ def real_cli_world():
     if base is None:
         pytest.skip("NO_ACL_QUALIFIED_ROOT: real path_guard/assert_acl found no usable "
                     "ancestry on this host; a synthetic stand-in would not be REAL")
-    root = base / REAL_CLI_TEST_ROOT
+    root = base / ("p" + uuid.uuid4().hex[:4])
     if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
+        raise RuntimeError("OWNED_REAL_CLI_ROOT_COLLISION")
     created = []
     try:
         # real protected-directory creation: CreateDirectory with an explicit SD.
@@ -145,6 +144,8 @@ def real_cli_world():
                "restore_v2_prestate": restore_v2_prestate}
     finally:
         for path in reversed(created):
+            if not path.resolve().is_relative_to(base.resolve()) or path.resolve() == base.resolve():
+                raise RuntimeError("REAL_CLI_CLEANUP_OUTSIDE_OWNED_ROOT")
             shutil.rmtree(path, ignore_errors=True)
 
 

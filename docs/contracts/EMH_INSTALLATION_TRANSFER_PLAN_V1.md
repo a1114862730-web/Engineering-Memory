@@ -100,3 +100,15 @@ It uses real Task/process/port transitions, retains source artifact bytes and te
 target graceful stop/start. Existing `--layout legacy --old-target-*` mode remains
 the separate compatibility fixture for original pending/security reconciliation.
 Neither fixture grants production deployment or non-elevated-user acceptance.
+# Deployment profile inheritance
+
+The versioned LOCAL_CORE contract is defined in EMH_DEPLOYMENT_READINESS_V1.md.
+Deployment and personal/team governance are separate. A transfer or later
+upgrade inherits the persisted source deployment; caller flags and missing
+Tunnel material cannot silently choose a weaker mode. Existing host V1 retains
+FULL semantics. Unsupported mode changes fail closed rather than create a
+second Installation writer or repair control JSON.
+
+NORMAL local migration uses the explicit local card and existing retirement,
+reserve/bind, first-request and recovery machinery. New deployment contracts
+need a newly qualified runtime; frozen e821/76a/d9 retain their exact contracts.

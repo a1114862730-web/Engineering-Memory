@@ -366,8 +366,14 @@ def test_forward_taxonomy_and_packaging_are_bound():
     assert names[67:71] == ['V1_SETUP_WRITE_ESTABLISH', 'V2_SETUP_WRITE_PROMOTE_FULL',
                           'V2_SETUP_FORWARD_PREPARE', 'V2_SETUP_FORWARD_ADVANCE']
     normal = json.loads((directory / 'normal-v2-upgrade-forward-taxonomy-v1.json').read_bytes())
-    assert names[71:] == normal['added_members']
-    assert names == normal['target_members_in_order']
+    assert names[71:73] == normal['added_members']
+    assert names[:73] == normal['target_members_in_order']
+    compat = json.loads((directory / 'normal-compat-bind-forward-taxonomy-v1.json').read_bytes())
+    assert compat['predecessor']['sha256'] == hashlib.sha256(
+        (directory / compat['predecessor']['path']).read_bytes()).hexdigest()
+    assert names[:73] == compat['base_members_in_order']
+    assert names[73:] == compat['added_members'] == ['V2_NORMAL_COMPAT_BIND']
+    assert names == compat['target_members_in_order']
     assert overlay['target'] == dict(i.RUNTIME_TAXONOMY_TARGET,
                                     enum_members=67, production=64)
 

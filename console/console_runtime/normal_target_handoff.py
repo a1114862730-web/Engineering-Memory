@@ -218,9 +218,13 @@ def _lab(manager, card):
     from . import installation as i
     card = validate_card(card)
     root = manager.root.resolve()
-    if (not root.is_relative_to(LAB_ROOT.resolve())
-            or root == LAB_ROOT.resolve()
-            or Path(card["control_root"]).resolve() != root
+    from . import owner_forward_permit as permits
+    laboratory = permits.source_lab_environment()
+    if laboratory is not None:
+        laboratory.validate(root, module_file=__file__)
+    elif not root.is_relative_to(LAB_ROOT.resolve()) or root == LAB_ROOT.resolve():
+        u.error("NORMAL_COMPAT_LAB_SCOPE_REQUIRED")
+    if (Path(card["control_root"]).resolve() != root
             or card["owner_sid"] != "synthetic-owner"
             or card["source_record"]["guard"]["local_write"]["initial_state"]["project_id"]
                 != "project:sandbox-alpha"):

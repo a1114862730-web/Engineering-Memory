@@ -784,6 +784,11 @@ def atomic_record(path, body, *, control_write_capability=None, record_root=None
     """
     path = Path(path)
     control_record = _is_control_record_path(path, record_root)
+    if (not control_record and os.name == "nt"
+            and path.name in _LIFECYCLE_METADATA_NAMES):
+        raw = (json.dumps(body, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":")) + "\n").encode("utf-8")
+        return windows.publish_lifecycle_metadata(path, raw, deadline=deadline)
     if control_record:
         if control_write_capability is not _CONTROL_RECORD_WRITE_CAPABILITY:
             raise InstallationError("CONTROL_RECORD_WRITE_AUTHORITY_REQUIRED")
@@ -842,7 +847,7 @@ def atomic_record(path, body, *, control_write_capability=None, record_root=None
             temporary.unlink()
 
 
-def _open_record_for_read(path):
+def _open_record_for_read(path, *, lifecycle_metadata=False):
     """Repeat only a bounded read-open denied by Windows file sharing.
 
     The CRT reports sharing/deletion races as EACCES without a Win32 code.
@@ -856,6 +861,8 @@ def _open_record_for_read(path):
         if first is not None and time.monotonic() >= deadline:
             raise first
         try:
+            if lifecycle_metadata and os.name == 'nt':
+                return windows.open_lifecycle_metadata(path)
             return path.open('rb')
         except PermissionError as exc:
             native = getattr(exc, 'winerror', None)
@@ -878,6 +885,54 @@ def read_record(path):
             raw = handle.read(MAX_CONTROL_RECORD_BYTES + 1)
     except FileNotFoundError:
         return None
+    return _decode_record_snapshot(raw, path)
+
+
+_LIFECYCLE_METADATA_NAMES = frozenset((
+    RUNTIME_RECORD, RUNTIME_RECORD_V2, LAUNCH_INTENT,
+    TUNNEL_RUNTIME_ATTESTATION, "gateway-stop.request"))
+
+
+def read_lifecycle_record(path):
+    """Read a declared atomic lifecycle publication, never a control alias.
+
+    The caller selects this interface explicitly. A closed name set and the
+    original anchored/file-identity control detector both constrain dispatch.
+    One open owns the snapshot; a replacement is observed only by a later open.
+    """
+    path = Path(path)
+    if path.name not in _LIFECYCLE_METADATA_NAMES or _is_control_record_path(path):
+        raise InstallationError("LIFECYCLE_METADATA_PATH_INVALID")
+    try:
+        with _open_record_for_read(path, lifecycle_metadata=True) as handle:
+            # Recheck aliases after open as well. No control authorization or
+            # publication capability is granted by either reader interface.
+            if _is_control_record_path(path):
+                raise InstallationError("LIFECYCLE_METADATA_PATH_INVALID")
+            raw = handle.read(MAX_CONTROL_RECORD_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    return _decode_record_snapshot(raw, path)
+
+
+def lifecycle_record_digest(path):
+    """Hash one bounded RAW metadata snapshot, without granting JSON validity."""
+    path = Path(path)
+    if path.name not in _LIFECYCLE_METADATA_NAMES or _is_control_record_path(path):
+        raise InstallationError("LIFECYCLE_METADATA_PATH_INVALID")
+    try:
+        with _open_record_for_read(path, lifecycle_metadata=True) as handle:
+            if _is_control_record_path(path):
+                raise InstallationError("LIFECYCLE_METADATA_PATH_INVALID")
+            raw = handle.read(128 * 1024 + 1)
+    except FileNotFoundError:
+        return None
+    if len(raw) > 128 * 1024:
+        raise InstallationError("CONTROL_RECORD_TOO_LARGE")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _decode_record_snapshot(raw, path):
     if len(raw) > MAX_CONTROL_RECORD_BYTES:
         raise InstallationError("CONTROL_RECORD_TOO_LARGE")
     try:
@@ -3797,7 +3852,7 @@ class Installation:
                 "before": before, "target": application, "retirement": {
                     "boot_before": windows.boot_identity(), "source_root": source_root,
                     "task_before": before["task_identity"], "task_target": target_identity,
-                    "suppressed": {}, "legacy_runtime": read_record(self.root / RUNTIME_RECORD),
+                    "suppressed": {}, "legacy_runtime": read_lifecycle_record(self.root / RUNTIME_RECORD),
                     "execution_card": execution_card, "old_artifact": old_artifact,
                     "tunnel": copy.deepcopy(tunnel)}}
             validate_rollout(record["pending"])
@@ -3849,7 +3904,7 @@ class Installation:
                 "EFFECT_ALREADY_SATISFIED": "TARGET_MATCH", "UNKNOWN_EFFECT": "UNKNOWN_EFFECT"}[classified]
             if effect == "UNKNOWN_EFFECT":
                 action = None
-        if stage == "containment" and any(read_record(self.root / name) is not None
+        if stage == "containment" and any(read_lifecycle_record(self.root / name) is not None
                 for name in (RUNTIME_RECORD, RUNTIME_RECORD_V2, LAUNCH_INTENT)):
             action = "recover-control"
         if action in ("activate", "admit-first-write", "rollback"):
@@ -4488,7 +4543,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("COLD_LISTENER_RESIDUE")
         if any(member.blocking for member in self._writer_cohort(record)):
             raise InstallationError("COLD_SOURCE_WRITER_RESIDUE")
-        legacy = read_record(self.root / RUNTIME_RECORD)
+        legacy = read_lifecycle_record(self.root / RUNTIME_RECORD)
         if legacy is not None:
             if legacy != details["legacy_runtime"]:
                 raise InstallationError("LEGACY_RUNTIME_IDENTITY_CONFLICT")
@@ -4499,8 +4554,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                         raise InstallationError("OLD_INCARNATION_PROCESS_PRESENT")
             except windows.ProcessNotRunning:
                 pass
-        if (read_record(self.root / RUNTIME_RECORD_V2) is not None
-                or read_record(self.root / LAUNCH_INTENT) is not None):
+        if (read_lifecycle_record(self.root / RUNTIME_RECORD_V2) is not None
+                or read_lifecycle_record(self.root / LAUNCH_INTENT) is not None):
             raise InstallationError("UNKNOWN_RESIDUE")
         return boot, legacy
 
@@ -5219,7 +5274,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("MIGRATION_APPLICATION_RUNNING")
         self._assert_no_runtime_owner()
         for name in (LAUNCH_INTENT, RUNTIME_RECORD, RUNTIME_RECORD_V2):
-            if read_record(self.root / name) is not None:
+            if read_lifecycle_record(self.root / name) is not None:
                 raise InstallationError("MIGRATION_RUNTIME_RESIDUE")
 
     def migrate_v3_state(self, *, expected_control_sha256, operation_id=None):
@@ -5609,7 +5664,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         # No legacy/runtime owner may survive the source. No boot/flatten is needed:
         # all source writes already use V2 admission and both writer locks are held.
         for name in (RUNTIME_RECORD, RUNTIME_RECORD_V2, LAUNCH_INTENT):
-            if read_record(self.root / name) is not None:
+            if read_lifecycle_record(self.root / name) is not None:
                 raise InstallationError("SETUP_FORWARD_RUNTIME_RETIREMENT_REQUIRED")
         owner = WriterLock(str(self.root / "runtime-owner"))
         owner.acquire()
@@ -5990,6 +6045,12 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         except generations.GenerationConvergenceError as exc:
             return {"status": "NOT_READY", "reason_code": exc.code,
                     "selected_generation": None, "carriers": {}}
+        local_core = generations.deployment_profile(contract) == generations.LOCAL_CORE
+        before_raw = artifacts.digest_file(self.root / RECORD) if local_core else None
+        def runtime_snapshot():
+            return {name: lifecycle_record_digest(self.root / name)
+                    for name in (RUNTIME_RECORD_V2, LAUNCH_INTENT)}
+        before_runtime = runtime_snapshot() if local_core else None
         generation = contract["generation_id"]
         application_on_disk = controller_on_disk = False
         application_root = None
@@ -6011,7 +6072,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         def observation_error(role, exc):
             observation_errors.append({"role": role, "exception_type": type(exc).__name__,
                 "code": getattr(exc, "code", None), "hresult": getattr(exc, "hresult", None)})
-        for role in ("gateway", "console", "tunnel"):
+        for role in contract["tasks"]:
             expected = contract["tasks"][role]
             try:
                 task = self.scheduler.observe(expected["name"])
@@ -6046,32 +6107,31 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if not gateway_running:
             observations["gateway"].update(
                 resident_generation=None, running=False)
-        observations["tunnel"]["external_dependencies"] = \
-            generations.observe_external_dependencies(
-                contract["tunnel_dependencies"],
-                dependency_root=contract["tunnel_dependency_root"])
-        tunnel_running = observations["tunnel"]["running"] and \
-            tunnel_runtime_attestation_matches(
-                contract["tunnel_restart"],
-                observations["tunnel"].pop("instances"),
-                manifest_sha256=contract["selected_manifest_sha256"],
-                runtime_root=_roots(record["current"]).install_root)
-        observations["tunnel"].update(
-            running=tunnel_running,
-            resident_generation=generation if tunnel_running else None)
-        for role in ("gateway", "console"):
+        if local_core:
+            observations["inactive_tasks"] = {}
+            for role, expected in contract["inactive_tasks"].items():
+                try:
+                    task = self.scheduler.observe(expected["name"])
+                    retired = ((task is None and expected["identity"] is None) or
+                        task is not None and task.get("identity") == expected["identity"]
+                        and task.get("enabled") is False and task.get("instances") == []
+                        and type(task.get("state")) is int and task["state"] not in (2, 4))
+                except Exception as exc:
+                    observation_error(role, exc)
+                    retired = False
+                observations["inactive_tasks"][role] = {"retired": bool(retired)}
+        else:
+            self._observe_tunnel_generation(record, contract, observations, generation)
+        for role in contract["tasks"]:
             observations[role].pop("instances", None)
         local_cli = contract["local_cli"]
         observations["local_cli"] = {
             "selected_generation": generation if application_on_disk else None,
             "entrypoint": (local_cli["entrypoint"] if application_root is not None
-                           and (application_root / local_cli["entrypoint"]).is_file()
-                           else None),
+                           and (application_root / local_cli["entrypoint"]).is_file() else None),
             "interpreter": (local_cli["interpreter"] if application_root is not None
-                            and (application_root / local_cli["interpreter"]).is_file()
-                            else None),
-            "write_policy": (local_cli["write_policy"]
-                             if application_on_disk else None),
+                            and (application_root / local_cli["interpreter"]).is_file() else None),
+            "write_policy": local_cli["write_policy"] if application_on_disk else None,
         }
         legacy_disabled = True
         for name, identity in contract["legacy_tasks"].items():
@@ -6086,14 +6146,42 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     or task.get("state") in (2, 4))):
                 legacy_disabled = False
         observations["legacy_lifecycle_disabled"] = legacy_disabled
+        if local_core:
+            try:
+                last_runtime = self.observe_v2(record)
+                observations["snapshot_consistent"] = (
+                    before_raw == artifacts.digest_file(self.root / RECORD)
+                    and before_runtime == runtime_snapshot()
+                    and self.read() == record
+                    and last_runtime.get("status") == "RUNNING")
+            except Exception as exc:
+                observation_error("snapshot", exc)
+                observations["snapshot_consistent"] = False
         return {**generations.evaluate_convergence(contract, observations),
                 "observation_errors": observation_errors}
+
+    def _observe_tunnel_generation(self, record, contract, observations, generation):
+        observations["tunnel"]["external_dependencies"] = \
+            generations.observe_external_dependencies(
+                contract["tunnel_dependencies"],
+                dependency_root=contract["tunnel_dependency_root"])
+        tunnel_running = observations["tunnel"]["running"] and \
+            tunnel_runtime_attestation_matches(
+                contract["tunnel_restart"],
+                observations["tunnel"].pop("instances"),
+                manifest_sha256=contract["selected_manifest_sha256"],
+                runtime_root=_roots(record["current"]).install_root)
+        observations["tunnel"].update(
+            running=tunnel_running,
+            resident_generation=generation if tunnel_running else None)
 
     def _quiesce_successor_carriers(self, record):
         contract = record["guard"].get("generation")
         if contract is None:
             return
         for role in ("console", "tunnel"):
+            if role not in contract["tasks"]:
+                continue
             expected = contract["tasks"][role]
             task = self.scheduler.observe(expected["name"])
             if task is None:
@@ -6155,9 +6243,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     if (any(windows.cold_listener_pids(port) for port in (8787, 8790))
                             or any(member.blocking for member in self._writer_cohort(record))):
                         raise InstallationError("UNKNOWN_RESIDUE")
-                runtime = read_record(self.root / RUNTIME_RECORD_V2)
-                legacy = read_record(self.root / RUNTIME_RECORD)
-                intent = read_record(self.root / LAUNCH_INTENT)
+                runtime = read_lifecycle_record(self.root / RUNTIME_RECORD_V2)
+                legacy = read_lifecycle_record(self.root / RUNTIME_RECORD)
+                intent = read_lifecycle_record(self.root / LAUNCH_INTENT)
                 retired_boot = handoff.cross_boot_retirement_proven(self, record)
                 if not retired_boot and intent is not None and (runtime is None or not launch_matches(intent, runtime, record, self.root)):
                     raise InstallationError("UNKNOWN_RESIDUE")
@@ -6308,11 +6396,25 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("UNVERIFIED_RESOURCE_ROOT")
 
     def _generation_contract(self, selection, *, controller_artifact, tasks,
-                             tunnel, legacy_tasks):
+                             tunnel, legacy_tasks, deployment_profile=None,
+                             inactive_tasks=None):
         manifest = artifacts.verify_directory(
             _roots(selection).install_root,
             manifest_sha256=selection["artifact"]["manifest_sha256"])
         roots = _roots(selection)
+        if deployment_profile == generations.LOCAL_CORE:
+            if tunnel is not None:
+                raise InstallationError("LOCAL_CORE_REMOTE_CONFIGURATION_CONFLICT")
+            return generations.build_host_contract(
+                artifact_contract=manifest.get("production_generation_contract"),
+                selected_manifest_sha256=selection["artifact"]["manifest_sha256"],
+                controller_artifact=controller_artifact, tasks=tasks,
+                tunnel_dependencies=None, tunnel_dependency_root=None,
+                tunnel_restart=None, bundled_cloudflared=None,
+                legacy_tasks=legacy_tasks, deployment_profile=deployment_profile,
+                inactive_tasks=inactive_tasks)
+        if deployment_profile is not None:
+            raise InstallationError("DEPLOYMENT_PROFILE_INVALID")
         dependencies = tunnel.get("external_dependencies")
         dependency_root = tunnel.get("external_dependency_root")
         restart = {
@@ -6387,7 +6489,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if task is None or task["identity"] != selection["task_identity"]:
             return {"status": "OWNERSHIP_CONFLICT", "reason": "TASK_IDENTITY"}
         listeners = windows.listener_pids(selection["port"])
-        runtime = read_record(self.root / RUNTIME_RECORD)
+        runtime = read_lifecycle_record(self.root / RUNTIME_RECORD)
         if runtime is not None:
             validate_runtime(runtime)
         if not task["instances"] and task["state"] not in (2, 4) and not listeners:
@@ -7022,9 +7124,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             active = bool(task["instances"] or task["state"] in (2, 4))
             if not active:
                 self._assert_no_runtime_owner()
-                if (read_record(self.root / LAUNCH_INTENT) is not None
-                        or read_record(self.root / RUNTIME_RECORD_V2) is not None
-                        or read_record(self.root / RUNTIME_RECORD) is not None
+                if (read_lifecycle_record(self.root / LAUNCH_INTENT) is not None
+                        or read_lifecycle_record(self.root / RUNTIME_RECORD_V2) is not None
+                        or read_lifecycle_record(self.root / RUNTIME_RECORD) is not None
                         or windows.listener_pids(record["current"]["port"])):
                     raise InstallationError("UNKNOWN_RESIDUE")
                 if pending["kind"] == "start":
@@ -7045,9 +7147,9 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             return bool(current_task and current_task["identity"] == controller["task_identity"]
                 and not current_task["instances"] and current_task["state"] not in (2, 4)
                 and not windows.listener_pids(record["current"]["port"])
-                and read_record(self.root / LAUNCH_INTENT) is None
-                and read_record(self.root / RUNTIME_RECORD_V2) is None
-                and read_record(self.root / RUNTIME_RECORD) is None)
+                and read_lifecycle_record(self.root / LAUNCH_INTENT) is None
+                and read_lifecycle_record(self.root / RUNTIME_RECORD_V2) is None
+                and read_lifecycle_record(self.root / RUNTIME_RECORD) is None)
         if not _wait(stopped, timeout):
             raise InstallationError("GRACEFUL_STOP_TIMEOUT_NO_FORCE_FALLBACK")
         with self.locked():
@@ -7109,7 +7211,8 @@ def _wait(predicate, timeout):
 
 def matching_stop_request(path, runtime):
     try:
-        request = read_record(path)
+        request = (read_lifecycle_record(path)
+                   if Path(path).name == "gateway-stop.request" else read_record(path))
         record = read_record(Path(runtime["control_root"]) / RECORD)
         pending = record and record.get("pending")
         return bool(request and pending and request.get("version") == VERSION
@@ -7142,7 +7245,7 @@ root = Path(p["roots"]["install_root"])
 for module in (mcp_server, installation, candidate_store):
     if not Path(module.__file__).resolve().is_relative_to(root.resolve()):
         raise RuntimeError("APPLICATION_MODULE_ORIGIN_MISMATCH")
-runtime = installation.read_record(Path(p["control_root"]) / "incarnation.json")
+runtime = installation.read_lifecycle_record(Path(p["control_root"]) / "incarnation.json")
 if not runtime or runtime["selection_id"] != p["selection_id"] or runtime["incarnation"] != p["incarnation"]:
     raise RuntimeError("STOP_IDENTITY_UNAVAILABLE")
 with installation.windows.ProcessHandle(os.getpid()) as handle:
@@ -7221,8 +7324,8 @@ def observe_controller_child(manager, record, *, launch_readiness=False):
     if not task or task["identity"] != controller["task_identity"]:
         return {"status": "OWNERSHIP_CONFLICT", "reason": "TASK_IDENTITY"}
     listeners = windows.listener_pids(application["port"])
-    runtime = read_record(manager.root / RUNTIME_RECORD_V2)
-    intent = read_record(manager.root / LAUNCH_INTENT)
+    runtime = read_lifecycle_record(manager.root / RUNTIME_RECORD_V2)
+    intent = read_lifecycle_record(manager.root / LAUNCH_INTENT)
     if intent is not None:
         if runtime is None or not launch_matches(intent, runtime, record, manager.root):
             return blocked
@@ -7271,7 +7374,7 @@ def observe_controller_child(manager, record, *, launch_readiness=False):
                             or not _argv_matches(details["argv"], child_spec)
                             or listeners != [child.pid]):
                         return blocked
-                    legacy = read_record(manager.root / RUNTIME_RECORD)
+                    legacy = read_lifecycle_record(manager.root / RUNTIME_RECORD)
                     expected = {"version": VERSION, "selection_id": runtime["selection_id"],
                                 "incarnation": runtime["incarnation"], "process": child.identity()}
                     if legacy != expected:
@@ -7319,10 +7422,10 @@ def run_controller(manager, record):
         return run_restart(manager, record)
     if record.get("rollout_completion") and record.get("pending") is None:
         raise InstallationError("RESTART_POLICY_ABSENT")
-    if (read_record(manager.root / LAUNCH_INTENT) is not None
-            or read_record(manager.root / RUNTIME_RECORD_V2) is not None):
+    if (read_lifecycle_record(manager.root / LAUNCH_INTENT) is not None
+            or read_lifecycle_record(manager.root / RUNTIME_RECORD_V2) is not None):
         raise InstallationError("UNKNOWN_RESIDUE")
-    if read_record(manager.root / RUNTIME_RECORD) is not None:
+    if read_lifecycle_record(manager.root / RUNTIME_RECORD) is not None:
         raise InstallationError("LEGACY_RUNTIME_RETIREMENT_REQUIRED")
     child, job = None, None
     # RECOVERY DOMAIN PHASE.  A recovery state is only meaningful once the CURRENT operation has
@@ -7416,7 +7519,7 @@ def run_controller(manager, record):
                         artifacts.digest_file(manager.root / RECORD) != setup_control_sha) or not pending
                         or pending["kind"] not in ("start", "transfer", "rollout", SETUP_FORWARD_KIND)
                         or pending["target"] != application
-                        or read_record(manager.root / LAUNCH_INTENT) is not None):
+                        or read_lifecycle_record(manager.root / LAUNCH_INTENT) is not None):
                     raise InstallationError("EXACT_LAUNCH_OPERATION_REQUIRED")
                 if setup_forward:
                     manager._setup_forward_current(record, pending["id"])
@@ -7426,7 +7529,7 @@ def run_controller(manager, record):
                     "control_revision": record["guard"]["revision"], "status": "LAUNCH_PENDING"}
                 committed = True
                 atomic_record(manager.root / LAUNCH_INTENT, intent)
-                if read_record(manager.root / LAUNCH_INTENT) != intent:
+                if read_lifecycle_record(manager.root / LAUNCH_INTENT) != intent:
                     raise InstallationError("DURABLE_LAUNCH_INTENT_REQUIRED")
             launch_checkpoint("CRASH_BEFORE_SPAWN")
             job = windows.ChildJob()

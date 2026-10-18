@@ -60,6 +60,14 @@ def checked_root(root):
         require_management_root(root)
         _plain_path(root)
         return root.resolve()
+    from . import owner_forward_permit as permits
+    laboratory = permits.source_lab_environment()
+    if laboratory is not None:
+        # Explicit source-only scratch configuration. This does not populate
+        # _MANAGEMENT or confer private carrier/production qualification.
+        if root == laboratory.root or not root.is_relative_to(laboratory.root):
+            fail("PERSONAL_QUALIFIED_MANAGEMENT_REQUIRED")
+        return laboratory.validate(root, module_file=__file__)
     if not root.is_relative_to(ROOT):
         fail("PERSONAL_QUALIFIED_MANAGEMENT_REQUIRED")
     _plain_path(root)

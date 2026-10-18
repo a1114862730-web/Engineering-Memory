@@ -72,8 +72,15 @@ def test_exact_forward_taxonomy_and_history():
     assert names[67:71] == ["V1_SETUP_WRITE_ESTABLISH", "V2_SETUP_WRITE_PROMOTE_FULL",
                           "V2_SETUP_FORWARD_PREPARE", "V2_SETUP_FORWARD_ADVANCE"]
     normal = json.loads((root / "tests/fixtures/c4/normal-v2-upgrade-forward-taxonomy-v1.json").read_bytes())
-    assert names[71:] == normal["added_members"]
-    assert names == normal["target_members_in_order"]
+    assert names[71:73] == normal["added_members"]
+    assert names[:73] == normal["target_members_in_order"]
+    compat_path = root / "tests/fixtures/c4/normal-compat-bind-forward-taxonomy-v1.json"
+    compat = json.loads(compat_path.read_bytes())
+    assert compat["predecessor"]["sha256"] == hashlib.sha256(
+        (compat_path.parent / compat["predecessor"]["path"]).read_bytes()).hexdigest()
+    assert compat["base_members_in_order"] == names[:73]
+    assert names[73:] == compat["added_members"] == ["V2_NORMAL_COMPAT_BIND"]
+    assert names == compat["target_members_in_order"]
     assert hashlib.sha256(json.dumps(names[:42], separators=(",", ":")).encode()).hexdigest() == overlay["base_names_sha256"]
 
 

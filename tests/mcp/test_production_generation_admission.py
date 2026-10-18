@@ -42,6 +42,100 @@ def _application_identity():
     }
 
 
+@pytest.mark.parametrize("attack", ["local", "forwarded-tunnel", "wrong-command", "unproven-socket", "raw-change"])
+def test_local_profile_real_http_wrapper_with_disclosed_os_peer_facts(tmp_path, monkeypatch, attack, record_property):
+    """Real controller/evaluator/HTTP/auth/pipeline; OS and artifact fixture only.
+
+    In particular, this does NOT use install_converged_generation_admission's
+    synthetic CONVERGED. Native TCP ownership has a separate kernel test.
+    """
+    import sys
+    from types import SimpleNamespace
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "console"))
+    import test_committed_v2_upgrade as upgrade_tests
+    from tests.console.test_local_upgrade_path import prepare_local_runtime
+    from test_setup_first_write import forward_runtime, _full_readback
+    from console_runtime import committed_upgrade as upgrade
+    monkeypatch.setattr(installation, "Installation", REAL_INSTALLATION)
+    monkeypatch.setattr(generations, "runtime_contract", REAL_RUNTIME_CONTRACT)
+    monkeypatch.setattr(generations, "attestation_from_headers", REAL_ATTESTATION_FROM_HEADERS)
+    monkeypatch.setattr(upgrade_tests, "prepare_normal_runtime", prepare_local_runtime)
+    fixture = forward_runtime.__wrapped__(tmp_path, monkeypatch, SimpleNamespace(param="normal-upgrade"))
+    f = next(fixture)
+    try:
+        manager, roots, gateway = f["world"]
+        card, first = f["normal_card"]
+        assert upgrade.resume(manager, card)["status"] == "ADMISSION_OPEN"
+        _full_readback(roots, gateway, gateway.receipts.submit(first, transport="CLI"))
+        assert upgrade.finalize(manager, card)["status"] == "UPGRADE_FINALIZED"
+        mcp, gateway = build_mcp_server(root_routes=roots, projection_restore_enabled=True)
+        gateway.actors.register("GENERATION_TEST", credential=CREDENTIAL)
+        gateway.bind_actor_project("GENERATION_TEST", PROJECT)
+        active = REAL_RUNTIME_CONTRACT(roots.install_root)
+        assert active is not None
+        monkeypatch.setattr(generations, "runtime_contract",
+            lambda runtime_root=None: REAL_RUNTIME_CONTRACT(runtime_root) if runtime_root is not None else active)
+        original_handle = installation.windows.ProcessHandle
+        original_details = installation.windows.process_details
+        pid = 987603
+        selected_executable = str(roots.install_root / "pythonw.exe")
+        class ConnectorProcess:
+            def __new__(cls, value):
+                return object.__new__(cls) if value == pid else original_handle(value)
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def exited(self): return False
+            def identity(self):
+                return {"pid": pid, "creation_time": 1004, "owner_sid": "synthetic-owner",
+                    "executable": str(tmp_path / "tunnel-client.exe") if attack == "forwarded-tunnel" else selected_executable}
+        calls = []
+        def socket_owner(client, server):
+            calls.append((client, server))
+            if attack == "unproven-socket":
+                raise installation.windows.WindowsInstallationError("LOCAL_CONNECTOR_SOCKET_UNPROVEN")
+            return pid
+        def process_details(value, **kwargs):
+            if value != pid: return original_details(value, **kwargs)
+            if attack == "raw-change":
+                p = manager.root / installation.RECORD
+                p.write_bytes(p.read_bytes() + b" ")  # Explicit hostile test injection.
+            module = "untrusted.forwarder" if attack == "wrong-command" else "console_runtime.stdio_connector"
+            return {"parent_pid": 1, "argv": [selected_executable, "-I", "-B", "-m", module, "--profile-id", "fixture"]}
+        monkeypatch.setattr(installation.windows, "ProcessHandle", ConnectorProcess)
+        monkeypatch.setattr(installation.windows, "process_details", process_details)
+        monkeypatch.setattr(installation.windows, "loopback_connection_owner", socket_owner)
+        before_store = roots.candidate_store_path.read_bytes()
+        before_control = (manager.root / installation.RECORD).read_bytes()
+        headers = generations.attestation_headers(generations.runtime_manifest_attestation(roots.install_root))
+        if attack == "forwarded-tunnel":
+            headers.update({"x-emh-deployment-profile": "LOCAL_CORE",
+                            "x-forwarded-for": "127.0.0.1"})
+        result = _call_tool(mcp, "emh_submit_engineering_receipt",
+            {"receipt": _receipt("local-mcp-" + attack)}, extra_headers=headers)
+        body = result.structuredContent
+        assert calls  # The actual authenticated_call branch reached the new OS proof.
+        if attack == "local":
+            assert body["ingestion_status"] == "ACCEPTED", body
+            _full_readback(roots, gateway, body)
+        else:
+            assert body["status"] == "PRODUCTION_INGRESS_GENERATION_REJECTED", body
+            expected_reason = ("LOCAL_CONNECTOR_CONTROL_CHANGED" if attack == "raw-change" else
+                "LOCAL_CONNECTOR_PROVENANCE_UNAVAILABLE" if attack == "unproven-socket" else
+                "LOCAL_CONNECTOR_PROCESS_MISMATCH")
+            assert body["result"]["reason_code"] == expected_reason
+            assert roots.candidate_store_path.read_bytes() == before_store
+        assert (manager.root / installation.RECORD).read_bytes() == before_control + (b" " if attack == "raw-change" else b"")
+        record_property("actual_mcp_entry", {"attack": attack, "result": body,
+            "os_peer_calls": calls, "control_sha256_before": installation.artifacts.digest_bytes(before_control),
+            "control_sha256_after": installation.artifacts.digest_file(manager.root / installation.RECORD),
+            "candidate_changed": roots.candidate_store_path.read_bytes() != before_store,
+            "substitutions": ["Scheduler", "Windows_processes", "ACL", "artifact_qualification", "peer_OS_facts"],
+            "actual": ["authenticated_call", "Actor_authentication", "membership", "production_generation_status", "local_connector_request", "ReceiptGateway"]})
+    finally:
+        try: next(fixture)
+        except StopIteration: pass
+
+
 def _artifact_contract():
     files = [
         {"path": path, "sha256": "%064x" % (index + 1), "size": 10}

@@ -69,13 +69,26 @@ def _deny(intent, before, after, code):
 
 def test_exact_three_member_forward_taxonomy_and_23_fences():
     assert install.RUNTIME_TAXONOMY_TARGET == {
-        "production": 68, "bootstrap": 1, "reserved_denied": 2,
-        "enum_members": 71, "anti_intent_runtime_members": 0}
+        "production": 71, "bootstrap": 1, "reserved_denied": 2,
+        "enum_members": 74, "anti_intent_runtime_members": 0}
     from test_c2b_write_intent_transition_policy import RUNTIME_MEMBER_NAMES
     assert {m.name for m in install.RUNTIME_WRITE_INTENTS} - RUNTIME_MEMBER_NAMES == {
         "V1_SETUP_WRITE_ESTABLISH", "V2_SETUP_WRITE_PROMOTE_FULL",
-        "V2_SETUP_FORWARD_PREPARE", "V2_SETUP_FORWARD_ADVANCE"}
+        "V2_SETUP_FORWARD_PREPARE", "V2_SETUP_FORWARD_ADVANCE",
+        "V2_NORMAL_UPGRADE_RESERVE", "V2_NORMAL_UPGRADE_BIND", "V2_NORMAL_COMPAT_BIND"}
     assert len(RUNTIME_MEMBER_NAMES) == 67
+    directory = ROOT / "tests/fixtures/c4"
+    normal = json.loads((directory / "normal-v2-upgrade-forward-taxonomy-v1.json").read_bytes())
+    compat = json.loads((directory / "normal-compat-bind-forward-taxonomy-v1.json").read_bytes())
+    ordered = [member.name for member in install.RUNTIME_WRITE_INTENTS]
+    assert set(ordered[:67]) == RUNTIME_MEMBER_NAMES
+    assert ordered[:71] == normal["base_members_in_order"]
+    assert ordered[:73] == normal["target_members_in_order"] == compat["base_members_in_order"]
+    assert ordered[71:73] == normal["added_members"]
+    assert ordered[73:] == compat["added_members"] == ["V2_NORMAL_COMPAT_BIND"]
+    assert ordered == compat["target_members_in_order"]
+    assert compat["predecessor"]["sha256"] == hashlib.sha256(
+        (directory / compat["predecessor"]["path"]).read_bytes()).hexdigest()
     assert {member.name for member in install.RECOVERY_WRITE_INTENTS} == {
         "V1_SELECTED_ARTIFACT_RECOVERY_OPEN",
         "V1_SELECTED_ARTIFACT_RECOVERY_ADVANCE",
@@ -115,7 +128,13 @@ def test_all_35_old_members_refuse_recovery_and_unknown_pending_at_policy():
         try:
             install.authorize_control_write(member, before, after)
         except install.InstallationError as exc:
-            if member.name in install.correction.INTENTS:
+            if member.name == "V2_NORMAL_UPGRADE_RESERVE":
+                assert exc.code == "SETUP_WRITE_AUTHORITY_INVALID"
+            elif member.name == "V2_NORMAL_UPGRADE_BIND":
+                assert exc.code == "NORMAL_UPGRADE_EDGE_INVALID"
+            elif member.name == "V2_NORMAL_COMPAT_BIND":
+                assert exc.code == "NORMAL_COMPAT_PRIVATE_SCOPE_REQUIRED"
+            elif member.name in install.correction.INTENTS:
                 assert exc.code in ("UNBOUND_PRIVATE_AUTHORITY_REQUIRED", "UPGRADE_RECORD_INVALID")
             elif member.name in install.successor.INTENTS:
                 assert exc.code in ("SUCCESSOR_PRIVATE_AUTHORITY_REQUIRED", "UPGRADE_RECORD_INVALID")
@@ -133,6 +152,18 @@ def test_all_35_old_members_refuse_recovery_and_unknown_pending_at_policy():
             pytest.fail(member.name)
     _deny(install.WriteIntent.V2_TRANSFER_REQUEST, _record(),
           _record({"kind": "FUTURE_UNKNOWN"}), "WRITE_INTENT_PENDING_KIND_UNKNOWN")
+
+
+@pytest.mark.parametrize("name,code", [
+    ("V2_NORMAL_UPGRADE_RESERVE", "SETUP_WRITE_AUTHORITY_INVALID"),
+    ("V2_NORMAL_UPGRADE_BIND", "NORMAL_UPGRADE_EDGE_INVALID"),
+    ("V2_NORMAL_COMPAT_BIND", "NORMAL_COMPAT_PRIVATE_SCOPE_REQUIRED")])
+@pytest.mark.parametrize("kind", [recovery.KIND, "FUTURE_UNKNOWN"])
+def test_new_normal_dispatch_retains_exact_refusal(name, code, kind):
+    before, after = _record(), _record({"kind": kind})
+    original = copy.deepcopy((before, after))
+    _deny(getattr(install.WriteIntent, name), before, after, code)
+    assert (before, after) == original
 
 
 def test_open_advance_clear_and_generic_pending_rewrite():

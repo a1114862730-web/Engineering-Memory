@@ -13,9 +13,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
 from console_runtime import installation as i, normal_owner_authority as a
 from console_runtime import owner_forward_permit as p, normal_target_handoff as h
 from test_management_owner_admission import personal_world
+from mca_test_environment import source_environment, private_case_root, bind_fixture_scheduler
+
+
+@pytest.fixture(autouse=True)
+def explicit_source_environment(monkeypatch):
+    with source_environment(monkeypatch) as environment:
+        yield environment
 
 
 def cli(root, action, **kw):
+    import os
+    import time
+    binding = p.source_lab_environment()
+    scoped = binding is not None and Path(root).is_relative_to(binding.root)
+    control = Path(root) / i.RECORD
+    before = hashlib.sha256(control.read_bytes()).hexdigest() if scoped and control.is_file() else None
     argv = [action, "--control-root", str(root)]
     for k, v in kw.items():
         if v is True:
@@ -25,12 +38,21 @@ def cli(root, action, **kw):
     stream = io.StringIO()
     with contextlib.redirect_stdout(stream):
         code = i.main(argv)
-    return code, json.loads(stream.getvalue())
+    result = json.loads(stream.getvalue())
+    if os.environ.get("NV_EVIDENCE_LOG"):
+        after = hashlib.sha256(control.read_bytes()).hexdigest() if scoped and control.is_file() else None
+        log = Path(os.environ["NV_EVIDENCE_LOG"]).with_name("OWNER_CALLS.jsonl")
+        with log.open("a", encoding="utf-8") as output:
+            output.write(json.dumps({"action": action, "root": str(root), "utc_epoch": time.time(),
+                "before_control_sha256": before, "after_control_sha256": after,
+                "code": code, "result": result}) + "\n")
+    return code, result
 
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     manager, card, _ = personal_world(tmp_path, monkeypatch)
+    bind_fixture_scheduler(monkeypatch, manager)
     path = tmp_path / "card.json"
     path.write_text(json.dumps(card), encoding="utf-8")
     return manager, card, path
@@ -49,7 +71,10 @@ def shared_personal(tmp_path, monkeypatch):
     missing = [name for name in required if not os.environ.get(name)]
     if missing:
         pytest.fail("FIXED_E821_INTEGRATION_PREREQUISITE: " + ",".join(missing))
-    return personal_world(tmp_path, monkeypatch)
+    manager, card, _ = personal_world(tmp_path, monkeypatch)
+    path = private_case_root() / "card.json"
+    path.write_text(json.dumps(card), encoding="utf-8")
+    return manager, card, path
 
 
 def approve(world, *, mode="PERSONAL_LOCAL", forward=False, seconds=3600):
@@ -230,7 +255,7 @@ def test_public_production_and_synthetic_issuer_remain_closed(world):
 # R1 worlds intentionally need no target tree, Task service, carrier or business.
 @pytest.fixture
 def policy_world(tmp_path):
-    root = tmp_path / "control"
+    root = private_case_root() / "control"
     root.mkdir()
     (root / i.RECORD).write_bytes(a.encoded({
         "version": "EMH_INSTALLATION_SELECTION_V1", "owner_sid": a.host.current_sid(),

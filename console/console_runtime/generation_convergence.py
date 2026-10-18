@@ -21,6 +21,8 @@ import tempfile
 ARTIFACT_CONTRACT_VERSION_V1 = "EMH_PRODUCTION_GENERATION_CONVERGENCE_V1"
 ARTIFACT_CONTRACT_VERSION = "EMH_PRODUCTION_GENERATION_CONVERGENCE_V2"
 HOST_CONTRACT_VERSION = "EMH_PRODUCTION_CARRIER_HOST_CONTRACT_V1"
+LOCAL_HOST_CONTRACT_VERSION = "EMH_PRODUCTION_CARRIER_HOST_CONTRACT_V2"
+LOCAL_CORE = "LOCAL_CORE"
 RECOVERY_PROTOCOL_VERSION = "EMH_GENERATION_RECOVERY_PROTOCOL_V1"
 RECOVERY_TARGET_MODE = "GENERATION_TO_GENERATION"
 CONTROLLER_RECOVERY_CAPABILITY = "OPERATION_BOUND_CONTROLLER_RECONSTRUCTION"
@@ -1121,7 +1123,20 @@ def _validate_tunnel_restart(value, *, generation_id, tasks,
 def build_host_contract(*, artifact_contract, selected_manifest_sha256,
                         controller_artifact, tasks, tunnel_dependencies,
                         tunnel_dependency_root, tunnel_restart, legacy_tasks,
-                        bundled_cloudflared=None):
+                        bundled_cloudflared=None, deployment_profile=None,
+                        inactive_tasks=None):
+    if deployment_profile is not None:
+        return _build_local_host_contract(
+            artifact_contract=artifact_contract,
+            selected_manifest_sha256=selected_manifest_sha256,
+            controller_artifact=controller_artifact, tasks=tasks,
+            tunnel_dependencies=tunnel_dependencies,
+            tunnel_dependency_root=tunnel_dependency_root,
+            tunnel_restart=tunnel_restart, legacy_tasks=legacy_tasks,
+            bundled_cloudflared=bundled_cloudflared,
+            deployment_profile=deployment_profile, inactive_tasks=inactive_tasks)
+    if inactive_tasks is not None:
+        raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID")
     contract = validate_artifact_contract(artifact_contract)
     if (not _valid_digest(selected_manifest_sha256)
             or not isinstance(controller_artifact, dict)
@@ -1180,7 +1195,72 @@ def build_host_contract(*, artifact_contract, selected_manifest_sha256,
     }
 
 
+def _build_local_host_contract(*, artifact_contract, selected_manifest_sha256,
+        controller_artifact, tasks, tunnel_dependencies, tunnel_dependency_root,
+        tunnel_restart, legacy_tasks, bundled_cloudflared, deployment_profile,
+        inactive_tasks):
+    contract = validate_artifact_contract(artifact_contract)
+    if (deployment_profile != LOCAL_CORE
+            or not _valid_digest(selected_manifest_sha256)
+            or not isinstance(controller_artifact, dict)
+            or set(controller_artifact) != {"archive_sha256", "manifest_sha256"}
+            or any(not _valid_digest(v) for v in controller_artifact.values())
+            or not isinstance(tasks, dict) or set(tasks) != {"gateway"}
+            or not isinstance(inactive_tasks, dict)
+            or set(inactive_tasks) != {"console", "tunnel"}
+            or tunnel_dependencies is not None or tunnel_dependency_root is not None
+            or tunnel_restart is not None or bundled_cloudflared is not None
+            or not isinstance(legacy_tasks, dict) or set(legacy_tasks) != {
+                "EMH-Console-Watchdog", "EMH-Console-Autostart", "EMH-MCP-Tunnel"}
+            or any(v is not None and not _valid_digest(v) for v in legacy_tasks.values())):
+        raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID")
+    for role, task in {**tasks, **inactive_tasks}.items():
+        if (not isinstance(task, dict) or set(task) != {"name", "identity"}
+                or not isinstance(task["name"], str) or not task["name"]
+                or (task["identity"] is None and role == "gateway")
+                or task["identity"] is not None and not _valid_digest(task["identity"])):
+            raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID")
+    if len({t["name"] for t in [*tasks.values(), *inactive_tasks.values()]}) != 3:
+        raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID")
+    return {
+        "contract_version": LOCAL_HOST_CONTRACT_VERSION,
+        "deployment_profile": LOCAL_CORE,
+        "generation_id": contract["generation_id"],
+        "selected_manifest_sha256": selected_manifest_sha256,
+        "controller_artifact": dict(controller_artifact),
+        "artifact_contract": contract,
+        "tasks": {k: dict(v) for k, v in tasks.items()},
+        "inactive_tasks": {k: dict(v) for k, v in inactive_tasks.items()},
+        "legacy_tasks": dict(legacy_tasks),
+        "tunnel_dependencies": None, "tunnel_dependency_root": None,
+        "bundled_cloudflared": None, "tunnel_restart": None,
+        "external_ingress": {"protocol": INGRESS_PROTOCOL,
+            "write_policy": "NOT_ENABLED",
+            "accepted_runtime_manifest_sha256": selected_manifest_sha256},
+        "local_cli": {"entrypoint": LOCAL_CLI_ENTRYPOINT,
+            "interpreter": LOCAL_CLI_INTERPRETER,
+            "write_policy": LOCAL_CLI_WRITE_POLICY},
+        "rollback_policy": "FULL_CROSS_CARRIER_CLOSURE_REQUIRED",
+    }
+
+
+def deployment_profile(host_contract):
+    value = validate_host_contract(host_contract)
+    return value.get("deployment_profile", "FULL")
+
+
 def validate_host_contract(value):
+    if isinstance(value, dict) and value.get("contract_version") == LOCAL_HOST_CONTRACT_VERSION:
+        try:
+            rebuilt = _build_local_host_contract(**{k: value[k] for k in (
+                "artifact_contract", "selected_manifest_sha256", "controller_artifact",
+                "tasks", "tunnel_dependencies", "tunnel_dependency_root", "tunnel_restart",
+                "legacy_tasks", "bundled_cloudflared", "deployment_profile", "inactive_tasks")})
+        except (KeyError, TypeError) as exc:
+            raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID") from exc
+        if value != rebuilt:
+            raise GenerationConvergenceError("GENERATION_HOST_CONTRACT_INVALID")
+        return value
     required = {"contract_version", "generation_id", "selected_manifest_sha256",
                 "artifact_contract", "controller_artifact", "tasks", "legacy_tasks", "tunnel_dependencies",
                 "tunnel_dependency_root", "bundled_cloudflared", "tunnel_restart",
@@ -1296,6 +1376,8 @@ def evaluate_convergence(host_contract, observations):
                 "selected_generation": None, "carriers": {}}
     if not isinstance(observations, dict):
         observations = {}
+    if expected["contract_version"] == LOCAL_HOST_CONTRACT_VERSION:
+        return _evaluate_local_convergence(expected, observations)
     generation = expected["generation_id"]
     carriers = {}
     blockers = []
@@ -1357,3 +1439,96 @@ def evaluate_convergence(host_contract, observations):
         "legacy_lifecycle_disabled": legacy_disabled,
         "blockers": blockers,
     }
+
+
+def _evaluate_local_convergence(expected, observations):
+    """Observe only persisted required roles; omitted roles still need retirement proof."""
+    generation = expected["generation_id"]
+    def observed(value):
+        return value if isinstance(value, dict) else {}
+    gateway = observed(observations.get("gateway"))
+    task = expected["tasks"]["gateway"]
+    checks = {"successor_present": gateway.get("successor_present") is True,
+        "task_name": gateway.get("task_name") == task["name"],
+        "task_identity": gateway.get("task_identity") == task["identity"],
+        "restart_generation": gateway.get("restart_generation") == generation,
+        "resident_generation": gateway.get("resident_generation") == generation,
+        "enabled": gateway.get("enabled") is True, "running": gateway.get("running") is True}
+    cli = observed(observations.get("local_cli"))
+    cli_checks = {"selected_generation": cli.get("selected_generation") == generation,
+        **{k: cli.get(k) == expected["local_cli"][k]
+           for k in ("entrypoint", "interpreter", "write_policy")}}
+    blockers = []
+    carriers = {"gateway": {"status": "MATCH" if all(checks.values()) else "NOT_READY", "checks": checks},
+        "local_cli": {"status": "MATCH" if all(cli_checks.values()) else "NOT_READY", "checks": cli_checks}}
+    for role in ("gateway", "local_cli"):
+        if carriers[role]["status"] != "MATCH":
+            blockers.append(role.upper() + "_GENERATION_NOT_READY")
+    for role in ("console", "tunnel"):
+        value = observed(observed(observations.get("inactive_tasks")).get(role))
+        safe = value.get("retired") is True
+        carriers[role] = {"status": "NOT_ENABLED", "retirement_proven": safe}
+        if not safe:
+            blockers.append(role.upper() + "_RETIREMENT_NOT_PROVEN")
+    legacy_disabled = observations.get("legacy_lifecycle_disabled") is True
+    if not legacy_disabled:
+        blockers.append("LEGACY_LIFECYCLE_RESIDUE")
+    if observations.get("snapshot_consistent") is not True:
+        blockers.append("GENERATION_OBSERVATION_CHANGED")
+    ready = not blockers
+    return {"status": "CONVERGED" if ready else "NOT_READY",
+        "reason_code": None if ready else "LOCAL_CORE_NOT_READY",
+        "deployment_profile": LOCAL_CORE, "required_roles": ["gateway", "local_cli"],
+        "readiness": {"local": "READY" if ready else "NOT_READY",
+                      "remote": "NOT_ENABLED", "full": "NOT_ENABLED"},
+        "selected_generation": {"gateway": generation, "local_cli": generation,
+                                "external_ingress_contracts": []},
+        "carriers": carriers, "legacy_lifecycle_disabled": legacy_disabled,
+        "blockers": blockers}
+
+
+@contextmanager
+def local_connector_request(*, host_contract, selected_root, owner_sid,
+                            request, attestation):
+    """Pin the OS-owned socket process to the selected private STDIO carrier.
+
+    This adds transport provenance, never Actor/Owner authority. Callers must
+    retain the existing Actor verifier, project membership and store admission.
+    No caller-provided mode, PID or proxy header participates in this proof.
+    """
+    from . import windows_installation as windows
+    expected = validate_host_contract(host_contract)
+    if deployment_profile(expected) != LOCAL_CORE:
+        raise GenerationConvergenceError("LOCAL_CONNECTOR_PROFILE_REQUIRED")
+    admission = classify_external_ingress(
+        artifact_contract=expected["artifact_contract"],
+        selected_manifest_sha256=expected["selected_manifest_sha256"],
+        attestation=attestation)
+    if not admission["production_write_ingress_allowed"]:
+        raise GenerationConvergenceError(admission["reason_code"])
+    with ExitStack() as stack:
+        try:
+            scope = request.scope
+            client, server = scope["client"], scope["server"]
+            pid = windows.loopback_connection_owner(client, server)
+            process = stack.enter_context(windows.ProcessHandle(pid))
+            identity = process.identity()
+            # distribution.resolve_carrier(STDIO_CONNECTOR) selects pythonw.
+            executable = Path(selected_root) / "pythonw.exe"
+            if (identity["owner_sid"] != owner_sid
+                    or windows.path_key(identity["executable"]) != windows.path_key(executable)):
+                raise GenerationConvergenceError("LOCAL_CONNECTOR_PROCESS_MISMATCH")
+            argv = windows.process_details(pid)["argv"]
+            if (len(argv) != 7 or windows.path_key(argv[0]) != windows.path_key(executable)
+                    or argv[1:6] != ["-I", "-B", "-m", "console_runtime.stdio_connector", "--profile-id"]
+                    or not isinstance(argv[6], str) or not argv[6]
+                    or process.exited()
+                    or windows.loopback_connection_owner(client, server) != pid):
+                raise GenerationConvergenceError("LOCAL_CONNECTOR_PROCESS_MISMATCH")
+        except GenerationConvergenceError:
+            raise
+        except Exception as exc:
+            raise GenerationConvergenceError("LOCAL_CONNECTOR_PROVENANCE_UNAVAILABLE") from exc
+        # Product exceptions retain their original effect classification.
+        yield {**admission, "ingress_scope": "LOCAL_CONNECTOR",
+               "transport_process_identity": identity}

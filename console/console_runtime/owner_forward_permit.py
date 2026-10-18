@@ -6,6 +6,11 @@ closed until a separately qualified Owner producer and execution carrier exist.
 import copy
 import json
 import re
+import os
+import hashlib
+import secrets
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from runtime.jcs import jcs_sha256_hex
 
@@ -214,15 +219,149 @@ def verify_lab_permit(permit, verifier, observer, *, purpose="FIRST_EFFECT"):
 
 # MCA02: this ledger is an isolated integration mechanism, not a registered
 # production issuer. A use row is evidence of consumption, NOT of control commit.
+_SOURCE_LAB = ContextVar("explicit_source_only_lab_environment", default=None)
+_SOURCE_LAB_FACTORY = object()
+
+
+def _source_os_sid():
+    """Actual process principal; independent of synthetic OS fixture adapters."""
+    import win32api
+    import win32security as security
+    token = security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)
+    try:
+        return security.ConvertSidToStringSid(security.GetTokenInformation(token, security.TokenUser)[0])
+    finally:
+        token.Close()
+
+
+def _source_security(path):
+    import win32security as security
+    return security.ConvertSecurityDescriptorToStringSecurityDescriptor(
+        security.GetNamedSecurityInfo(str(path), security.SE_FILE_OBJECT, 7), 1, 7)
+
+
+class _SourceLabEnvironment:
+    """Source/root configuration for a newly allocated scratch tree, never authority.
+
+    No production entry consults this object. It neither issues a permit nor
+    constructs the qualified private-management context. Existing consumers keep
+    their issuer, lock, CAS, unique-writer and operation checks.
+    """
+    def __init__(self, factory, parent, source_manifest, manifest_sha256):
+        from . import windows_installation as windows
+        from .installation import _plain_path
+        if factory is not _SOURCE_LAB_FACTORY:
+            _fail("SOURCE_LAB_FACTORY_REQUIRED")
+        self.source = Path(__file__).resolve().parents[2]
+        self.manifest = Path(source_manifest)
+        parent = Path(parent)
+        for path in (parent, self.manifest):
+            if not path.is_absolute() or path.drive.startswith("\\\\") or ".." in path.parts:
+                _fail("SOURCE_LAB_ABSOLUTE_LOCAL_INPUT_REQUIRED")
+            _plain_path(path)
+        raw = self.manifest.read_bytes()
+        if (not isinstance(manifest_sha256, str) or not _SHA.fullmatch(manifest_sha256)
+                or hashlib.sha256(raw).hexdigest() != manifest_sha256):
+            _fail("SOURCE_LAB_MANIFEST_CHANGED")
+        rows = json.loads(raw)
+        if not isinstance(rows, list) or not rows:
+            _fail("SOURCE_LAB_MANIFEST_INVALID")
+        self._rows = {}
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != {"path", "bytes", "sha256"}:
+                _fail("SOURCE_LAB_MANIFEST_INVALID")
+            name = row["path"]
+            if (not isinstance(name, str) or name in self._rows or "\\" in name
+                    or Path(name).is_absolute() or ".." in Path(name).parts or ".git" in Path(name).parts):
+                _fail("SOURCE_LAB_MANIFEST_INVALID")
+            file = self.source / name
+            _plain_path(file)
+            if type(row["bytes"]) is not int or file.stat().st_size != row["bytes"] or hashlib.sha256(file.read_bytes()).hexdigest() != row["sha256"]:
+                _fail("SOURCE_LAB_SOURCE_CHANGED")
+            self._rows[name] = row
+        self._critical = tuple("console/console_runtime/" + name + ".py" for name in
+            ("owner_forward_permit", "normal_owner_authority", "normal_target_handoff", "installation", "committed_upgrade"))
+        if not set(self._critical) <= set(self._rows):
+            _fail("SOURCE_LAB_MANIFEST_INCOMPLETE")
+        self._manifest_sha256 = manifest_sha256
+        self._pid, self._sid = os.getpid(), _source_os_sid()
+        # Only create a fresh leaf. Never adopt an existing installation or repair
+        # its ACL. The test supplier owns the parent and exact writable boundary.
+        self._allocation_collisions = []
+        for _attempt in range(32):
+            self.root = parent / secrets.token_hex(2)
+            if self.root.exists():
+                self._allocation_collisions.append(self.root.name)
+                continue
+            if self.source.is_relative_to(self.root) or self.root.is_relative_to(self.source):
+                _fail("SOURCE_LAB_ROOT_NOT_NEW")
+            break
+        else:
+            _fail("SOURCE_LAB_ROOT_NOT_NEW")
+        windows.protect_new_directory(self.root)
+        self._identity = (self.root.stat().st_dev, self.root.stat().st_ino)
+        self._security = _source_security(self.root)
+
+    def validate(self, root, *, module_file=None):
+        from .installation import _plain_path
+        root = Path(root)
+        if not root.is_absolute() or root.drive.startswith("\\\\") or ".." in root.parts:
+            _fail("SOURCE_LAB_ROOT_OUTSIDE_BINDING")
+        if root == self.root or not root.is_relative_to(self.root):
+            _fail("SOURCE_LAB_ROOT_OUTSIDE_BINDING")
+        _plain_path(root)
+        actual = root.resolve()
+        if actual == self.root or not actual.is_relative_to(self.root):
+            _fail("SOURCE_LAB_ROOT_OUTSIDE_BINDING")
+        if (os.getpid() != self._pid or _source_os_sid() != self._sid
+                or (self.root.stat().st_dev, self.root.stat().st_ino) != self._identity
+                or _source_security(self.root) != self._security):
+            _fail("SOURCE_LAB_PHYSICAL_BINDING_CHANGED")
+        if hashlib.sha256(self.manifest.read_bytes()).hexdigest() != self._manifest_sha256:
+            _fail("SOURCE_LAB_MANIFEST_CHANGED")
+        if module_file is not None and Path(module_file).resolve().parent != self.source / "console/console_runtime":
+            _fail("SOURCE_LAB_CALLER_SOURCE_CHANGED")
+        for name in self._critical:
+            file = self.source / name
+            _plain_path(file)
+            row = self._rows[name]
+            if file.stat().st_size != row["bytes"] or hashlib.sha256(file.read_bytes()).hexdigest() != row["sha256"]:
+                _fail("SOURCE_LAB_SOURCE_CHANGED")
+        return actual
+
+    @contextmanager
+    def activate(self):
+        token = _SOURCE_LAB.set(self)
+        try:
+            yield self
+        finally:
+            _SOURCE_LAB.reset(token)
+
+
+def create_source_lab_environment(parent, source_manifest, manifest_sha256):
+    """Allocate a new private source-test root; returns no Owner/production grant."""
+    return _SourceLabEnvironment(_SOURCE_LAB_FACTORY, parent, source_manifest, manifest_sha256)
+
+
+def source_lab_environment():
+    return _SOURCE_LAB.get()
+
+
 class NormalLabOperationLedger:
-    def __init__(self, control_root, *, read_only=False):
+    def __init__(self, control_root, *, read_only=False, lab_environment=None):
         import sqlite3
         from .installation import _plain_path
         _plain_path(Path(control_root))
         self.root = Path(control_root).resolve()
-        lab = Path("C:/Users/Administrator/EMH-G14-Qualified-20261007/MCA03/repair/runs").resolve()
-        if self.root == lab or not self.root.is_relative_to(lab):
-            _fail("NORMAL_OWNER_LAB_ROOT_REQUIRED")
+        self.lab_environment = lab_environment or source_lab_environment()
+        if self.lab_environment is not None:
+            if type(self.lab_environment) is not _SourceLabEnvironment:
+                _fail("SOURCE_LAB_FACTORY_REQUIRED")
+            self.lab_environment.validate(self.root, module_file=__file__)
+        else:
+            lab = Path("C:/Users/Administrator/EMH-G14-Qualified-20261007/MCA03/repair/runs").resolve()
+            if self.root == lab or not self.root.is_relative_to(lab):
+                _fail("NORMAL_OWNER_LAB_ROOT_REQUIRED")
         _plain_path(self.root)
         self.path = self.root / "normal-owner-use.sqlite"
         if self.path.exists():
@@ -241,6 +380,8 @@ class NormalLabOperationLedger:
     def _identity(self):
         from .installation import _plain_path
         _plain_path(self.root)
+        if self.lab_environment is not None:
+            self.lab_environment.validate(self.root, module_file=__file__)
         s = self.root.stat()
         return {"device": str(s.st_dev), "file_id": str(s.st_ino)}
 

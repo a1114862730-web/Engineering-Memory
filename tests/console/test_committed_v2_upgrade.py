@@ -3,10 +3,24 @@ import ast
 import copy
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 import pytest
 from test_management_owner_admission import carrier_interface_world
+
+
+def _history_git(*args):
+    """Only read existing historical objects; an isolated source copy needs no .git."""
+    if not args or args[0] not in ("show", "archive"):
+        raise RuntimeError("READ_ONLY_HISTORY_OPERATION_REQUIRED")
+    root = os.environ.get("EMH_TEST_GIT_OBJECT_ROOT")
+    command = ["git"]
+    if root:
+        if not Path(root).is_absolute() or not (Path(root) / ".git").exists():
+            raise RuntimeError("READ_ONLY_HISTORY_OBJECT_ROOT_INVALID")
+        command += ["-C", root]
+    return subprocess.check_output([*command, *args])
 
 
 def test_carrier_old_normal_qualification_still_reads_original_route():
@@ -142,7 +156,7 @@ def test_old_reader_consumes_bridge_and_rejects_metadata(source, monkeypatch):
     i.authorize_control_write(i.WriteIntent.V2_UPGRADE_RESERVE, original, after)
     assert u.bridge(after, card)
     # Execute unmodified historical method body, not a new-code approximation.
-    raw = subprocess.check_output(["git", "show", "7c11833e8d8de0623ac722bf0002cac07450d965:console/console_runtime/installation.py"])
+    raw = _history_git("show", "7c11833e8d8de0623ac722bf0002cac07450d965:console/console_runtime/installation.py")
     module = ast.parse(raw)
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "Installation")
     read = copy.deepcopy(next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "read"))
@@ -669,8 +683,8 @@ def test_normal_real_d9_reader_and_manager_consume_reservation_without_revival(n
     u.reserve(manager, card)
     source = tmp_path / "d9"
     source.mkdir()
-    archive = subprocess.check_output(["git", "archive", "d9d42ec77a143a1d6b1c5add3d684323baa3a2ac",
-                                       "console/console_runtime", "runtime", "ingestion", "schema"])
+    archive = _history_git("archive", "d9d42ec77a143a1d6b1c5add3d684323baa3a2ac",
+                          "console/console_runtime", "runtime", "ingestion", "schema")
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         for item in tar.getmembers():
             assert (source / item.name).resolve().is_relative_to(source.resolve())

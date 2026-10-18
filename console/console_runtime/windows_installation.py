@@ -720,6 +720,186 @@ def protect_new_directory(path):
     assert_acl(path)
 
 
+def open_lifecycle_metadata(path):
+    """Open one existing metadata snapshot, allowing atomic rename/delete.
+
+    Read/write/delete sharing permits replacement while this handle retains the
+    old file object. Cooperating publishers replace rather than mutate it.
+    This helper never creates, repairs or writes the path.
+    """
+    import msvcrt
+    import win32file
+    try:
+        handle = win32file.CreateFile(str(path), 0x80000000, 0x1 | 0x2 | 0x4,
+                                      None, 3, 0x80, None)
+    except Exception as exc:
+        code = getattr(exc, "winerror", None)
+        if code is None:
+            raise
+        raise ctypes.WinError(code) from exc
+    try:
+        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        handle.Close()
+        raise
+    handle.Detach()  # the descriptor owns the native handle from here
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+class MetadataPublicationError(OSError):
+    """An attempted metadata publication, never permission to replay it."""
+    def __init__(self, cause, *, effect, phase, data_flushed, cleanup):
+        super().__init__(getattr(cause, 'errno', None), "METADATA_PUBLICATION_" + effect)
+        self.winerror = getattr(cause, 'winerror', None)
+        self.effect = effect
+        self.phase = phase
+        self.data_flushed = data_flushed
+        self.cleanup = cleanup
+
+
+def _metadata_set_information(handle, info_class, buffer):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    call = kernel.SetFileInformationByHandle
+    call.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    call.restype = wintypes.BOOL
+    if not call(int(handle), info_class, ctypes.byref(buffer), ctypes.sizeof(buffer)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _metadata_file_identity(handle):
+    import win32file
+    info = win32file.GetFileInformationByHandle(handle)
+    return info[4], info[8], info[9]
+
+
+def _metadata_identity_at(path):
+    import win32file
+    try:
+        handle = win32file.CreateFile(str(path), 0, 7, None, 3,
+                                      0x00200000 | 0x02000000, None)
+    except Exception as exc:
+        if getattr(exc, 'winerror', None) in (2, 3):
+            return None
+        raise
+    try:
+        return _metadata_file_identity(handle)
+    finally:
+        handle.Close()
+
+
+def _metadata_posix_rename(handle, destination):
+    # Microsoft WinBase.h FILE_RENAME_INFO union layout; public minwinbase.h
+    # FILE_INFO_BY_HANDLE_CLASS FileRenameInfoEx=22 (not the driver Nt class).
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("RootDirectory", wintypes.HANDLE),
+                    ("FileNameLength", wintypes.DWORD), ("FileName", wintypes.WCHAR * 1)]
+    name = str(destination).encode("utf-16-le")
+    buffer = ctypes.create_string_buffer(ctypes.sizeof(RenameInfo) + len(name) + 2)
+    value = RenameInfo.from_buffer(buffer)
+    value.Flags = 0x1 | 0x2  # REPLACE_IF_EXISTS | POSIX_SEMANTICS only
+    value.RootDirectory = None
+    value.FileNameLength = len(name)
+    ctypes.memmove(ctypes.addressof(buffer) + RenameInfo.FileName.offset, name, len(name))
+    _metadata_set_information(handle, 22, buffer)
+
+
+def publish_lifecycle_metadata(path, raw, *, deadline=None):
+    """Publish a single prepared native file object; no retry or control authority.
+
+    Cooperating readers share delete. Native rename is the linearization point,
+    not a before-image CAS. Flush data before rename and the same handle after;
+    neither process-exit tests nor these calls prove physical power-loss recovery.
+    """
+    import time
+    import uuid
+    import win32file
+    path = Path(os.path.abspath(path))
+    temporary = path.with_name('.%s.%s.tmp' % (path.name, uuid.uuid4().hex))
+    parents = []
+    handle = None
+    identity = None
+    published = False
+    data_flushed = False
+    phase = 'PREPARE'
+    try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError('METADATA_PUBLICATION_DEADLINE_EXCEEDED')
+        # Pin each physical ancestor. No ACL check/repair or new authority is
+        # introduced. These handles do not wait for a cooperating metadata lock.
+        for parent in path_chain(path.parent):
+            guard = win32file.CreateFile(str(parent), 0x80, 3, None, 3,
+                                         0x02000000 | 0x00200000, None)
+            parents.append(guard)
+            info = win32file.GetFileInformationByHandle(guard)
+            if not info[0] & 0x10 or info[0] & 0x400:
+                raise OSError('METADATA_PARENT_REPARSE_OR_NOT_DIRECTORY')
+        try:
+            attrs = path.lstat().st_file_attributes
+        except FileNotFoundError:
+            attrs = 0
+        if attrs & (0x400 | 0x10):
+            raise OSError('METADATA_TARGET_REPARSE_OR_DIRECTORY')
+        # CREATE_NEW; one retained source handle denies other writes/renames.
+        # Same directory means same volume; no copy/cross-volume fallback.
+        handle = win32file.CreateFile(str(temporary), 0xc0010000, 1, None, 1,
+                                      0x80 | 0x00200000, None)
+        identity = _metadata_file_identity(handle)
+        status, written = win32file.WriteFile(handle, raw)
+        if status or written != len(raw):
+            raise OSError('METADATA_PREPARATION_INCOMPLETE')
+        win32file.FlushFileBuffers(handle)
+        data_flushed = True
+        if _metadata_identity_at(temporary) != identity:
+            raise OSError('METADATA_PREPARED_OBJECT_CHANGED')
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError('METADATA_PUBLICATION_DEADLINE_EXCEEDED')
+        phase = 'RENAME'
+        _metadata_posix_rename(handle, path)
+        published = True
+        phase = 'POST_RENAME_FILE_FLUSH'
+        win32file.FlushFileBuffers(handle)
+        # No path readback here: another lawful writer may publish after close.
+    except Exception as exc:
+        cleanup = 'NOT_CREATED' if handle is None else 'RETAINED'
+        effect = 'KNOWN_COMMITTED' if published else 'UNKNOWN'
+        if not published:
+            try:
+                still_owned = (handle is not None and identity is not None
+                               and _metadata_identity_at(temporary) == identity)
+                at_target = (handle is not None and identity is not None
+                             and _metadata_identity_at(path) == identity)
+                if at_target:
+                    effect = 'KNOWN_COMMITTED'
+                elif handle is None or still_owned:
+                    effect = 'NO_EFFECT_PROVEN'
+                if still_owned and not at_target:
+                    # Delete only this pinned object by its own handle. A name
+                    # check followed by unlink could delete a foreign temp.
+                    _metadata_set_information(handle, 4, ctypes.c_ubyte(1))
+                    cleanup = 'OWNED_TEMP_DELETE_ON_CLOSE'
+            except Exception:
+                cleanup = 'UNKNOWN_RETAINED'
+        raise MetadataPublicationError(exc, effect=effect, phase=phase,
+                                       data_flushed=data_flushed, cleanup=cleanup) from exc
+    finally:
+        close_error = None
+        for opened in ([handle] if handle is not None else []) + list(reversed(parents)):
+            try:
+                opened.Close()
+            except Exception as exc:
+                if close_error is None:
+                    close_error = exc
+        if close_error is not None:
+            raise MetadataPublicationError(
+                close_error, effect='KNOWN_COMMITTED' if published else 'UNKNOWN',
+                phase='CLOSE', data_flushed=data_flushed,
+                cleanup='HANDLE_CLOSE_FAILED') from close_error
+
+
 def writer_lock_active(path):
     """Read the existing Windows locked byte, never create or write metadata.
 
@@ -1244,6 +1424,41 @@ def listener_pids(port):
     values = ctypes.cast(buffer, ctypes.POINTER(wintypes.DWORD))
     return sorted({int(values[1 + index * 6 + 5]) for index in range(values[0])
                    if socket.ntohs(values[1 + index * 6 + 2] & 0xFFFF) == port})
+
+
+def loopback_connection_owner(client, server):
+    """Read the kernel's exact established IPv4 client tuple, never HTTP headers.
+
+    A reverse proxy's connection belongs to the proxy. Its loopback address
+    alone therefore cannot authenticate a selected local Connector.
+    """
+    if (not isinstance(client, (tuple, list)) or len(client) != 2
+            or not isinstance(server, (tuple, list)) or len(server) != 2
+            or client[0] != "127.0.0.1" or server[0] != "127.0.0.1"
+            or any(type(v) is not int or not 0 < v < 65536
+                   for v in (client[1], server[1]))):
+        raise WindowsInstallationError("LOCAL_CONNECTOR_SOCKET_UNPROVEN")
+    function = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    function.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                        wintypes.BOOL, wintypes.ULONG, ctypes.c_int, wintypes.ULONG]
+    function.restype = wintypes.DWORD
+    size = wintypes.DWORD()
+    if function(None, ctypes.byref(size), False, 2, 5, 0) not in (0, 122):
+        raise WindowsInstallationError("LOCAL_CONNECTOR_SOCKET_UNPROVEN")
+    buffer = ctypes.create_string_buffer(size.value)
+    if function(buffer, ctypes.byref(size), False, 2, 5, 0) != 0:
+        raise WindowsInstallationError("LOCAL_CONNECTOR_SOCKET_UNPROVEN")
+    values = ctypes.cast(buffer, ctypes.POINTER(wintypes.DWORD))
+    address = int.from_bytes(socket.inet_aton("127.0.0.1"), "little")
+    owners = {int(values[1 + k * 6 + 5]) for k in range(values[0])
+        if (values[1 + k * 6] == 5
+            and values[1 + k * 6 + 1] == address
+            and socket.ntohs(values[1 + k * 6 + 2] & 0xFFFF) == client[1]
+            and values[1 + k * 6 + 3] == address
+            and socket.ntohs(values[1 + k * 6 + 4] & 0xFFFF) == server[1])}
+    if len(owners) != 1:
+        raise WindowsInstallationError("LOCAL_CONNECTOR_SOCKET_UNPROVEN")
+    return owners.pop()
 
 
 def remove_matching_json(path, matches):

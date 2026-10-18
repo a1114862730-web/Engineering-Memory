@@ -9,6 +9,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "console"))
 from console_runtime import owner_forward_permit as p, normal_target_handoff as h
 from console_runtime import committed_upgrade as u, installation as i
+from mca_test_environment import source_environment, private_case_root, source_rows
+
+
+@pytest.fixture(autouse=True)
+def explicit_source_environment(monkeypatch):
+    with source_environment(monkeypatch) as environment:
+        yield environment
 
 
 def make_managed_carrier_card(root):
@@ -109,6 +116,7 @@ def personal_world(tmp_path, monkeypatch):
     import test_setup_first_write as fixture
     from test_committed_v2_upgrade import normal_card_world
     import shutil
+    tmp_path = private_case_root()
     actual_sid = host.current_sid()
     class BoundPatch:
         def setattr(self, obj, key, value, *a, **kw):
@@ -134,7 +142,7 @@ def personal_world(tmp_path, monkeypatch):
     i.Installation.save = genesis
     fixture.initialize_setup_state = public_fixture_identity
     try:
-        world, tunnel = forward_world(tmp_path / "w", bounded, business=True)
+        world, tunnel = forward_world(tmp_path, bounded, business=True)
     finally:
         i.Installation.save = original_save
         fixture.initialize_setup_state = original_setup
@@ -146,9 +154,7 @@ def personal_world(tmp_path, monkeypatch):
     shutil.copytree(Path(os.environ["MCA_TARGET_ROOT"]), target, copy_function=shutil.copyfile)
     from console_runtime import candidate_store_maintenance as maintenance
     source = Path(__file__).resolve().parents[2]
-    rows = [{"path": x.relative_to(source).as_posix(), "bytes": x.stat().st_size,
-             "sha256": hashlib.sha256(x.read_bytes()).hexdigest()}
-            for x in sorted(source.rglob("*")) if x.is_file()]
+    rows = source_rows(source)
     manifest = tmp_path / "management-source.json"
     manifest.write_text(json.dumps(rows), encoding="utf-8")
     archive = Path("C:/Users/Administrator/EMH-G14-Qualified-20261007/NRB2/output/emh-private-runtime-windows-x64-cp311.zip")

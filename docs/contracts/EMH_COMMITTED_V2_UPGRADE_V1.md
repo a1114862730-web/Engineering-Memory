@@ -551,3 +551,24 @@ they do not establish actual private-carrier admission or Host qualification.
 The four fixed-e821 issuer integration cases retain explicit artifact/source-manifest
 prerequisites and fail visibly when absent; they are not skipped or converted to unit
 qualification passes. Their previous real isolated evidence remains separately bound.
+# Versioned local deployment continuation
+
+`EMH_NORMAL_V2_UPGRADE_LOCAL_CARD_V2` is a separate closed card. It has the
+ordinary NORMAL fields plus the mandatory `deployment_profile: LOCAL_CORE`;
+its source `tunnel` is null. The unchanged NORMAL V1 and Committed cards do not
+acquire this meaning through missing fields. The reserve/bind intents, sole
+Installation writer, locks, RAW CAS, source history and first-request effect
+proof stay the same. Optional source Tasks must be identified and retired;
+absence alone is not inferred from a missing provider configuration.
+
+The local target persists host V2 (see EMH_DEPLOYMENT_READINESS_V1.md). Its
+controller starts only the persisted required roles. Later ordinary upgrades
+inherit that source profile. `upgrade-verify` evaluates current health for
+those roles and explicitly reports remote/FULL NOT_ENABLED. It retains
+HISTORY_VERIFIED independently when the current local runtime is unavailable.
+
+The old fixed-e821 management handoff is unchanged; e821 cannot consume the
+new host V2 by assertion. A newly qualified target artifact is required.
+Turning a LOCAL installation into FULL requires a separately qualified explicit
+operation and its complete material; the new contract provides no hot-switch
+shortcut and never treats pending/UNKNOWN effects as permission.

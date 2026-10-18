@@ -1770,6 +1770,33 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                     except (AttributeError, ValueError):
                         headers = {}
                     attestation = generations.attestation_from_headers(headers)
+                    if (not setup and host_contract.get("contract_version")
+                            == generations.LOCAL_HOST_CONTRACT_VERSION):
+                        try:
+                            raw_before = generations.digest_bytes(
+                                (manager.root / "selection.json").read_bytes())
+                            expected_roots = _setup_roots(record["current"])
+                            if (gateway.root_routes != expected_roots
+                                    or Path(gateway.data_dir) != expected_roots.canonical_root
+                                    or gateway.candidate_store_path != expected_roots.candidate_store_path
+                                    or gateway.config_root != expected_roots.config_root
+                                    or gateway.run_dir != expected_roots.run_root):
+                                raise InstallationError("LOCAL_CONNECTOR_GATEWAY_ROOT_MISMATCH")
+                            with generations.local_connector_request(
+                                    host_contract=host_contract,
+                                    selected_root=expected_roots.install_root,
+                                    owner_sid=record["owner_sid"],
+                                    request=ctx.request_context.request,
+                                    attestation=attestation):
+                                if (manager.read() != record or raw_before != generations.digest_bytes(
+                                        (manager.root / "selection.json").read_bytes())):
+                                    raise InstallationError("LOCAL_CONNECTOR_CONTROL_CHANGED")
+                                return original(*args)
+                        except (generations.GenerationConvergenceError, InstallationError) as exc:
+                            raise GatewayError(
+                                "PRODUCTION_INGRESS_GENERATION_REJECTED",
+                                "local Connector provenance or deployment is not admitted",
+                                details={"reason_code": exc.code}) from exc
                     admission = generations.classify_external_ingress(
                         artifact_contract=active["artifact_contract"],
                         selected_manifest_sha256=selected_manifest,
