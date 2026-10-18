@@ -3008,15 +3008,16 @@ del _intent, _branches, _index, _branch
 # remain unchanged. The relationship is an exact reconstruction, not a union
 # of the older transfer projections or a new control writer.
 _setup_lifecycle_fields = ("/pending", "/guard", "/guard/mode", "/guard/revision")
+_SETUP_LIFECYCLE_POLICY = {}
 for _intent, _sources, _target, _kinds in (
         (WriteIntent.V2_TRANSFER_REQUEST, ("V2_SETUP_WRITABLE",), "V2_LEGACY_PENDING", (None,)),
         (WriteIntent.V2_TRANSFER_STOP, ("V2_LEGACY_PENDING",), "V2_SETUP_WRITABLE", ("stop",)),
         (WriteIntent.V2_TRANSFER_RESUME, ("V2_LEGACY_PENDING",), "V2_SETUP_WRITABLE", ("start",))):
-    _WRITE_INTENT_POLICY[_intent].append({
+    _SETUP_LIFECYCLE_POLICY[_intent] = [{
         "sources": _sources, "target": _target,
         "projection": ("pending", "guard/local_write", "guard/mode", "guard/revision"),
         "fields": _setup_lifecycle_fields, "pending_kinds": _kinds,
-        "operation": ("none",), "relationship": "SETUP_LOCAL_LIFECYCLE"})
+        "operation": ("none",), "relationship": "SETUP_LOCAL_LIFECYCLE"}]
 del _intent, _sources, _target, _kinds, _setup_lifecycle_fields
 
 #: `continue_v2_rollout` reaches one save site from several writing phases, so the
@@ -3482,7 +3483,14 @@ def _authorize_legacy_control_write(intent, authoritative_record, proposed_recor
     # unknown-intent reason instead of being accepted because the text looked right.
     if not isinstance(intent, WriteIntent) or intent not in RUNTIME_WRITE_INTENTS:
         raise InstallationError("WRITE_INTENT_UNKNOWN")
-    branches = _WRITE_INTENT_POLICY[intent]
+    # The local subtype uses the same central authorizer and closed intent,
+    # without reinterpreting the frozen historical C4 branch/site census.
+    local_lifecycle = intent in _SETUP_LIFECYCLE_POLICY and any(
+        isinstance(record, dict) and isinstance(record.get("guard"), dict)
+        and "local_write" in record["guard"]
+        for record in (authoritative_record, proposed_record))
+    branches = (_SETUP_LIFECYCLE_POLICY[intent] if local_lifecycle
+                else _WRITE_INTENT_POLICY[intent])
     if not branches or not branches[0]["sources"]:
         # reserved-denied: present in the enum so the frozen rollback writers are
         # annotated, but C2B never authorizes the rollback lifecycle.
