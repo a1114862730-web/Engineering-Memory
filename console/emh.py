@@ -1345,8 +1345,9 @@ def main(argv=None):
                             raise InstallationError("ABSOLUTE_CONTROL_ROOT_REQUIRED")
                         if not Path(control_root).is_dir():
                             raise InstallationError("CONTROL_ROOT_NOT_FOUND")
+                    route_arguments = {} if control_root is None else {"control_root": control_root}
                     _SELECTED_ROOT_ROUTES = selected_cli_routes(
-                        Path(__file__).resolve().parents[1], control_root=control_root)
+                        Path(__file__).resolve().parents[1], **route_arguments)
             except InstallationError as exc:
                 print(json.dumps({"status": "BLOCKED", "reason_code": exc.code}))
                 return 2

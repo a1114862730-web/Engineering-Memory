@@ -12,6 +12,7 @@ import time
 
 import anyio
 import httpx
+from mcp.shared._httpx_utils import MCP_DEFAULT_TIMEOUT, MCP_DEFAULT_SSE_READ_TIMEOUT
 import pytest
 import uvicorn
 from mcp import ClientSession
@@ -68,7 +69,9 @@ def gateway_server(tmp_path, *, serving=None):
 async def call(endpoint, name, arguments, *, credential=CREDENTIAL, prime_tools=False):
     async with httpx.AsyncClient(
             headers={"Authorization": "Bearer " + credential},
-            trust_env=False) as http:
+            trust_env=False,
+            timeout=httpx.Timeout(MCP_DEFAULT_TIMEOUT,
+                                  read=MCP_DEFAULT_SSE_READ_TIMEOUT)) as http:
         async with streamable_http_client(endpoint, http_client=http) as streams:
             async with ClientSession(streams[0], streams[1]) as session:
                 await session.initialize()

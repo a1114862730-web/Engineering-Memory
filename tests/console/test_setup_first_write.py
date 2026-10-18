@@ -1109,6 +1109,38 @@ def test_setup_local_source_proof_tamper_has_no_new_effect(local_lifecycle, monk
     assert manager.scheduler.calls == calls
 
 
+@pytest.mark.parametrize("kind", ["start", "stop"])
+@pytest.mark.parametrize("missing", ["file", "operation", "parent"])
+@pytest.mark.parametrize("entry", ["public", "controller"])
+def test_setup_local_missing_proof_never_reclassifies_or_dispatches(
+        local_lifecycle, monkeypatch, kind, missing, entry, record_property):
+    world, _live = local_lifecycle
+    manager = world[0]
+    if kind == "start":
+        assert manager.request("stop")["status"] == "INSTALLED_STOPPED"
+    original_resume = manager.resume
+    monkeypatch.setattr(manager, "resume", lambda **kw: {"test_pause": True})
+    manager.request(kind)
+    monkeypatch.setattr(manager, "resume", original_resume)
+    record = manager.read()
+    operation = record["pending"]["id"]
+    parent = manager.root / "setup-lifecycle-operations"
+    path = {"file": parent / operation / "source.json",
+            "operation": parent / operation, "parent": parent}[missing]
+    path.rename(manager.root / ("retained-" + missing))
+    raw = (manager.root / install.RECORD).read_bytes()
+    calls = list(manager.scheduler.calls)
+    with pytest.raises(install.InstallationError, match="SETUP_LIFECYCLE_SOURCE_PROOF_MISSING"):
+        resume = manager.resume if entry == "public" else manager._resume_v2
+        resume(timeout=0, expected_operation_id=operation)
+    assert (manager.root / install.RECORD).read_bytes() == raw
+    assert manager.scheduler.calls == calls
+    record_property("missing_proof", {"kind": kind, "missing": missing, "entry": entry,
+        "operation_id": operation, "control_sha256": hashlib.sha256(raw).hexdigest(),
+        "no_control_change": True, "no_scheduler_effect": True,
+        "models": ["fixture OS/Scheduler/ProcessHandle and blocking server"]})
+
+
 def test_setup_local_transition_and_writer_cannot_forge_authority(local_lifecycle):
     from console_runtime import rollout_finalization
     world, live = local_lifecycle

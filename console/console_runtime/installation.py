@@ -1456,7 +1456,12 @@ def _setup_lifecycle_source(record, *, control_root=None):
         raise InstallationError("SETUP_LIFECYCLE_OPERATION_INVALID")
     directory = Path(control_root) / "setup-lifecycle-operations" / pending["id"]
     if not directory.exists():
-        if directory.parent.exists() and "generation" not in guard:
+        # Missing evidence is not evidence for the old controller lifecycle.
+        # A generation or a distinct retained controller proves that route;
+        # the same-selection local subtype cannot acquire it by losing its
+        # entire proof parent (including after a process restart).
+        if ("generation" not in guard and guard.get("controller") == record.get("current")
+                and (record.get("current") or {}).get("layout") == "split_setup"):
             raise InstallationError("SETUP_LIFECYCLE_SOURCE_PROOF_MISSING")
         return None
     path = directory / "source.json"
@@ -1916,7 +1921,15 @@ def selected_cli_routes(carrier_root, *, control_root=None, migration_read_only=
         # Validate the existing Owner-bound record without constructing the
         # default Scheduler, then use its original private COM cache API.
         probe = Installation(control_root, scheduler=object())
-        probe.read()
+        record = probe.read()
+        read_only = (_SELECTED_CLI_MIGRATION_READ_ONLY.get()
+                     if migration_read_only is None else migration_read_only)
+        if not read_only:
+            require_no_migration_intent(record)
+        selection = record and record["current"]
+        if (not selection or windows.path_key(selection["roots"]["install_root"])
+                != windows.path_key(carrier) or record["pending"] is not None):
+            raise InstallationError("CLI_INSTALLATION_NOT_COMMITTED")
         windows.ensure_cache_context(control_root=probe.root)
     installation = Installation(control_root)
     with windows.path_guard(installation.root):
@@ -7279,6 +7292,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             preparing(mutated=True)
             return result
         initial = require_v1_or_v2_control(self.read())
+        if expected_operation_id is not None and (
+                not initial or not initial.get("pending")
+                or initial["pending"]["id"] != expected_operation_id):
+            raise InstallationError("PENDING_OPERATION_IDENTITY_CONFLICT")
         if _setup_lifecycle_source(initial, control_root=self.root) is not None:
             return self._resume_setup_lifecycle(timeout=timeout, expected_operation_id=expected_operation_id)
         if (initial and initial["pending"] and initial["pending"]["kind"]
@@ -7400,6 +7417,11 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         with self.locked():
             record = require_no_migration_intent(self.read())
             pending = record["pending"]
+            # Recheck under the writer lock, including direct internal calls.
+            # A missing proof must not dispatch through this older controller
+            # path, even if control changed after public resume's first read.
+            if _setup_lifecycle_source(record, control_root=self.root) is not None:
+                raise InstallationError("SETUP_LIFECYCLE_REQUIRES_OWN_RESUME")
             if pending and pending["kind"] == SETUP_FORWARD_KIND:
                 raise InstallationError("USE_ADVANCE_SETUP_FULL")
             if expected_operation_id is not None and (not pending or pending["id"] != expected_operation_id):

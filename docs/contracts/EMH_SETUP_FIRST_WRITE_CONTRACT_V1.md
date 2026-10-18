@@ -75,3 +75,23 @@ setup_full 控制器出错后，恢复分支若无法取得控制锁，不得以
 运行/停止的管理权限沿用受保护Installation与真实Owner边界；业务准入的_carrier与既有Ingress检查不放宽。新管理解释器可经原Installation入口管理已验证的旧选定制品，但自身载体字节必须先获精确资格核验；它不能冒充旧选定解释器。旧载体能读取停止pending是必要条件，不代表旧载体已经支持新的local_write再次启动。新字节用于既有现场前仍经过该次精确载体核验。
 
 普通安装CLI通过显式非空绝对EMH_CONTROL_ROOT传递到原selected_cli_routes；未设置保持原默认规则，空/相对/不存在根拒绝。原Owner、选定制品、数据/物理根及迁移只读检查保留。显式已有根先用无Scheduler的原Installation读取验证，再经原ensure_cache_context绑定该根的私有COM缓存，避免默认共享缓存；不改HOME或关闭ACL准入。
+# Lifecycle evidence-loss recovery
+
+The immutable Setup lifecycle source proof is required throughout an in-flight
+start or stop. Missing source.json, its operation directory, or the entire proof
+parent has the same result: SETUP_LIFECYCLE_SOURCE_PROOF_MISSING before control or
+Scheduler effects. Corrupt, replaced, wrong-root or digest-mismatched proof cannot
+authorize recovery. Never infer that dispatch did not happen from absent evidence.
+Retain the pending operation and UNKNOWN effect; do not recreate authorization or
+automatically dispatch again.
+
+The public route and the locked controller-only resume entry both enforce this
+classification. Existing V1 handling is unchanged. A separately bound generation
+or distinct retained controller continues on its existing V2 route. A same-selection
+split Setup pending without that independent evidence cannot become an old V2
+operation merely because its proof directory disappeared. No control schema,
+intent, writer or permission is added by this refusal.
+
+Synthetic Scheduler/process tests and fresh-process routing poison probes prove
+the tested dependency and zero modeled scheduling effects; they are not Native
+Task retirement or production qualification.

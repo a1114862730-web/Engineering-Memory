@@ -166,6 +166,11 @@ def test_local_cli_is_the_production_confirmation_entry(
     gateway = gateway_world["gateway"]
     operation = _prepare(gateway_world)["result"]
     monkeypatch.setattr(emh_cli, "_relations", lambda: gateway.relations)
+    # Bind the real CLI admission path to this test's actual TEMP stores.
+    # The generation guard stays active; this is no production authority.
+    monkeypatch.setenv("EMH_CANONICAL_ROOT", str(gateway_world["canonical"]))
+    monkeypatch.setenv("EMH_RUN_DIR", str(gateway_world["run_dir"]))
+    monkeypatch.setenv("EMH_READMODEL_DIR", str(gateway_world["readmodel_dir"]))
 
     exit_code = emh_cli.main([
         "relation", "confirm-local", operation["operation_id"],

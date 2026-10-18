@@ -886,7 +886,16 @@ SETUP_LOCKED_SAVE_SCOPES = {
     "prepare_setup_full": "V2_SETUP_FORWARD_PREPARE",
 }
 FORWARD_ADVANCE_SAVE_SITES = 2  # intent-before and observation-after, both exact CAS
-LEXICALLY_LOCKED_SAVE_SITES = HISTORICAL_LEXICALLY_LOCKED_SAVE_SITES + len(SETUP_LOCKED_SAVE_SCOPES) + FORWARD_ADVANCE_SAVE_SITES
+# Preserve the historical census; name each approved local subtype edge.
+LOCAL_LIFECYCLE_LOCKED_SAVES = {
+    "_request_setup_lifecycle": {"V2_TRANSFER_REQUEST": "raw"},
+    "_resume_setup_lifecycle": {
+        "V2_TRANSFER_STOP": "artifacts.digest_file(self.root / RECORD)",
+        "V2_TRANSFER_RESUME": "handoff_sha"},
+}
+LEXICALLY_LOCKED_SAVE_SITES = (HISTORICAL_LEXICALLY_LOCKED_SAVE_SITES
+    + len(SETUP_LOCKED_SAVE_SCOPES) + FORWARD_ADVANCE_SAVE_SITES
+    + sum(map(len, LOCAL_LIFECYCLE_LOCKED_SAVES.values())))
 
 
 def test_production_save_census_includes_both_locked_migration_edges():
@@ -923,6 +932,22 @@ def test_production_save_census_includes_both_locked_migration_edges():
             else:
                 name = scope(node.lineno)
                 outside[name] = outside.get(name, 0) + 1
+    local_lines = []
+    for method, expected in LOCAL_LIFECYCLE_LOCKED_SAVES.items():
+        sites = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and ast.unparse(n.func) == "self.save" and scope(n.lineno) == method]
+        assert len(sites) == len(expected)
+        observed = {}
+        for site in sites:
+            assert site.lineno in inside
+            kwargs = {k.arg: ast.unparse(k.value) for k in site.keywords}
+            intent = kwargs["intent"].removeprefix("WriteIntent.")
+            assert intent not in observed
+            observed[intent] = kwargs["expected_control_sha256"]
+            local_lines.append(site.lineno)
+        assert observed == expected
+    assert len(inside) - len(local_lines) == (HISTORICAL_LEXICALLY_LOCKED_SAVE_SITES
+        + len(SETUP_LOCKED_SAVE_SCOPES) + FORWARD_ADVANCE_SAVE_SITES)
     assert len(inside) == LEXICALLY_LOCKED_SAVE_SITES, sorted(inside)
     for method, intent in SETUP_LOCKED_SAVE_SCOPES.items():
         sites = [n for n in ast.walk(tree) if isinstance(n, ast.Call)

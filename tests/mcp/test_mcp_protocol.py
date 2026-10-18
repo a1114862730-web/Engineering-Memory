@@ -2,6 +2,7 @@ import anyio
 import asyncio
 from contextlib import asynccontextmanager
 import httpx
+from mcp.shared._httpx_utils import MCP_DEFAULT_TIMEOUT, MCP_DEFAULT_SSE_READ_TIMEOUT
 import json
 import logging
 import pytest
@@ -163,7 +164,10 @@ def _auth_headers(credential=WEB_CREDENTIAL):
 
 @asynccontextmanager
 async def _authenticated_streams(endpoint, credential=WEB_CREDENTIAL):
-    async with httpx.AsyncClient(headers=_auth_headers(credential)) as http:
+    async with httpx.AsyncClient(
+            headers=_auth_headers(credential),
+            timeout=httpx.Timeout(MCP_DEFAULT_TIMEOUT,
+                                  read=MCP_DEFAULT_SSE_READ_TIMEOUT)) as http:
         async with streamable_http_client(
                 endpoint, http_client=http) as streams:
             yield streams
