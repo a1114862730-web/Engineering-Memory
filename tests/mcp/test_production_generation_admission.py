@@ -176,13 +176,14 @@ def _receipt(task):
     return value
 
 
-def _server(root: Path):
+def _server(root: Path, **server_options):
     freeze_seed(root)
     mcp, gateway = build_mcp_server(
         canonical_root_dir=str(root / "canonical"),
         run_dir_path=str(root / "run"),
         readmodel_dir_path=str(root / "readmodel"),
         projection_restore_enabled=True,
+        **server_options,
     )
     gateway.actors.register("GENERATION_TEST", credential=CREDENTIAL)
     gateway.bind_actor_project("GENERATION_TEST", PROJECT)
@@ -258,6 +259,71 @@ def _install_converged_selection(monkeypatch, active):
             return {"status": "CONVERGED", "reason_code": None}
 
     monkeypatch.setattr(installation, "Installation", ConvergedInstallation)
+
+
+@pytest.mark.parametrize("inherited", [None, "", "foreign", "correct", "flipped-after-bind"])
+def test_qi18_managed_control_root_is_bound_through_actual_mcp_write_wrapper(
+        setup_wire, tmp_path, monkeypatch, inherited, record_property):
+    """Actual control/HTTP/auth/guard/pipeline; OS and runtime are substituted."""
+    _old_mcp, _old_gateway, manager, roots, headers = setup_wire
+    control = manager.root
+    seen = []
+    def exact_factory(root=None, **kwargs):
+        seen.append(None if root is None else str(root))
+        if root is None or Path(root) != control:
+            raise installation.InstallationError("QI18_FOREIGN_OR_DEFAULT_ROOT_CONSULTED")
+        return REAL_INSTALLATION(root, **kwargs)
+    monkeypatch.setattr(installation, "Installation", exact_factory)
+    if inherited is None:
+        monkeypatch.delenv("EMH_CONTROL_ROOT", raising=False)
+    else:
+        monkeypatch.setenv("EMH_CONTROL_ROOT", str(control) if inherited == "correct"
+            else "" if inherited == "" else str(tmp_path / "foreign"))
+    mcp, gateway = build_mcp_server(root_routes=roots, projection_restore_enabled=True,
+                                   installation_control_root=control)
+    if inherited == "flipped-after-bind":
+        monkeypatch.setenv("EMH_CONTROL_ROOT", str(tmp_path / "later-foreign"))
+    call = _call_tool(mcp, "emh_submit_engineering_receipt",
+        {"receipt": _receipt("QI18-BOUND-" + str(inherited))}, extra_headers=headers)
+    result = call.structuredContent
+    assert result and result["ingestion_status"] == "ACCEPTED", result
+    assert seen and set(seen) == {str(control)}
+    assert len(gateway.write_loop.store.all()) == 1
+    record_property("qi18_actual_mcp_bound_root", {"inherited": inherited,
+        "actual": ["build_mcp_server", "HTTP/Actor authentication", "production-write wrapper", "ReceiptGateway", "Canonical pipeline"],
+        "substitutions": ["OS/Task/SID/ACL boundary", "private runtime role files"],
+        "root_consulted": seen, "Native_acceptance": False})
+
+
+@pytest.mark.parametrize("attack", ["write-blocked", "selected-manifest", "wrong-version", "empty-root", "relative-root", "alias-root"])
+def test_qi18_bound_root_never_weakens_generation_or_root_rejection(
+        tmp_path, monkeypatch, attack):
+    runtime = tmp_path / "runtime"
+    _write_runtime_manifest(runtime, _artifact_contract())
+    active = REAL_RUNTIME_CONTRACT(runtime)
+    _use_runtime_root(monkeypatch, runtime)
+    _install_converged_selection(monkeypatch, active)
+    control = tmp_path / "control"
+    control.mkdir()
+    cls = installation.Installation
+    original_read = cls.read
+    def changed_read(self):
+        value = original_read(self)
+        if attack == "write-blocked": value["guard"]["mode"] = "WRITE_BLOCKED"
+        elif attack == "selected-manifest": value["current"]["artifact"]["manifest_sha256"] = "0" * 64
+        elif attack == "wrong-version": value["version"] = installation.VERSION
+        return value
+    monkeypatch.setattr(cls, "read", changed_read)
+    bound = "" if attack == "empty-root" else "relative-root" if attack == "relative-root" else (
+        control / ".." / "control" if attack == "alias-root" else control)
+    mcp, gateway = _server(tmp_path / "world", installation_control_root=bound)
+    before = _canonical_snapshot(tmp_path / "world")
+    headers = generations.attestation_headers(generations.runtime_manifest_attestation(runtime))
+    body = _call_tool(mcp, "emh_submit_engineering_receipt",
+        {"receipt": _receipt("QI18-NEGATIVE-" + attack)}, extra_headers=headers).structuredContent
+    assert body["status"] == ("CONTROL_ROOT_INVALID" if attack.endswith("root") else "PRODUCTION_GENERATION_NOT_CONVERGED")
+    assert _canonical_snapshot(tmp_path / "world") == before
+    assert gateway.write_loop.store.all() == []
 
 
 @pytest.mark.parametrize(

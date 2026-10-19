@@ -95,3 +95,25 @@ intent, writer or permission is added by this refusal.
 Synthetic Scheduler/process tests and fresh-process routing poison probes prove
 the tested dependency and zero modeled scheduling effects; they are not Native
 Task retirement or production qualification.
+
+## Managed resident control-root binding
+
+After the existing path, Owner, selection, Task and process qualification,
+`run_selected` passes its Installation root explicitly through
+`gateway_lifecycle.run` and `mcp_server.main` into the production-write wrapper.
+The binding is a process-local argument, not an MCP request field or additional
+authority. A missing, empty, foreign or subsequently changed inherited
+`EMH_CONTROL_ROOT` cannot redirect that managed resident to another control root.
+`stop_identity` remains the stop protocol identity and is not a source of write
+permission. The controller child-environment route is unchanged.
+
+An explicit write-admission root must be nonempty, absolute, present and free of
+parent-directory aliases; invalid input is rejected before consulting any other
+Installation. Standalone callers without the managed binding retain the existing
+environment/default route. All original Owner, source, physical-root, selected
+artifact, migration, generation, current-control and store checks remain in force.
+Generation mismatch diagnostics expose only reason/source enums, never control
+contents, credentials or request payloads.
+
+Isolated call-path and pipeline evidence does not establish the environment of a
+historical resident request, Native admission or permission to activate new bytes.

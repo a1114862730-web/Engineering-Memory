@@ -63,6 +63,24 @@ _CONTROL_RECORD_WRITE_CAPABILITY = object()
 #: would say "yes" for a lock taken on a DIFFERENT root.  Binding the object and
 #: re-checking `lock.held` plus the root path key closes both.
 _CONTROL_LOCK_OWNED = ContextVar("emh_control_lock_owned", default=None)
+_RESIDENT_CONTROL_ROOT = ContextVar("emh_resident_control_root", default=None)
+
+
+@contextmanager
+def resident_control_root(root):
+    """Carry a managed call's root locator; this grants no write capability."""
+    token = _RESIDENT_CONTROL_ROOT.set(root)
+    try:
+        yield
+    finally:
+        _RESIDENT_CONTROL_ROOT.reset(token)
+
+
+def _explicit_control_root():
+    bound = _RESIDENT_CONTROL_ROOT.get()
+    return bound if bound is not None else os.environ.get("EMH_CONTROL_ROOT")
+
+
 _SELECTED_CLI_MIGRATION_READ_ONLY = ContextVar(
     "emh_selected_cli_migration_read_only", default=False)
 RUNTIME_RECORD = "incarnation.json"
@@ -392,7 +410,7 @@ def validate_rollback_prepared(value, pending):
 
 def first_write_request_gate(path):
     """Reject a later Gateway request before its replay path can do any work."""
-    root = Path(os.environ.get("EMH_CONTROL_ROOT") or default_control_root())
+    root = Path(_explicit_control_root() or default_control_root())
     if not root.exists():
         return
     with windows.path_guard(root):
@@ -490,7 +508,7 @@ def validate_rollout(pending):
 
 @contextmanager
 def gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
-    root = Path(os.environ.get("EMH_CONTROL_ROOT") or default_control_root())
+    root = Path(_explicit_control_root() or default_control_root())
     if root.exists():
         manager = Installation(root, scheduler=object())
         with windows.path_guard(root):
@@ -519,7 +537,7 @@ def _gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
     No public Receipt field or environment variable supplies the attempt. The
     request boundary owns this scope; children in another task/thread fail closed.
     """
-    root = Path(os.environ.get("EMH_CONTROL_ROOT") or default_control_root())
+    root = Path(_explicit_control_root() or default_control_root())
     manager = None
     context = None
     if root.exists():
@@ -1135,7 +1153,7 @@ def candidate_mutation_context(path):
     """Fresh production admission. An explicit invalid root never falls back."""
     target = Path(os.path.abspath(path))
     target_key = _plain_path(target)
-    explicit = os.environ.get("EMH_CONTROL_ROOT")
+    explicit = _explicit_control_root()
     try:
         root = Path(explicit) if explicit is not None else default_control_root()
     except RuntimeError as exc:
@@ -1981,7 +1999,7 @@ def require_local_cli_write_generation(path, *, carrier_root, executable,
     # generation verification only; no Candidate mutation capability is issued.
     # The exact request fingerprint is still checked by gateway_attempt_scope.
     if request_preflight:
-        root = Path(os.environ.get("EMH_CONTROL_ROOT") or default_control_root())
+        root = Path(_explicit_control_root() or default_control_root())
         if root.exists():
             with windows.path_guard(root):
                 observed = Installation(root, scheduler=object()).read()
@@ -8117,6 +8135,7 @@ def run_selected(control_root, selection_id):
                 starting()
                 return run(roots=roots, port=selection["port"], storage_layout=selection["layout"],
                            delegation_mode=selection["delegation_mode"],
+                           control_root=installation.root,
                            stop_identity={**runtime, "control_root": str(installation.root)},
                            projection_restore=selection["projection_restore"],
                            locator_path=Path(selection["locator_path"]))

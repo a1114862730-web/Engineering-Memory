@@ -19,6 +19,65 @@ from console_runtime.distribution import DistributionRoots
 from console_runtime.paths import ResolvedEmhRoots
 
 
+@pytest.mark.parametrize("inherited", [None, "", "foreign", "correct", "alias"])
+def test_qi18_selected_start_binds_verified_root_without_inherited_environment(
+        coordinator, monkeypatch, inherited, record_property):
+    """Real selected dispatcher/lifecycle; disclosed OS and service endpoint."""
+    manager, backend, proposal = coordinator
+    manager.select(**proposal)
+    manager.resume()
+    selection = manager.read()["current"]
+    expected = manager.root
+    if inherited is None:
+        monkeypatch.delenv("EMH_CONTROL_ROOT", raising=False)
+    else:
+        value = str(expected) if inherited == "correct" else (
+            str(expected / ".." / "foreign") if inherited == "alias"
+            else "" if inherited == "" else str(expected.parent / "foreign"))
+        monkeypatch.setenv("EMH_CONTROL_ROOT", value)
+    original_environment = os.environ.get("EMH_CONTROL_ROOT")
+    for name in install._roots(selection).release_environment():
+        monkeypatch.setenv(name, "QI18_PREVIOUS_ROUTING_VALUE")
+    backend.row["instances"] = [{"engine_pid": os.getpid()}]
+
+    class Process:
+        def __init__(self, pid): self.pid = pid
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def identity(self):
+            return {"pid": self.pid, "creation_time": 101,
+                    "executable": str(Path(selection["roots"]["install_root"]) / "pythonw.exe"),
+                    "owner_sid": "synthetic-sid"}
+
+    def selected_manager(root):
+        if Path(root) != expected:
+            raise RuntimeError("QI18_DEFAULT_OR_FOREIGN_ROOT_CONSULTED")
+        return manager
+
+    monkeypatch.setattr(install, "Installation", selected_manager)
+    monkeypatch.setattr(install, "default_control_root", lambda: (_ for _ in ()).throw(
+        RuntimeError("QI18_HOST_DEFAULT_CONSULTED")))
+    monkeypatch.setattr(install.windows, "ProcessHandle", Process)
+    monkeypatch.setattr(sys, "executable", str(Path(selection["roots"]["install_root"]) / "pythonw.exe"))
+    seen = {}
+
+    def endpoint(arguments, **kwargs):
+        seen.update(kwargs)
+        return "QI18_SERVICE_ENDPOINT_ONLY"
+
+    monkeypatch.setattr(mcp_server, "main", endpoint)
+    assert install.run_selected(expected, selection["selection_id"]) == "QI18_SERVICE_ENDPOINT_ONLY"
+    assert seen.get("installation_control_root") == expected
+    assert seen["stop_identity"]["control_root"] == str(expected)
+    assert seen["root_routes"].data_root == Path(selection["roots"]["data_root"])
+    assert os.environ.get("EMH_CONTROL_ROOT") == original_environment
+    record_property("qi18_root_binding", {"inherited": inherited,
+        "explicit_root": str(seen["installation_control_root"]),
+        "actual": ["run_selected", "gateway_lifecycle.run", "DistributionRoots.release_environment"],
+        "substitutions": ["Scheduler", "ProcessHandle/SID/ACL", "artifact/store qualification", "blocking MCP endpoint"],
+        "native_acceptance": False})
+
+
 def plant(manager, value, *, intent=None, **kwargs):
     """Persist a fixture control-record IMAGE for reader-boundary tests.
 

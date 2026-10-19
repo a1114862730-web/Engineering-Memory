@@ -1621,7 +1621,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      auth_mode=LEGACY_FIXED, external_verifier=None,
                      auth_issuer=None, auth_resource=None,
                      auth_required_scope=None,
-                     projection_restore_enabled=False, root_routes=None):
+                     projection_restore_enabled=False, root_routes=None,
+                     installation_control_root=None):
     loopback_only(host)
     validate_auth_mode(auth_mode)
     gateway = OrchestratorGateway(
@@ -1699,16 +1700,27 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             def invoke(*args):
                 from .installation import (Installation, InstallationError, VERSION_V2,
                                            require_no_migration_intent,
-                                           _require_setup_write_current, _setup_roots)
-                # The controller and store admission already carry this exact
-                # root. Never compare the resident to a different default
-                # installation, or fall back from an invalid explicit root.
-                explicit_root = os.environ.get("EMH_CONTROL_ROOT")
-                if explicit_root is not None and (not explicit_root
-                        or not Path(explicit_root).is_absolute()
-                        or not Path(explicit_root).is_dir()):
-                    raise GatewayError("CONTROL_ROOT_INVALID",
-                                       "explicit resident control root is invalid")
+                                           _require_setup_write_current, _setup_roots,
+                                           resident_control_root)
+                # Managed startup passes the root it already qualified. The
+                # process environment (including later changes) cannot redirect
+                # this admission to a different installation. Standalone callers
+                # retain their existing explicit-environment/default contract.
+                explicit_root = (installation_control_root
+                                 if installation_control_root is not None
+                                 else os.environ.get("EMH_CONTROL_ROOT"))
+                if explicit_root is not None:
+                    try:
+                        text_root = os.fspath(explicit_root)
+                        root = Path(text_root)
+                        valid = (bool(text_root) and text_root == text_root.strip()
+                                 and root.is_absolute() and ".." not in root.parts
+                                 and root.is_dir())
+                    except (TypeError, ValueError, OSError):
+                        valid = False
+                    if not valid:
+                        raise GatewayError("CONTROL_ROOT_INVALID",
+                                           "explicit resident control root is invalid")
                 manager = Installation(explicit_root)
                 record = manager.read()
                 try:
@@ -1755,7 +1767,17 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                             != active["artifact_contract"]):
                         raise GatewayError(
                             "PRODUCTION_GENERATION_NOT_CONVERGED",
-                            "resident Gateway is not the selected generation")
+                            "resident Gateway is not the selected generation",
+                            details={"generation_reason": (
+                                "WRITE_MODE_NOT_WRITABLE"
+                                if record["guard"].get("mode") != "V2_WRITABLE"
+                                else "SELECTED_MANIFEST_MISMATCH"
+                                if active["runtime_manifest_sha256"] != selected_manifest
+                                else "ARTIFACT_CONTRACT_MISMATCH"),
+                                "control_root_source": (
+                                    "MANAGED_BINDING" if installation_control_root is not None
+                                    else "EXPLICIT_ENVIRONMENT" if explicit_root is not None
+                                    else "DEFAULT")})
                     status = (None if setup else manager.production_generation_status(record))
                     if status is not None and status.get("status") != "CONVERGED":
                         raise GatewayError(
@@ -1791,7 +1813,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                 if (manager.read() != record or raw_before != generations.digest_bytes(
                                         (manager.root / "selection.json").read_bytes())):
                                     raise InstallationError("LOCAL_CONNECTOR_CONTROL_CHANGED")
-                                return original(*args)
+                                with resident_control_root(explicit_root):
+                                    return original(*args)
                         except (generations.GenerationConvergenceError, InstallationError) as exc:
                             raise GatewayError(
                                 "PRODUCTION_INGRESS_GENERATION_REJECTED",
@@ -1807,7 +1830,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                             "external carrier generation is not admitted",
                             details={"compatible": admission["compatible"],
                                      "reason_code": admission["reason_code"]})
-                return original(*args)
+                with resident_control_root(explicit_root):
+                    return original(*args)
         return _authenticated_call(
             tool_name, observation_gateway if observation else read_gateway if read else gateway,
             ctx, invoke, project_id=project_id,
@@ -2190,7 +2214,8 @@ def _run_uvicorn(app, *, host, port, stop_file=None, stop_identity=None):
         observer.join(timeout=1.0)
 
 
-def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None):
+def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
+         installation_control_root=None):
     parser = argparse.ArgumentParser(prog="emh-mcp-gateway")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_MCP_PORT)
@@ -2248,7 +2273,7 @@ def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None):
         delegation_mode=args.delegation_mode, host=args.host, port=args.port,
         auth_mode=args.auth_mode,
         projection_restore_enabled=args.projection_restore,
-        root_routes=root_routes)
+        root_routes=root_routes, installation_control_root=installation_control_root)
     if locator_path is None:
         publish_discovery_locator(host=args.host, port=args.port)
     else:

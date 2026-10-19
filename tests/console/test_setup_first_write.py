@@ -15,6 +15,44 @@ from console_runtime.paths import ResolvedEmhRoots
 from console_runtime.setup import initialize_setup_state
 from console_runtime.orchestrator import OrchestratorGateway
 from tools.sqlite_restore_lab import receipt_for
+from console_runtime import gateway_lifecycle as qi18_lifecycle, mcp_server as qi18_mcp
+QI18_REAL_LIFECYCLE_RUN = qi18_lifecycle.run
+
+
+@pytest.mark.parametrize("inherited", [None, "foreign"])
+def test_qi18_local_write_restart_uses_real_lifecycle_bound_root(
+        local_lifecycle, monkeypatch, inherited, record_property):
+    """Real local_write control/start dispatcher; OS and server substituted."""
+    import os
+    world, live = local_lifecycle
+    manager, roots, _ = world
+    assert manager.request("stop")["status"] == "INSTALLED_STOPPED"
+    if inherited is None:
+        monkeypatch.delenv("EMH_CONTROL_ROOT", raising=False)
+    else:
+        monkeypatch.setenv("EMH_CONTROL_ROOT", str(manager.root.parent / "foreign"))
+    captured = {}
+    selection = manager.read()["current"]
+    for name in install._roots(selection).release_environment():
+        monkeypatch.setenv(name, str(roots.run_root) if name == "EMH_RUN_DIR" else os.environ.get(name, ""))
+    def endpoint(arguments, **kwargs):
+        captured.update(kwargs)
+        live["stop_identity"] = copy.deepcopy(kwargs["stop_identity"])
+        Path(selection["locator_path"]).write_text(json.dumps({
+            "gateway": "http://127.0.0.1:%d/mcp" % selection["port"],
+            "cli_entry": str(roots.install_root / "console/emh.py")}), encoding="utf-8")
+        return "QI18_BLOCKING_SERVICE_REPLACEMENT"
+    monkeypatch.setattr(qi18_lifecycle, "run", QI18_REAL_LIFECYCLE_RUN)
+    monkeypatch.setattr(qi18_mcp, "main", endpoint)
+    assert manager.request("start")["status"] == "RUNNING"
+    live["threads"][-1].join(5)
+    assert not live.get("errors"), live.get("errors")
+    assert captured.get("installation_control_root") == manager.root
+    assert manager.read()["guard"]["local_write"]["operation_id"]
+    assert manager.request("stop")["status"] == "INSTALLED_STOPPED"
+    record_property("qi18_local_write_restart", {"actual": ["Installation.request/resume/save", "run_selected", "gateway_lifecycle.run"],
+        "substitutions": ["OS/Scheduler/process/SID/ACL", "artifact qualification", "blocking server endpoint"],
+        "native_acceptance": False})
 
 PROJECT = "project:sandbox-alpha"
 ACTOR = "WEB_CHATGPT"
@@ -49,7 +87,7 @@ class ForwardScheduler:
         self.tasks[name].update(state=4, instances=[{"engine_pid": 700 + len(self.calls)}])
 
 
-def forward_world(tmp_path, monkeypatch, *, business=True, admit=True):
+def forward_world(tmp_path, monkeypatch, *, business=True, admit=True, real_schemas=False):
     from tests.console.test_generation_convergence import _host_contract
     artifact = tmp_path / "control" / "artifacts" / ("a" * 64)
     payload = {name: ("synthetic " + name).encode() for name in (
@@ -57,6 +95,9 @@ def forward_world(tmp_path, monkeypatch, *, business=True, admit=True):
         "console/console_runtime/installation.py", "console/console_runtime/server.py",
         "console/console_runtime/resident.py", "console/console_runtime/tunnel_resident.py",
         "console/console_runtime/gateway_lifecycle.py", "console/console_runtime/candidate_store_maintenance.py")}
+    if real_schemas:
+        payload.update({p.relative_to(ROOT).as_posix(): p.read_bytes()
+                        for p in (ROOT / "schema").rglob("*") if p.is_file()})
     for name, raw in payload.items():
         path = artifact / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -919,7 +960,7 @@ def local_lifecycle(tmp_path, monkeypatch):
     """
     import os
     from console_runtime import gateway_lifecycle, mcp_server
-    world, _ = forward_world(tmp_path, monkeypatch, business=False, admit=False)
+    world, _ = forward_world(tmp_path, monkeypatch, business=False, admit=False, real_schemas=True)
     manager, roots, gateway = world
     selection = manager.read()["current"]
     live = {"alive": False, "identity": None, "stop_identity": None, "serial": 0}

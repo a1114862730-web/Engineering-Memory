@@ -336,7 +336,7 @@ def uninstall(*, roots, wait_seconds=30):
 
 def run(*, roots, port=8790, storage_layout="split_setup",
         delegation_mode="CONFIRM_ON_HIGH_IMPACT", stop_identity=None,
-        projection_restore=False, locator_path=None):
+        projection_restore=False, locator_path=None, control_root=None):
     if storage_layout not in ("legacy", "split_setup"):
         raise GatewayLifecycleError("UNKNOWN_STORAGE_LAYOUT", "unknown layout")
     for name, value in roots.release_environment().items():
@@ -358,13 +358,14 @@ def run(*, roots, port=8790, storage_layout="split_setup",
             "--run-dir", str(roots.runtime_root),
             "--readmodel-dir", str(roots.data_root / "readmodel" / "generated-v0.1"),
         ])
-        return mcp_server.main(arguments, stop_identity=stop_identity, locator_path=locator_path)
+        return mcp_server.main(arguments, stop_identity=stop_identity, locator_path=locator_path,
+                               installation_control_root=control_root)
     routes = ResolvedEmhRoots.resolve(
         state_root=roots.runtime_root.parent, install_root=roots.install_root,
         resource_root=roots.resource_root, data_root=roots.data_root,
         config_root=roots.config_root, run_root=roots.runtime_root)
     return mcp_server.main(arguments, root_routes=routes, stop_identity=stop_identity,
-                           locator_path=locator_path)
+                           locator_path=locator_path, installation_control_root=control_root)
 
 
 def execute(action, *, state_root, install_root, resource_root=None,

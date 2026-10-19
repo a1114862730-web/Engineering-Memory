@@ -16,6 +16,26 @@ from console_runtime import mcp_server  # noqa: E402
 from console_runtime.distribution import DistributionRoots  # noqa: E402
 
 
+@pytest.mark.parametrize("layout", ["legacy", "split_setup"])
+def test_qi18_lifecycle_passes_explicit_control_root_separately_from_stop_identity(
+        tmp_path, monkeypatch, layout):
+    roots = _roots(tmp_path)
+    if layout == "legacy":
+        roots = DistributionRoots.resolve(install_root=roots.install_root,
+            resource_root=roots.resource_root, data_root=roots.data_root,
+            runtime_root=roots.runtime_root, config_root=roots.runtime_root)
+    for name in roots.release_environment():
+        monkeypatch.setenv(name, "QI18_PREVIOUS_ROUTING_VALUE")
+    control = tmp_path / "qualified-control"
+    stop = {"control_root": str(tmp_path / "untrusted-stop-only")}
+    seen = {}
+    monkeypatch.setattr(mcp_server, "main", lambda args, **kw: seen.update(kw) or 0)
+    assert lifecycle.run(roots=roots, storage_layout=layout,
+        control_root=control, stop_identity=stop) == 0
+    assert seen["installation_control_root"] == control
+    assert seen["stop_identity"] is stop
+
+
 def _roots(tmp_path):
     install = tmp_path / "Program Files" / "EngineeringMemory"
     state = tmp_path / "Local AppData" / "EngineeringMemory" / "state"
