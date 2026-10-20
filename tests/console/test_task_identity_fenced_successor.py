@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 import pytest
-from test_no_effect_rollout_handoff import handoff_world, target_manifest
+from test_no_effect_rollout_handoff import handoff_world, target_manifest, materialized_fixture_target
 from test_rollout_finalization import world
 from console_runtime import installation as i
 from console_runtime import rollout_handoff as h
@@ -81,12 +81,13 @@ def fenced(handoff_world, monkeypatch, tmp_path):
     with pytest.raises(RuntimeError,match='FENCED_STOP'):h.execute(manager,old,digest)
     monkeypatch.setattr(h,'retire_old',retire)
     target_manifest(manager,monkeypatch)
+    target_artifact = materialized_fixture_target(manager, '6' * 64, monkeypatch)
     card=copy.deepcopy(old)
     card.update(schema=s.CARD_VERSION,predecessor_card=old,
         predecessor_card_file={'path':str(file),'sha256':digest},
         fenced_control_sha256=i.artifacts.digest_file(manager.root/i.RECORD),
         fenced_revision=manager.read()['guard']['revision'],identity_compatibility=[],
-        target_artifact={'archive_sha256':'6'*64,'manifest_sha256':'7'*64},
+        target_artifact=target_artifact,
         new_operation_id='8'*32)
     card['carrier'].update(card['target_artifact'])
     card['new_receipt']['task_id']='EXPLICIT-SUCCESSOR-FIRST'

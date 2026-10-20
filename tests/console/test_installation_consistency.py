@@ -226,10 +226,35 @@ def _m7_rollout_control(root_parent, monkeypatch, seed=None):
             bundled_cloudflared=tunnel["bundled_cloudflared"],
             tunnel_restart=restart, legacy_tasks=legacy_tasks)
     monkeypatch.setattr(manager, "_generation_contract", generation_contract)
+    # The later controller observer needs actual producer bytes. Construct this
+    # synthetic successor before its identity enters any control/history record.
+    from test_launcher_observation_compatibility import publish_tree
+    producer = manager.root / 'artifacts' / ('f' * 64)
+    if producer.exists():
+        raise RuntimeError('LC20_M7_PRODUCER_PREEXISTS')
+    payload = {'python.exe': b'synthetic interpreter, never executed',
+        'pythonw.exe': b'synthetic interpreter, never executed',
+        'console/emh.py': b'# synthetic CLI, never executed\n',
+        'console/console_runtime/gateway_lifecycle.py': b'# synthetic lifecycle, never executed\n',
+        'console/console_runtime/installation.py': Path(install.__file__).read_bytes()}
+    for name, raw in payload.items():
+        member = producer / name
+        member.parent.mkdir(parents=True, exist_ok=True)
+        member.write_bytes(raw)
+    manifest_sha256 = publish_tree(producer, 'LC20-M7-successor')['manifest_sha256']
+    original_assert_acl = install.windows.assert_acl
+    def producer_acl(path, **kwargs):
+        value = Path(path).resolve()
+        own = producer.resolve()
+        if not (value.is_relative_to(own) or own.is_relative_to(value)):
+            return original_assert_acl(path, **kwargs)
+    # Existing OS/generation layers remain synthetic. Hash/manifest validation
+    # and the native dependency-file read pin are real and are not substituted.
+    monkeypatch.setattr(install.windows, 'assert_acl', producer_acl)
     proposal = dict(operation_id="e" * 32, expected_v1_sha256=install.artifacts.digest_file(manager.root / install.RECORD),
         expected_selection_id=original["current"]["selection_id"], old_artifact=original["current"]["artifact"],
-        controller_artifact={"archive_sha256": "f" * 64, "manifest_sha256": "0" * 64},
-        application_artifact={"archive_sha256": "f" * 64, "manifest_sha256": "0" * 64},
+        controller_artifact={"archive_sha256": "f" * 64, "manifest_sha256": manifest_sha256},
+        application_artifact={"archive_sha256": "f" * 64, "manifest_sha256": manifest_sha256},
         production={"role": "production", **install.production_binding(original["current"])},
         source_root=str(Path(str(root_parent)) / "source"), execution_card="external:M7-isolated-card",
         tunnel=tunnel)
@@ -1915,7 +1940,31 @@ def test_r1_model_d_gateway_stopped_does_not_start_old_b(m7_control, monkeypatch
 @pytest.fixture
 def guard_control(tmp_path, monkeypatch):
     from test_candidate_store_write_fence import make_control
+    from test_launcher_observation_compatibility import publish_tree
     manager, path, original = make_control(tmp_path, monkeypatch)
+    def fixture_acl(path, **kwargs):
+        value = Path(path).resolve()
+        own = tmp_path.resolve()
+        if not (value.is_relative_to(own) or own.is_relative_to(value)):
+            raise RuntimeError('LC20_GUARD_FIXTURE_FOREIGN_PATH')
+    # make_control already models the synthetic owner's OS path provider;
+    # keep that layer explicit while retaining real member hashes/read pins.
+    monkeypatch.setattr(install.windows, 'assert_acl', fixture_acl)
+    producer = Path(original['current']['roots']['install_root'])
+    # Retain this fixture's archive/root identity; the manifest binds real
+    # current source bytes instead of an empty synthetic artifact directory.
+    payload = {'python.exe': b'synthetic interpreter, never executed',
+        'pythonw.exe': b'synthetic interpreter, never executed',
+        'console/emh.py': b'# synthetic CLI, never executed\n',
+        'console/console_runtime/gateway_lifecycle.py': b'# synthetic lifecycle, never executed\n',
+        'console/console_runtime/installation.py': Path(install.__file__).read_bytes()}
+    for name, raw in payload.items():
+        member = producer / name
+        member.parent.mkdir(parents=True, exist_ok=True)
+        member.write_bytes(raw)
+    original['current']['artifact']['manifest_sha256'] = publish_tree(
+        producer, 'LC20-guard-producer')['manifest_sha256']
+    plant(manager, original)
     record = manager.establish_guard()
     return manager, path, original, record
 
@@ -2041,6 +2090,7 @@ def test_controller_child_ownership_predicate(guard_control, monkeypatch, attack
     assert observed["status"] == ("RUNNING" if attack == "none" else "OWNERSHIP_CONFLICT")
     # Revision is correlation, not an identity/stop predicate.
     record["guard"]["revision"] += 1
+    plant(manager, record)  # The reader must observe this new current preimage.
     assert manager.observe_v2(record)["status"] == observed["status"]
 
 

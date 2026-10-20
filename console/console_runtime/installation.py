@@ -8,6 +8,7 @@ from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 from functools import wraps
 import argparse
+import ast
 import copy
 import errno
 import hashlib
@@ -7592,7 +7593,7 @@ mcp_server.main(p["arguments"], root_routes=routes, stop_identity=identity,
 '''
 
 
-def child_launch_spec(selection, control_root, incarnation):
+def _child_launch_spec(selection, control_root, incarnation, entry):
     validate_selection(selection)
     if not _identifier(incarnation):
         raise InstallationError("STOP_IDENTITY_UNAVAILABLE")
@@ -7609,8 +7610,67 @@ def child_launch_spec(selection, control_root, incarnation):
     payload = {"selection_id": selection["selection_id"], "incarnation": incarnation,
         "control_root": str(control_root), "roots": selection["roots"],
         "layout": selection["layout"], "arguments": arguments, "locator_path": selection["locator_path"]}
-    return [str(roots.install_root / "pythonw.exe"), "-I", "-B", "-c", CHILD_ENTRY,
+    return [str(roots.install_root / "pythonw.exe"), "-I", "-B", "-c", entry,
             json.dumps(payload, sort_keys=True, separators=(",", ":"))]
+
+
+def child_launch_spec(selection, control_root, incarnation):
+    return _child_launch_spec(selection, control_root, incarnation, CHILD_ENTRY)
+
+
+def _controller_child_entry(controller):
+    """Read fixed template DATA from the proven producer, never execute its code."""
+    validate_selection(controller)
+    root = _roots(controller).install_root
+    member = "console/console_runtime/installation.py"
+    source = root / member
+    with windows.path_guard(root):
+        manifest = artifacts.verify_directory(root,
+            manifest_sha256=controller["artifact"]["manifest_sha256"],
+            require_application_identity=True)
+        rows = [row for row in manifest["files"] if row["path"] == member]
+        if (len(rows) != 1 or member not in manifest["application_paths"]
+                or not 0 < rows[0]["size"] <= 2 * 1024 * 1024):
+            raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN")
+        windows.assert_no_alternate_streams(source)
+        with windows.dependency_file_guard(source):
+            raw = source.read_bytes()
+            if len(raw) != rows[0]["size"] or artifacts.digest_bytes(raw) != rows[0]["sha256"]:
+                raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_CHANGED")
+            try:
+                tree = ast.parse(raw)
+            except (SyntaxError, UnicodeError, ValueError, RecursionError) as exc:
+                raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN") from exc
+            definitions = [node for node in tree.body if isinstance(node, ast.Assign)
+                and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "CHILD_ENTRY"]
+            bindings = [node for node in ast.walk(tree) if
+                isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+                and node.id == "CHILD_ENTRY" or
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name == "CHILD_ENTRY" or
+                isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) == "CHILD_ENTRY"]
+            if (len(definitions) != 1 or len(bindings) != 1
+                    or not isinstance(definitions[0].value, ast.Constant)
+                    or not isinstance(definitions[0].value.value, str)):
+                raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN")
+            entry = definitions[0].value.value
+            try:
+                size = len(entry.encode("utf-8"))
+            except UnicodeError as exc:
+                raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN") from exc
+            if not 0 < size <= 16 * 1024:
+                raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN")
+            if (artifacts.digest_file(source) != rows[0]["sha256"]
+                    or artifacts.digest_file(root / "runtime-manifest.json")
+                    != controller["artifact"]["manifest_sha256"]):
+                raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_CHANGED")
+            return entry
+
+
+def _observed_child_launch_spec(record, root, incarnation):
+    entry = _controller_child_entry(record["guard"]["controller"])
+    return _child_launch_spec(record["current"], root, incarnation, entry)
 
 
 def controller_launch_spec(selection, control_root):
@@ -7637,7 +7697,7 @@ def launch_matches(intent, runtime, record, root):
         and intent["control_revision"] == runtime.get("launch_control_revision")
         and (intent["status"] == "LAUNCH_COMPLETE" or
              record["pending"] is not None and record["pending"]["id"] == intent["operation_id"])
-        and intent["expected_child_spec"] == child_launch_spec(record["current"], root, runtime["incarnation"]))
+        and intent["expected_child_spec"] == _observed_child_launch_spec(record, root, runtime["incarnation"]))
 
 
 def launch_checkpoint(stage):
@@ -7646,10 +7706,13 @@ def launch_checkpoint(stage):
 
 def observe_controller_child(manager, record, *, launch_readiness=False):
     validate_guard(record)
+    blocked = {"status": "OWNERSHIP_CONFLICT", "reason": "UNKNOWN_RESIDUE"}
+    before_control = artifacts.digest_file(manager.root / RECORD)
+    if manager.read() != record:
+        return blocked
     controller = record["guard"]["controller"]
     application = record["current"]
     task = manager.scheduler.observe(controller["task_name"])
-    blocked = {"status": "OWNERSHIP_CONFLICT", "reason": "UNKNOWN_RESIDUE"}
     if not task or task["identity"] != controller["task_identity"]:
         return {"status": "OWNERSHIP_CONFLICT", "reason": "TASK_IDENTITY"}
     listeners = windows.listener_pids(application["port"])
@@ -7696,7 +7759,7 @@ def observe_controller_child(manager, record, *, launch_readiness=False):
                     if child.exited():
                         return blocked if listeners else {"status": "INSTALLED_STOPPED", "task": task}
                     details = windows.process_details(child.pid)
-                    child_spec = child_launch_spec(application, manager.root, runtime["incarnation"])
+                    child_spec = _observed_child_launch_spec(record, manager.root, runtime["incarnation"])
                     if (child.identity() != runtime["application"] or child.sid != owner.sid
                             or windows.path_key(child.identity()["executable"]) != windows.path_key(child_spec[0])
                             or details["parent_pid"] != owner.pid
@@ -7707,6 +7770,9 @@ def observe_controller_child(manager, record, *, launch_readiness=False):
                     expected = {"version": VERSION, "selection_id": runtime["selection_id"],
                                 "incarnation": runtime["incarnation"], "process": child.identity()}
                     if legacy != expected:
+                        return blocked
+                    if (artifacts.digest_file(manager.root / RECORD) != before_control
+                            or manager.read() != record):
                         return blocked
                     return {"status": "RUNNING", "controller": owner.identity(),
                             "process": child.identity(), "incarnation": runtime["incarnation"], "task": task}

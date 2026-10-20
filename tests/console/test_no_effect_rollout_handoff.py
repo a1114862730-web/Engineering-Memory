@@ -19,10 +19,43 @@ from test_rollout_finalization import world
 from test_installation_consistency import plant
 
 
+def materialized_fixture_target(manager, archive_label, monkeypatch):
+    """Real members/manifest for a declared synthetic archive, never a real ZIP."""
+    from test_launcher_observation_compatibility import publish_tree
+    if len(archive_label) != 64 or any(c not in '0123456789abcdef' for c in archive_label):
+        raise RuntimeError('LC20_SYNTHETIC_ARCHIVE_LABEL_INVALID')
+    target = manager.root / 'artifacts' / archive_label
+    if target.exists():
+        raise RuntimeError('LC20_HANDOFF_TARGET_PREEXISTS')
+    payload = {'python.exe': b'synthetic interpreter, never executed',
+        'pythonw.exe': b'synthetic interpreter, never executed',
+        'console/emh.py': b'# synthetic CLI, never executed\n',
+        'console/console_runtime/gateway_lifecycle.py': b'# synthetic lifecycle, never executed\n',
+        'console/console_runtime/installation.py': Path(i.__file__).read_bytes()}
+    for name, raw in payload.items():
+        member = target / name
+        member.parent.mkdir(parents=True, exist_ok=True)
+        member.write_bytes(raw)
+    # The original target_manifest helper now delegates real verification, so
+    # bind its successor's actual manifest before constructing the test card.
+    target_manifest_sha256 = publish_tree(target, 'LC20-no-effect-target')['manifest_sha256']
+    original_assert_acl = i.windows.assert_acl
+    def target_acl(path, **kwargs):
+        value = Path(path).resolve()
+        own = target.resolve()
+        if not (value.is_relative_to(own) or own.is_relative_to(value)):
+            return original_assert_acl(path, **kwargs)
+    # Preserve the declared synthetic OS-owner layer for this successor only;
+    # other paths retain the previous provider and all hash/read-pin checks run.
+    monkeypatch.setattr(i.windows, 'assert_acl', target_acl)
+    return {'archive_sha256': archive_label, 'manifest_sha256': target_manifest_sha256}
+
+
 @pytest.fixture
 def handoff_world(world, monkeypatch):
     manager,path,gateway,receipt,canonical = world
     record=manager.read()
+    target_artifact = materialized_fixture_target(manager, 'd' * 64, monkeypatch)
     # Explicit OS rows for every recovery task; identity admission itself is
     # real. Older tests supplied only the task used by the finalization fixture.
     tasks = {name:None if identity is None else {"identity":identity,
@@ -30,7 +63,7 @@ def handoff_world(world, monkeypatch):
              for name,identity in h.task_compat.expected_tasks(record).items()}
     monkeypatch.setattr(manager.scheduler,'observe',lambda name:copy.deepcopy(tasks.get(name)))
     new=copy.deepcopy(receipt); new['task_id']='NEW-HANDOFF-FIRST'
-    card={'schema':h.CARD_VERSION,'carrier':{'archive_sha256':'d'*64,'manifest_sha256':'e'*64,
+    card={'schema':h.CARD_VERSION,'carrier':{**target_artifact,
         'source_root':str(Path(__file__).resolve().parents[2])},
         'project_id':receipt['project_id'],'authorization_ref':'ISOLATED_OWNER_RULING',
         'old_control_sha256':i.artifacts.digest_file(manager.root/i.RECORD),
@@ -109,8 +142,13 @@ def target_manifest(manager,monkeypatch):
     artifact_contract=i.generations.build_artifact_contract(
         source=artifact_contract['source'], files=[member for role in artifact_contract['carriers'].values()
             for member in role['members']], application_identity={'fixture':True})
-    monkeypatch.setattr(i.artifacts,'verify_directory',lambda *a,**kw:{
-        'production_generation_contract':artifact_contract})
+    original_verify_directory = i.artifacts.verify_directory
+    def fixture_manifest(*args, **kwargs):
+        manifest = original_verify_directory(*args, **kwargs)
+        # Only this generation field is modeled; producer files, application
+        # identity, manifest/hash validation and read pins remain real.
+        return {**manifest, 'production_generation_contract': artifact_contract}
+    monkeypatch.setattr(i.artifacts,'verify_directory',fixture_manifest)
     # Build the host contract with the real product method; only manifest bytes
     # and OS task observations are synthetic in this unit test.
     manager._generation_contract=i.Installation._generation_contract.__get__(manager)

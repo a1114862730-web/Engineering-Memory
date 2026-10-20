@@ -95,6 +95,10 @@ def forward_world(tmp_path, monkeypatch, *, business=True, admit=True, real_sche
         "console/console_runtime/installation.py", "console/console_runtime/server.py",
         "console/console_runtime/resident.py", "console/console_runtime/tunnel_resident.py",
         "console/console_runtime/gateway_lifecycle.py", "console/console_runtime/candidate_store_maintenance.py")}
+    # The observer reads this producer's real static template; hash these bytes
+    # through the existing fixture manifest rather than mocking source proof.
+    payload["console/console_runtime/installation.py"] = (
+        ROOT / "console/console_runtime/installation.py").read_bytes()
     if real_schemas:
         payload.update({p.relative_to(ROOT).as_posix(): p.read_bytes()
                         for p in (ROOT / "schema").rglob("*") if p.is_file()})

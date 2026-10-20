@@ -115,15 +115,47 @@ from console_runtime import restart_policy as p
 W = Path(__file__).resolve().parents[2]
 
 @pytest.fixture
-def world(monkeypatch):
+def world(monkeypatch, tmp_path, record_property):
+    from test_launcher_observation_compatibility import publish_tree
+    original_assert_acl = i.windows.assert_acl
+    def fixture_acl(path, **kwargs):
+        value = Path(path).resolve()
+        own = tmp_path.resolve()
+        if not (value.is_relative_to(own) or own.is_relative_to(value)):
+            return original_assert_acl(path, **kwargs)
+    # This is an OS-provider unit model; never alter host ACLs. The original
+    # path traversal, manifest verification and native file read pin still run.
+    monkeypatch.setattr(i.windows, 'assert_acl', fixture_acl)
     observe_api = i.Installation.observe_v2
     lock_api = i.Installation.locked
-    record=enrolled();record['current']['roots'].update(install_root=str(W),resource_root=str(W))
+    control = tmp_path / 'control'
+    selected_root = tmp_path / 'producer'
+    payload = {'python.exe': b'synthetic interpreter, never executed',
+        'pythonw.exe': b'synthetic interpreter, never executed',
+        'console/emh.py': b'# synthetic CLI, never executed\n',
+        'console/console_runtime/gateway_lifecycle.py': b'# synthetic lifecycle, never executed\n',
+        'console/console_runtime/installation.py': Path(i.__file__).read_bytes(),
+        'console/console_runtime/same_selection_recovery.py': Path(r.__file__).read_bytes()}
+    for name, raw in payload.items():
+        member = selected_root / name
+        member.parent.mkdir(parents=True, exist_ok=True)
+        member.write_bytes(raw)
+    artifact = publish_tree(selected_root, 'LC20-restart-entry-producer')
+    record=enrolled()
+    for selection in (record['current'], record['guard']['controller']):
+        selection['artifact'] = artifact.copy()
+        selection['roots'].update(install_root=str(selected_root),resource_root=str(selected_root),
+            data_root=str(tmp_path/'data'),runtime_root=str(tmp_path/'data/console/run'),
+            config_root=str(tmp_path/'data/console/run'))
+    record['guard']['production'] = i.production_binding(record['current'])
+    # This entry unit fixture models the selected module's location as well as
+    # Scheduler/Manager; producer manifest/getter and the file pin remain real.
+    monkeypatch.setattr(r, '__file__', str(selected_root/'console/console_runtime/same_selection_recovery.py'))
     run=record['current']['roots']['runtime_root']
     record['guard']['generation']={'tasks':{'console':{'name':'CONSOLE','identity':'c'*64}},'tunnel_restart':{'runtime_attestation_locator':str(Path(run)/'tunnel-generation.json')}}
-    record['restart_policy']['binding']=p.binding(record,'D:/isolated-b4a')
+    record['restart_policy']['binding']=p.binding(record,control)
     class Manager:
-        root=Path('D:/isolated-b4a')
+        root=control
         depth=0;polls=0;ready=False;changed=False;runtime_missing=False;seal_race=False
         def __init__(self):
             self.record=record;self.on_wait=None
@@ -164,7 +196,9 @@ def world(monkeypatch):
     monkeypatch.setattr(r,'role_identity',role_identity)
     monkeypatch.setattr(r.time,'sleep',sleep)
     def admit(role='console',timeout=60):
-        return r.admit_entry(role,control_root=manager.root,run_root=run,canonical_root=Path(record['current']['roots']['data_root'])/'canonical-main',selected_runtime_root=W,timeout=timeout)
+        return r.admit_entry(role,control_root=manager.root,run_root=run,canonical_root=Path(record['current']['roots']['data_root'])/'canonical-main',selected_runtime_root=selected_root,timeout=timeout)
+    record_property('LC20_restart_fixture_layers', {'real': ['producer files/manifest/application identity', 'producer getter/read pin', 'restart entry implementation'],
+        'modeled': ['selected entry module locator', 'Manager/control reader', 'OS/Task/health', 'ACL provider limited to this tmp_path and its ancestors'], 'Native_acceptance': False})
     return manager,admit
 
 @pytest.mark.parametrize('role',['console','tunnel'])

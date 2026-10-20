@@ -572,3 +572,40 @@ new host V2 by assertion. A newly qualified target artifact is required.
 Turning a LOCAL installation into FULL requires a separately qualified explicit
 operation and its complete material; the new contract provides no hot-switch
 shortcut and never treats pending/UNKNOWN effects as permission.
+
+## Version-bound observation of an existing Gateway launcher
+
+The observer's version is not the version that produced an already-running
+child's command. The producer is the controller bound by `guard.controller`,
+its immutable artifact and the runtime controller identity. It need not be
+the current application artifact. The application selection still supplies
+the complete interpreter/path, roots, selection, incarnation and argument
+payload; none of those checks is replaced by a template match.
+
+For this fixed launcher contract, observation verifies the producer's complete
+artifact closure and application identity, then reads only its fixed member
+`console/console_runtime/installation.py`. The member must be declared in the
+application identity, match its manifest bytes, have no alternate stream and
+remain read-pinned. Only one top-level, static string assignment to
+`CHILD_ENTRY` is accepted. Duplicate/rebound/imported names, expressions,
+missing declarations or invalid encoding refuse. The source bound is 2 MiB
+and the UTF-8 template bound is 16 KiB. Member and manifest identities are
+rechecked before returning the data. Historical code is never imported,
+executed or selected by an input-provided module/expression.
+
+The independently derived producer template is used to compare both the
+stored launch intent and the actual process's full argv. Agreement between
+those two observations alone grants nothing. Task definition/EnginePID,
+controller and child PID/creation/executable/SID, parent relationship,
+listener and legacy runtime identity remain mandatory. A changed control
+preimage or same-revision RAW change during observation cannot return
+`RUNNING`. Missing producer evidence fails closed; application evidence
+cannot stand in for a different controller's evidence.
+
+New launches continue to use the current `CHILD_ENTRY` and its
+`read_lifecycle_record` behavior. Compatibility does not replace that fix,
+rewrite old launch/runtime records, add a writer/intent/schema, authorize a
+restart or turn a source observation into an upgrade permit. The result is
+an observation within its actual window, not a perpetual health guarantee.
+Synthetic process/Task/ACL fixtures and explicit successor templates qualify
+the read predicate only; they are not Native or complete two-hop acceptance.
