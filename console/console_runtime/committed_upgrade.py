@@ -1481,7 +1481,8 @@ def status(manager, card):
     effect = manager.first_write_effect(record) if own_pending(record) else "TERMINAL_OR_REVOKED"
     return {"status": u["stage"], "operation_id": u["operation_id"], "first_write_effect": effect,
             "current_write_mode": record["guard"]["mode"], "mutation_performed": False,
-            "next_action": "upgrade-finalize" if effect == "ATTEMPT_BOUND_PRODUCT_EFFECT" else "upgrade-resume"}
+            "next_action": None if u["stage"] in ("COMPLETE", "REVOKED") else
+                "upgrade-finalize" if effect == "ATTEMPT_BOUND_PRODUCT_EFFECT" else "upgrade-resume"}
 
 
 def resume(manager, card):

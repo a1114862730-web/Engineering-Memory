@@ -215,3 +215,37 @@ UPSTREAM_PROTOCOL_INVALID
 The connector does not add an MCP tool, a Canonical writer, an authentication
 authority, a Project membership source, a tunnel carrier or a brand-specific
 authorization path.
+
+## Version switching and Host-owned connection lifecycle
+
+Selected artifact identity, running service generation, Host launch
+configuration and the connector process serving the current call are separate
+bindings. The installation/controller owns the first two through its existing
+qualified operations. EMH client-config render provides public command/argv for
+the selected private carrier; it does not apply another application's settings
+or reconnect an already-running Host connector.
+
+The Host adapter owns applying its launch configuration and its supported
+connection lifecycle. Use only an actually available Host action, such as its
+documented disconnect/reconnect or disable/enable. An absent Restart control is
+not an automatic refresh facility. Fresh chat, saved configuration, successful
+tools/list or enabled Actor/read identity alone does not prove a new carrier
+process or production write admission. No Gateway restart, process kill,
+credential rotation, Actor switch or alternate transport is implied.
+
+For a version switch, preserve the same instance/profile/Actor and credential
+binding. Bind the selected target and public configuration difference; then
+prove the actual new caller's executable/module/generation by available
+attestation or equivalent bounded process evidence. A missed observation is
+NOT_PROVEN. Runtime and ingress guards remain authoritative for each write.
+A genuine accepted request and its Receipt/Candidate/Canonical/checkpoint
+readback prove that request's effect, not all clients or indefinite health.
+
+Initial onboarding separately establishes its profile and Owner credential
+binding. Neither onboarding nor version switching adds an authority, registry,
+writer, background refresh service or per-record human approval. Actual
+configuration/lifecycle changes still require their applicable effect scope.
+
+A lost response keeps the original input/key and follows the existing Receipt
+result-confirmation contract above. Refreshing a connection does not prove the
+old request had no effect and never supplies permission to replay UNKNOWN.

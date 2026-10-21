@@ -233,3 +233,45 @@ Windows CNG 或任何特定 runtime API，也不请求 EMH RNG API。
 若 Task / Executor Receipt 获批后才发现 meaningful friction，Executor 不得修改历史
 Receipt 或 approved Candidate claim。必须把它合并进 Final Acceptance closeout Receipt，
 或单独提交 `ENGINEERING_USAGE_FRICTION` Receipt；禁止静默遗漏或只保留在聊天。
+
+### Focused observation fields and local validation boundary
+
+`emh_write_contract(section="RECEIPT_FIRST")` exposes the existing
+`observation_binding`, shared with FULL. Its required_for types provide
+`extensions.observation.observed_at`, `target`, and nullable
+`target_revision` before submission. Use the actual observation time and
+target; ingestion time does not replace them. This metadata grants no authority.
+
+`validate-receipt` remains schema normalization, identity and secret preflight.
+Its PASS does not certify live Actor/Project access, current generation/write
+readiness, all Gateway admission conditions, or a durable effect. Existing
+Receipt preparation and the authoritative Gateway retain their responsibilities;
+this documentation adds no validator or submission path.
+
+### Recovery when the unavailable write surface is the recording target
+
+Ordinary engineering recording remains required. When the failed component is
+the recording write surface itself, preserve the original outcome, input/key,
+response classification and temporary evidence/EMH_HANDOFF. Only an already
+precise, still-valid authorization for that same installation/operation can
+allow its bounded repair or formal resume before the unavailable recording
+succeeds. Do not require a successful write through the broken surface as a
+prerequisite to its authorized recovery.
+
+The recovery scope does not release unrelated downstream engineering. Unknown
+control, process, authority or business effects stop their affected branch;
+security refusal is not bypassed. No alternative Canonical writer, new
+permission/state, changed request identity or automatic replay is introduced.
+
+After actual write-surface and caller-generation admission are restored, the
+same executor resolves the original response using the unchanged input/key and
+existing read-only confirmation/persistent proof. PROCESSING, timeout, missing
+result and UNKNOWN do not prove no effect. A submission requires known effect
+classification and its applicable original/precise continuation authority;
+ordinary recording itself does not gain a new per-record approval gate.
+
+Record the original failure/PARTIAL and recovery facts without rewriting prior
+APPROVED history, then complete actual Receipt/Candidate/Canonical/checkpoint
+readback before handoff. Each reviewer records its own deferred ruling. Client
+configuration, actual connection, read identity and real write acceptance remain
+separate evidence, as specified by the Local STDIO Connector contract.

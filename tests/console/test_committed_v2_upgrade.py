@@ -1254,3 +1254,110 @@ def test_normal_real_writer_positive(normal_source_world, branch):
     if folder:
         (Path(folder) / ("NORMAL-" + branch + ".json")).write_text(
             json.dumps(evidence, indent=2), encoding="utf-8")
+
+def _seam_status_tree(root):
+    # Read-only SQLite connections may remove auxiliary WAL/SHM leaves.
+    # Bind every durable control, Task fixture, journal and business file.
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*") if p.is_file()
+            and not p.name.endswith(("-wal", "-shm"))}
+
+
+def _seam_status_evidence(request, manager, before, result=None, error=None):
+    module = Path(u.__file__).resolve()
+    after = _seam_status_tree(manager.root.parent)
+    value = {"test_id": request.node.name,
+             "loaded_module": str(module),
+             "loaded_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
+             "control_root": str(manager.root.resolve()),
+             "injected_state_before_call": before,
+             "after_call": after, "return": result, "exception_code": error,
+             "durable_bytes_unchanged": before == after,
+             "substitutions": "Existing upgrade_ready/world OS, Scheduler, carrier and generation fixtures; actual status/validate/card/first-effect/control/Receipt/Canonical code"}
+    request.node.user_properties.append(("seam_evidence", json.dumps(value)))
+    return after
+
+
+@pytest.mark.parametrize("stage", ["COMPLETE", "REVOKED"])
+def test_seam_S01_S02_terminal_status_has_no_recovery_action(
+        upgrade_ready, monkeypatch, request, stage):
+    manager, _, _, _, _, card = upgrade_ready
+    if stage == "COMPLETE":
+        upgrade_first(upgrade_ready)
+        assert u.finalize(manager, card)["status"] == "UPGRADE_FINALIZED"
+    else:
+        # Revocation is legal while the operation is active. Blocking an
+        # already COMPLETE operation preserves its historical terminal stage.
+        manager.block_writes()  # Explicit test injection, before observation.
+    assert manager.read()["upgrade"]["stage"] == stage
+    before = _seam_status_tree(manager.root.parent)
+    def forbidden(*args, **kwargs):
+        raise RuntimeError("STATUS_MUST_NOT_MUTATE")
+    monkeypatch.setattr(manager, "save", forbidden)
+    for name in ("start", "enable", "register"):
+        monkeypatch.setattr(manager.scheduler, name, forbidden, raising=False)
+    result = u.status(manager, card)
+    after = _seam_status_evidence(request, manager, before, result)
+    assert after == before
+    assert result["status"] == stage
+    assert result["operation_id"] == u.operation(card)
+    assert result["first_write_effect"] == "TERMINAL_OR_REVOKED"
+    assert result["mutation_performed"] is False
+    assert result["next_action"] is None
+
+
+@pytest.mark.parametrize("stage", ["READ_READY", "ADMISSION_OPEN", "ATTEMPT_BOUND"])
+def test_seam_S03_nonterminal_status_keeps_existing_action(
+        upgrade_ready, request, stage):
+    manager, _, _, _, _, card = upgrade_ready
+    if stage == "ADMISSION_OPEN":
+        u.admit(manager, card)
+    elif stage == "ATTEMPT_BOUND":
+        upgrade_first(upgrade_ready)
+    before = _seam_status_tree(manager.root.parent)
+    result = u.status(manager, card)
+    after = _seam_status_evidence(request, manager, before, result)
+    assert before == after and result["mutation_performed"] is False
+    assert result["status"] == stage
+    assert result["next_action"] == (
+        "upgrade-finalize" if stage == "ATTEMPT_BOUND" else "upgrade-resume")
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+def test_seam_S03_normal_reservation_and_diagnostic_are_preserved(
+        normal_source_world, request, reserved):
+    world, _, card, _ = normal_source_world
+    manager = world[0]
+    if reserved:
+        u.reserve(manager, card)
+    before = _seam_status_tree(manager.root.parent)
+    result = u.status(manager, card)
+    after = _seam_status_evidence(request, manager, before, result)
+    assert before == after and result["mutation_performed"] is False
+    assert result["next_action"] == (
+        "upgrade-resume" if reserved else "INDEPENDENT_EFFECT_RECONCILIATION")
+    assert result["status"] == ("SOURCE_RETIREMENT_RESERVED" if reserved else "BLOCKED")
+
+
+@pytest.mark.parametrize("corruption", ["wrong_card", "missing_completion"])
+def test_seam_S03_terminal_action_does_not_hide_invalid_identity(
+        upgrade_ready, request, corruption):
+    from test_installation_consistency import plant
+    manager, _, _, _, _, card = upgrade_ready
+    upgrade_first(upgrade_ready)
+    u.finalize(manager, card)
+    if corruption == "wrong_card":
+        card = copy.deepcopy(card)
+        card["nonce"] = "e" * 32
+        expected = "UPGRADE_OPERATION_NOT_FOUND"
+    else:
+        image = manager.read()
+        image["upgrade"]["completion"] = None
+        plant(manager, image)  # Explicit corrupt input image, never a product effect.
+        expected = "UPGRADE_COMPLETION_INVALID"
+    before = _seam_status_tree(manager.root.parent)
+    with pytest.raises(i.InstallationError) as error:
+        u.status(manager, card)
+    after = _seam_status_evidence(request, manager, before, error=error.value.code)
+    assert error.value.code == expected
+    assert after == before

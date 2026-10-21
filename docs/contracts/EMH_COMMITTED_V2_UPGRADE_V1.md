@@ -609,3 +609,24 @@ restart or turn a source observation into an upgrade permit. The result is
 an observation within its actual window, not a perpetual health guarantee.
 Synthetic process/Task/ACL fixtures and explicit successor templates qualify
 the read predicate only; they are not Native or complete two-hop acceptance.
+
+## Read-only upgrade-status action hints
+
+After the existing card, operation and control validation, a legal COMPLETE or
+REVOKED record returns next_action=null. Its operation_id, current_write_mode,
+first_write_effect and mutation_performed=false remain descriptive evidence.
+A null action neither establishes current runtime health nor restores authority;
+use the bounded verify observation for its existing, separate responsibility.
+Invalid card/operation/completion evidence continues to fail its original check,
+before a terminal hint can be returned.
+
+Valid nonterminal mappings remain: SOURCE_RETIREMENT_RESERVED suggests the
+existing same-operation upgrade-resume; ATTEMPT_BOUND_PRODUCT_EFFECT suggests
+upgrade-finalize; other supported active stages retain their existing resume
+hint. Missing/replaced NORMAL reservation identity still returns
+INDEPENDENT_EFFECT_RECONCILIATION. A hint is never an execution permit.
+
+An explicit, still-authorized recovery from a stopped completed installation
+remains subject to the existing resume implementation and fresh preconditions.
+Status does not start roles, modify Tasks/control, retry business or create such
+permission. No state, transition, writer or recovery support domain is added.

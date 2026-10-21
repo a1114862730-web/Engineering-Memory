@@ -425,3 +425,170 @@ def test_fresh_mcp_only_agent_discovers_valid_receipt_without_chat(
                             "read_section_when_needed"] == "GIT"
 
     anyio.run(run)
+
+def _seam_contract_module_identity():
+    from pathlib import Path
+    import hashlib
+    from console_runtime import write_frontdoor_contract as module
+    path = Path(module.__file__).resolve()
+    return {"module": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def test_seam_O01_focused_observation_contract_is_really_discoverable(request):
+    full = build_write_frontdoor_contract("FULL")
+    focused = build_write_frontdoor_contract("RECEIPT_FIRST")
+    evidence = {"test_id": "O01", "loaded": _seam_contract_module_identity(),
+                "advertised_detail": full["observation_binding"]["detail_section"],
+                "focused_has_binding": "observation_binding" in focused}
+    request.node.user_properties.append(("seam_evidence", json.dumps(evidence)))
+    assert full["observation_binding"]["detail_section"] == "RECEIPT_FIRST"
+    assert focused["observation_binding"] == full["observation_binding"]
+    binding = focused["observation_binding"]
+    assert set(binding["extension"]) == {"observed_at", "target", "target_revision"}
+    assert binding["extension"]["target_revision"]["type"] == "string_or_null"
+    assert set(binding["required_for"]) == {
+        "RUNTIME_ACCEPTANCE", "INCIDENT_HISTORY", "ENGINEERING_USAGE_FRICTION",
+        "VERIFICATION", "SELF_USAGE_TEST"}
+    assert binding["authority_elevation"] is False
+
+
+def test_seam_O02_actual_focused_wire_keeps_required_binding_and_budget(
+        gateway_world, request):
+    from console_runtime import mcp_server as server
+    mcp, _gateway = build_mcp_server(
+        canonical_root_dir=str(gateway_world["canonical"]),
+        run_dir_path=str(gateway_world["run_dir"]),
+        readmodel_dir_path=str(gateway_world["readmodel_dir"]),
+        delegation_mode="CONFIRM_ON_HIGH_IMPACT", host="127.0.0.1", port=8790)
+    app = mcp.streamable_http_app()
+
+    async def observe():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://127.0.0.1:8790") as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp", http_client=http) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        call = await session.call_tool(
+                            "emh_write_contract", {"section": "RECEIPT_FIRST"})
+                        body = call.structuredContent
+                        sizes = {
+                            "actual_call_tool_result_chars":
+                                server.measure_actual_mcp_call_tool_result_chars(call),
+                            "single_copy_chars":
+                                server.measure_actual_mcp_call_tool_result_chars(
+                                    server._single_copy_call_tool_result(body))}
+                        request.node.user_properties.append(("seam_evidence", json.dumps({
+                            "test_id": "O02", "loaded": _seam_contract_module_identity(),
+                            "transport": "real MCP ClientSession over in-memory ASGI; no socket bind",
+                            **sizes, "status": body["status"],
+                            "focused_has_binding": "observation_binding" in body["result"]})))
+                        assert call.isError is False and body["status"] == "OK"
+                        assert sizes["actual_call_tool_result_chars"] <= 32768
+                        assert sizes["single_copy_chars"] <= server._WRITE_CONTRACT_WIRE_LIMITS["RECEIPT_FIRST"]
+                        assert body["result"]["observation_binding"] == \
+                            build_write_frontdoor_contract("FULL")["observation_binding"]
+    anyio.run(observe)
+
+import pytest
+
+def _r1_actual_contract_for_actor(actor):
+    from console_runtime import mcp_server as server
+    from console_runtime.actor_registry import normalize_actor_id
+    from console_runtime.orchestrator import OrchestratorGateway
+    if actor is not None:
+        assert normalize_actor_id(actor) == actor
+    body = server._stamp_transport_actor(
+        OrchestratorGateway.write_contract(None, "RECEIPT_FIRST"), actor)
+    result = server._bounded_write_contract_result(
+        body, "RECEIPT_FIRST", server._WRITE_CONTRACT_WIRE_LIMITS["RECEIPT_FIRST"],
+        server._write_contract_wire_gap)
+    size = server.measure_actual_mcp_call_tool_result_chars(
+        server._single_copy_call_tool_result(body))
+    return body, result, size
+
+
+@pytest.mark.parametrize("actor", [
+    None, "CODEX", "DEEPSEEK", "WEB_CHATGPT", "AA",
+    "A" * 15, "A" * 16, "A" * 64])
+def test_r1_legal_actor_boundaries_keep_normal_focused_contract(actor, request):
+    from console_runtime import mcp_server as server
+    body, result, size = _r1_actual_contract_for_actor(actor)
+    actual = result.structuredContent
+    request.node.user_properties.append(("r1_evidence", json.dumps({
+        "test": "R1_BOUNDARY", "actor": actor,
+        "actor_length": None if actor is None else len(actor),
+        "loaded": _seam_contract_module_identity(), "single_copy_chars": size,
+        "returned_status": actual["status"],
+        "observation_present": "observation_binding" in actual["result"],
+        "authentication": "Accepted transport label model only; no registration/credential"})))
+    assert actual["status"] == "OK"
+    assert actual["actor"]["actor_id"] == actor  # Never truncate identity to fit.
+    assert size <= 8192
+    assert server.measure_actual_mcp_call_tool_result_chars(result) <= 32768
+    assert actual["result"]["observation_binding"] == \
+        build_write_frontdoor_contract("FULL")["observation_binding"]
+    normalize_receipt(actual["result"]["receipt_first"]["request_shape"]["receipt"])
+
+
+def test_r1_entire_legal_actor_length_domain_preserves_required_contract(request):
+    rows = []
+    for length in range(2, 65):
+        body, result, size = _r1_actual_contract_for_actor("A" * length)
+        rows.append({"length": length, "single_copy_chars": size,
+                     "status": result.structuredContent["status"]})
+    request.node.user_properties.append(("r1_evidence", json.dumps({
+        "test": "R1_FULL_DOMAIN", "loaded": _seam_contract_module_identity(),
+        "rows": rows, "range": "2..64 inclusive"})))
+    assert all(row["status"] == "OK" and row["single_copy_chars"] <= 8192
+               for row in rows)
+
+
+def test_r1_maximum_legal_actor_has_real_mcp_contract_not_small_fallback(
+        gateway_world, monkeypatch, request):
+    from console_runtime import mcp_server as server
+    actor = "A" * 64
+    # Model only the legitimate label after transport authentication. Delegate
+    # to the original actor stamp; builder, bound/fallback and MCP stay real.
+    stamp = server._stamp_transport_actor
+    def accepted_label(body, original_actor):
+        return stamp(body, actor if body.get("result", {}).get(
+            "selected_section") == "RECEIPT_FIRST" else original_actor)
+    monkeypatch.setattr(server, "_stamp_transport_actor", accepted_label)
+    mcp, _gateway = build_mcp_server(
+        canonical_root_dir=str(gateway_world["canonical"]),
+        run_dir_path=str(gateway_world["run_dir"]),
+        readmodel_dir_path=str(gateway_world["readmodel_dir"]),
+        delegation_mode="CONFIRM_ON_HIGH_IMPACT", host="127.0.0.1", port=8790)
+    app = mcp.streamable_http_app()
+
+    async def observe():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://127.0.0.1:8790") as http:
+                async with streamable_http_client(
+                        "http://127.0.0.1:8790/mcp", http_client=http) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        result = await session.call_tool(
+                            "emh_write_contract", {"section": "RECEIPT_FIRST"})
+                        body = result.structuredContent
+                        single = server.measure_actual_mcp_call_tool_result_chars(
+                            server._single_copy_call_tool_result(body))
+                        wire = server.measure_actual_mcp_call_tool_result_chars(result)
+                        request.node.user_properties.append(("r1_evidence", json.dumps({
+                            "test": "R1_REAL_MAX_ACTOR", "actor": actor,
+                            "loaded": _seam_contract_module_identity(),
+                            "returned_status": body["status"],
+                            "returned_reason": body.get("reason_code"),
+                            "single_copy_chars": single, "actual_wire_chars": wire,
+                            "observation_present": "observation_binding" in body["result"],
+                            "transport": "Real MCP ClientSession/in-memory ASGI; no socket bind",
+                            "authentication": "Accepted label modeled; credentials not issued/tested"})))
+                        assert result.isError is False and body["status"] == "OK"
+                        assert body["actor"]["actor_id"] == actor
+                        assert body["result"]["observation_binding"] == \
+                            build_write_frontdoor_contract("FULL")["observation_binding"]
+                        assert single <= 8192 and wire <= 32768
+    anyio.run(observe)

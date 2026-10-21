@@ -1249,10 +1249,42 @@ def build_write_frontdoor_contract(section="INDEX"):
     if section == "RECEIPT_FIRST":
         receipt_first = dict(full["receipt_first"])
         receipt_first["receipt_semantics"] = _compact_receipt_semantics()
+        example = dict(receipt_first["request_shape"]["receipt"])
+        example.update(project_id="project:x", goal_id=None, task_id="TASK", actor="CODEX",
+                       outcome={"result": "PASS", "resulting_state": {}},
+                       facts=[{"fact": "Example."}], friction=[],
+                       next_actions=[], constraints=[])
+        receipt_first["request_shape"] = {"receipt": example}
+        receipt_first["identity_separation"] = {
+            **receipt_first["identity_separation"],
+            "transport_actor": "credential-authenticated Actor",
+            "executor_actor": "receipt.actor/actor_role provenance",
+        }
+        # Keep every field and machine rule while fitting the focused budget.
+        # FULL retains its detailed prose; the same observation binding is used.
+        receipt_first["result_meaning"] = {
+            "REVIEW_REQUIRED": "MANUAL/high-impact review; no Canonical effect.",
+            "ACCEPTED": "EMH_MACHINE_CONTRACT commit or approved idempotent fact.",
+            "CONFLICT": "Baseline/Git/identity conflict; do not overwrite.",
+            "REJECTED": "Contract/project/sensitivity/policy/prepare refusal.",
+            "RETRYABLE_ERROR": "Transport friction; no ingestion terminal state.",
+        }
+        receipt_first["receipt_semantics"]["rules"].update({
+            "incident": "INCIDENT_HISTORY/ENGINEERING_USAGE_FRICTION -> INCIDENT -> MEMORY/EVENT -> INCIDENT/HISTORY.",
+            "runtime_observation": "RUNTIME_ACCEPTANCE/SELF_USAGE_TEST/VERIFICATION -> RUNTIME_OBSERVATION -> MEMORY/FACT.",
+            "historical_current_context": "Recency is not currentness; CONDITIONAL needs structured current-state evidence and lifecycle judgment.",
+            "failure_compatibility": "Mapped non-closeout FAILED/BLOCKED/EVIDENCE_GAP -> INCIDENT; unknown types keep neutral fallback.",
+        })
+        # Keep room for every legal Actor identifier in the actual envelope.
+        # Only focused descriptive text/example values change, never identity.
+        routes = {name: dict(route) for name, route in full["intent_routes"].items()}
+        routes["record_engineering_result_or_friction"]["reason"] = (
+            "Receipt-first; machine-contract promotion.")
         return {
             **metadata,
-            "intent_routes": full["intent_routes"],
+            "intent_routes": routes,
             "receipt_first": receipt_first,
+            "observation_binding": full["observation_binding"],
         }
     if section == "RECEIPT_PRODUCER":
         return {
