@@ -17,6 +17,13 @@ Read 原则：
   winner；SUPERSEDED 以 canonical Relation SUPERSEDES 与实体 status 为准）。
 """
 import json
+import re
+from datetime import datetime, timezone
+
+from runtime.fts5_discovery import (
+    FTS_HEALTH_EMPTY, FTS_HEALTH_LAGGING, FTS_HEALTH_REBUILD_REQUIRED,
+    FTS_HEALTH_UNAVAILABLE,
+)
 
 from .contracts import (
     CONTEXT_PACK_CONTRACT_VERSION,
@@ -27,12 +34,19 @@ from .contracts import (
     MAX_RECALL_QUERY_CHARS,
     RECALL_CONTRACT_VERSION,
     RECALL_INTENTS,
+    RECEIPT_SEMANTIC_PROFILES,
     LEGACY_RECEIPT_SEMANTIC_OVERRIDES,
     receipt_semantic_profile,
     receipt_type_from_claim,
 )
 from .candidate_store import now_iso
 from .canonical import CanonicalSession
+from .epistemic import (
+    EpistemicIndex,
+    causal_gap_required_checks,
+    compact_epistemic_for_wire,
+    summarize_epistemic_assessments,
+)
 from .projects import ProjectResolutionError, detect_project_from_query
 
 # MEMORY 生命周期位（default 排除）
@@ -59,6 +73,8 @@ _WHY_CAUSAL_RELATION_TYPES = frozenset({
 })
 
 _WHY_MIN_RESERVED_CHARS = 512
+FILTERED_HISTORY_NOTICE = (
+    "Filtered history only. Follow replacements. Check current project and visible global rules.")
 _WHY_MAX_RESERVED_CHARS = 2048
 
 GENERAL_RECALL_MAX_SERIALIZED_CHARS = 65536
@@ -67,8 +83,321 @@ _EXCLUDED_REFERENCE_LIMIT = 32
 _PRIMARY_LOCATOR_LIMIT = 128
 
 
+# INCIDENT discovery tests short literal substrings independently. Bounding the
+# batch limits SQLite MATCH operations even at the maximum request length.
+_MAX_INCIDENT_FRAGMENTS = 12
+_QUERY_SOURCE_ORDER = {
+    "user_query": 0,
+    "query_fragment": 1,
+    "superseding_successor": 2,
+    "experience_hint": 3,
+    "project_alias": 4,
+}
+_EVERYDAY_STOPWORDS = frozenset({
+    "a", "about", "above", "after", "again", "against", "all", "am", "an",
+    "and", "any", "are", "as", "at", "be", "because", "been", "before",
+    "being", "below", "between", "both", "but", "by", "can", "could", "did",
+    "do", "does", "doing", "down", "during", "each", "few", "for", "from",
+    "further", "had", "happen", "happened", "happening", "happens", "has",
+    "have", "having", "he", "her", "here", "hers", "him", "his", "how", "i",
+    "if", "in", "into", "is", "it", "its", "just", "may", "me", "might",
+    "more", "most", "must", "my", "no", "nor", "not", "now", "of", "off",
+    "on", "once", "only", "or", "other", "our", "ours", "out", "over", "own",
+    "same", "shall", "she", "should", "so", "some", "such", "than", "that",
+    "the", "their", "theirs", "them", "then", "there", "these", "they",
+    "this", "those", "through", "to", "too", "under", "until", "up", "us",
+    "very", "was", "we", "were", "what", "when", "where", "which", "while",
+    "who", "whom", "whose", "why", "will", "with", "would", "you", "your",
+    "yours",
+})
+_UPGRADE_TIMEOUT = "UPGRADE_READINESS_TIMEOUT"
+
+
+def _upgrade_timeout_query(query):
+    # Tool and drive names describe the setting. Keep version/operation
+    # identifiers intact so a specific request cannot match another release.
+    query = re.sub(r"(?<![a-z0-9_-])(?:powershell|pwsh|ps|[a-z](?=\s*盘))(?![a-z0-9_-])",
+                   " ", query, flags=re.I)
+    upgrade = "升级" in query or (
+        re.search(r"换(?:了|上)?新(?:包|版本|制品)", query)
+        and re.search(r"网关|隧道|控制台", query))
+    if (not upgrade or "超时" not in query
+            or re.search(r"外层|脚本|下载|打印机|[a-zA-Z]|(?:没|未|不|无|零|0|避免|防止)"
+                         r"(?:有|再|发生|出现|遇到|任何|是|曾|过|次|了|\s)*超时"
+                         r"|超时(?:次数)?[为是：: ]*[零0]|升级成功", query)):
+        return False
+    # An explicit but negated or unparsed exit code is not an absent code.
+    for match in re.finditer(r"退出码|退出(?=\s*[为是：:\-0-9零一二三四五六七八九十])", query):
+        value = re.match(r"[为是：:\s]*([0-9零一二三四五六七八九十]+)", query[match.end():])
+        if not value or value[1] not in ("2", "二"):
+            return False
+    return True
+
+
+def reported_upgrade_timeout(claim):
+    """Read a failed apply from the receipt header, never from a plan or quoted log."""
+    if not isinstance(claim, str) or not claim.startswith("ENGINEERING_FACT_RECEIPT_V1\n"):
+        return None
+    fields = {}
+    for line in claim.partition("\nfacts:\n")[0].splitlines()[1:]:
+        key, sep, value = line.partition("=")
+        if not sep or key in fields:
+            return None
+        fields[key] = value
+    if fields.get("outcome") not in ("FAILED", "PARTIAL", "BLOCKED"):
+        return None
+    try:
+        # Reject ambiguous duplicate fields rather than trusting the last one.
+        def unique(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("duplicate state field")
+            return obj
+        state = json.loads(fields.get("resulting_state", ""), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        return None
+    if (not isinstance(state, dict) or state.get("reason_code") != _UPGRADE_TIMEOUT
+            or state.get("stage") == "COMPLETE"
+            or type(state.get("actual_apply_exit")) is not int or state["actual_apply_exit"] != 2):
+        return None
+    observed = {"reason_code": _UPGRADE_TIMEOUT, "actual_apply_exit": 2}
+    if state.get("stage") == "READ_READY":
+        observed["stage"] = "READ_READY"
+    for role in ("console", "gateway", "tunnel", "local_cli"):
+        if state.get(role) in ("MATCH", "RUNNING", "READY", "NOT_READY"):
+            observed[role] = state[role]
+    if (state.get("only_generation_blocker") == "TUNNEL_GENERATION_NOT_READY"
+            and observed.get("tunnel") == "NOT_READY"
+            and all(observed.get(role) in ("MATCH", "RUNNING", "READY")
+                    for role in ("console", "gateway", "local_cli"))):
+        observed["only_generation_blocker"] = "TUNNEL_GENERATION_NOT_READY"
+    return observed
+
+
+def _history_concepts(query):
+    """Bounded bilingual discovery for write histories, never a WHY premise."""
+    if (not re.search(r"记账|入账|回执|那笔记录|第一笔", query)
+            or re.search(r"升级|失败|超时|没|未|不(?!同)|[A-Za-z0-9]", query)):
+        return ()
+    groups = []
+    if (re.search(r"独立|另(?:一|个)|不同|换个|第二个", query)
+            and re.search(r"读回|回读|查到|查询|确认|核对", query)):
+        groups.append(("independent readback", "independent query", "independent read-back"))
+    if re.search(r"重启|重新启动|重新开机", query):
+        if groups or re.search(r"记账|入账|回执", query):
+            groups.append(("restart", "reboot"))
+    if not groups:
+        return ()
+    groups.append(("submission", "receipt", "write", "commit"))
+    return groups
+
+
+def _matches_history_fact(claim, groups):
+    """Require all concepts in a single Gateway fact, never in metadata."""
+    if not isinstance(claim, str) or not claim.startswith("ENGINEERING_FACT_RECEIPT_V1\n"):
+        return False
+    _, _, facts = claim.partition("\nfacts:\n")
+    for line in facts.splitlines():
+        if not line.startswith("- "):
+            break
+        try:
+            item = json.loads(line[2:])
+        except ValueError:
+            continue
+        fact = item.get("fact") if isinstance(item, dict) else None
+        if isinstance(fact, str) and all(
+                any(re.search(r"\b" + re.escape(term) + r"s?\b", fact, re.I)
+                    for term in group) for group in groups):
+            return True
+    return False
+
+
+_DISCOVERY_WARNINGS = {
+    state: "RECALL_DISCOVERY_" + state + ": historical search may be incomplete."
+    for state in (FTS_HEALTH_EMPTY, FTS_HEALTH_LAGGING, FTS_HEALTH_REBUILD_REQUIRED,
+                  FTS_HEALTH_UNAVAILABLE)
+}
+
+
+def discovery_warnings(body):
+    """Only fixed discovery diagnostics may survive response-size reduction."""
+    warnings = body.get("warnings")
+    if not isinstance(warnings, list):
+        return []
+    return [warning for warning in _DISCOVERY_WARNINGS.values() if warning in warnings]
+
+
+def _incident_query_fragments(query):
+    fragments = []
+    for run in re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]+", query):
+        # Five consecutive characters give more context than one trigram.
+        fragments.extend(run[start:start + 5] for start in range(len(run) - 4))
+    for run in re.finditer(r"[A-Za-z0-9_-]+(?:[ \t]+[A-Za-z0-9_-]+)+", query):
+        words = list(re.finditer(r"[A-Za-z0-9_-]+", run.group()))
+        for first, second in zip(words, words[1:]):
+            pair = run.group()[first.start():second.end()]
+            if len(pair) >= 7:
+                fragments.append(pair)
+    unique = list(dict.fromkeys(part for part in fragments if part != query))
+    if len(unique) <= _MAX_INCIDENT_FRAGMENTS:
+        return unique
+    # Sample the whole question, including its end, with deterministic spacing.
+    return [unique[i * (len(unique) - 1) // (_MAX_INCIDENT_FRAGMENTS - 1)]
+            for i in range(_MAX_INCIDENT_FRAGMENTS)]
+
+
+def _everyday_query_fragments(query):
+    """Extract content-bearing phrase fragments for zero-literal-hit everyday recall.
+
+    Filters out pure stopword/interrogative pairs (e.g. 'what happened') and ranks
+    two-content-word phrases strictly ahead of single-content-word pairs.
+    """
+    scored = []
+    seen = set()
+    order = 0
+    for run in re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]+", query):
+        for start in range(len(run) - 4):
+            part = run[start:start + 5]
+            if part != query and part not in seen:
+                seen.add(part)
+                scored.append(((-2, -len(part), order), part))
+                order += 1
+    for run in re.finditer(r"[A-Za-z0-9_-]+(?:[ \t]+[A-Za-z0-9_-]+)+", query):
+        words = list(re.finditer(r"[A-Za-z0-9_-]+", run.group()))
+        for first, second in zip(words, words[1:]):
+            pair = run.group()[first.start():second.end()]
+            if len(pair) < 7 or pair == query or pair in seen:
+                continue
+            w1 = first.group().casefold()
+            w2 = second.group().casefold()
+            content_words = int(w1 not in _EVERYDAY_STOPWORDS) + int(w2 not in _EVERYDAY_STOPWORDS)
+            if content_words == 0:
+                continue
+            seen.add(pair)
+            scored.append(((-content_words, -len(pair), order), pair))
+            order += 1
+    scored.sort(key=lambda item: item[0])
+    return [(part, (rank[0], rank[1])) for rank, part in scored[:_MAX_INCIDENT_FRAGMENTS]]
+
+
 class RecallError(ValueError):
     """recall 请求非法（intent 未知 / budget 非法 / project 无法解析）。"""
+
+
+def _observation_instant(value):
+    """UTC whole second and exact fractional part, including sub-microseconds."""
+    if not isinstance(value, str) or len(value) > 1024:
+        return None
+    match = re.fullmatch(
+        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?"
+        r"(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", value, re.ASCII)
+    if match is None:
+        return None
+    second, fraction, zone = match.groups()
+    try:
+        instant = datetime.fromisoformat(second + zone.replace("Z", "+00:00"))
+        return instant.astimezone(timezone.utc), (fraction or "").rstrip("0")
+    except (ValueError, OverflowError):
+        return None
+
+
+def _validate_history_filter(value):
+    if (not isinstance(value, dict) or not value
+            or set(value) - {"receipt_types", "target", "after", "before", "time_basis"}):
+        raise RecallError("Invalid history_filter fields")
+    if "time_basis" in value and (
+            value["time_basis"] not in ("observed", "created")
+            or not ("after" in value or "before" in value)):
+        raise RecallError("history_filter.time_basis requires observed or created and a time bound")
+    if "receipt_types" in value:
+        types = value["receipt_types"]
+        allowed = set(RECEIPT_SEMANTIC_PROFILES) | {"UNKNOWN"}
+        if (not isinstance(types, list) or not 1 <= len(types) <= len(allowed)
+                or any(not isinstance(t, str) or t not in allowed for t in types)
+                or len(set(types)) != len(types)):
+            raise RecallError("Invalid history_filter.receipt_types")
+    if "target" in value:
+        target = value["target"]
+        if (not isinstance(target, str) or not target or target != target.strip()
+                or len(target) > 1024 or any(ord(c) < 32 or ord(c) == 127 for c in target)):
+            raise RecallError("Invalid history_filter.target")
+    bounds = {}
+    for field in ("after", "before"):
+        if field in value:
+            bounds[field] = _observation_instant(value[field])
+            if bounds[field] is None:
+                raise RecallError("history_filter.%s requires RFC3339 with timezone" % field)
+    if len(bounds) == 2 and bounds["after"] >= bounds["before"]:
+        raise RecallError("history_filter.after must precede before")
+    return dict(value)
+
+
+def _history_header(entity):
+    lines = iter((entity.get("claim") or "").split("\n"))
+    fields = {}
+    if next(lines, "").rstrip("\r") == "ENGINEERING_FACT_RECEIPT_V1":
+        for line in lines:
+            key, sep, value = line.rstrip("\r").partition("=")
+            if not sep or not re.fullmatch(r"[a-z_0-9]+", key):
+                # End of header. Never parse narrative sections.
+                break
+            if key in fields:
+                fields = None
+                break
+            fields[key] = value
+    return fields
+
+
+def _history_ids(canon, scope_rooms, filters):
+    """Qualify canonical headers before ranking. Never infer time from ingestion."""
+    after = _observation_instant(filters.get("after"))
+    before = _observation_instant(filters.get("before"))
+    ids = set()
+    for entity in canon.entities_by_type("MEMORY"):
+        if (entity.get("room_id") not in scope_rooms
+                or entity.get("sensitivity_class") not in ("PUBLIC", "INTERNAL")):
+            continue
+        fields = _history_header(entity)
+        if fields is None:
+            continue
+        kind = LEGACY_RECEIPT_SEMANTIC_OVERRIDES.get(
+            entity["memory_id"], fields.get("receipt_type"))
+        if kind not in RECEIPT_SEMANTIC_PROFILES:
+            kind = "UNKNOWN"
+        if "receipt_types" in filters and kind not in filters["receipt_types"]:
+            continue
+        if "target" in filters and fields.get("observation_target") != filters["target"]:
+            continue
+        if after or before:
+            timestamp = (entity.get("created_at") if filters.get("time_basis") == "created"
+                         else fields.get("observation_observed_at"))
+            instant = _observation_instant(timestamp)
+            if (instant is None or (after and instant < after)
+                    or (before and instant >= before)):
+                continue
+        ids.add(entity["memory_id"])
+    return frozenset(ids)
+
+
+def _recall_assessment(index, entity, eligible_ids):
+    assessment = index.assess_entity(entity)
+    if eligible_ids is None:
+        return assessment
+    # Keep conflict status and required checks. Suppress identifiers in both
+    # compact assessments and check text when a counterpart cannot be shown.
+    conflicts = assessment["conflicts"]
+    for key, field, reason in (
+            ("contradictions", "counterpart_entity_id", "ACTIVE_CONTRADICTS_RELATION"),
+            ("superseded_by", "successor_entity_id", "ACTIVE_SUPERSEDES_RELATION"),
+            ("invalidated_by", "source_entity_id", "ACTIVE_INVALIDATES_RELATION")):
+        refs = conflicts[key]
+        visible = [ref for ref in refs if ref[field] in eligible_ids]
+        if len(visible) != len(refs):
+            conflicts[key] = visible
+            for check in assessment["required_checks"]:
+                if check["reason_code"] == reason:
+                    check["what_to_check"] = "Review linked evidence outside this history view."
+    return assessment
 
 
 def validate_recall_request(request):
@@ -100,7 +429,13 @@ def validate_recall_request(request):
     if closed_room_ids and not (
             include_history or intent in DEEP_HISTORY_INTENTS):
         raise RecallError("CLOSED Room detail 仅允许显式历史深挖 intent")
+    filtered = {}
+    if request.get("history_filter") is not None:
+        if intent != "WHY" or request.get("include_history") is not True:
+            raise RecallError("history_filter requires WHY with include_history=true")
+        filtered["history_filter"] = _validate_history_filter(request["history_filter"])
     return {
+        **filtered,
         "query": query.strip(),
         "project_id": request.get("project_id"),
         "intent": intent,
@@ -149,9 +484,27 @@ class RecallEngine:
                                           project["project_id"]),
             }
             superseded_ids = self._superseded_ids(canon)
-            l1 = self._l1_bootstrap(
-                canon, project["project_id"], scope_rooms, superseded_ids)
+            epistemic_index = EpistemicIndex.from_canonical(
+                canon, allowed_rooms=scope_rooms)
+            if "history_filter" in req:
+                req["eligible_ids"] = _history_ids(canon, scope_rooms, req["history_filter"])
+                pack["scope"]["history_filter_applied"] = True
+                filters = req["history_filter"]
+                if "after" in filters or "before" in filters:
+                    pack["scope"]["history_time_basis"] = filters.get("time_basis", "observed")
+                l1 = {"decisions": [], "constraints": [], "hard_invariants": []}
+            else:
+                l1 = self._l1_bootstrap(
+                    canon, project["project_id"], scope_rooms, superseded_ids)
             l2 = self._l2_relevant(canon, req, scope_rooms)
+            if req["intent"] == "INCIDENT" and _upgrade_timeout_query(req["query"]):
+                pack["suggested_intent"] = "HISTORY"
+            index_state = l2.get("index_state")
+            health = index_state.get("health") if isinstance(index_state, dict) else None
+            if health in _DISCOVERY_WARNINGS:
+                pack["warnings"] = [_DISCOVERY_WARNINGS[health]]
+                if req["intent"] == "INCIDENT" or "history_filter" in req:
+                    pack.update(status="EVIDENCE_GAP", reason_code="RECALL_DISCOVERY_" + health)
             l3 = self._l3_history(
                 canon, scope_rooms, l1, l2, superseded_ids) if deep else None
             why_reserved = self._why_reserved_chars(req)
@@ -160,6 +513,7 @@ class RecallEngine:
                 canon, req, project, scope_rooms, l1, l2, l3,
                 superseded_ids, content_budget=content_budget,
                 why_reserved=why_reserved))
+            self._attach_epistemic(canon, epistemic_index, pack, req.get("eligible_ids"))
             if req["intent"] == "CURRENT_CONTEXT" and not deep:
                 self._compact_current_context_pack(pack)
             if req["intent"] == "PROVENANCE":
@@ -171,7 +525,11 @@ class RecallEngine:
                 explanation_budget = max(
                     why_reserved, req["budget"] - self._context_chars(pack))
                 pack["explanation"] = self._why_evidence_chain(
-                    canon, scope_rooms, pack, budget=explanation_budget)
+                    canon, scope_rooms, pack, budget=explanation_budget,
+                    epistemic_index=epistemic_index,
+                    **({"eligible_ids": req["eligible_ids"]} if "eligible_ids" in req else {}))
+                if "history_filter" in req:
+                    pack["explanation"].setdefault("warnings", []).append(FILTERED_HISTORY_NOTICE)
             pack["context_chars"] = self._context_chars(pack)
             pack["budget_report"]["context_chars"] = pack["context_chars"]
             pack["budget_report"]["overflow"] = bool(
@@ -202,7 +560,7 @@ class RecallEngine:
             key: item.get(key) for key in (
                 "entity_id", "entity_type", "status", "room_id",
                 "memory_type", "freshness_status", "authority_scope",
-                "recall_semantic", "temporal",
+                "recall_semantic", "temporal", "epistemic",
             ) if key in item
         }
         if item.get("entity_type") == "MEMORY":
@@ -215,6 +573,28 @@ class RecallEngine:
             compact["title"] = self._bounded_text(item.get("title"), 160)
             compact["severity"] = item.get("severity")
         return compact
+
+    def _attach_epistemic(self, canon, epistemic_index, pack, eligible_ids=None):
+        included = pack.get("included") or {}
+        assessments = []
+        distinct_checks = {}
+        for bucket in ("memories", "decisions", "incidents", "constraints"):
+            for item in included.get(bucket) or ():
+                eid = item.get("entity_id")
+                entity = canon.get_entity(eid) if eid else None
+                if not isinstance(entity, dict):
+                    continue
+                assessment = _recall_assessment(epistemic_index, entity, eligible_ids)
+                assessments.append(assessment)
+                item["epistemic"] = compact_epistemic_for_wire(assessment)
+                for check in assessment.get("required_checks") or ():
+                    key = (check["check_code"], check["reason_code"])
+                    if key not in distinct_checks:
+                        distinct_checks[key] = check
+        pack["epistemic_summary"] = summarize_epistemic_assessments(assessments)
+        pack["epistemic_required_checks"] = [
+            distinct_checks[key] for key in sorted(distinct_checks)[:8]
+        ]
 
     def _compact_current_context_pack(self, pack):
         """Keep default startup navigation bounded as Canonical grows."""
@@ -437,65 +817,182 @@ class RecallEngine:
     # L2 Relevant（FTS discovery -> 独立资格裁决）
     # ======================================================================
     def _l2_relevant(self, canon, req, scope_rooms):
-        """FTS discovery -> canonical 实体资格裁决（lifecycle/room 过滤 + 排序）。
-
-        项目别名二次发现（机械、deterministic）：user query 命中后，再以
-        project 别名（PROJECT_QUERY_ALIASES）补查一次——trigram tokenizer
-        对短中文查询（<3 字符）无法命中，别名查询保证项目上下文可发现；
-        why_recalled 的 query_source 区分 user_query / project_alias。
-        """
-        entity_types = self._l2_entity_types(req["intent"])
-        queries = [req["query"]]
-        for alias in self._project_alias_queries(req["project_id"]):
-            if alias.lower() in req["query"].strip().lower():
-                continue  # user query 已含该别名，无需补查
-            queries.append(alias)
-        results = self._fts_searches(canon, queries, scope_rooms, entity_types)
-        result, alias_results = results[0], results[1:]
+        """Discover by literal phrases in one snapshot; qualify from Canonical."""
+        query = req["query"]
+        terms = [(query, "user_query")]
+        if req["intent"] == "INCIDENT":
+            terms.extend((part, "query_fragment") for part in _incident_query_fragments(query))
+        concepts = _history_concepts(query) if req["intent"] == "HISTORY" else ()
+        timeout = req["intent"] == "HISTORY" and _upgrade_timeout_query(query)
+        if timeout:
+            terms.append((_UPGRADE_TIMEOUT, "experience_hint"))
+        elif concepts:
+            # Search only the most specific group in the existing snapshot.
+            terms.extend((term, "experience_hint") for term in concepts[0])
+        filter_args = {}
+        if "eligible_ids" in req:
+            filter_args["eligible_ids"] = req["eligible_ids"]
+        else:
+            terms.extend((alias, "project_alias") for alias in self._project_alias_queries(req["project_id"])
+                         if alias.lower() not in query.lower())
+        results = self._fts_searches(canon, [term for term, _ in terms], scope_rooms,
+                                     self._l2_entity_types(req["intent"]), **filter_args)
         matches = {}
-        for source, result_obj in (("user_query", result),):
-            if result_obj is None:
-                continue
-            for cand in result_obj.get("candidates") or []:
-                if cand["entity_id"] in matches:
-                    continue
-                entity = canon.get_entity(cand["entity_id"])
-                if entity is None:
-                    continue
-                cand = dict(cand)
-                cand["query_source"] = source
-                matches[cand["entity_id"]] = {
-                    "candidate": cand, "entity": entity,
-                    "bucket": _BUCKET_BY_TYPE.get(cand["entity_type"], "memories"),
-                }
-        for result_obj in alias_results:
-            for cand in result_obj.get("candidates") or []:
-                if cand["entity_id"] in matches:
-                    continue  # user_query 优先，alias 不覆盖
-                entity = canon.get_entity(cand["entity_id"])
-                if entity is None:
-                    continue
-                cand = dict(cand)
-                cand["query_source"] = "project_alias"
-                matches[cand["entity_id"]] = {
-                    "candidate": cand, "entity": entity,
-                    "bucket": _BUCKET_BY_TYPE.get(cand["entity_type"], "memories"),
-                }
-        return {"candidates": matches, "index_state": result.get("index_state")}
+        literal_hit = False
+        user_or_hint_hit = False
+
+        def _collect_hits(term_pairs, search_results, frag_ranks=None):
+            nonlocal literal_hit, user_or_hint_hit
+            for (term, source), result in zip(term_pairs, search_results):
+                if source == "experience_hint" and literal_hit:
+                    continue  # A hint must not consume a literal historical hit's budget.
+                new_src_order = _QUERY_SOURCE_ORDER.get(source, 5)
+                new_frag_rank = (frag_ranks or {}).get(term, (0, 0)) if source == "query_fragment" else (0, 0)
+                for candidate in (result or {}).get("candidates") or []:
+                    eid = candidate["entity_id"]
+                    if filter_args and eid not in req["eligible_ids"]:
+                        continue
+                    existing = matches.get(eid)
+                    if existing is not None:
+                        old_src = existing["candidate"].get("query_source")
+                        old_src_order = _QUERY_SOURCE_ORDER.get(old_src, 5)
+                        old_frag_rank = existing.get("_frag_rank", (0, 0))
+                        if (new_src_order, new_frag_rank) >= (old_src_order, old_frag_rank):
+                            continue
+                    entity = canon.get_entity(eid)
+                    if entity is None:
+                        continue
+                    if filter_args:
+                        entity = dict(entity, related_entities=[
+                            ref for ref in entity.get("related_entities") or ()
+                            if ref in req["eligible_ids"]])
+                    if source == "user_query":
+                        literal_hit = True
+                        user_or_hint_hit = True
+                    elif source == "experience_hint":
+                        user_or_hint_hit = True
+                    candidate = dict(candidate, query_source=source)
+                    if source == "experience_hint":
+                        if (candidate["entity_type"] != "MEMORY"
+                                or entity.get("room_id") not in scope_rooms):
+                            continue
+                        if timeout:
+                            claim = entity.get("claim")
+                            if not reported_upgrade_timeout(claim) or "\nfacts:\n" not in claim:
+                                continue
+                            candidate["upgrade_timeout"] = True
+                        elif not _matches_history_fact(entity.get("claim"), concepts):
+                            continue
+                        candidate["excerpt"] = ""
+                    if source == "query_fragment":
+                        # A match in indexed metadata is insufficient for a remembered phrase.
+                        fields = [entity.get(field) for field in ("title", "description", "claim", "decision")]
+                        matching = [v for v in fields if isinstance(v, str) and term.casefold() in v.casefold()]
+                        if not matching:
+                            continue
+                        # Prefer a complete short field that the user actually typed.
+                        # A fragment remains evidence only of the literal match.
+                        candidate["matched_phrase"] = max(
+                            (v for v in matching if len(term) < len(v) <= 64 and v in query),
+                            key=len, default=term)
+                    matches[eid] = {
+                        "candidate": candidate, "entity": entity,
+                        "bucket": _BUCKET_BY_TYPE.get(candidate["entity_type"], "memories"),
+                        "_frag_rank": new_frag_rank,
+                    }
+
+        _collect_hits(terms, results)
+        # Project aliases are a scope fallback, never an answer to the user's question:
+        # trigger content-weighted phrase fallback whenever user_query/experience_hint
+        # found zero literal hits, even if project_alias matched an unrelated record.
+        if (not user_or_hint_hit
+                and req["intent"] in ("CURRENT_CONTEXT", "HISTORY", "DECISION", "WHY")):
+            weighted_frags = _everyday_query_fragments(query)
+            if weighted_frags:
+                frag_terms = [(part, "query_fragment") for part, _rank in weighted_frags]
+                frag_ranks = {part: rank for part, rank in weighted_frags}
+                frag_results = self._fts_searches(
+                    canon, [term for term, _ in frag_terms], scope_rooms,
+                    self._l2_entity_types(req["intent"]), **filter_args)
+                _collect_hits(frag_terms, frag_results, frag_ranks=frag_ranks)
+
+        # Follow explicit Canonical SUPERSEDES relations forward from any non-alias
+        # superseded hit so the active replacement is surfaced even if it omits old wording.
+        superseded_targets = {}
+        entities_by_type = getattr(canon, "entities_by_type", None)
+        if callable(entities_by_type):
+            for rel in entities_by_type("RELATION"):
+                if rel.get("status") == "ACTIVE" and rel.get("relation_type") == "SUPERSEDES":
+                    src = rel.get("from_entity_id")
+                    dst = rel.get("to_entity_id")
+                    if src and dst:
+                        superseded_targets.setdefault(dst, []).append(src)
+        if superseded_targets:
+            all_superseded = set(superseded_targets)
+            seed_matches = [
+                (eid, m) for eid, m in list(matches.items())
+                if m["candidate"].get("query_source") in ("user_query", "query_fragment", "experience_hint")
+                and eid in superseded_targets
+            ]
+            for seed_eid, seed_match in seed_matches:
+                frontier = list(superseded_targets.get(seed_eid, ()))
+                visited = {seed_eid}
+                hops = 0
+                while frontier and hops < 16:
+                    hops += 1
+                    succ_id = frontier.pop(0)
+                    if succ_id in visited:
+                        continue
+                    visited.add(succ_id)
+                    if succ_id in superseded_targets:
+                        frontier.extend(superseded_targets[succ_id])
+                    if succ_id in all_superseded or succ_id in matches:
+                        continue
+                    if filter_args and succ_id not in req["eligible_ids"]:
+                        continue
+                    succ_entity = canon.get_entity(succ_id)
+                    if succ_entity is None or succ_entity.get("room_id") not in scope_rooms:
+                        continue
+                    succ_type = self._entity_type_of(succ_entity)
+                    if succ_type not in self._l2_entity_types(req["intent"]):
+                        continue
+                    if (succ_entity.get("freshness_status") == "STALE"
+                            or (succ_type == "MEMORY" and succ_entity.get("status") in _MEMORY_SUPERSEDED_STATUSES)
+                            or (succ_type == "DECISION" and succ_entity.get("decision_status") in _DECISION_NON_CURRENT_STATUSES)):
+                        continue
+                    if filter_args:
+                        succ_entity = dict(succ_entity, related_entities=[
+                            ref for ref in succ_entity.get("related_entities") or ()
+                            if ref in req["eligible_ids"]])
+                    matches[succ_id] = {
+                        "candidate": {
+                            "entity_id": succ_id,
+                            "entity_type": succ_type,
+                            "score": seed_match["candidate"]["score"],
+                            "rank": seed_match["candidate"]["rank"],
+                            "excerpt": "",
+                            "query_source": "superseding_successor",
+                        },
+                        "entity": succ_entity,
+                        "bucket": _BUCKET_BY_TYPE.get(succ_type, "memories"),
+                        "_frag_rank": seed_match.get("_frag_rank", (0, 0)),
+                    }
+        return {"candidates": matches, "index_state": (results[0] or {}).get("index_state"),
+                **filter_args}
 
     @staticmethod
     def _project_alias_queries(project_id):
         from .projects import PROJECT_QUERY_ALIASES
         return list(PROJECT_QUERY_ALIASES.get(project_id) or ())
 
-    def _fts_searches(self, canon, queries, scope_rooms, entity_types):
+    def _fts_searches(self, canon, queries, scope_rooms, entity_types, **filter_args):
         try:
             return canon.fts.search_many(
                 queries, allowed_room_scope=scope_rooms,
-                entity_types=entity_types, limit=200)
-        except Exception as exc:
-            return [{"candidates": [], "index_state": None,
-                     "error": "fts 不可用: %r" % (exc,)} for _query in queries]
+                entity_types=entity_types, limit=200, **filter_args)
+        except Exception:
+            return [{"candidates": [], "index_state": {"health": FTS_HEALTH_UNAVAILABLE}}
+                    for _query in queries]
 
     @staticmethod
     def _l2_entity_types(intent):
@@ -514,6 +1011,7 @@ class RecallEngine:
     # ======================================================================
     def _l3_history(self, canon, scope_rooms, l1, l2, superseded_ids):
         """STALE/SUPERSEDED 实体 + Relations + Incident chain + Provenance。"""
+        eligible = l2.get("eligible_ids")
         related_ids = set()
         for bucket in (l1["decisions"], l1["constraints"]):
             for entity in bucket:
@@ -523,11 +1021,19 @@ class RecallEngine:
         superseded = []
         stale = []
         for entity_type in ("MEMORY", "DECISION", "INCIDENT"):
-            for entity in canon.entities_by_type(entity_type):
+            if eligible is None:
+                rows = canon.entities_by_type(entity_type)
+            elif entity_type == "MEMORY":
+                rows = (m["entity"] for m in l2["candidates"].values())
+            else:
+                continue
+            for entity in rows:
                 if entity.get("room_id") not in scope_rooms:
                     continue
                 eid = self._entity_id_of(entity)
-                if eid in related_ids:
+                # Related incidents have their own list. L2 discovery must
+                # still allow non-current memories and decisions in history.
+                if entity_type == "INCIDENT" and eid in related_ids:
                     continue
                 if eid in superseded_ids:
                     superseded.append(entity)
@@ -546,6 +1052,21 @@ class RecallEngine:
             if rel.get("status") != "ACTIVE":
                 continue
             endpoints = {rel.get("from_entity_id"), rel.get("to_entity_id")}
+            if eligible is not None:
+                if not endpoints & related_ids:
+                    continue
+                if not endpoints <= eligible:
+                    if (rel.get("relation_type") != "SUPERSEDES"
+                            or rel.get("to_entity_id") not in related_ids):
+                        continue
+                    replacement = canon.get_entity(rel.get("from_entity_id")) or {}
+                    if (replacement.get("room_id") not in scope_rooms
+                            or replacement.get("sensitivity_class") not in ("PUBLIC", "INTERNAL")):
+                        continue
+                    rel = dict(rel, outside_filter=True)
+                if any((canon.get_entity(pid) or {}).get("room_scope") not in scope_rooms
+                       for pid in rel.get("provenance_refs") or ()):
+                    continue
             endpoint_rooms = set()
             endpoint_missing = False
             for endpoint in endpoints:
@@ -570,7 +1091,7 @@ class RecallEngine:
             endpoint for rel in relations
             for endpoint in (rel.get("from_entity_id"), rel.get("to_entity_id"))
         }
-        for incident in canon.entities_by_type("INCIDENT"):
+        for incident in (canon.entities_by_type("INCIDENT") if eligible is None else ()):
             if incident.get("room_id") not in scope_rooms:
                 continue
             iid = incident.get("incident_id")
@@ -659,7 +1180,8 @@ class RecallEngine:
         matches = sorted(
             (l2.get("candidates") or {}).values(),
             key=lambda m: (
-                m["candidate"].get("query_source") != "user_query",
+                _QUERY_SOURCE_ORDER.get(m["candidate"].get("query_source"), 5),
+                m.get("_frag_rank", (0, 0)),
                 m["candidate"]["score"], m["candidate"]["entity_id"]))
         user_query_sizes = []
         alias_sizes = []
@@ -687,7 +1209,7 @@ class RecallEngine:
             if size > query_capacity:
                 continue
             sizes = (user_query_sizes if match["candidate"].get(
-                "query_source") == "user_query" else alias_sizes)
+                "query_source") in ("user_query", "query_fragment", "superseding_successor") else alias_sizes)
             sizes.append(size)
         l2_reserve = 0
         if (user_query_sizes or alias_sizes) and query_capacity > 0:
@@ -790,15 +1312,61 @@ class RecallEngine:
             why_recalled[eid] = self._why_recalled(entity, match["candidate"])
             chars += self._item_chars(item)
 
+        available = (self._render_provenance(canon, included)
+                     if req["include_provenance"] else [])
         historical = None
         if l3 is not None:
-            rendered_history = self._render_historical(canon, l3)
+            hints = {m["candidate"]["entity_id"]: m["candidate"] for m in matches
+                     if m["candidate"].get("query_source") == "experience_hint"}
+            rendered_history = self._render_historical(canon, l3, hints)
             historical = {key: [] for key in rendered_history}
+            # Protect literal historical hits within the remaining budget,
+            # without changing current allocations or historical output order.
+            reserved = {}
+            history_room = budget - chars
+            if req["intent"] == "HISTORY":
+                literal = {m["candidate"]["entity_id"] for m in matches
+                           if m["candidate"].get("query_source") == "user_query"}
+                for key in ("stale", "superseded"):
+                    for item in rendered_history[key]:
+                        if item["entity_id"] in literal or item["entity_id"] in hints:
+                            size = len(str(item))
+                            if size <= history_room:
+                                reserved[item["entity_id"]] = size
+                                history_room -= size
+                # Keep a requested source for a returned hint ahead of
+                # unrelated history. Charge it only in the provenance lane.
+                if hints and available:
+                    linked = {}
+                    for match in matches:
+                        eid = match["candidate"]["entity_id"]
+                        if eid not in hints or eid not in why_recalled:
+                            continue
+                        entity = match["entity"]
+                        refs = set(entity.get("provenance_refs") or [])
+                        # A single visible source after truncation is not
+                        # proof that the original entity had a single source.
+                        unique = len(refs.union(entity.get("evidence_refs") or [])) == 1
+                        for ref in refs:
+                            key = (ref, entity.get("room_id"))
+                            linked.setdefault(key, []).append(eid if unique else None)
+                    for index, source in enumerate(available):
+                        owners = linked.get((source["provenance_id"], source["room_scope"]))
+                        if not owners:
+                            continue
+                        cost = len(str([source]))
+                        if cost <= history_room:
+                            history_room -= cost
+                            available.insert(0, available.pop(index))
+                            if len(owners) == 1 and owners[0] is not None:
+                                why_recalled[owners[0]]["provenance_id"] = source["provenance_id"]
+                            break
             for key in ("stale", "superseded", "relations", "incidents",
                         "provenance"):
                 for item in rendered_history[key]:
                     size = len(str(item))
-                    if chars + size > budget:
+                    history_room += reserved.pop(item.get("entity_id"), 0)
+                    if size > history_room:
                         self._exclude(
                             excluded, "budget", item, why_excluded,
                             "historical context lane full; total budget=%d"
@@ -806,16 +1374,16 @@ class RecallEngine:
                         continue
                     historical[key].append(item)
                     chars += size
-            for entity in l3["stale"]:
-                self._exclude(excluded, "stale", entity, why_excluded,
-                              "historical (deep intent)")
-            for entity in l3["superseded"]:
-                self._exclude(excluded, "superseded", entity, why_excluded,
-                              "historical (deep intent)")
+                    history_room -= size
+            for key in ("stale", "superseded"):
+                reported = {item["entity_id"] for item in excluded[key]}
+                for entity in l3[key]:
+                    if self._entity_id_of(entity) not in reported:
+                        self._exclude(excluded, key, entity, why_excluded,
+                                      "historical (deep intent)")
 
         provenance = []
         if req["include_provenance"]:
-            available = self._render_provenance(canon, included, historical)
             remaining = max(0, budget - chars)
             for item in available:
                 trial = provenance + [item]
@@ -954,6 +1522,21 @@ class RecallEngine:
         pack["response_bound"]["serialized_chars"] = serialized
         if serialized <= hard_limit:
             return pack
+        if pack.get("epistemic_required_checks"):
+            pack["epistemic_required_checks"] = []
+            serialized = self._serialized_chars(pack)
+            pack["response_bound"]["serialized_chars"] = serialized
+            if serialized <= hard_limit:
+                return pack
+        for bucket_items in (pack.get("included") or {}).values():
+            for item in bucket_items:
+                item.pop("epistemic", None)
+        serialized = self._serialized_chars(pack)
+        pack["response_bound"]["serialized_chars"] = serialized
+        serialized = self._serialized_chars(pack)
+        pack["response_bound"]["serialized_chars"] = serialized
+        if serialized <= hard_limit:
+            return pack
         return self._response_bound_gap(pack, hard_limit)
 
     def _response_bound_gap(self, pack, hard_limit):
@@ -1013,6 +1596,8 @@ class RecallEngine:
                 "structured_response_complete": True,
             },
         }
+        if warnings := discovery_warnings(pack):
+            gap["warnings"] = warnings
         serialized = self._serialized_chars(gap)
         gap["response_bound"]["serialized_chars"] = serialized
         serialized = self._serialized_chars(gap)
@@ -1092,21 +1677,28 @@ class RecallEngine:
             item["fts"] = {"score": candidate["score"], "rank": candidate["rank"],
                            "excerpt": candidate["excerpt"],
                            "query_source": candidate.get("query_source", "user_query")}
+            if candidate.get("upgrade_timeout") and candidate.get("query_source") == "experience_hint":
+                # Keep the original outcome and state together even at the default
+                # budget. The rest remains available via the linked receipt.
+                header, sep, _ = entity["claim"].partition("\nfacts:\n")
+                if sep:
+                    item.update(claim=header, claim_truncated=True)
         return item
 
-    def _render_historical(self, canon, l3):
+    def _render_historical(self, canon, l3, hints):
         blocks = {"stale": [], "superseded": [], "relations": [],
                   "incidents": [], "provenance": []}
-        for entity in l3["stale"]:
-            blocks["stale"].append(self._render_included(canon, entity, None))
-        for entity in l3["superseded"]:
-            blocks["superseded"].append(self._render_included(canon, entity, None))
+        for key in ("stale", "superseded"):
+            for entity in l3[key]:
+                hint = hints.get(self._entity_id_of(entity))
+                blocks[key].append(self._render_included(canon, entity, hint))
         for rel in l3["relations"]:
             blocks["relations"].append({
                 "relation_id": rel["relation_id"], "relation_type": rel.get("relation_type"),
                 "from_entity_id": rel.get("from_entity_id"),
                 "to_entity_id": rel.get("to_entity_id"),
                 "status": rel.get("status"),
+                **({"outside_filter": True} if rel.get("outside_filter") else {}),
             })
         for incident in l3.get("incidents") or []:
             blocks["incidents"].append(
@@ -1117,11 +1709,7 @@ class RecallEngine:
                 blocks["provenance"].append(self._render_provenance_item(prov))
         return blocks
 
-    def _render_provenance(self, canon, included, historical):
-        ids = []
-        if historical:
-            for item in historical.get("provenance") or []:
-                ids.append(item["provenance_id"])
+    def _render_provenance(self, canon, included):
         seen, out = set(), []
         for entity in self._collect_entities(canon, included):
             for ref in (entity.get("provenance_refs") or []) \
@@ -1172,7 +1760,7 @@ class RecallEngine:
         etype = self._entity_type_of(entity)
         why = {
             "entity_id": eid, "entity_type": etype,
-            "query_match": candidate is not None,
+            "query_match": candidate is not None and candidate.get("query_source") != "experience_hint",
             "room": {"room_id": entity.get("room_id")},
             "project": {"project_id": entity.get("project_id")},
             "lifecycle": {"status": entity.get("status")
@@ -1193,6 +1781,8 @@ class RecallEngine:
         if candidate is not None:
             why["fts"] = {"score": candidate["score"], "rank": candidate["rank"],
                           "query_source": candidate.get("query_source", "user_query")}
+            if candidate.get("query_source") == "query_fragment":
+                why["fts"]["matched_phrase"] = candidate["matched_phrase"]
         return why
 
     @staticmethod
@@ -1307,7 +1897,8 @@ class RecallEngine:
                     if isinstance(state, dict) and state.get("room_id")}
         return set()
 
-    def _why_evidence_chain(self, canon, scope_rooms, pack, budget=None):
+    def _why_evidence_chain(self, canon, scope_rooms, pack, budget=None,
+                            epistemic_index=None, eligible_ids=None):
         """Evaluate query-connected causal components and bound their output.
 
         Completeness requires a direct, allowed causal Relation between a
@@ -1329,6 +1920,10 @@ class RecallEngine:
         all_relations = []
         for relation in canon.entities_by_type("RELATION"):
             if relation.get("status") != "ACTIVE":
+                continue
+            if eligible_ids is not None and not {
+                    relation.get("from_entity_id"), relation.get("to_entity_id")
+            }.issubset(eligible_ids):
                 continue
             rooms = self._entity_room_ids(canon, relation, set())
             if rooms and rooms.issubset(allowed):
@@ -1453,6 +2048,45 @@ class RecallEngine:
         } for rid, rel in sorted(
             relation_union.items(),
             key=lambda item: (item[0] not in causal_by_relation, item[0]))]
+        if epistemic_index is None:
+            epistemic_index = EpistemicIndex.from_canonical(
+                canon, allowed_rooms=allowed)
+        root_assessments = []
+        distinct_checks = {}
+        for check in causal_gap_required_checks(missing):
+            distinct_checks[(check["check_code"], check["reason_code"])] = check
+        conflict_rels = {}
+        for eid, entity in sorted(entity_union.items()):
+            for rel_info in epistemic_index.contradicts_by_entity.get(eid) or ():
+                if (eligible_ids is not None
+                        and rel_info["counterpart_entity_id"] not in eligible_ids):
+                    continue
+                conflict_rels[rel_info["relation_id"]] = {
+                    "relation_id": rel_info["relation_id"],
+                    "entity_id": eid,
+                    "counterpart_entity_id": rel_info["counterpart_entity_id"],
+                    "relation_provenance_verified": rel_info["relation_provenance_verified"],
+                }
+        for root_id in roots:
+            entity = included_entities.get(root_id)
+            if entity is None:
+                continue
+            assessment = _recall_assessment(epistemic_index, entity, eligible_ids)
+            compact = compact_epistemic_for_wire(assessment)
+            compact["entity_id"] = root_id
+            root_assessments.append(compact)
+            for check in assessment.get("required_checks") or ():
+                key = (check["check_code"], check["reason_code"])
+                if key not in distinct_checks:
+                    distinct_checks[key] = check
+
+        warnings = ([] if complete else [
+            "Explicit query-connected causal evidence chain incomplete; "
+            "no causal fact was inferred."])
+        if conflict_rels:
+            warnings.append(
+                "Active CONTRADICTS relation(s) detected in explanation scope; "
+                "no automatic winner was selected.")
         result = {
             "evidence_status": (
                 "EVIDENCE_COMPLETE" if complete else "EVIDENCE_GAP"),
@@ -1472,9 +2106,13 @@ class RecallEngine:
                     else "EVIDENCE_COMPLETE"),
                 "missing_chain_elements": component["missing"],
             } for component in components],
-            "warnings": ([] if complete else [
-                "Explicit query-connected causal evidence chain incomplete; "
-                "no causal fact was inferred."]),
+            "conflicts": [conflict_rels[rid] for rid in sorted(conflict_rels)],
+            "auto_winner_selected": False,
+            "epistemic_assessments": root_assessments,
+            "required_checks": [
+                distinct_checks[key] for key in sorted(distinct_checks)[:8]
+            ],
+            "warnings": warnings,
             "truncated": False,
         }
         return self._bound_why_explanation(result, budget)
@@ -1486,15 +2124,20 @@ class RecallEngine:
         warning = (
             "WHY evidence output truncated by context budget; "
             "completeness fails closed.")
+        truncated_missing = sorted(set(
+            list(result.get("missing_chain_elements") or [])
+            + ["BUDGET_TRUNCATED"]))
         bounded = {
             "evidence_status": "EVIDENCE_GAP",
-            "missing_chain_elements": sorted(set(
-                list(result.get("missing_chain_elements") or [])
-                + ["BUDGET_TRUNCATED"])),
+            "missing_chain_elements": truncated_missing,
             "nodes": [],
             "relations": [],
             "provenance": [],
             "components": [],
+            "conflicts": [],
+            "auto_winner_selected": False,
+            "epistemic_assessments": [],
+            "required_checks": [],
             "warnings": list(result.get("warnings") or []) + [warning],
             "truncated": True,
         }
@@ -1502,10 +2145,25 @@ class RecallEngine:
             return {
                 "evidence_status": "EVIDENCE_GAP",
                 "missing_chain_elements": ["BUDGET_TRUNCATED"],
+                "auto_winner_selected": False,
                 "warnings": [warning],
                 "truncated": True,
             }
-        for field in ("nodes", "relations", "provenance", "components"):
+        checks_source = list(result.get("required_checks") or []) + causal_gap_required_checks(
+            ["BUDGET_TRUNCATED"])
+        seen_checks = set()
+        for check in checks_source:
+            key = (check.get("check_code"), check.get("reason_code"))
+            if key in seen_checks:
+                continue
+            seen_checks.add(key)
+            trial = dict(bounded)
+            trial["required_checks"] = list(bounded["required_checks"]) + [check]
+            if len(str(trial)) > budget:
+                break
+            bounded = trial
+        for field in ("conflicts", "epistemic_assessments",
+                      "nodes", "relations", "provenance", "components"):
             for item in result.get(field) or []:
                 emitted = item
                 if field == "components":

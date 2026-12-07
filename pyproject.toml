@@ -1,0 +1,35 @@
+[build-system]
+requires = []
+build-backend = "_emh_build_backend"
+backend-path = ["."]
+
+[project]
+name = "engineering-memory-hub"
+version = "0.40.0.dev0"
+description = "Engineering Memory Hub (EMH) — local-first verifiable engineering memory runtime and MCP gateway."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.11",
+    "Operating System :: OS Independent",
+]
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=50.0.0",
+    "fastapi>=0.133.1",
+    "httpx>=0.28.1",
+    "jsonschema>=4.26.0",
+    "mcp>=1.26.0",
+    "pydantic>=2.13.4",
+    "pywin32>=312; sys_platform == 'win32'",
+    "referencing>=0.37.0",
+    "uvicorn>=0.41.0",
+]
+
+[project.scripts]
+emh = "emh:main"
+
+[tool.emh.packaging]
+manifest = "runtime/private_runtime_manifest.json"

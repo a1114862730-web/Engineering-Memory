@@ -4,18 +4,25 @@ import json
 import os
 import re
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 
 from ingestion.envelope import payload_to_bytes, validate_envelope
-from ingestion.receipt import load_envelope
+from ingestion.receipt import _envelope_dir, load_envelope
 from runtime.jcs import canonical_json, jcs_sha256_hex
 from runtime.writer_lock import WriterLock
 
+from .candidate_store import CandidateStore, CandidateStoreCorruptError, _PROJECTION_CANDIDATE_FIELDS
 from .paths import (CANDIDATES_FILENAME, GOAL_LEDGER_FILENAME,
                     canonical_root, run_dir)
 from .receipt_schema import normalize_receipt
 from .json_snapshot import detach_json_snapshot
+
+_DEFAULT_LOAD_ENVELOPE = load_envelope
+_LEDGER_RECEIPT_CACHE = {}
+_LEDGER_RECEIPT_CACHE_LOCK = threading.RLock()
+_LEDGER_RECEIPT_CACHE_MAX = 8192
 
 
 GOAL_LEDGER_VERSION = "EMH_GOAL_LEDGER_V1"
@@ -146,6 +153,17 @@ def validate_event(event):
     return json.loads(canonical_json(event))
 
 
+_GOAL_LEDGER_CACHE_LOCK = threading.RLock()
+_GOAL_LEDGER_CACHE_MAX = 8
+# abs_path -> {"identity": (dev, ino), "prefix_len": int, "prefix_sha256": str,
+#              "line_count": int, "ends_newline": bool, "rows": tuple[dict, ...]}
+_GOAL_LEDGER_PREFIX_CACHE = {}
+
+
+def _goal_ledger_detach(rows):
+    return [dict(row) for row in rows]
+
+
 class GoalLedgerStore:
     """Append-only Goal ledger with deterministic idempotency and rebuild."""
 
@@ -213,6 +231,20 @@ class GoalLedgerStore:
             self._lock.release()
         return iter(rows)
 
+    @staticmethod
+    def _slim_candidate_for_forest(candidate):
+        slim = {
+            key: detach_json_snapshot(candidate[key])
+            for key in _PROJECTION_CANDIDATE_FIELDS
+            if key in candidate
+        }
+        cr = candidate.get("commit_report")
+        if isinstance(cr, dict) and "approval" in cr:
+            slim["commit_report"] = {
+                "approval": detach_json_snapshot(cr["approval"]),
+            }
+        return slim
+
     def projection_inputs(self, project_id=None):
         """Return detached event/source records for read-only Goal projection.
 
@@ -221,13 +253,13 @@ class GoalLedgerStore:
         record set.
         """
         candidates = self._load_candidates(self.candidates_path)
-        candidate_refs = {
-            "candidate:%s" % candidate_id: candidate
-            for candidate_id, candidate in candidates.items()
-        }
+        candidate_refs = {}
         candidate_receipts = {}
         receipts = {}
         for candidate_id, candidate in candidates.items():
+            if project_id is not None and candidate.get("project_id") != project_id:
+                continue
+            candidate_refs["candidate:%s" % candidate_id] = candidate
             receipt = self._resolve_receipt(candidate)
             if receipt is None:
                 continue
@@ -248,6 +280,42 @@ class GoalLedgerStore:
                 "receipt": receipt,
             })
         return detach_json_snapshot(records)
+
+    def projection_inputs_for_forest(self, project_id=None):
+        """Return lightweight detached records for GoalTreeProjection._forest().
+
+        Skips copying large envelope/prepare_report/commit_report blobs that
+        GoalTreeProjection never reads while preserving every structural field.
+        """
+        candidates = self._load_candidates(self.candidates_path)
+        candidate_refs = {}
+        candidate_receipts = {}
+        receipts = {}
+        for candidate_id, candidate in candidates.items():
+            if project_id is not None and candidate.get("project_id") != project_id:
+                continue
+            slim = self._slim_candidate_for_forest(candidate)
+            candidate_refs["candidate:%s" % candidate_id] = slim
+            receipt = self._resolve_receipt(candidate)
+            if receipt is None:
+                continue
+            candidate_receipts[candidate_id] = receipt
+            receipts["receipt:%s" % receipt["receipt_id"]] = receipt
+
+        records = []
+        for event in self.iter_events():
+            if project_id is not None and event["project_id"] != project_id:
+                continue
+            candidate = candidate_refs.get(event.get("candidate_ref"))
+            receipt = receipts.get(event.get("receipt_ref"))
+            if receipt is None and candidate is not None:
+                receipt = candidate_receipts.get(candidate.get("candidate_id"))
+            records.append({
+                "event": event,
+                "candidate": candidate,
+                "receipt": receipt,
+            })
+        return records
 
     def receipt_inputs(self, project_id=None):
         """Read verified Receipt/Candidate bindings without Goal membership.
@@ -304,23 +372,88 @@ class GoalLedgerStore:
     def _read_unlocked(self):
         if not self.path.is_file():
             return []
+        cache_key = os.path.abspath(str(self.path))
+        with self.path.open("rb") as handle:
+            st = os.fstat(handle.fileno())
+            identity = (st.st_dev, st.st_ino)
+            with _GOAL_LEDGER_CACHE_LOCK:
+                cached = _GOAL_LEDGER_PREFIX_CACHE.get(cache_key)
+            if (cached is not None
+                    and cached["identity"] == identity
+                    and st.st_size >= cached["prefix_len"]
+                    and (st.st_size == cached["prefix_len"] or cached["ends_newline"])):
+                prefix_len = cached["prefix_len"]
+                prefix_bytes = handle.read(prefix_len)
+                if (len(prefix_bytes) == prefix_len
+                        and hashlib.sha256(prefix_bytes).hexdigest() == cached["prefix_sha256"]):
+                    if st.st_size == prefix_len:
+                        return _goal_ledger_detach(cached["rows"])
+                    tail_bytes = handle.read()
+                    if tail_bytes:
+                        rows = list(cached["rows"])
+                        line_number = cached["line_count"]
+                        for raw_line in tail_bytes.splitlines():
+                            line_number += 1
+                            if not raw_line.strip():
+                                continue
+                            try:
+                                row = json.loads(raw_line.decode("utf-8"))
+                            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                                raise GoalLedgerValidationError(
+                                    "invalid goal ledger JSON at line %d" % line_number) from exc
+                            rows.append(validate_event(row))
+                        full_sha = hashlib.sha256(prefix_bytes + tail_bytes).hexdigest()
+                        entry = {
+                            "identity": identity,
+                            "prefix_len": prefix_len + len(tail_bytes),
+                            "prefix_sha256": full_sha,
+                            "line_count": line_number,
+                            "ends_newline": tail_bytes.endswith(b"\n"),
+                            "rows": tuple(rows),
+                        }
+                        with _GOAL_LEDGER_CACHE_LOCK:
+                            if cache_key not in _GOAL_LEDGER_PREFIX_CACHE and len(_GOAL_LEDGER_PREFIX_CACHE) >= _GOAL_LEDGER_CACHE_MAX:
+                                _GOAL_LEDGER_PREFIX_CACHE.pop(next(iter(_GOAL_LEDGER_PREFIX_CACHE)))
+                            _GOAL_LEDGER_PREFIX_CACHE[cache_key] = entry
+                        return _goal_ledger_detach(rows)
+                    return _goal_ledger_detach(cached["rows"])
+            handle.seek(0)
+            raw_all = handle.read()
         rows = []
-        with self.path.open("r", encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle, 1):
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise GoalLedgerValidationError(
-                        "invalid goal ledger JSON at line %d" % line_number) from exc
-                rows.append(validate_event(row))
-        return rows
+        line_number = 0
+        for raw_line in raw_all.splitlines():
+            line_number += 1
+            if not raw_line.strip():
+                continue
+            try:
+                row = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise GoalLedgerValidationError(
+                    "invalid goal ledger JSON at line %d" % line_number) from exc
+            rows.append(validate_event(row))
+        if raw_all:
+            entry = {
+                "identity": identity,
+                "prefix_len": len(raw_all),
+                "prefix_sha256": hashlib.sha256(raw_all).hexdigest(),
+                "line_count": line_number,
+                "ends_newline": raw_all.endswith(b"\n"),
+                "rows": tuple(rows),
+            }
+            with _GOAL_LEDGER_CACHE_LOCK:
+                if cache_key not in _GOAL_LEDGER_PREFIX_CACHE and len(_GOAL_LEDGER_PREFIX_CACHE) >= _GOAL_LEDGER_CACHE_MAX:
+                    _GOAL_LEDGER_PREFIX_CACHE.pop(next(iter(_GOAL_LEDGER_PREFIX_CACHE)))
+                _GOAL_LEDGER_PREFIX_CACHE[cache_key] = entry
+        return _goal_ledger_detach(rows)
 
     @staticmethod
     def _load_candidates(path):
         if not path.is_file():
             return {}
+        try:
+            return CandidateStore(path, read_only=True)._read_snapshot()
+        except CandidateStoreCorruptError:
+            pass
         candidates = {}
         with path.open("r", encoding="utf-8") as handle:
             for line_number, line in enumerate(handle, 1):
@@ -352,6 +485,25 @@ class GoalLedgerStore:
             if not isinstance(ingestion_id, str) or not ingestion_id:
                 return None
             root = Path(canonical_root_dir or self.canonical_root) / "ingestion"
+            stat_key = None
+            if load_envelope is _DEFAULT_LOAD_ENVELOPE:
+                env_path = os.path.join(_envelope_dir(str(root)), ingestion_id + ".json")
+                try:
+                    st = os.stat(env_path)
+                    stat_key = (env_path, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                except OSError:
+                    return None
+                with _LEDGER_RECEIPT_CACHE_LOCK:
+                    cached = _LEDGER_RECEIPT_CACHE.get(stat_key)
+                if cached is not None:
+                    cached_rid, cached_pid, cached_goal_id, cached_receipt = cached
+                    if (cached_rid != report_id
+                            or cached_pid != candidate.get("project_id")):
+                        return None
+                    if require_goal and (not isinstance(cached_goal_id, str)
+                                         or not cached_goal_id.strip()):
+                        return None
+                    return detach_json_snapshot(cached_receipt)
             envelope = load_envelope(str(root), ingestion_id)
             if envelope is None:
                 return None
@@ -363,6 +515,17 @@ class GoalLedgerStore:
                 raise GoalLedgerValidationError(
                     "receipt envelope payload is not valid receipt JSON") from exc
             receipt, _digest = normalize_receipt(raw_receipt)
+            if stat_key is not None:
+                entry = (
+                    receipt.get("receipt_id"),
+                    receipt.get("project_id"),
+                    receipt.get("goal_id"),
+                    detach_json_snapshot(receipt),
+                )
+                with _LEDGER_RECEIPT_CACHE_LOCK:
+                    if len(_LEDGER_RECEIPT_CACHE) >= _LEDGER_RECEIPT_CACHE_MAX:
+                        _LEDGER_RECEIPT_CACHE.pop(next(iter(_LEDGER_RECEIPT_CACHE)))
+                    _LEDGER_RECEIPT_CACHE[stat_key] = entry
         else:
             receipt, _digest = normalize_receipt(receipt)
         if receipt.get("receipt_id") != report_id:

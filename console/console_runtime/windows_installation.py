@@ -5,6 +5,8 @@ handle, not a PID, is the retirement target. Scheduler names are supplied by the
 installation coordinator, never inferred from a listener or an executable name.
 """
 from contextlib import contextmanager
+from contextvars import ContextVar
+import copy
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -176,18 +178,62 @@ def _com_bootstrap_imports():
         sys.meta_path[:] = [finder for finder in sys.meta_path if finder is not guard]
 
 
-def ensure_cache_context(*, control_root=None, deployment_root=None):
+def _cache_slot_budget(slot):
+    """Bound generated members in one native process slot; never delete them."""
+    pending = [Path(slot)]
+    count = size = 0
+    while pending:
+        parent = pending.pop()
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                count += 1
+                if count > 256:
+                    raise WindowsInstallationError("COM_CACHE_SLOT_MEMBER_LIMIT")
+                info = entry.stat(follow_symlinks=False)
+                if info.st_file_attributes & 0x400 or info.st_nlink > 1:
+                    raise WindowsInstallationError("COM_CACHE_SLOT_LINK_REJECTED")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+                else:
+                    size += info.st_size
+                    if size > 8 * 1024 * 1024:
+                        raise WindowsInstallationError("COM_CACHE_SLOT_BYTE_LIMIT")
+    return {"members": count, "bytes": size}
+
+
+def _management_cache_root(value):
+    text = os.fspath(value)
+    root = Path(text)
+    if (not text or text != text.strip() or not root.is_absolute()
+            or root.drive.startswith("\\\\") or ".." in root.parts
+            or text.startswith("\\\\?\\") or root == Path(root.anchor)):
+        raise WindowsInstallationError("COM_MANAGEMENT_ROOT_INVALID")
+    # No creation of the anchor and no ACL repair. A declared unavailable root
+    # must fail before any profile default or third-party COM import is used.
+    if not root.is_dir():
+        raise WindowsInstallationError("COM_MANAGEMENT_ROOT_UNAVAILABLE")
+    with path_guard(root):
+        return root
+
+
+def ensure_cache_context(*, control_root=None, deployment_root=None, management_root=None):
     """Lazily bind one native process slot before any COM client import.
 
-    No quota, deletion or parent ACL repair. No-argument observations reuse an
+    No deletion or parent ACL repair. No-argument observations reuse an
     existing explicit context; an explicit different realm always fails closed.
     """
     global _CACHE_CONTEXT
-    if control_root is not None and deployment_root is not None:
+    if sum(value is not None for value in (control_root, deployment_root, management_root)) > 1:
         raise WindowsInstallationError("COM_CACHE_REALM_CONFLICT")
     with _CACHE_INITIALIZATION:
+        if (control_root is None and deployment_root is None and management_root is None
+                and _CACHE_CONTEXT is None and "EMH_MANAGEMENT_CACHE_ROOT" in os.environ):
+            management_root = os.environ["EMH_MANAGEMENT_CACHE_ROOT"]
+        if management_root is not None:
+            management_root = _management_cache_root(management_root)
         requested = ("control", path_key(control_root)) if control_root is not None else (
-            ("deployment", path_key(deployment_root)) if deployment_root is not None else None)
+            ("deployment", path_key(deployment_root)) if deployment_root is not None else (
+                ("management", path_key(management_root)) if management_root is not None else None))
         if _CACHE_CONTEXT is not None:
             if requested is not None and requested != _CACHE_CONTEXT["realm"]:
                 raise WindowsInstallationError("COM_CACHE_REALM_CONFLICT")
@@ -197,11 +243,14 @@ def ensure_cache_context(*, control_root=None, deployment_root=None):
                     or list(generated.__path__) != [_CACHE_CONTEXT["slot"]]):
                 raise WindowsInstallationError("COM_CACHE_BINDING_CHANGED")
             with path_guard(Path(_CACHE_CONTEXT["slot"])):
+                _cache_slot_budget(_CACHE_CONTEXT["slot"])
                 package = Path(_CACHE_CONTEXT["source_package"])
                 if (path_key(win32com.__file__) != path_key(package / "__init__.py")
                         or [path_key(p) for p in win32com.__path__] !=
                         [path_key(package), path_key(package.parent / "win32comext")]):
                     raise WindowsInstallationError("COM_SOURCE_IMPORT_CONFLICT")
+            from .root_relocation import bind_native_temporary_roots
+            bind_native_temporary_roots(control_root=control_root, management_root=management_root)
             return dict(_CACHE_CONTEXT)
         if any(name == "win32com" or name.startswith("win32com.") for name in sys.modules):
             raise WindowsInstallationError("COM_CLIENT_PREIMPORT_CONFLICT")
@@ -220,10 +269,15 @@ def ensure_cache_context(*, control_root=None, deployment_root=None):
                         or path_key(Path(sys.executable).parent) != path_key(anchor / "runtime")):
                     raise WindowsInstallationError("COM_DEPLOYMENT_CARRIER_MISMATCH")
                 subtree = ("state", "com-cache")
+            elif management_root is not None:
+                anchor = management_root
+                subtree = ("com-cache",)
             else:
                 anchor = current_profile_directory()
                 requested = ("management", path_key(anchor))
                 subtree = (".emh-com-cache",)
+            from .root_relocation import bind_native_temporary_roots
+            bind_native_temporary_roots(control_root=control_root, management_root=management_root)
             with ProcessHandle(os.getpid()) as process:
                 native = process.identity()
             with path_guard(anchor):
@@ -236,6 +290,7 @@ def ensure_cache_context(*, control_root=None, deployment_root=None):
                     with path_guard(slot):
                         pass
                 with path_guard(slot):
+                    _cache_slot_budget(slot)
                     # Execute the already guarded package image, rather than
                     # re-resolving a finder after the source preflight.
                     import importlib.util
@@ -604,15 +659,26 @@ def recovery_extra_file(path, *, expected=None, delete=False):
         handle.Close()
 
 
+_cached_process_sid = None
+
+
 def current_sid():
+    global _cached_process_sid
+    if _cached_process_sid is not None:
+        return _cached_process_sid
     import win32api
     import win32security
     token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), 8)
     try:
-        return win32security.ConvertSidToStringSid(
+        sid = win32security.ConvertSidToStringSid(
             win32security.GetTokenInformation(token, win32security.TokenUser)[0])
+        _cached_process_sid = sid
+        return sid
     finally:
         token.Close()
+
+
+_current_sid_impl = current_sid
 
 
 def current_profile_directory():
@@ -661,6 +727,9 @@ def account_sid(value):
     return win32security.ConvertSidToStringSid(sid)
 
 
+_account_sid_impl = account_sid
+
+
 def path_chain(path):
     value = Path(os.path.abspath(path))
     return [*reversed(value.parents), value]
@@ -673,7 +742,32 @@ def assert_regular(path):
             raise WindowsInstallationError("REPARSE_POINT_REJECTED")
 
 
+_assert_regular_impl = assert_regular
+
+
+_acl_sweep_cache = ContextVar("emh_acl_sweep_cache", default=None)
+
+
+@contextmanager
+def acl_sweep_scope():
+    """Deduplicate repeated ACL checks on identical paths within one single sweep."""
+    if _acl_sweep_cache.get() is not None:
+        yield
+        return
+    token = _acl_sweep_cache.set(set())
+    try:
+        yield
+    finally:
+        _acl_sweep_cache.reset(token)
+
+
 def assert_acl(path, *, ancestor=False):
+    sweep = _acl_sweep_cache.get()
+    sweep_key = None
+    if sweep is not None:
+        sweep_key = (os.path.normcase(os.path.abspath(str(path))), bool(ancestor))
+        if sweep_key in sweep:
+            return
     import win32security as security
     descriptor = security.GetNamedSecurityInfo(
         str(path), security.SE_FILE_OBJECT,
@@ -700,6 +794,11 @@ def assert_acl(path, *, ancestor=False):
             raise WindowsInstallationError("UNSUPPORTED_ACL_ACE")
         if kind == 0 and rights & mask and security.ConvertSidToStringSid(sid) not in trusted:
             raise WindowsInstallationError("CROSS_USER_WRITABLE_PATH")
+    if sweep is not None and sweep_key is not None:
+        sweep.add(sweep_key)
+
+
+_assert_acl_impl = assert_acl
 
 
 def protect_new_directory(path):
@@ -1052,18 +1151,101 @@ class ProcessHandle:
         self.close()
 
 
-def process_details(pid, *, project=None):
-    ensure_cache_context()
-    import win32com.client
-    wmi = win32com.client.GetObject("winmgmts:")
-    rows = list(wmi.ExecQuery(
-        "SELECT ProcessId,ParentProcessId,CommandLine FROM Win32_Process WHERE ProcessId=%d" % int(pid)))
-    if len(rows) != 1 or rows[0].CommandLine is None:
+_PROC_QUERY_LIMITED = 0x1000
+_nt_proc_apis = None
+
+
+class _UnicodeString(ctypes.Structure):
+    _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", ctypes.c_void_p)]
+
+
+class _ProcessBasicInfo(ctypes.Structure):
+    _fields_ = [
+        ("ExitStatus", ctypes.c_long),
+        ("PebBaseAddress", ctypes.c_void_p),
+        ("AffinityMask", ctypes.c_size_t),
+        ("BasePriority", ctypes.c_long),
+        ("UniqueProcessId", ctypes.c_size_t),
+        ("InheritedFromUniqueProcessId", ctypes.c_size_t),
+    ]
+
+
+def _native_proc_apis():
+    global _nt_proc_apis
+    if _nt_proc_apis is None:
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True, winmode=0x800)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True, winmode=0x800)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        ntdll.NtQueryInformationProcess.argtypes = [
+            wintypes.HANDLE, ctypes.c_uint32, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)
+        ]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+        _nt_proc_apis = (ntdll, kernel32)
+    return _nt_proc_apis
+
+
+def _nt_query_command_line(handle):
+    ntdll, _ = _native_proc_apis()
+    size = 4096
+    for _ in range(4):
+        buf = ctypes.create_string_buffer(size)
+        ret = wintypes.ULONG(0)
+        status = ntdll.NtQueryInformationProcess(handle, 60, buf, size, ctypes.byref(ret))
+        if status == 0:
+            us = _UnicodeString.from_buffer_copy(buf)
+            if not us.Buffer or us.Length == 0:
+                return None
+            return ctypes.wstring_at(us.Buffer, us.Length // 2)
+        if (status & 0xFFFFFFFF) in (0xC0000004, 0xC0000023) and ret.value > size:
+            size = ret.value + 256
+            continue
+        return None
+    return None
+
+
+def _native_process_record(pid):
+    """Query one exact PID via native Win32 without touching any other process."""
+    ntdll, kernel32 = _native_proc_apis()
+    target = int(pid)
+    if target <= 0:
         raise WindowsInstallationError("PROCESS_COMMAND_UNAVAILABLE")
-    argv = split_command(rows[0].CommandLine)
+    handle = kernel32.OpenProcess(_PROC_QUERY_LIMITED, False, target)
+    if not handle:
+        raise WindowsInstallationError("PROCESS_COMMAND_UNAVAILABLE")
+    try:
+        pbi = _ProcessBasicInfo()
+        ret = wintypes.ULONG(0)
+        status = ntdll.NtQueryInformationProcess(handle, 0, ctypes.byref(pbi), ctypes.sizeof(pbi), ctypes.byref(ret))
+        if status != 0 or int(pbi.UniqueProcessId) != target:
+            raise WindowsInstallationError("PROCESS_COMMAND_UNAVAILABLE")
+        command = _nt_query_command_line(handle)
+        if command is None:
+            raise WindowsInstallationError("PROCESS_COMMAND_UNAVAILABLE")
+        return int(pbi.InheritedFromUniqueProcessId), command
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def process_details(pid, *, project=None):
+    parent_pid, command = _native_process_record(pid)
+    argv = split_command(command)
     if project is not None:
         return project(argv)  # G1 returns only classifier fields, never raw argv.
-    return {"parent_pid": int(rows[0].ParentProcessId), "argv": argv}
+    return {"parent_pid": parent_pid, "argv": argv}
+
+
+def selected_process_details(pids):
+    """Project exact live launch facts for the four selected managed processes."""
+    if len(pids) != 4 or len(set(pids)) != 4 or any(type(pid) is not int or pid <= 0 for pid in pids):
+        raise WindowsInstallationError("PROCESS_COMMAND_UNAVAILABLE")
+    rows = {}
+    for pid in pids:
+        parent_pid, command = _native_process_record(pid)
+        rows[pid] = {"parent_pid": parent_pid, "argv": split_command(command)}
+    return rows
 
 
 def boot_identity():
@@ -1074,6 +1256,284 @@ def boot_identity():
     if len(rows) != 1 or not rows[0].LastBootUpTime:
         raise WindowsInstallationError("BOOT_IDENTITY_UNAVAILABLE")
     return str(rows[0].LastBootUpTime)
+
+
+
+# Source contract: Microsoft KUSER_SHARED_DATA and MSRC user-mode mapping.
+# The published windows-sys 0.52.0 C binding fixes this prefix's widths/array.
+# Only the separately qualified 26200/AMD64 layout is admitted here.
+class _BootSessionPrefix(ctypes.Structure):
+    _fields_ = [
+        ("tick_low", ctypes.c_uint32), ("tick_multiplier", ctypes.c_uint32),
+        ("interrupt", ctypes.c_uint32 * 3), ("system", ctypes.c_uint32 * 3),
+        ("timezone", ctypes.c_uint32 * 3), ("image_low", ctypes.c_uint16),
+        ("image_high", ctypes.c_uint16), ("system_root", ctypes.c_uint16 * 260),
+        ("stack_depth", ctypes.c_uint32), ("crypto_exponent", ctypes.c_uint32),
+        ("timezone_id", ctypes.c_uint32), ("large_page", ctypes.c_uint32),
+        ("ait_sampling", ctypes.c_uint32), ("appcompat", ctypes.c_uint32),
+        ("rng_seed_version", ctypes.c_uint64), ("validation_runlevel", ctypes.c_uint32),
+        ("timezone_stamp", ctypes.c_int32), ("build", ctypes.c_uint32),
+        ("product_type", ctypes.c_uint32), ("product_valid", ctypes.c_ubyte),
+        ("reserved0", ctypes.c_ubyte), ("architecture", ctypes.c_uint16),
+        ("major", ctypes.c_uint32), ("minor", ctypes.c_uint32),
+        ("processor_features", ctypes.c_ubyte * 64), ("reserved1", ctypes.c_uint32),
+        ("reserved3", ctypes.c_uint32), ("time_slip", ctypes.c_uint32),
+        ("alternative_architecture", ctypes.c_uint32), ("boot_id", ctypes.c_uint32)]
+
+
+def _boot_session_observation():
+    """Read only this process's OS-owned shared page and system-directory ID."""
+    class MemoryInfo(ctypes.Structure):
+        _fields_ = [("base", ctypes.c_void_p), ("allocation_base", ctypes.c_void_p),
+            ("allocation_protect", ctypes.c_uint32), ("partition", ctypes.c_uint16),
+            ("region_size", ctypes.c_size_t), ("state", ctypes.c_uint32),
+            ("protect", ctypes.c_uint32), ("kind", ctypes.c_uint32)]
+
+    class FileIdInfo(ctypes.Structure):
+        _fields_ = [("volume", ctypes.c_uint64), ("file_id", ctypes.c_ubyte * 16)]
+
+    def need(value):
+        if not value:
+            raise WindowsInstallationError("BOOT_SESSION_IDENTITY_UNAVAILABLE")
+
+    need(os.name == "nt" and ctypes.sizeof(ctypes.c_void_p) == 8)
+    version = tuple(sys.getwindowsversion()[:3])
+    need(version == (10, 0, 26200))
+    need((ctypes.sizeof(_BootSessionPrefix), ctypes.alignment(_BootSessionPrefix),
+          _BootSessionPrefix.boot_id.offset, ctypes.sizeof(MemoryInfo),
+          ctypes.sizeof(FileIdInfo)) == (712, 8, 708, 48, 24))
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True, winmode=0x800)
+
+    def api(name, args, result):
+        function = getattr(kernel, name)
+        function.argtypes, function.restype = args, result
+        return function
+
+    current = api("GetCurrentProcess", [], wintypes.HANDLE)()
+    process_machine, native_machine = ctypes.c_uint16(), ctypes.c_uint16()
+    need(api("IsWow64Process2", [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p],
+             wintypes.BOOL)(current, ctypes.byref(process_machine), ctypes.byref(native_machine)))
+    need(process_machine.value == 0 and native_machine.value == 0x8664)
+    page, shared, copied = MemoryInfo(), _BootSessionPrefix(), ctypes.c_size_t()
+    need(api("VirtualQuery", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t],
+             ctypes.c_size_t)(0x7FFE0000, ctypes.byref(page), ctypes.sizeof(page)) == 48)
+    need(page.base == page.allocation_base == 0x7FFE0000
+         and page.region_size >= ctypes.sizeof(shared) and page.state == 0x1000
+         and page.protect == page.allocation_protect == 2)
+    need(api("ReadProcessMemory", [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.c_size_t, ctypes.c_void_p], wintypes.BOOL)(
+        current, 0x7FFE0000, ctypes.byref(shared), ctypes.sizeof(shared), ctypes.byref(copied)))
+    need(copied.value == ctypes.sizeof(shared))
+    need((shared.major, shared.minor, shared.build) == version
+         and shared.architecture == 9 and shared.image_low == shared.image_high == 0x8664)
+    directory, mount, volume = (ctypes.create_unicode_buffer(size) for size in (32768, 32768, 64))
+    length = api("GetSystemWindowsDirectoryW", [wintypes.LPWSTR, wintypes.UINT],
+                 wintypes.UINT)(directory, len(directory))
+    need(0 < length < len(directory))
+    shared_root = bytes(shared.system_root).decode("utf-16-le").split("\0", 1)[0]
+    need(path_key(directory.value) == path_key(shared_root))
+    need(api("GetVolumePathNameW", [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD],
+             wintypes.BOOL)(directory.value, mount, len(mount)))
+    need(api("GetVolumeNameForVolumeMountPointW",
+             [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD],
+             wintypes.BOOL)(mount.value, volume, len(volume)))
+    import re
+    match = re.fullmatch(r"\\\\\?\\Volume\{([0-9a-fA-F-]{36})\}\\", volume.value)
+    need(match is not None)
+    handle = api("CreateFileW", [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE],
+        wintypes.HANDLE)(directory.value, 0x80, 7, None, 3, 0x02000000 | 0x00200000, None)
+    need(handle not in (None, ctypes.c_void_p(-1).value))
+    try:
+        # FileAttributeTagInfo and FileIdInfo refer to the same opened directory.
+        attributes = (ctypes.c_uint32 * 2)()
+        query = api("GetFileInformationByHandleEx",
+                    [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD],
+                    wintypes.BOOL)
+        need(query(handle, 9, ctypes.byref(attributes), ctypes.sizeof(attributes)))
+        need(attributes[0] & 0x10 and not attributes[0] & 0x400)
+        identity = FileIdInfo()
+        need(query(handle, 18, ctypes.byref(identity), ctypes.sizeof(identity)))
+        return {"version": version, "boot_counter": int(shared.boot_id),
+                "volume_guid": match.group(1), "volume_serial": int(identity.volume),
+                "directory_file_id": bytes(identity.file_id)}
+    finally:
+        need(api("CloseHandle", [wintypes.HANDLE], wintypes.BOOL)(handle))
+
+
+def boot_session_identity():
+    """Versioned local OS boot-attempt identity, independent of DMTF boot time.
+
+    The kernel's 32-bit loader sequence is scoped by system volume/directory
+    identity. Zero/exhaustion and unknown observations deny; there is no clock,
+    WMI, cached-proof or class90 BootIdentifier fallback. Snapshot/bootstat
+    rollback, copied OS domains and future layouts are not qualified by this ID.
+    """
+    import uuid
+    try:
+        observed = _boot_session_observation()
+        counter, volume = observed["boot_counter"], observed["volume_serial"]
+        file_id, guid = observed["directory_file_id"], uuid.UUID(observed["volume_guid"])
+        if (observed["version"] != (10, 0, 26200)
+                or type(counter) is not int or not 0 < counter < 0xFFFFFFFF
+                or type(volume) is not int or not 0 < volume < 2**64
+                or not isinstance(file_id, bytes) or len(file_id) != 16
+                or not any(file_id) or guid.int == 0):
+            raise WindowsInstallationError("BOOT_SESSION_IDENTITY_UNAVAILABLE")
+        return ("EMH_BOOT_SESSION_V1:KUSD:AMD64:10.0.26200:%s:%016x:%s:%08x"
+                % (guid.hex, volume, file_id.hex(), counter))
+    except WindowsInstallationError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise WindowsInstallationError("BOOT_SESSION_IDENTITY_UNAVAILABLE") from exc
+
+
+_nt_sysinfo_lock = threading.Lock()
+_nt_sysinfo_api = None
+_nt_sysinfo_buf_size = 2 * 1024 * 1024
+_nt_sysinfo_buf = None
+_tunnel_inv_lock = threading.Lock()
+_tunnel_inv_cache = None
+
+
+def _nt_process_snapshot():
+    """Return frozenset of (pid, create_time, image_name_lower) via one read-only
+    kernel syscall without ever reading any process command line."""
+    global _nt_sysinfo_api, _nt_sysinfo_buf_size, _nt_sysinfo_buf
+    if os.name != "nt" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None
+    import struct
+    with _nt_sysinfo_lock:
+        if _nt_sysinfo_api is None:
+            ntdll = ctypes.WinDLL("ntdll", use_last_error=True, winmode=0x800)
+            fn = ntdll.NtQuerySystemInformation
+            fn.argtypes = [ctypes.c_uint32, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+            fn.restype = ctypes.c_long
+            _nt_sysinfo_api = fn
+        fn = _nt_sysinfo_api
+        if _nt_sysinfo_buf is None:
+            _nt_sysinfo_buf = (ctypes.c_ubyte * _nt_sysinfo_buf_size)()
+        ret = wintypes.ULONG(0)
+        for _ in range(5):
+            st = fn(5, _nt_sysinfo_buf, _nt_sysinfo_buf_size, ctypes.byref(ret))
+            if st == 0:
+                mv = memoryview(_nt_sysinfo_buf)
+                unpack_u32 = struct.Struct("<I").unpack_from
+                unpack_i64 = struct.Struct("<q").unpack_from
+                unpack_u16 = struct.Struct("<H").unpack_from
+                unpack_u64 = struct.Struct("<Q").unpack_from
+                procs = []
+                off = 0
+                while True:
+                    next_off = unpack_u32(mv, off)[0]
+                    create_time = unpack_i64(mv, off + 32)[0]
+                    img_len = unpack_u16(mv, off + 56)[0]
+                    img_ptr = unpack_u64(mv, off + 64)[0]
+                    pid = unpack_u64(mv, off + 80)[0]
+                    name = ctypes.wstring_at(img_ptr, img_len // 2).casefold() if (img_ptr and img_len) else ""
+                    procs.append((pid, create_time, name))
+                    if next_off == 0:
+                        break
+                    off += next_off
+                return frozenset(procs)
+            if (st & 0xFFFFFFFF) == 0xC0000004:
+                _nt_sysinfo_buf_size = max(_nt_sysinfo_buf_size * 2, int(ret.value) + 131072)
+                _nt_sysinfo_buf = (ctypes.c_ubyte * _nt_sysinfo_buf_size)()
+                continue
+            return None
+        return None
+
+
+def tunnel_process_inventory():
+    """Get possible managed tunnel processes across generations on this host.
+
+    WMI performs the command-line predicates inside the Windows provider so
+    unrelated process command lines never enter EMH memory. Only PID and
+    executable name leave the provider. An unreadable interpreter or an
+    unrecognized extra forwarder prevents a claim of exclusive ownership or
+    clean absence.
+    """
+    global _tunnel_inv_cache
+    ensure_cache_context()
+    import win32com.client
+    unpatched_wmi = getattr(win32com.client.GetObject, "__module__", "") == "win32com.client"
+    snap_before = None
+    if unpatched_wmi:
+        snap_before = _nt_process_snapshot()
+        if snap_before is not None:
+            with _tunnel_inv_lock:
+                cached = _tunnel_inv_cache
+            if (cached is not None and snap_before <= cached["procs"]
+                    and cached["live_identities"] <= snap_before):
+                return set(cached["wrappers"]), set(cached["clients"])
+    wmi = win32com.client.GetObject("winmgmts:")
+    predicate = (
+        "Name='tunnel-client.exe' OR Name='cloudflared.exe' OR "
+        "CommandLine LIKE '%console_runtime.tunnel_resident%' OR "
+        "CommandLine LIKE '%console_runtime.legacy_tunnel_transport%' OR "
+        "CommandLine LIKE '%.emh-legacy-transport%launcher.py%' OR "
+        "((Name='python.exe' OR Name='pythonw.exe') AND CommandLine IS NULL)"
+    )
+    if unpatched_wmi and snap_before is not None:
+        with _tunnel_inv_lock:
+            cached = _tunnel_inv_cache
+        if cached is not None and cached["live_identities"] <= snap_before:
+            delta = snap_before - cached["procs"]
+            if 1 <= len(delta) <= 24:
+                pid_clause = " OR ".join(
+                    "ProcessId=%d" % pid for pid in sorted({item[0] for item in delta})
+                )
+                delta_query = (
+                    "SELECT ProcessId,Name FROM Win32_Process WHERE ("
+                    + pid_clause + ") AND (" + predicate + ")"
+                )
+                delta_wrappers, delta_clients = set(), set()
+                for row in wmi.ExecQuery(delta_query):
+                    pid = int(row.ProcessId)
+                    if pid <= 0 or not row.Name:
+                        raise WindowsInstallationError("TUNNEL_PROCESS_INVENTORY_UNKNOWN")
+                    target = delta_clients if row.Name.casefold() in ("tunnel-client.exe", "cloudflared.exe") else delta_wrappers
+                    target.add(pid)
+                snap_after = _nt_process_snapshot()
+                if (snap_after is not None and snap_after <= snap_before
+                        and cached["live_identities"] <= snap_after):
+                    wrappers = set(cached["wrappers"]) | delta_wrappers
+                    clients = set(cached["clients"]) | delta_clients
+                    by_pid = {item[0]: item for item in snap_after}
+                    tracked = wrappers | clients
+                    if all(pid in by_pid for pid in tracked):
+                        live_ids = frozenset(by_pid[pid] for pid in tracked)
+                        with _tunnel_inv_lock:
+                            _tunnel_inv_cache = {
+                                "procs": snap_after,
+                                "wrappers": frozenset(wrappers),
+                                "clients": frozenset(clients),
+                                "live_identities": live_ids,
+                            }
+                    return wrappers, clients
+    query = "SELECT ProcessId,Name FROM Win32_Process WHERE " + predicate
+    wrappers, clients = set(), set()
+    for row in wmi.ExecQuery(query):
+        pid = int(row.ProcessId)
+        if pid <= 0 or not row.Name:
+            raise WindowsInstallationError("TUNNEL_PROCESS_INVENTORY_UNKNOWN")
+        target = clients if row.Name.casefold() in ("tunnel-client.exe", "cloudflared.exe") else wrappers
+        target.add(pid)
+    if unpatched_wmi and snap_before is not None:
+        snap_after = _nt_process_snapshot()
+        if snap_after is not None and snap_after <= snap_before:
+            by_pid = {item[0]: item for item in snap_after}
+            tracked = wrappers | clients
+            if all(pid in by_pid for pid in tracked):
+                live_ids = frozenset(by_pid[pid] for pid in tracked)
+                with _tunnel_inv_lock:
+                    _tunnel_inv_cache = {
+                        "procs": snap_after,
+                        "wrappers": frozenset(wrappers),
+                        "clients": frozenset(clients),
+                        "live_identities": live_ids,
+                    }
+    return wrappers, clients
 
 
 def writer_process_rows(candidate_pids):
@@ -1408,8 +1868,7 @@ def split_command(command):
         kernel.LocalFree(pointer)
 
 
-def listener_pids(port):
-    """Observe all IPv4 listeners, including wildcard conflicts, without connecting."""
+def _ipv4_listeners():
     iphlp = ctypes.WinDLL("iphlpapi")
     function = iphlp.GetExtendedTcpTable
     function.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
@@ -1422,8 +1881,18 @@ def listener_pids(port):
     if function(buffer, ctypes.byref(size), False, 2, 3, 0) != 0:
         raise WindowsInstallationError("LISTENER_OBSERVATION_FAILED")
     values = ctypes.cast(buffer, ctypes.POINTER(wintypes.DWORD))
-    return sorted({int(values[1 + index * 6 + 5]) for index in range(values[0])
-                   if socket.ntohs(values[1 + index * 6 + 2] & 0xFFFF) == port})
+    return [(int(values[1 + index * 6 + 1]), socket.ntohs(values[1 + index * 6 + 2] & 0xFFFF),
+             int(values[1 + index * 6 + 5])) for index in range(values[0])]
+
+
+def listener_pids(port):
+    """Observe all IPv4 listeners, including wildcard conflicts, without connecting."""
+    return sorted({pid for _, observed_port, pid in _ipv4_listeners() if observed_port == port})
+
+
+def selected_loopback_listeners(pid):
+    address = int.from_bytes(socket.inet_aton("127.0.0.1"), "little")
+    return sorted({port for bound, port, owner in _ipv4_listeners() if bound == address and owner == pid})
 
 
 def loopback_connection_owner(client, server):
@@ -1512,7 +1981,34 @@ def task_identity(xml):
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _is_native_com_dispatch(obj):
+    ole = getattr(obj, "_oleobj_", None)
+    return ole is not None and type(ole).__name__ == "PyIDispatch"
+
+
 class Scheduler:
+    tunnel_inventory = staticmethod(tunnel_process_inventory)
+    _running_guid_lock = threading.Lock()
+    _running_guid_paths = {}  # instance_guid -> casefolded task path
+    _describe_cache_lock = threading.Lock()
+    _describe_cache = {}  # (xml_text, security_descriptor, current_sid, include_def_id) -> observation
+
+    @classmethod
+    def _running_item_path(cls, item):
+        if _is_native_com_dispatch(item):
+            guid = item.InstanceGuid
+            with cls._running_guid_lock:
+                cached = cls._running_guid_paths.get(guid)
+            if cached is not None:
+                return cached
+            path_cf = item.Path.casefold()
+            with cls._running_guid_lock:
+                if len(cls._running_guid_paths) >= 256:
+                    cls._running_guid_paths.pop(next(iter(cls._running_guid_paths)), None)
+                cls._running_guid_paths[guid] = path_cf
+            return path_cf
+        return item.Path.casefold()
+
     def __init__(self):
         ensure_cache_context()
         import win32com.client
@@ -1536,10 +2032,11 @@ class Scheduler:
         # Hidden tasks on supported Windows builds can report GetInstances(0)
         # empty while State=Running. Enumerate with TASK_ENUM_HIDDEN and retain
         # only the exact registered task path; never infer absence from count=0.
+        target = ("\\" + name).casefold()
         result = []
         for item in self.service.GetRunningTasks(1):
             try:
-                if item.Path.casefold() == ("\\" + name).casefold():
+                if self._running_item_path(item) == target:
                     result.append(item)
             except Exception as exc:
                 if not self.instance_has_ended(exc):
@@ -1554,8 +2051,35 @@ class Scheduler:
         detail = getattr(exc, 'excepinfo', None)
         return (detail[5] if detail else getattr(exc, 'hresult', None)) == -2147216629
 
+    def observe_many(self, names):
+        """One hidden-instance census for named generation roles.
+
+        Keep fresh definitions, ACLs, states and per-instance identities. A
+        second call or the retired-absence proof performs its own census.
+        """
+        names = tuple(dict.fromkeys(names))
+        by_path = {("\\" + name).casefold(): name for name in names}
+        running = {name: [] for name in names}
+        for item in self.service.GetRunningTasks(1):
+            try:
+                name = by_path.get(self._running_item_path(item))
+                if name is not None:
+                    running[name].append(item)
+            except Exception as exc:
+                if not self.instance_has_ended(exc):
+                    raise
+        rows = {}
+        for name in names:
+            task = self.task(name)
+            if task is None and running[name]:
+                raise WindowsInstallationError("TASK_INSTANCE_WITHOUT_DEFINITION")
+            rows[name] = self._observe_task(task, lambda name=name: running[name])
+        return rows
+
     def observe(self, name):
-        task = self.task(name)
+        return self._observe_task(self.task(name), lambda: self.instances(name))
+
+    def _observe_task(self, task, running):
         if task is None:
             return None
         try:
@@ -1563,13 +2087,10 @@ class Scheduler:
             definition = task.Definition
         except Exception as exc:
             raise WindowsInstallationError("TASK_DESCRIPTOR_UNKNOWN") from exc
-        observation = self.describe(definition, descriptor)
-        # A projection for recognizing an interrupted registration, NEVER an
-        # accepted security identity. Activation still requires full identity.
-        observation["definition_identity"] = self.describe(definition)["identity"]
+        observation = self.describe(definition, descriptor, _include_definition_identity=True)
         observation["definition_security_valid"] = True
         instances = []
-        for instance in self.instances(name):
+        for instance in running():
             try:
                 instances.append({"guid": instance.InstanceGuid,
                     "engine_pid": int(instance.EnginePID), "state": int(instance.State)})
@@ -1579,6 +2100,31 @@ class Scheduler:
         observation.update({"enabled": bool(task.Enabled), "state": int(task.State),
                             "instances": instances})
         return observation
+
+    def observe_retired_absence(self, name):
+        """Two-observation absence proof for a retired legacy task.
+
+        Returns True only when exact GetTask(name) proves NOT_FOUND (0x80070002),
+        independent GetRunningTasks(TASK_ENUM_HIDDEN) proves zero running instances
+        for \\<name>, and a closing GetTask(name) recheck still proves NOT_FOUND.
+        Access denied and all non-NOT_FOUND errors propagate to fail closed.
+        """
+        if self.task(name) is not None:
+            return False
+        instances = []
+        for instance in self.instances(name):
+            try:
+                instances.append({
+                    "guid": instance.InstanceGuid,
+                    "engine_pid": int(instance.EnginePID),
+                    "state": int(instance.State),
+                })
+            except Exception as exc:
+                if not self.instance_has_ended(exc):
+                    raise
+        if instances:
+            return False
+        return self.task(name) is None
 
     def plan(self, xml):
         definition = self.service.NewTask(0)
@@ -1599,7 +2145,7 @@ class Scheduler:
         return "O:%sD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;%s)" % (current_sid(), current_sid())
 
     @staticmethod
-    def describe(definition, security_descriptor=None, *, _legacy_context=None):
+    def _security_semantics(security_descriptor):
         import win32security as security
         descriptor = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
             security_descriptor or Scheduler.security_descriptor(), 1)
@@ -1629,12 +2175,43 @@ class Scheduler:
                 key = (kind, flags, sid)
                 merged[key] = merged.get(key, 0) | mask
             entries = sorted((kind, flags, mask, sid) for (kind, flags, sid), mask in merged.items())
+        return {"owner": owner, "aces": entries}
+
+    @staticmethod
+    def describe(definition, security_descriptor=None, *, _legacy_context=None,
+                 _include_definition_identity=False):
+        can_cache = (
+            _legacy_context is None
+            and isinstance(security_descriptor, str)
+            and _is_native_com_dispatch(definition)
+            and account_sid is _account_sid_impl
+            and current_sid is _current_sid_impl
+        )
+        xml_text = None
+        cache_key = None
+        if can_cache:
+            xml_text = definition.XmlText
+            if isinstance(xml_text, str):
+                cache_key = (
+                    xml_text,
+                    security_descriptor,
+                    current_sid(),
+                    bool(_include_definition_identity),
+                )
+                with Scheduler._describe_cache_lock:
+                    cached = Scheduler._describe_cache.get(cache_key)
+                if cached is not None:
+                    return copy.deepcopy(cached)
+        security = Scheduler._security_semantics(security_descriptor)
         actions = list(definition.Actions)
+        principal = definition.Principal
+        principal_user_id = principal.UserId
+        all_literal_sids = isinstance(principal_user_id, str) and principal_user_id.startswith("S-1-")
         observation = {
-                "security_owner": owner,
-                "principal": account_sid(definition.Principal.UserId),
-                "logon_type": definition.Principal.LogonType,
-                "run_level": definition.Principal.RunLevel,
+                "security_owner": security["owner"],
+                "principal": account_sid(principal_user_id),
+                "logon_type": principal.LogonType,
+                "run_level": principal.RunLevel,
                 "actions": [{"type": action.Type, "path": task_path_key(action.Path),
                              "arguments": split_command('"placeholder" ' + action.Arguments)[1:],
                              "cwd": task_directory_key(action.WorkingDirectory, _legacy_context)} for action in actions]}
@@ -1643,19 +2220,21 @@ class Scheduler:
         # Enabled assignment. Compare normalized API semantics, not that XML.
         semantics = {key: observation[key] for key in
                      ("principal", "logon_type", "run_level", "actions")}
-        semantics["security"] = {"owner": owner, "aces": entries}
+        semantics["security"] = security
         semantics["settings"] = {key: getattr(settings, key) for key in (
             "AllowDemandStart", "AllowHardTerminate", "DisallowStartIfOnBatteries",
             "StopIfGoingOnBatteries", "ExecutionTimeLimit", "Hidden",
             "MultipleInstances", "RestartCount", "RestartInterval",
             "RunOnlyIfIdle", "RunOnlyIfNetworkAvailable", "StartWhenAvailable",
             "WakeToRun", "Priority", "DeleteExpiredTaskAfter")}
-        semantics["idle"] = {key: getattr(settings.IdleSettings, key) for key in
+        idle = settings.IdleSettings
+        network = settings.NetworkSettings
+        semantics["idle"] = {key: getattr(idle, key) for key in
                              ("IdleDuration", "WaitTimeout", "StopOnIdleEnd", "RestartOnIdle")}
-        semantics["network"] = {key: getattr(settings.NetworkSettings, key) for key in ("Id", "Name")}
+        semantics["network"] = {key: getattr(network, key) for key in ("Id", "Name")}
         observation["settings"] = semantics["settings"]
         # Preserve all trigger semantics, normalizing only identity spellings.
-        tree = ET.fromstring(definition.XmlText)
+        tree = ET.fromstring(xml_text if xml_text is not None else definition.XmlText)
         namespace = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
         setting_nodes = tree.find(namespace + 'Settings')
         supported = {'MultipleInstancesPolicy', 'DisallowStartIfOnBatteries', 'StopIfGoingOnBatteries',
@@ -1677,6 +2256,8 @@ class Scheduler:
         if triggers is not None:
             for element in triggers.iter():
                 if element.tag == namespace + "UserId" and element.text:
+                    if not element.text.startswith("S-1-"):
+                        all_literal_sids = False
                     element.text = account_sid(element.text)
             for trigger in triggers:
                 if trigger.find(namespace + "Enabled") is None:
@@ -1684,8 +2265,21 @@ class Scheduler:
                 trigger[:] = sorted(trigger, key=lambda node: node.tag)
         semantics["triggers"] = (ET.canonicalize(
             ET.tostring(triggers, encoding="unicode"), strip_text=True) if triggers is not None else "")
-        observation["identity"] = hashlib.sha256(json.dumps(
-            semantics, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        def identity(fields):
+            return hashlib.sha256(json.dumps(
+                fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+        observation["identity"] = identity(semantics)
+        if _include_definition_identity:
+            # Recovery also names this exact definition under the default descriptor.
+            # Acceptance uses the identity bound to the live owner and ACL above.
+            semantics["security"] = Scheduler._security_semantics(None)
+            observation["definition_identity"] = identity(semantics)
+        if cache_key is not None and all_literal_sids:
+            with Scheduler._describe_cache_lock:
+                if len(Scheduler._describe_cache) >= 64:
+                    Scheduler._describe_cache.pop(next(iter(Scheduler._describe_cache)), None)
+                Scheduler._describe_cache[cache_key] = copy.deepcopy(observation)
         return observation
 
     def assert_folder_boundary(self):

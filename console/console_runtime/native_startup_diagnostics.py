@@ -28,7 +28,7 @@ CODES = frozenset((
     "RUNTIME_OWNER_ACTIVE", "CONTROLLER_EXECUTABLE_MISMATCH",
     "CONTROLLER_TASK_IDENTITY_INVALID", "RUNTIME_TASK_IDENTITY_INVALID",
     "CONTROL_RECORD_LOCKED", "CONTROL_RECORD_BUSY",
-    "WRITE_INTENT_UNKNOWN",
+    "WRITE_INTENT_UNKNOWN", "UNKNOWN_RESIDUE", "RESTART_GENERATION_NOT_READY",
 ))
 FILES = frozenset(("installation.py", "committed_upgrade.py", "upgrade_successor.py",
     "windows_installation.py", "same_selection_recovery.py", "restart_policy.py",
@@ -80,11 +80,54 @@ def binding(args):
         return root / "runtime-owner", context
 
 
+def _restart_failure(exc):
+    """Project the rejected observation without copying any unrecognized value."""
+    def mapping(value):
+        return value if type(value) is dict else {}
+
+    def public(value, names):
+        return value if type(value) is str and value in names else "UNKNOWN"
+
+    intent = public(getattr(exc, "restart_intent", None),
+                    ("V2_RESTART_ACCEPT", "V2_RESTART_STABLE_RESET"))
+    if intent == "UNKNOWN":
+        return {}
+    status = mapping(getattr(exc, "generation_status", None))
+    carriers = mapping(status.get("carriers"))
+    failed = {}
+    for role in ("gateway", "console", "tunnel", "local_cli"):
+        carrier = mapping(carriers.get(role))
+        checks = mapping(carrier.get("checks"))
+        names = [key for key in ("successor_present", "task_name", "task_identity", "restart_generation",
+                 "resident_generation", "enabled", "running", "restart_contract", "external_dependencies",
+                 "selected_generation", "entrypoint", "interpreter", "request_bound_write_policy", "write_policy")
+                 if checks.get(key) is False]
+        if carrier.get("retirement_proven") is False:
+            names.append("retirement_proven")
+        if names:
+            failed[role] = names
+    remote = mapping(status.get("remote_tunnel"))
+    return {"restart_generation": {
+        "intent": intent, "failed_checks": failed,
+        "legacy_lifecycle_disabled": (status["legacy_lifecycle_disabled"]
+                                      if type(status.get("legacy_lifecycle_disabled")) is bool else None),
+        "reason": public(status.get("reason_code"), ("CROSS_CARRIER_GENERATION_NOT_CONVERGED",
+                         "LOCAL_CORE_NOT_READY", "PRODUCTION_GENERATION_CONTRACT_MISSING")),
+        "tunnel_state": public(remote.get("state"), ("SELECTED_RUNTIME", "CONFLICT", "OFFLINE", "NOT_ENABLED")),
+        "tunnel_reason": public(remote.get("reason_code"), (
+            "SELECTED_TUNNEL_PROCESS_MATCH", "TUNNEL_PROCESS_SET_CONFLICT", "TUNNEL_LIVE_PROOF_CONFLICT",
+            "TUNNEL_WRAPPER_BINDING_CONFLICT", "TUNNEL_RESIDUE_PRESENT", "TUNNEL_OBSERVATION_UNAVAILABLE",
+            "TUNNEL_OBSERVATION_CHANGED", "TUNNEL_INVENTORY_COVERAGE_UNKNOWN", "TUNNEL_TASK_IDENTITY_UNPROVEN",
+            "TUNNEL_SCHEDULER_STATE_UNKNOWN", "TUNNEL_TRANSITION_OR_STATE_UNKNOWN", "TUNNEL_STOPPED_CONFIRMED",
+            "PRODUCTION_TUNNEL_OBSERVATION_CHANGED"))}}
+
+
 def exception_fact(exc):
     frames = traceback.extract_tb(exc.__traceback__)[-12:]
     native = {key: getattr(exc, key) for key in ("errno", "winerror", "hresult")
               if type(getattr(exc, key, None)) is int and -(2 ** 31) <= getattr(exc, key) < 2 ** 32}
     return {"error_type": type(exc).__name__ if type(exc).__name__ in TYPES else "Exception",
+        **(_restart_failure(exc) if getattr(exc, "code", None) == "RESTART_GENERATION_NOT_READY" else {}),
         "reason_code": getattr(exc, "code", None) if getattr(exc, "code", None) in CODES else "UNKNOWN",
         "native_error": native,
         "frames": [{"file": Path(f.filename).name if Path(f.filename).name in FILES else "EXTERNAL",

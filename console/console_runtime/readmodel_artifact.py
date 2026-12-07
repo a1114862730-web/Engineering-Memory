@@ -93,7 +93,62 @@ def _pointer_entries(document, key):
             value = summary.get("detail_pointer")
             if isinstance(value, str) and value:
                 found.append(("entity_summaries.detail_pointer", value))
+        shard_indexes = room.get("shard_indexes")
+        if isinstance(shard_indexes, dict):
+            for etype, idx_ptr in sorted(shard_indexes.items()):
+                if isinstance(idx_ptr, str) and idx_ptr:
+                    found.append((f"shard_indexes.{etype}", idx_ptr))
     return found
+
+
+def _v2_shard_problems(root, files, document):
+    """Verify every v0.2 shard index resolves to declared shards with exact SHA-256."""
+    problems = []
+    if not isinstance(document, dict):
+        return problems
+    for room in document.get("rooms") or []:
+        if not isinstance(room, dict):
+            continue
+        shard_indexes = room.get("shard_indexes")
+        if not isinstance(shard_indexes, dict):
+            continue
+        for etype, idx_ptr in sorted(shard_indexes.items()):
+            if not isinstance(idx_ptr, str) or idx_ptr not in files:
+                continue  # Already reported as POINTER_UNRESOLVABLE
+            idx_path = root / idx_ptr
+            if not idx_path.is_file():
+                continue
+            try:
+                idx_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                problems.append({
+                    "kind": "SHARD_INDEX_UNPARSEABLE",
+                    "paths": [idx_ptr],
+                })
+                continue
+            shards = idx_doc.get("shards") if isinstance(idx_doc, dict) else None
+            if not isinstance(shards, list):
+                problems.append({
+                    "kind": "SHARD_INDEX_INVALID",
+                    "paths": [idx_ptr],
+                })
+                continue
+            bad = []
+            for sh in shards:
+                if not isinstance(sh, dict):
+                    bad.append("invalid_entry")
+                    continue
+                sp = sh.get("path")
+                shash = sh.get("sha256")
+                if not isinstance(sp, str) or sp not in files or files.get(sp) != shash:
+                    bad.append(str(sp))
+            if bad:
+                problems.append({
+                    "kind": "SHARD_POINTER_OR_HASH_MISMATCH",
+                    "paths": [idx_ptr],
+                    "pointers": sorted(bad)[:20],
+                })
+    return problems
 
 
 def _structure_problems(root, files):
@@ -145,6 +200,8 @@ def _structure_problems(root, files):
                 "paths": [rel],
                 "pointers": sorted(unresolved)[:20],
             })
+        if rel == "catalog/catalog.json" and document.get("readmodel_schema_version") == "0.2":
+            problems.extend(_v2_shard_problems(root, files, document))
     return problems
 
 

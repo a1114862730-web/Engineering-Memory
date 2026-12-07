@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from contextlib import nullcontext, contextmanager
 from contextvars import ContextVar
-from time import perf_counter_ns
+from time import perf_counter_ns, thread_time_ns
 
 from .current_context_projection import empty_projection, project_from_gateway
 from .canonical import CanonicalReadConflict
@@ -36,6 +36,156 @@ def stage(name):
         yield
     finally:
         record_ms(name, (perf_counter_ns() - start) / 1_000_000)
+
+
+def enable_receipt_admission_timing():
+    values = _TIMINGS.get()
+    if values is not None:
+        values.setdefault("_receipt_admission", {})
+
+
+@contextmanager
+def receipt_admission_stage(name):
+    """This request's calling-thread measurements never change the operation's outcome."""
+    values = _TIMINGS.get()
+    totals = values.get("_receipt_admission") if values is not None else None
+    if totals is None:
+        yield
+        return
+    try:
+        wall, cpu = perf_counter_ns(), thread_time_ns()
+    except (OSError, RuntimeError, OverflowError):
+        yield
+        return
+    first = name == "generation" and "_readers" not in totals
+    if first:
+        values["_generation_readers"] = totals["_readers"] = {}
+    try:
+        yield
+    finally:
+        if first:
+            del values["_generation_readers"]
+        try:
+            elapsed, busy = perf_counter_ns() - wall, thread_time_ns() - cpu
+        except (OSError, RuntimeError, OverflowError):
+            pass
+        else:
+            calls, total_wall, total_cpu = totals.get(name, (0, 0, 0))
+            totals[name] = (calls + 1, total_wall + elapsed, total_cpu + busy)
+
+
+def _generation_phase(name):
+    if "_generation_readers" in (_TIMINGS.get() or {}):
+        return receipt_admission_stage(name)
+    return nullcontext()
+
+
+_GATEWAY_PARTS = frozenset((
+    "other", "epoch_open", "com_open", "manager_init", "prior_check",
+    "control_open", "task_query", "listener_query", "lifecycle_read",
+    "process_identity", "launch_template", "controller_directory",
+    "control_close", "epoch_close", "com_close",
+))
+
+
+def _gateway_partition(started, cpu):
+    """Each boundary ends the preceding interval. Never retain dynamic labels."""
+    parts = {}
+    previous = "other"
+
+    def mark(name, end=None):
+        nonlocal previous, started, cpu
+        if previous is None:
+            return
+        if type(name) is not str or name not in _GATEWAY_PARTS:
+            previous = None
+            return
+        try:
+            wall, busy = end if end is not None else (perf_counter_ns(), thread_time_ns())
+        except (OSError, RuntimeError, OverflowError):
+            previous = None
+            return
+        if wall < started or busy < cpu:
+            previous = None
+            return
+        slot = parts.setdefault(previous, [0, 0])
+        slot[0] += wall - started
+        slot[1] += busy - cpu
+        previous, started, cpu = name, wall, busy
+
+    def finish(wall, busy):
+        mark("other", (wall, busy))
+        return parts if previous is not None else None
+
+    return mark, finish
+
+
+def _submit_receipt_reader(readers, name, operation, *args, gateway_phases=None):
+    measurements = (_TIMINGS.get() or {}).get("_generation_readers")
+    if measurements is None:
+        return readers.submit(operation, *args)
+    # The worker sees just its numeric slot and original job, never the
+    # caller's request context. The executor joins even on early rejection.
+    slot = measurements.setdefault(name, [0, 0, 0, 0])
+
+    def measured():
+        token = None
+        try:
+            started, cpu = perf_counter_ns(), thread_time_ns()
+        except (OSError, RuntimeError, OverflowError):
+            started = None
+        if started is not None and name == "gateway" and gateway_phases is not None:
+            mark, finish = _gateway_partition(started, cpu)
+            token = gateway_phases.set(mark)
+        try:
+            return operation(*args)
+        finally:
+            if token is not None:
+                gateway_phases.reset(token)
+            if started is not None:
+                try:
+                    elapsed, busy = perf_counter_ns() - started, thread_time_ns() - cpu
+                except (OSError, RuntimeError, OverflowError):
+                    pass
+                else:
+                    slot[0] += 1
+                    slot[1] += started - queued
+                    slot[2] += elapsed
+                    slot[3] += busy
+                    if token is not None and slot[0] == 1:
+                        slot.append(finish(started + elapsed, cpu + busy))
+
+    try:
+        queued = perf_counter_ns()
+    except (OSError, RuntimeError, OverflowError):
+        return readers.submit(operation, *args)
+    return readers.submit(measured)
+
+
+def receipt_admission_summary(values):
+    totals = values.get("_receipt_admission") or {}
+    stages = {}
+    for name in ("control_and_admit", "authoritative_read", "generation", "full", "reobserve"):
+        if name in totals:
+            calls, wall, cpu = totals[name]
+            stages[name] = {"calls": calls, "wall_ms": round(wall / 1e6, 3),
+                            "calling_thread_cpu_ms": round(cpu / 1e6, 3)}
+    if stages:
+        readers = {}
+        for name in ("artifacts", "gateway", "release", "roles"):
+            slot = totals.get("_readers", {}).get(name)
+            if slot and slot[0]:
+                calls, queue, wall, cpu = slot[:4]
+                readers[name] = {"calls": calls, "queue_ms": round(queue / 1e6, 3),
+                                 "wall_ms": round(wall / 1e6, 3), "worker_thread_cpu_ms": round(cpu / 1e6, 3)}
+                if name == "gateway" and calls == 1 and len(slot) == 5 and slot[4]:
+                    readers[name]["phases"] = {
+                        part: {"wall_ms": round(w / 1e6, 3), "worker_thread_cpu_ms": round(c / 1e6, 3)}
+                        for part, (w, c) in slot[4].items() if part in _GATEWAY_PARTS}
+        return {"schema": "EMH_RECEIPT_ADMISSION_TIMING_V1",
+                "relationship": "control_and_admit includes authoritative_read and generation. "
+                                "First generation includes full or reobserve or both. Readers overlap.",
+                "stages": stages, "readers": readers}
 
 
 def timing_summary(values):
@@ -238,6 +388,15 @@ def _ready_response(gateway, project_context, recall, projection):
             "source_ref": source.get("locator"),
         }
 
+    epistemic_summary = recall["result"].get("epistemic_summary")
+    if isinstance(epistemic_summary, dict):
+        disputed = epistemic_summary.get("disputed_entity_ids") or []
+        if disputed:
+            evidence_gaps.append("DISPUTED_CLAIMS:%d" % len(disputed))
+            warnings.append(
+                "Active CONTRADICTS conflict(s) detected on %s; "
+                "no automatic winner selected." % ", ".join(disputed[:4]))
+
     working_set = {
         "L0_NAVIGATION": {
             "project_id": project["project_id"],
@@ -255,6 +414,7 @@ def _ready_response(gateway, project_context, recall, projection):
                 bucket: len(current_context[bucket])
                 for bucket in _INCLUDED_BUCKETS
             },
+            "epistemic_summary": epistemic_summary,
             "full_historical_claim_blobs_included": False,
         },
         "L2_DEEP_HISTORY": {

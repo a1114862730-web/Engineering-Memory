@@ -12,8 +12,9 @@ import re
 import site
 import sys
 import threading
+import time
 import uuid
-from contextlib import nullcontext, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from time import perf_counter_ns
 from datetime import datetime, timezone
@@ -61,15 +62,24 @@ from mcp.types import (CallToolRequest, CallToolResult, JSONRPCResponse,
 
 from .bootstrap import restore_engineering_context
 from .bootstrap import measure_request, stage, record_ms, timing_summary
+from .bootstrap import enable_receipt_admission_timing, receipt_admission_summary
 from .canonical import CanonicalReadConflict
-from .distribution import standard_discovery_locator_path
+from .distribution import (
+    DISCOVERY_LOCATOR_FIELDS as _DISCOVERY_FIELDS,
+    DISCOVERY_LOCATOR_VERSION,
+    DISCOVERY_PROTOCOL,
+    SAFE_DISCOVERY_GATEWAY as _SAFE_DISCOVERY_GATEWAY,
+    inspect_discovery_locator,
+    standard_discovery_locator_path,
+)
 from .gateway_contracts import (DELEGATION_MODES, GatewayError,
                                 MAX_TOOL_STRING_CHARS)
 from .orchestrator import (EXACT_LOOKUP_MAX_SERIALIZED_CHARS,
-                           OrchestratorGateway)
+                           OrchestratorGateway, incident_fragment_fts)
 from .paths import ensure_run_dir, run_dir
-from .recall import (DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS,
-                     GENERAL_RECALL_MAX_SERIALIZED_CHARS)
+from .receipt_schema import _RECEIPT_ID
+from .recall import (DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS, FILTERED_HISTORY_NOTICE,
+                     GENERAL_RECALL_MAX_SERIALIZED_CHARS, discovery_warnings)
 from .receipt_producer import submit_receipt_input
 from .security import loopback_only
 from .transport_auth import (
@@ -88,17 +98,16 @@ from runtime.ids import CHK_ID_RE
 
 DEFAULT_MCP_PORT = 8790
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
-DISCOVERY_LOCATOR_VERSION = "EMH_DISCOVERY_LOCATOR_V1"
-DISCOVERY_PROTOCOL = "MCP_STREAMABLE_HTTP"
 
 InspectKind = Literal[
     "candidates", "receipt_candidate", "relation_operations", "relations",
-    "audit", "authority", "goal_current", "goal_history", "goal_evidence",
-    "failures", "projection", "policy", "handoff_snapshots", "exact_lookup",
+    "audit", "authority", "epistemic", "goal_current", "goal_history",
+    "goal_evidence", "failures", "projection", "policy", "handoff_snapshots",
+    "exact_lookup",
 ]
 WriteContractSection = Literal[
     "FULL", "INDEX", "ONBOARDING", "RECEIPT_FIRST", "RECEIPT_PRODUCER",
-    "GIT", "CANDIDATE", "RELATION", "SECURITY",
+    "GIT", "CANDIDATE", "RELATION", "SECURITY", "EPISTEMIC", "PROTOCOL",
 ]
 
 _WRITE_CONTRACT_WIRE_LIMITS = {
@@ -111,10 +120,12 @@ _WRITE_CONTRACT_WIRE_LIMITS = {
     "CANDIDATE": 8192,
     "RELATION": 8192,
     "SECURITY": 8192,
+    "EPISTEMIC": 8192,
+    "PROTOCOL": 8192,
 }
 _WRITE_CONTRACT_SECTIONS = (
     "FULL", "INDEX", "ONBOARDING", "RECEIPT_FIRST", "RECEIPT_PRODUCER",
-    "GIT", "CANDIDATE", "RELATION", "SECURITY",
+    "GIT", "CANDIDATE", "RELATION", "SECURITY", "EPISTEMIC", "PROTOCOL",
 )
 _MODEL_VISIBLE_RECALL_VIEW_VERSION = "EMH_MODEL_VISIBLE_RECALL_VIEW_V1"
 _MODEL_VISIBLE_RECALL_MAX_UTF8_BYTES = 16384
@@ -140,6 +151,16 @@ _SAFE_RESULT_STATUS = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _SAFE_RECEIPT_ID = re.compile(r"^EFR-[A-Z0-9-]{1,64}$")
 _SAFE_ERROR_TYPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SAFE_CANONICAL_REVISION = re.compile(r"^journal:[a-f0-9]{64}$")
+_WRITE_GENERATION_REFUSALS = (
+    "PRODUCTION_GENERATION_NOT_CONVERGED", "PRODUCTION_INGRESS_GENERATION_REJECTED",
+)
+_TUNNEL_DENIAL_REASONS = frozenset({
+    "TUNNEL_PROCESS_SET_CONFLICT", "TUNNEL_LIVE_PROOF_CONFLICT", "TUNNEL_WRAPPER_BINDING_CONFLICT",
+    "TUNNEL_RESIDUE_PRESENT", "TUNNEL_OBSERVATION_UNAVAILABLE", "TUNNEL_OBSERVATION_CHANGED",
+    "TUNNEL_INVENTORY_COVERAGE_UNKNOWN", "TUNNEL_TASK_IDENTITY_UNPROVEN",
+    "TUNNEL_SCHEDULER_STATE_UNKNOWN", "TUNNEL_TRANSITION_OR_STATE_UNKNOWN", "TUNNEL_STOPPED_CONFIRMED",
+    "PRODUCTION_TUNNEL_OBSERVATION_CHANGED", "PRODUCTION_RECEIPT_OBSERVATION_UNAVAILABLE",
+})
 _RESTORE_PATH_FIELDS = {
     "DIRECT_RESTORE": "direct_restore_count",
     "RESTORE_PLUS_TAIL": "restore_plus_tail_count",
@@ -157,14 +178,6 @@ _RESTORE_REASON_CODES = frozenset({
     "KeyError", "TypeError", "Error", "DatabaseError", "DataError",
     "IntegrityError", "InternalError", "InterfaceError", "NotSupportedError",
     "OperationalError", "ProgrammingError",
-})
-_SAFE_DISCOVERY_GATEWAY = re.compile(
-    r"^http://(?:127\.0\.0\.1|localhost|\[::1\]):(?P<port>\d{1,5})/mcp$")
-_DISCOVERY_FIELDS = frozenset({
-    "contract_version", "installed", "instance_id", "protocol", "gateway",
-    "onboarding", "cli_entry", "project_discovery", "project_id_required",
-    "project_membership_embedded", "secret_material", "runtime_status",
-    "locator_semantics",
 })
 
 
@@ -485,6 +498,15 @@ def _compact_model_visible_recall_item(item):
                 "goal_id", "task_id", "receipt_type", "outcome",
             ) if identity.get(key) is not None
         }
+    epistemic = item.get("epistemic")
+    if isinstance(epistemic, dict):
+        compact["epistemic"] = {
+            key: epistemic.get(key) for key in (
+                "conclusion_readiness", "verification", "authority_levels",
+                "claim_domains", "applicability_status", "conflict_status",
+                "contradicted_by", "superseded_by", "required_check_codes",
+            ) if epistemic.get(key) is not None
+        }
     return compact
 
 
@@ -511,6 +533,50 @@ def _recall_budget_summary(result):
                 result.get("historical")))),
         "retrieval_tools": retrieval_tools,
     }
+
+
+def _history_hint_metadata(item, reason, result):
+    """Use only corroborated, sanitized fields. A locator does not verify a claim."""
+    if (item.get("entity_type") != "MEMORY" or not isinstance(reason, dict)
+            or reason.get("entity_id") != item.get("entity_id")
+            or reason.get("entity_type") != "MEMORY"
+            or reason.get("query_match") is not False
+            or any(not isinstance(hit, dict) or hit.get("query_source") != "experience_hint"
+                   for hit in (item.get("fts"), reason.get("fts")))):
+        return None
+    hint = {"query_source": "experience_hint"}
+    if item.get("claim_truncated") is True:
+        from .recall import reported_upgrade_timeout
+        observed = reported_upgrade_timeout(item.get("claim"))
+        if observed:
+            hint["reported_upgrade"] = observed
+    ref = reason.get("provenance_id")
+    room = item.get("room_id")
+    scope = result.get("scope") or {}
+    if (scope.get("include_provenance") is not True
+            or not isinstance(ref, str) or not re.fullmatch(r"PROV-[A-Z0-9-]+", ref)
+            or not isinstance(room, str) or not room.startswith("ROOM-")
+            or not isinstance(scope.get("room_ids"), list) or room not in scope["room_ids"]
+            or not isinstance(reason.get("room"), dict) or reason["room"].get("room_id") != room):
+        return hint
+    rows = [p for p in result.get("provenance") or []
+            if isinstance(p, dict) and p.get("provenance_id") == ref]
+    if len(rows) != 1:
+        return hint
+    source = rows[0]
+    history = (result.get("historical") or {}).get("provenance") or []
+    if any(p != source for p in history
+           if isinstance(p, dict) and p.get("provenance_id") == ref):
+        return hint
+    receipt = source.get("source_revision")
+    author = source.get("submitter")
+    if (source.get("room_scope") == room and source.get("source_type") == "AGENT_REPORT"
+            and isinstance(receipt, str) and _RECEIPT_ID.fullmatch(receipt)
+            and isinstance(author, str) and author and "/" not in author
+            and author != "[REDACTED]" and not author.startswith("local-ref:")
+            and source.get("source_ref") == "agent-report://%s/%s" % (author, receipt)):
+        hint["receipt_id"] = receipt
+    return hint
 
 
 def _model_visible_recall_view(
@@ -560,18 +626,62 @@ def _model_visible_recall_view(
                 "Use a narrower query, intent, budget, or exact_lookup."),
         },
     }
+    if intent == "INCIDENT" and result.get("suggested_intent") == "HISTORY":
+        view["suggested_intent"] = "HISTORY"
+    if warnings := discovery_warnings(body):
+        view["warnings"] = warnings
+    epistemic_summary = result.get("epistemic_summary")
+    if isinstance(epistemic_summary, dict):
+        view["epistemic_summary"] = {
+            key: epistemic_summary.get(key) for key in (
+                "assessment_version", "assessed_count", "established_count",
+                "evidence_insufficient_count", "disputed_entity_ids",
+                "superseded_entity_ids",
+                "unverified_or_missing_provenance_count",
+                "freshness_needs_attention_count",
+                "required_check_counts", "auto_winner_selected",
+            ) if key in epistemic_summary
+        }
+    sections = [("included", key, source_items[key]) for key in _RECALL_INCLUDED_BUCKETS]
+    if (result.get("scope") or {}).get("history_filter_applied") is True:
+        view["history_filter_applied"] = True
+        basis = result["scope"].get("history_time_basis")
+        if basis in ("observed", "created"):
+            view["history_time_basis"] = basis
+            view.setdefault("warnings", []).append(
+                "Unknown observation times are excluded. Observation may postdate the event."
+                if basis == "observed" else "Creation dates do not establish when events occurred.")
+        view.setdefault("warnings", []).append(FILTERED_HISTORY_NOTICE)
+        history = result.get("historical") or {}
+        # Text-only clients must see corrections too. Count their locators in
+        # the same wire budget and give relationships priority over primary hits.
+        for key in ("stale", "superseded", "relations"):
+            rows = history.get(key) or []
+            view["historical"][key] = []
+            sections.insert(0, ("historical", key, rows))
+            source_total += len(rows)
     retained = 0
     budget_full = False
-    for bucket in _RECALL_INCLUDED_BUCKETS:
+    for section, bucket, rows in sections:
         if budget_full:
             break
-        for item in source_items[bucket]:
-            compact = _compact_model_visible_recall_item(item)
-            view["included"][bucket].append(compact)
+        for item in rows:
+            compact = (item if bucket == "relations" else _compact_model_visible_recall_item(item))
+            reasons = result.get("why_recalled")
+            if (intent == "HISTORY" and bucket == "memories" and isinstance(item, dict)
+                    and isinstance(reasons, dict)):
+                hint = _history_hint_metadata(item, reasons.get(compact.get("entity_id")), result)
+                if hint:
+                    compact["fts"] = hint
+            if intent == "INCIDENT" and isinstance(reasons, dict):
+                hit = incident_fragment_fts(reasons.get(compact.get("entity_id")))
+                if hit and "matched_phrase" in hit:
+                    compact["fts"] = {"query_source": "query_fragment", "matched_phrase": hit["matched_phrase"]}
+            view[section][bucket].append(compact)
             retained += 1
             view["completeness"]["omitted_count"] = source_total - retained
             if len(_json_text(view).encode("utf-8")) > max_utf8_bytes:
-                view["included"][bucket].pop()
+                view[section][bucket].pop()
                 retained -= 1
                 budget_full = True
                 break
@@ -589,9 +699,9 @@ def _model_visible_recall_view(
     })
     while len(_json_text(view).encode("utf-8")) > max_utf8_bytes:
         removed = False
-        for bucket in reversed(_RECALL_INCLUDED_BUCKETS):
-            if view["included"][bucket]:
-                view["included"][bucket].pop()
+        for section, bucket, _ in reversed(sections):
+            if view[section][bucket]:
+                view[section][bucket].pop()
                 retained -= 1
                 omitted += 1
                 view["completeness"].update({
@@ -1073,8 +1183,8 @@ def _recall_wire_gap(body):
             }
     bounded["status"] = "EVIDENCE_GAP"
     bounded["evidence"] = []
-    bounded["warnings"] = [
-        "Recall response exceeded the actual MCP wire bound."]
+    bounded["warnings"] = [*discovery_warnings(body),
+                           "Recall response exceeded the actual MCP wire bound."]
     bounded["result"] = {
         "status": "EVIDENCE_GAP",
         "reason_code": "RECALL_RESPONSE_BOUND_EXCEEDED",
@@ -1109,7 +1219,7 @@ def _compact_recall_wire_body(body, hard_limit):
         if field in result:
             result[field] = {"omitted": True}
     bounded["evidence"] = []
-    bounded["warnings"] = []
+    bounded["warnings"] = discovery_warnings(body)
     candidate = _recall_call_tool_result(bounded)
     if measure_actual_mcp_call_tool_result_chars(candidate) <= hard_limit:
         return bounded
@@ -1198,51 +1308,18 @@ def read_discovery_locator(*, locator_path=None):
     """Read only the closed, non-secret locator contract; never echo extras."""
     path = (discovery_locator_path() if locator_path is None
             else Path(locator_path))
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {
-            "contract_version": DISCOVERY_LOCATOR_VERSION,
-            "installed": False,
-            "onboarding": "UNAVAILABLE",
-            "reason_code": "EMH_LOCATOR_NOT_AVAILABLE",
-            "project_id_required": False,
-            "project_membership_embedded": False,
-            "secret_material": False,
-        }
-    expected = _DISCOVERY_FIELDS
-    gateway = value.get("gateway") if isinstance(value, dict) else None
-    gateway_match = (_SAFE_DISCOVERY_GATEWAY.fullmatch(gateway)
-                     if isinstance(gateway, str) else None)
-    cli_entry = value.get("cli_entry") if isinstance(value, dict) else None
-    if (not isinstance(value, dict)
-            or value.get("contract_version") != DISCOVERY_LOCATOR_VERSION
-            or set(value) != expected
-            or value.get("installed") is not True
-            or value.get("instance_id") != "EMH_LOCAL_USER_DEFAULT"
-            or value.get("protocol") != DISCOVERY_PROTOCOL
-            or value.get("onboarding") != "AVAILABLE"
-            or gateway_match is None
-            or not 1 <= int(gateway_match.group("port")) <= 65535
-            or not isinstance(cli_entry, str) or not 1 <= len(cli_entry) <= 4096
-            or "\n" in cli_entry or "\r" in cli_entry
-            or Path(cli_entry).name.casefold() != "emh.py"
-            or value.get("project_discovery") != "emh_project_discover"
-            or value.get("project_id_required") is not False
-            or value.get("project_membership_embedded") is not False
-            or value.get("secret_material") is not False
-            or value.get("runtime_status") != "CONFIGURED"
-            or value.get("locator_semantics") != "STANDARD_USER_CONFIG_HOME"):
-        return {
-            "contract_version": DISCOVERY_LOCATOR_VERSION,
-            "installed": False,
-            "onboarding": "UNAVAILABLE",
-            "reason_code": "EMH_LOCATOR_INVALID",
-            "project_id_required": False,
-            "project_membership_embedded": False,
-            "secret_material": False,
-        }
-    return {key: value[key] for key in expected}
+    state, record, reason_code = inspect_discovery_locator(path)
+    if state == "VALID":
+        return record
+    return {
+        "contract_version": DISCOVERY_LOCATOR_VERSION,
+        "installed": False,
+        "onboarding": "UNAVAILABLE",
+        "reason_code": reason_code,
+        "project_id_required": False,
+        "project_membership_embedded": False,
+        "secret_material": False,
+    }
 
 
 def _bearer_credential(ctx):
@@ -1305,6 +1382,32 @@ def _sdk_actor(gateway, transport_bindings):
             raise GatewayError(exc.code, str(exc)) from exc
     raise GatewayError(
         "TRANSPORT_PRINCIPAL_REQUIRED", "verified transport principal is required")
+
+
+def _tunnel_denial_counts(value):
+    fields = ("missing_wrapper", "missing_client", "extra_wrappers", "extra_clients")
+    if isinstance(value, dict) and all(type(value.get(k)) is int and 0 <= value[k] <= 0xffffffff for k in fields):
+        return {k: value[k] for k in fields}
+    return {}
+
+
+def _require_converged_gateway_generation(status):
+    if status.get("status") != "CONVERGED":
+        remote = status.get("remote_tunnel") or {}
+        diagnostics = {}
+        if (isinstance(remote, dict) and remote.get("state") in ("CONFLICT", "UNKNOWN", "OFFLINE")
+                and isinstance(remote.get("reason_code"), str) and remote["reason_code"] in _TUNNEL_DENIAL_REASONS):
+            diagnostics.update(tunnel_state=remote["state"], tunnel_reason=remote["reason_code"])
+            counts = _tunnel_denial_counts(remote.get("process_inventory"))
+            if counts:
+                diagnostics["tunnel_inventory"] = counts
+        raise GatewayError(
+            "PRODUCTION_GENERATION_NOT_CONVERGED",
+            "production carriers are not converged",
+            details={"generation_status": status.get("status"),
+                     "generation_reason": status.get("reason_code"),
+                     "carrier_checks": status.get("carriers", {}),
+                     "observation_errors": status.get("observation_errors", []), **diagnostics})
 
 
 def _authenticated_call(tool_name, gateway, ctx, invoke, *, project_id=None,
@@ -1428,6 +1531,13 @@ def _observe_tool_call(tool_name, invoke):
         suffix += " result_status=%s" % result_status
     if receipt_id is not None:
         suffix += " receipt_id=%s" % receipt_id
+    if tool_name == "emh_submit_engineering_receipt" and result_status in _WRITE_GENERATION_REFUSALS:
+        detail = result.get("result")
+        if (isinstance(detail, dict) and isinstance(detail.get("tunnel_reason"), str)
+                and detail["tunnel_reason"] in _TUNNEL_DENIAL_REASONS):
+            suffix += " tunnel_reason=%s" % detail["tunnel_reason"]
+            for field, count in _tunnel_denial_counts(detail.get("tunnel_inventory")).items():
+                suffix += " %s=%d" % (field, count)
     _TOOL_CALL_LOGGER.info(
         "MCP_TOOL_CALL phase=END correlation_id=%s tool_name=%s%s",
         correlation_id, tool_name, suffix)
@@ -1622,9 +1732,16 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      auth_issuer=None, auth_resource=None,
                      auth_required_scope=None,
                      projection_restore_enabled=False, root_routes=None,
-                     installation_control_root=None):
+                     installation_control_root=None,
+                     diagnostic_control_root=None,
+                     standalone_local_writes=False):
     loopback_only(host)
     validate_auth_mode(auth_mode)
+    read_control_root = (
+        installation_control_root
+        if installation_control_root is not None
+        else diagnostic_control_root
+    )
     gateway = OrchestratorGateway(
         canonical_root_dir=canonical_root_dir, run_dir_path=run_dir_path,
         readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode,
@@ -1637,6 +1754,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         canonical_root_dir=canonical_root_dir, run_dir_path=run_dir_path,
         readmodel_dir_path=readmodel_dir_path, delegation_mode=delegation_mode,
         root_routes=root_routes, read_only=True)
+    from .installation import gateway_receipt_observations
+    receipt_observation = gateway_receipt_observations()
     execution = _GatewayExecution()
     from .receipt_delivery import ReceiptDelivery
     receipt_delivery = ReceiptDelivery()
@@ -1690,18 +1809,106 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         json_response=True, stateless_http=True, transport_security=security,
         auth=auth_settings, token_verifier=token_verifier)
 
+    def _evaluate_write_admission():
+        """Read-only advisory check of live write eligibility and authority source.
+
+        Never grants write authority on its own; actual write paths re-verify live
+        authority, credentials, bindings, and directory identities right before commit.
+        """
+        from . import setup as _setup
+        from .installation import (
+            Installation, InstallationError, VERSION_V2, require_no_migration_intent,
+        )
+
+        explicit_root = (installation_control_root
+                         if installation_control_root is not None
+                         else os.environ.get("EMH_CONTROL_ROOT"))
+        if standalone_local_writes:
+            if explicit_root is not None:
+                return {
+                    "writable": False,
+                    "write_authority_source": "NONE",
+                    "admitted_write_tools": [],
+                    "denial_reason_code": "STANDALONE_BLOCKED_BY_MANAGED_CONTROL_ROOT",
+                    "advisory_only": True,
+                }
+            try:
+                _setup.verify_standalone_write_authority(gateway.root_routes)
+            except _setup.StateGenesisError as exc:
+                return {
+                    "writable": False,
+                    "write_authority_source": "NONE",
+                    "admitted_write_tools": [],
+                    "denial_reason_code": exc.code,
+                    "advisory_only": True,
+                }
+            return {
+                "writable": True,
+                "write_authority_source": "STANDALONE_LOCAL_WORKSPACE",
+                "admitted_write_tools": list(_setup.STANDALONE_ADMITTED_WRITE_TOOLS),
+                "denial_reason_code": None,
+                "advisory_only": True,
+            }
+
+        # Managed installation path (strictly unchanged)
+        active = generations.runtime_contract()
+        if active is None:
+            return {
+                "writable": False,
+                "write_authority_source": "NONE",
+                "admitted_write_tools": [],
+                "denial_reason_code": "RUNTIME_GENERATION_CONTRACT_UNAVAILABLE",
+                "advisory_only": True,
+            }
+        try:
+            manager = Installation(explicit_root)
+            record = manager.read()
+            require_no_migration_intent(record)
+        except InstallationError as exc:
+            return {
+                "writable": False,
+                "write_authority_source": "NONE",
+                "admitted_write_tools": [],
+                "denial_reason_code": exc.code,
+                "advisory_only": True,
+            }
+        if (not record or record.get("version") != VERSION_V2
+                or not isinstance(record.get("guard"), dict)
+                or record["guard"].get("mode") != "V2_WRITABLE"):
+            return {
+                "writable": False,
+                "write_authority_source": "NONE",
+                "admitted_write_tools": [],
+                "denial_reason_code": "PRODUCTION_GENERATION_NOT_CONVERGED",
+                "advisory_only": True,
+            }
+        return {
+            "writable": True,
+            "write_authority_source": "MANAGED_INSTALLATION",
+            "admitted_write_tools": [
+                "emh_submit_engineering_receipt",
+                "emh_memory_work",
+                "emh_relation_work",
+            ],
+            "denial_reason_code": None,
+            "advisory_only": True,
+        }
+
     def authenticated_call(tool_name, ctx, invoke, *, project_id=None,
                            require_membership=False, allow_sole_binding=False,
                            invoke_with_project=False, observation=False, read=False,
-                           production_write=False, setup_receipt=False):
+                           production_write=False, setup_receipt=False, ordinary_input=None):
         if production_write:
             original = invoke
 
             def invoke(*args):
+                from . import setup as _setup
+                from .root_relocation import business_scope
                 from .installation import (Installation, InstallationError, VERSION_V2,
                                            require_no_migration_intent,
                                            _require_setup_write_current, _setup_roots,
-                                           resident_control_root)
+                                           resident_control_root,
+                                           standalone_candidate_write_scope)
                 # Managed startup passes the root it already qualified. The
                 # process environment (including later changes) cannot redirect
                 # this admission to a different installation. Standalone callers
@@ -1709,6 +1916,51 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                 explicit_root = (installation_control_root
                                  if installation_control_root is not None
                                  else os.environ.get("EMH_CONTROL_ROOT"))
+                if standalone_local_writes:
+                    if explicit_root is not None:
+                        raise GatewayError(
+                            "STANDALONE_BLOCKED_BY_MANAGED_CONTROL_ROOT",
+                            "managed control root is configured; standalone writes are forbidden",
+                        )
+                    if tool_name not in _setup.STANDALONE_ADMITTED_WRITE_TOOLS:
+                        raise GatewayError(
+                            "STANDALONE_TOOL_NOT_ADMITTED",
+                            f"{tool_name} is not admitted in standalone local workspace mode",
+                        )
+                    try:
+                        authority = _setup.verify_standalone_write_authority(
+                            gateway.root_routes,
+                            tool_name=tool_name,
+                        )
+                    except _setup.StateGenesisError as exc:
+                        raise GatewayError(
+                            exc.code,
+                            f"standalone local write authority refused: {exc.code}",
+                            details={"write_authority_source": "NONE",
+                                     "denial_reason_code": exc.code},
+                        ) from exc
+                    # Re-verify live actor enabled status & project binding right before commit.
+                    live_actor = args[0] if args else None
+                    if live_actor is not None:
+                        actor_state = gateway.actors.show(live_actor)
+                        if (not isinstance(actor_state, dict)
+                                or not actor_state.get("registered")
+                                or actor_state.get("onboarding_status") != "ENABLED"):
+                            raise GatewayError("ACTOR_DISABLED", "actor is disabled or revoked")
+                        target_proj = (ordinary_input.get("project_id")
+                                       if isinstance(ordinary_input, dict) else project_id)
+                        if target_proj and not gateway.actor_project_bindings.check(live_actor, target_proj):
+                            raise GatewayError("PROJECT_ACCESS_DENIED", "actor is no longer bound to target project")
+                    try:
+                        with standalone_candidate_write_scope(gateway.root_routes, authority):
+                            return original(*args)
+                    except InstallationError as exc:
+                        raise GatewayError(
+                            exc.code,
+                            f"standalone local write refused: {exc.code}",
+                            details={"write_authority_source": "NONE",
+                                     "denial_reason_code": exc.code},
+                        ) from exc
                 if explicit_root is not None:
                     try:
                         text_root = os.fspath(explicit_root)
@@ -1778,15 +2030,12 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     "MANAGED_BINDING" if installation_control_root is not None
                                     else "EXPLICIT_ENVIRONMENT" if explicit_root is not None
                                     else "DEFAULT")})
-                    status = (None if setup else manager.production_generation_status(record))
-                    if status is not None and status.get("status") != "CONVERGED":
-                        raise GatewayError(
-                            "PRODUCTION_GENERATION_NOT_CONVERGED",
-                            "production carriers are not converged",
-                            details={"generation_status": status.get("status"),
-                                     "generation_reason": status.get("reason_code"),
-                                     "carrier_checks": status.get("carriers", {}),
-                                     "observation_errors": status.get("observation_errors", [])})
+                    marker = record.get("root_relocation") or {}
+                    ordinary_relocated = (not setup and record.get("pending") is None
+                        and (marker.get("role"), marker.get("state")) == ("TARGET", "ACTIVE")
+                        and host_contract.get("contract_version") == generations.HOST_CONTRACT_VERSION)
+                    if not setup and not ordinary_relocated:
+                        _require_converged_gateway_generation(manager.production_generation_status(record))
                     try:
                         headers = ctx.request_context.request.headers
                     except (AttributeError, ValueError):
@@ -1814,7 +2063,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                         (manager.root / "selection.json").read_bytes())):
                                     raise InstallationError("LOCAL_CONNECTOR_CONTROL_CHANGED")
                                 with resident_control_root(explicit_root):
-                                    return original(*args)
+                                    with business_scope(manager):
+                                        return original(*args)
                         except (generations.GenerationConvergenceError, InstallationError) as exc:
                             raise GatewayError(
                                 "PRODUCTION_INGRESS_GENERATION_REJECTED",
@@ -1825,12 +2075,55 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                         selected_manifest_sha256=selected_manifest,
                         attestation=attestation)
                     if not admission["production_write_ingress_allowed"]:
+                        if ordinary_relocated:
+                            # Preserve the generation error's precedence without taking a writer lease.
+                            _require_converged_gateway_generation(manager.production_generation_status(record))
                         raise GatewayError(
                             "PRODUCTION_INGRESS_GENERATION_REJECTED",
                             "external carrier generation is not admitted",
                             details={"compatible": admission["compatible"],
                                      "reason_code": admission["reason_code"]})
-                with resident_control_root(explicit_root):
+                with resident_control_root(explicit_root), ExitStack() as scopes:
+                    if ordinary_relocated:
+                        selected_receipt = False
+                        # Ingress and the outer writer use one fresh observation under the drain lease.
+                        try:
+                            if tool_name == "emh_submit_engineering_receipt":
+                                from .installation import _roots, production_binding
+                                selection = record["current"]
+                                routes = _roots(selection)
+                                binding = production_binding(selection)
+                                routed = (gateway.root_routes is None if selection["layout"] == "legacy"
+                                          else gateway.root_routes == _setup_roots(selection))
+                                if (routed and binding == record["guard"]["production"]
+                                        and Path(gateway.data_dir) == routes.data_root / "canonical-main"
+                                        and gateway.candidate_store_path == Path(binding["path"])
+                                        and gateway.config_root == routes.config_root and gateway.run_dir == routes.runtime_root
+                                        and Path(gateway.readmodel_dir) == routes.data_root / "readmodel/generated-v0.1"):
+                                    selected_receipt = (isinstance(ordinary_input, dict) and
+                                        "producer_input_version" in ordinary_input and "receipt_version" not in ordinary_input and
+                                        "submission_key" in ordinary_input and bool(args))
+                                    if selected_receipt:
+                                        scopes.enter_context(receipt_observation(manager.root))
+                                        if os.environ.get("EMH_PIPELINE_TELEMETRY") == "1":
+                                            enable_receipt_admission_timing()
+                                    scopes.enter_context(generations.ordinary_receipt_origin(
+                                        manager, record, ctx.request_context.request, attestation))
+                            scopes.enter_context(business_scope(manager, ingress_record=record))
+                            if selected_receipt:
+                                scopes.enter_context(gateway.receipts.resident_request(
+                                    manager, gateway.candidate_store_path, ordinary_input, args[0]))
+                        except InstallationError as exc:
+                            if exc.code == "ROOT_RELOCATION_BUSINESS_GENERATION_NOT_CONVERGED":
+                                _require_converged_gateway_generation(exc.generation_status)
+                            if exc.code == "PRODUCTION_CONTROL_CHANGED":
+                                raise GatewayError("PRODUCTION_GENERATION_NOT_CONVERGED",
+                                    "selected control changed before writer admission",
+                                    details={"generation_status": "NOT_READY",
+                                             "generation_reason": exc.code}) from exc
+                            raise
+                    else:
+                        scopes.enter_context(business_scope(manager))
                     return original(*args)
         return _authenticated_call(
             tool_name, observation_gateway if observation else read_gateway if read else gateway,
@@ -1839,6 +2132,52 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             allow_sole_binding=allow_sole_binding,
             invoke_with_project=invoke_with_project, auth_mode=auth_mode,
             transport_bindings=transport_bindings)
+
+    _REMOTE_TUNNEL_CACHE_TTL_SECONDS = 15.0
+    _remote_tunnel_cache = {}
+    _remote_tunnel_cache_lock = threading.RLock()
+
+    def current_remote_tunnel(body, *, allow_cache=True):
+        # Only return diagnostics on a successful, authenticated project read.
+        if read_control_root is None or not isinstance(body, dict) or body.get("status") not in (
+                "OK", "ENGINEERING_CONTEXT_READY", "ENGINEERING_CONTEXT_PARTIAL"):
+            return body
+        from .installation import Installation
+        try:
+            fn = getattr(Installation, "remote_tunnel_diagnostic", None)
+            can_cache = (
+                allow_cache
+                and isinstance(Installation, type)
+                and getattr(fn, "__qualname__", None) == "Installation.remote_tunnel_diagnostic"
+                and getattr(fn, "__module__", None) == Installation.__module__
+            )
+            sel_sig = None
+            if can_cache:
+                try:
+                    st = (Path(read_control_root) / "selection.json").stat()
+                    sel_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                except OSError:
+                    sel_sig = None
+                if sel_sig is not None:
+                    now = time.monotonic()
+                    with _remote_tunnel_cache_lock:
+                        cached = _remote_tunnel_cache.get("entry")
+                    if (cached is not None
+                            and cached["sel_sig"] == sel_sig
+                            and (now - cached["at"]) < _REMOTE_TUNNEL_CACHE_TTL_SECONDS):
+                        return {**body, "remote_tunnel": copy.deepcopy(cached["report"])}
+            report = Installation(read_control_root).remote_tunnel_diagnostic()
+            if (can_cache and sel_sig is not None and isinstance(report, dict)
+                    and report.get("state") == "SELECTED_RUNTIME"):
+                with _remote_tunnel_cache_lock:
+                    _remote_tunnel_cache["entry"] = {
+                        "sel_sig": sel_sig,
+                        "at": time.monotonic(),
+                        "report": copy.deepcopy(report),
+                    }
+        except Exception:
+            report = generations.remote_tunnel_report("UNKNOWN", "TUNNEL_OBSERVATION_UNAVAILABLE")
+        return {**body, "remote_tunnel": report}
 
     def optional_transport_actor(ctx):
         try:
@@ -1863,10 +2202,10 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     @execution.run()
     def emh_bootstrap(ctx: Context,
                       project_id: str | None = None) -> dict[str, Any]:
-        return authenticated_call(
+        return current_remote_tunnel(authenticated_call(
             "emh_bootstrap", ctx,
             lambda _actor: restore_engineering_context(gateway, project_id),
-            project_id=project_id, require_membership=True)
+            project_id=project_id, require_membership=True))
 
     @mcp.tool(
         name="emh_project_discover", structured_output=True,
@@ -1905,17 +2244,30 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     @execution.run()
     def emh_project_context(ctx: Context,
                             project_id: str | None = None) -> dict[str, Any]:
-        return authenticated_call(
+        return current_remote_tunnel(authenticated_call(
             "emh_project_context", ctx,
             lambda _actor, resolved_project_id: gateway.project_context(
                 resolved_project_id),
             project_id=project_id, require_membership=True,
-            allow_sole_binding=True, invoke_with_project=True)
+            allow_sole_binding=True, invoke_with_project=True))
 
     @mcp.tool(
         name="emh_recall", structured_output=True,
         description=("Scoped deterministic recall. Intents: CURRENT_CONTEXT, HISTORY, WHY, "
-                     "DECISION, INCIDENT, EVIDENCE, PROVENANCE, TIMELINE."),
+                     "DECISION, INCIDENT, EVIDENCE, PROVENANCE, TIMELINE. "
+                     "Only WHY with include_history=true accepts history_filter. "
+                     "Combine receipt_types (up to 18 known types or UNKNOWN), "
+                     "exact observation target (target), and optional time bounds "
+                     "after (inclusive) and before (exclusive). Supply timezone-aware "
+                     "timestamps for comparison in UTC. time_basis defaults to observed "
+                     "(unknown dates excluded). Use created for when a memory was recorded. "
+                     "Neither timestamp proves when the event happened. "
+                     "Search one literal phrase from the "
+                     "narrative. Keep the exact target separate. On a miss, shorten the "
+                     "phrase without dropping filters. Check historical relations for "
+                     "outside_filter replacements and current project and visible global rules. "
+                     "Stop once the replacement chain, sources and conditions are checked and no "
+                     "branches or conflicts remain unresolved. Mark unknown present conditions."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
     @execution.run(read=True)
@@ -1923,19 +2275,23 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                    intent: str = "CURRENT_CONTEXT", budget: int = 8000,
                    include_history: bool = False,
                    include_provenance: bool = False,
-                   closed_room_ids: list[str] | None = None) -> dict[str, Any]:
+                   closed_room_ids: list[str] | None = None,
+                   history_filter: dict[str, Any] | None = None) -> dict[str, Any]:
         body = authenticated_call(
             "emh_recall", ctx,
             lambda _actor, resolved_project_id: read_gateway.recall(
                 query=query, project_id=resolved_project_id, intent=intent,
                 budget=budget,
                 include_history=include_history, include_provenance=include_provenance,
-                closed_room_ids=closed_room_ids),
+                closed_room_ids=closed_room_ids,
+                **({"history_filter": history_filter} if history_filter is not None else {})),
             project_id=project_id, require_membership=True,
             allow_sole_binding=True, invoke_with_project=True, read=True)
         hard_limit = (DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS
                       if budget == 8000
                       else GENERAL_RECALL_MAX_SERIALIZED_CHARS)
+        if intent == "CURRENT_CONTEXT":
+            body = current_remote_tunnel(body)
         return _bounded_recall_result(body, hard_limit)
 
     @mcp.tool(
@@ -1969,10 +2325,24 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             section: WriteContractSection = "INDEX") -> dict[str, Any]:
         try:
             actor_id = optional_transport_actor(ctx)
-            body = _observe_tool_call(
-                "emh_write_contract",
-                lambda: _stamp_transport_actor(
-                    read_gateway.write_contract(section), actor_id))
+            def _contract_with_admission():
+                contract_body = _stamp_transport_actor(
+                    read_gateway.write_contract(section), actor_id)
+                if (section != "RECEIPT_FIRST"
+                        and isinstance(contract_body, dict)
+                        and contract_body.get("status") == "OK"
+                        and isinstance(contract_body.get("result"), dict)):
+                    # RECEIPT_FIRST is tightly packed to its 8192-char wire cap
+                    # even at maximum 64-char actor IDs; clients read live
+                    # write_admission from default INDEX, RECEIPT_PRODUCER,
+                    # ONBOARDING, or FULL sections without exceeding the bound.
+                    contract_body = dict(contract_body)
+                    contract_body["result"] = dict(
+                        contract_body["result"],
+                        write_admission=_evaluate_write_admission(),
+                    )
+                return contract_body
+            body = _observe_tool_call("emh_write_contract", _contract_with_admission)
         except GatewayError as exc:
             body = _access_failure(exc)
         return _bounded_write_contract_result(
@@ -2020,10 +2390,36 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         if status_only:
             def confirmed(actor):
                 result = receipt_delivery.query(read_gateway, receipt, actor)
+                if (result.get("status") in _WRITE_GENERATION_REFUSALS
+                        and receipt.get("producer_input_version") == "EMH_RECEIPT_PRODUCER_INPUT_V1"
+                        and "submission_key" in receipt):
+                    # This retained reply describes a later write attempt. An independent
+                    # read rechecks current membership, exact input and the original journal
+                    # checkpoint. It never acquires a writer or replaces the retained reply.
+                    evidence = ReceiptDelivery().query(read_gateway, receipt, actor)
+                    if evidence.get("reason_code") != "RECEIPT_RESULT_NOT_FOUND":
+                        result = evidence
                 unresolved = result.get("result_state") in ("UNKNOWN", "UNRESOLVED", "PROCESSING", "CONFIRMING")
-                return {"receipt_result_query_version": "EMH_RECEIPT_RESULT_QUERY_V1",
-                        "query_status": "PENDING" if unresolved else "RESOLVED",
-                        "result": result}
+                payload = {
+                    "receipt_result_query_version": "EMH_RECEIPT_RESULT_QUERY_V1",
+                    "query_status": "PENDING" if unresolved else "RESOLVED",
+                    "result": result,
+                }
+                if unresolved:
+                    payload["effect_classification"] = {
+                        "classification_version": "EMH_EFFECT_CLASSIFICATION_V1",
+                        "authority_class": "FACT_RECORD",
+                        "canonical_effect_state": "UNKNOWN",
+                        "outcome_class": "EFFECT_UNKNOWN_VERIFY_BEFORE_RETRY",
+                        "fact_vs_permission_boundary": "FACT_RECORDING_DOES_NOT_GRANT_ACTION_PERMISSION",
+                        "safe_to_blindly_retry": False,
+                        "next_verification_action": (
+                            "Result is unresolved/UNKNOWN; missing result is not proof of no effect. "
+                            "Re-query with status_only=True or emh_inspect(kind='receipt_candidate') "
+                            "using the unchanged original identity."
+                        ),
+                    }
+                return payload
             return authenticated_call(
                 "emh_submit_engineering_receipt", ctx,
                 confirmed,
@@ -2032,7 +2428,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             "emh_submit_engineering_receipt", ctx,
             lambda actor: receipt_delivery.invoke(receipt, actor, lambda: submit_receipt_input(
                 gateway, receipt, transport="MCP", transport_actor=actor)),
-            production_write=True, setup_receipt=True)
+            production_write=True, setup_receipt=True, ordinary_input=receipt)
         actor = (result.get("actor") or {}).get("actor_id") if isinstance(result, dict) else None
         receipt_delivery.remember(receipt, actor, result)
         return result
@@ -2063,20 +2459,38 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      "Candidate ID (CAND-...), Goal ID (GOAL-...), or Task ID. "
                      "Locator strings such as "
                      "receipt:EFR-... are provenance references, not exact_lookup inputs. "
-                     "Use goal_evidence for deterministic Goal evidence recovery."),
+                     "Use goal_evidence for deterministic Goal evidence recovery. "
+                     "For a past decision use epistemic with history_query (one literal phrase) "
+                     "instead of identifier. Optional history_filter has the same fields as emh_recall. "
+                     "Returns up to 3 matches and 6 linked notes total with historical approvals, "
+                     "conditions and gaps. Start with one short phrase. Shorten on a miss. "
+                     "Check project and visible global rules. Stop when links, sources and "
+                     "conditions are clear. Report unresolved gaps without repeated searches. "
+                     "replaced_by does not invalidate or erase old facts. Approval grants no "
+                     "present permission. Distinguish observed_at, created_at and event time."),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=True, openWorldHint=False))
-    @execution.run(read=lambda values: values.get("kind") in ("exact_lookup", "receipt_candidate"))
+    @execution.run(read=lambda values: values.get("kind") in ("exact_lookup", "receipt_candidate", "epistemic"))
     def emh_inspect(kind: InspectKind, ctx: Context, project_id: str | None = None,
                     limit: int = 50,
-                    identifier: str | None = None) -> dict[str, Any]:
-        use_read = kind in ("exact_lookup", "receipt_candidate")
+                    identifier: str | None = None, history_query: str | None = None,
+                    history_filter: dict[str, Any] | None = None,
+                    history_clues: list[str] | None = None) -> dict[str, Any]:
+        use_read = kind in ("exact_lookup", "receipt_candidate", "epistemic")
         selected_gateway = read_gateway if use_read else gateway
+        history_kwargs = {}
+        if history_query is not None:
+            history_kwargs["history_query"] = history_query
+        if history_filter is not None:
+            history_kwargs["history_filter"] = history_filter
+        if history_clues is not None:
+            history_kwargs["history_clues"] = history_clues
         body = authenticated_call(
             "emh_inspect", ctx,
             lambda actor, resolved_project_id: selected_gateway.inspect(
                 kind=kind, project_id=resolved_project_id, limit=limit,
-                identifier=identifier, transport_actor=actor),
+                identifier=identifier, transport_actor=actor,
+                **history_kwargs),
             project_id=project_id, require_membership=True,
             allow_sole_binding=True, invoke_with_project=True, read=use_read)
         if kind == "exact_lookup":
@@ -2120,10 +2534,11 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                 "credentials_recorded": False,
                 "raw_host_payload_recorded": False,
             }
-        return body
+        return current_remote_tunnel(body, allow_cache=False)
 
     runtime_diagnostics.bind_tools(mcp._tool_manager.list_tools())
     mcp._emh_runtime_diagnostics = runtime_diagnostics
+    mcp._emh_business_started = threading.Event()
 
     list_tools_handler = mcp._mcp_server.request_handlers[ListToolsRequest]
     call_tool_handler = mcp._mcp_server.request_handlers[CallToolRequest]
@@ -2133,6 +2548,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         return await list_tools_handler(req)
 
     async def observed_call_tool(req):
+        if req.params.name not in ("emh_health", "emh_actor_context", "emh_write_contract"):
+            mcp._emh_business_started.set()
         runtime_diagnostics.observe_tool_call()
         request_status = "ERROR"
         with restore_mode(projection_restore_enabled), \
@@ -2156,6 +2573,10 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                 summary["tool_name"] = (req.params.name if req.params.name
                                         in runtime_diagnostics._tool_names else None)
                 runtime_diagnostics.observe_restore_completion(req.params.name, summary)
+                admission = receipt_admission_summary(timing) if "_receipt_admission" in timing else None
+                if admission is not None:
+                    # Only the correlated local log receives the extra diagnostic.
+                    summary = dict(summary, receipt_admission=admission)
                 _TOOL_CALL_LOGGER.info(
                     "RESTORE_REQUEST_SUMMARY %s", _json_text(summary))
 
@@ -2163,6 +2584,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
     mcp._mcp_server.request_handlers[CallToolRequest] = observed_call_tool
     mcp._emh_projection_restore_enabled = bool(projection_restore_enabled)
 
+    mcp._emh_receipt_observation = receipt_observation
     return mcp, gateway
 
 
@@ -2173,10 +2595,220 @@ def build_mcp_application(**kwargs):
     app = mcp.streamable_http_app()
     if auth_mode != LEGACY_FIXED:
         app = TransportProfileMiddleware(app, auth_mode)
-    return RequestSizeLimitMiddleware(app), gateway, mcp
+    wrapped = RequestSizeLimitMiddleware(app)
+    wrapped._emh_receipt_observation = getattr(mcp, "_emh_receipt_observation", None)
+    return wrapped, gateway, mcp
 
 
-def _run_uvicorn(app, *, host, port, stop_file=None, stop_identity=None):
+@contextmanager
+def _warmup_generation_timing(attempt):
+    if os.environ.get("EMH_PIPELINE_TELEMETRY") != "1":
+        yield
+        return
+    from .bootstrap import receipt_admission_stage
+    with measure_request() as timing:
+        enable_receipt_admission_timing()
+        try:
+            with receipt_admission_stage("generation"):
+                yield
+        finally:
+            summary = receipt_admission_summary(timing)
+            if summary is not None:
+                try:
+                    _TOOL_CALL_LOGGER.info("EMH_STARTUP_WARMUP_TIMING attempt=%d %s",
+                                           attempt, _json_text(summary))
+                except Exception:
+                    pass  # Diagnostic failure must not retry a successful observation.
+
+
+def _prefetch_history(root, stop_event, business_started, *,
+                      seconds=2.0, max_entries=4096, max_bytes=64 * 1024 * 1024):
+    """Warm the OS file cache only. No decoded data or proof survives a read."""
+    import win32file
+    from .windows_installation import path_guard
+
+    deadline = time.monotonic() + seconds
+    visited = files = total = 0
+
+    def interrupted():
+        return (stop_event.is_set() or business_started.is_set()
+                or time.monotonic() >= deadline)
+
+    for relative in ("checkpoints", "ingestion/receipts", "ingestion/ingestion/receipts"):
+        if interrupted() or visited >= max_entries or total >= max_bytes:
+            break
+        directory = root / relative
+        if not directory.is_dir():
+            continue
+        with path_guard(directory), os.scandir(directory) as entries:
+            for entry in entries:
+                if interrupted() or visited >= max_entries or total >= max_bytes:
+                    return files, total
+                visited += 1
+                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                    continue
+                # Share read, write and delete. Check the opened object, then
+                # discard its bytes without changing any application cache.
+                handle = win32file.CreateFile(
+                    entry.path, 0x80000000, 7, None, win32file.OPEN_EXISTING,
+                    win32file.FILE_FLAG_OPEN_REPARSE_POINT, None)
+                try:
+                    info = win32file.GetFileInformationByHandle(handle)
+                    size = info[6] & 0xffffffff
+                    if (info[0] & (0x400 | 0x10) or info[7] != 1 or info[5]
+                            or not 0 < size <= min(64 * 1024, max_bytes - total)):
+                        continue
+                    if interrupted():
+                        return files, total
+                    total += len(win32file.ReadFile(handle, size)[1])
+                    files += 1
+                finally:
+                    handle.Close()
+    return files, total
+
+
+def _selection_hint(path):
+    """An optional scheduling hint. No file contents or authority are cached."""
+    try:
+        info = path.lstat()
+        return info.st_dev, info.st_ino, info.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _wait_for_start_change(stop, delay, path, previous):
+    """Return unused backoff, or None on shutdown. Missing hints use the timer."""
+    deadline = time.monotonic() + delay
+    while previous is not None and not stop.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 0.0
+        hint = _selection_hint(path)
+        if hint is None:
+            break
+        if hint != previous:
+            return max(0.0, deadline - time.monotonic())
+        if stop.wait(min(0.25, remaining)):
+            return None
+    return None if stop.wait(max(0.0, deadline - time.monotonic())) else 0.0
+
+
+def _build_startup_warmup(control_root, receipt_observation, *,
+                          business_started=None,
+                          retry_delays=(2.0, 4.0, 5.0, 6.0, 8.0, 10.0)):
+    """Return a strictly read-only background warm-up callable for a resident gateway.
+
+    Executes only after Uvicorn binds its loopback listener so observe_v2 can
+    verify listener_pids(port) == [os.getpid()]. Never mutates control or
+    business state, never writes audit logs, never relaxes or grants write
+    authority, and never propagates exceptions to the server loop.
+    """
+    def _warmup(stop_event):
+        try:
+            import pythoncom
+        except ImportError:
+            pythoncom = None
+        com_initialized = False
+        if pythoncom is not None:
+            try:
+                pythoncom.CoInitialize()
+                com_initialized = True
+            except Exception:
+                com_initialized = False
+        try:
+            from .installation import (
+                Installation, RECORD, VERSION_V2, require_no_migration_intent,
+            )
+            # Pre-import hot receipt modules (pure Python import, zero I/O mutation).
+            from . import receipt_producer as _rp  # noqa: F401
+            from . import receipt_gateway as _rg  # noqa: F401
+            executable = Path(sys.executable).resolve()
+            logger = logging.getLogger("emh.mcp")
+            selection = Path(control_root) / RECORD
+            watch = None
+            unused = 0.0
+            advanced = False
+            for attempt, delay in enumerate(retry_delays, start=1):
+                unused = _wait_for_start_change(stop_event, delay + unused, selection, watch)
+                if unused is None or stop_event.is_set():
+                    return
+                watch = None
+                if unused:
+                    advanced = True
+                    logger.info("EMH_STARTUP_WAKE attempt=%d early_ms=%.1f", attempt, unused * 1000)
+                t0 = time.perf_counter()
+                try:
+                    manager = Installation(control_root)
+                    # Sample before the authoritative read to cover a concurrent replace.
+                    hint = None if advanced else _selection_hint(selection)
+                    record = require_no_migration_intent(manager.read())
+                    if (not isinstance(record, dict)
+                            or record.get("version") != VERSION_V2):
+                        return
+                    pending = record.get("pending")
+                    if pending is not None:
+                        if isinstance(pending, dict) and pending.get("kind") == "start":
+                            restart = (record.get("restart_policy") or {}).get("attempt") or {}
+                            # Only the last LOGON transition may advance one existing
+                            # retry. Preserve the final scheduled check on a false hint.
+                            if (attempt + 1 < len(retry_delays) and restart.get("cause") == "LOGON"
+                                    and restart.get("stage") == "CHILD_READ_READY"
+                                    and pending.get("id") and pending["id"] == restart.get("id")):
+                                watch = hint
+                            logger.info(
+                                "EMH_STARTUP_WARMUP attempt=%d status=DEFERRED reason=START_PENDING",
+                                attempt)
+                            continue
+                        return
+                    if (record.get("guard") or {}).get("mode") != "V2_WRITABLE":
+                        return
+                    marker = record.get("root_relocation") or {}
+                    contract = (record.get("guard") or {}).get("generation") or {}
+                    active = generations.runtime_contract()
+                    if (marker.get("role") != "TARGET"
+                            or marker.get("state") != "ACTIVE"
+                            or contract.get("contract_version") != generations.HOST_CONTRACT_VERSION
+                            or not active
+                            or active.get("runtime_manifest_sha256")
+                                != ((record.get("current") or {}).get("artifact") or {}).get("manifest_sha256")):
+                        return
+                    with receipt_observation(manager.root), generations.daily_tunnel_observation(), \
+                            _warmup_generation_timing(attempt):
+                        status = manager.resident_write_generation(record, executable)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    status_name = (status.get("status") if isinstance(status, dict) else "UNKNOWN")
+                    logger.info(
+                        "EMH_STARTUP_WARMUP attempt=%d status=%s elapsed_ms=%.1f",
+                        attempt, status_name, elapsed_ms)
+                    if status_name == "CONVERGED":
+                        if (sys.platform == "win32" and business_started is not None
+                                and not business_started.is_set() and not stop_event.is_set()):
+                            from .installation import _roots
+                            started = time.monotonic()
+                            try:
+                                root = _roots(record["current"]).data_root / "canonical-main"
+                                files, size = _prefetch_history(root, stop_event, business_started)
+                                logger.info("EMH_HISTORY_PREFETCH files=%d bytes=%d elapsed_ms=%.1f",
+                                            files, size, (time.monotonic() - started) * 1000)
+                            except Exception as exc:
+                                logger.info("EMH_HISTORY_PREFETCH skipped=%s", type(exc).__name__)
+                        return
+                except Exception as exc:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    logger.info(
+                        "EMH_STARTUP_WARMUP attempt=%d status=ERROR reason=%s elapsed_ms=%.1f",
+                        attempt, getattr(exc, "code", type(exc).__name__), elapsed_ms)
+        finally:
+            if com_initialized:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+    return _warmup
+
+
+def _run_uvicorn(app, *, host, port, stop_file=None, stop_identity=None,
+                 startup_warmup=None):
     """Run Uvicorn, optionally honoring a same-runtime graceful-stop file."""
     import uvicorn
     if stop_file is None:
@@ -2207,15 +2839,38 @@ def _run_uvicorn(app, *, host, port, stop_file=None, stop_identity=None):
         target=observe_stop_request, name="emh-gateway-graceful-stop",
         daemon=True)
     observer.start()
+    warmup_thread = None
+    if callable(startup_warmup):
+        def _wait_and_warmup():
+            try:
+                deadline = time.monotonic() + 30.0
+                while not finished.is_set() and not getattr(server, "started", False):
+                    if time.monotonic() >= deadline:
+                        return
+                    if finished.wait(0.1):
+                        return
+                if not finished.is_set():
+                    startup_warmup(finished)
+            except Exception:
+                pass
+        warmup_thread = threading.Thread(
+            target=_wait_and_warmup, name="emh-gateway-startup-warmup",
+            daemon=True)
+        warmup_thread.start()
     try:
         server.run()
     finally:
         finished.set()
         observer.join(timeout=1.0)
+        if warmup_thread is not None:
+            warmup_thread.join(timeout=0.2)
 
 
 def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
-         installation_control_root=None):
+         installation_control_root=None, standalone_local_writes=False):
+    if os.environ.get("EMH_EXPLICIT_PRODUCER_ROOTS") == "1":
+        from .paths import validate_producer_environment
+        validate_producer_environment()
     parser = argparse.ArgumentParser(prog="emh-mcp-gateway")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_MCP_PORT)
@@ -2232,7 +2887,10 @@ def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
                         default=LEGACY_FIXED)
     parser.add_argument("--projection-restore", action="store_true",
                         help="enable request-local projection restore for this runtime generation")
+    parser.add_argument("--standalone-local-writes", action="store_true",
+                        help="enable Owner-authorized standalone local receipt writes for explicit non-managed workspaces")
     args = parser.parse_args(argv)
+    effective_standalone = bool(standalone_local_writes or args.standalone_local_writes)
     if root_routes is not None:
         from .paths import ResolvedEmhRoots
         if not isinstance(root_routes, ResolvedEmhRoots):
@@ -2248,6 +2906,19 @@ def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
         os.environ["EMH_CANONICAL_ROOT"] = args.canonical_root
     if args.readmodel_dir:
         os.environ["EMH_READMODEL_DIR"] = args.readmodel_dir
+    verified_diagnostic_root = None
+    selected_control = installation_control_root or os.environ.get("EMH_CONTROL_ROOT")
+    if selected_control is not None:
+        from .installation import Installation, require_no_migration_intent
+        selected_manager = Installation(selected_control, scheduler=object())
+        if not selected_manager.root.is_dir():
+            from .installation import InstallationError
+            raise InstallationError("CONTROL_ROOT_INVALID")
+        selected_record = require_no_migration_intent(selected_manager.read())
+        if (selected_record or {}).get("root_relocation", {}).get("state") == "ACTIVE":
+            from .windows_installation import ensure_cache_context
+            ensure_cache_context(control_root=selected_manager.root)
+        verified_diagnostic_root = selected_manager.root
     run_path = (root_routes.run_root if root_routes is not None
                 else Path(args.run_dir or run_dir()))
     run_path.mkdir(parents=True, exist_ok=True)
@@ -2262,10 +2933,12 @@ def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
         except ValueError:
             parser.error("stop-file must be inside run-dir")
     log_file = run_path / "mcp-gateway.log"
+    from logging.handlers import RotatingFileHandler
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        handlers=[logging.FileHandler(log_file, encoding="utf-8")])
+        handlers=[RotatingFileHandler(
+            log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")])
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
     app, _gateway, _mcp = build_mcp_application(
         canonical_root_dir=args.canonical_root, run_dir_path=args.run_dir,
@@ -2273,7 +2946,9 @@ def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
         delegation_mode=args.delegation_mode, host=args.host, port=args.port,
         auth_mode=args.auth_mode,
         projection_restore_enabled=args.projection_restore,
-        root_routes=root_routes, installation_control_root=installation_control_root)
+        root_routes=root_routes, installation_control_root=installation_control_root,
+        diagnostic_control_root=verified_diagnostic_root,
+        standalone_local_writes=effective_standalone)
     if locator_path is None:
         publish_discovery_locator(host=args.host, port=args.port)
     else:
@@ -2285,16 +2960,26 @@ def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
         "projection_restore=%s",
         args.port, os.getpid(), args.delegation_mode,
         "ON" if args.projection_restore else "OFF")
+    receipt_observation = getattr(app, "_emh_receipt_observation", None)
+    startup_warmup = (
+        _build_startup_warmup(verified_diagnostic_root, receipt_observation,
+                              business_started=getattr(_mcp, "_emh_business_started", None))
+        if (verified_diagnostic_root is not None
+            and stop_file is not None
+            and callable(receipt_observation))
+        else None
+    )
     try:
         # A genuine pythonw.exe has no stdout/stderr handles.  Uvicorn's
         # default logging config targets those handles and exits during
         # startup, so the resident process uses the file logger configured
         # above exclusively.
-        if stop_identity is None:
-            _run_uvicorn(app, host=args.host, port=args.port, stop_file=stop_file)
-        else:
-            _run_uvicorn(app, host=args.host, port=args.port, stop_file=stop_file,
-                         stop_identity=stop_identity)
+        run_kwargs = {"host": args.host, "port": args.port, "stop_file": stop_file}
+        if stop_identity is not None:
+            run_kwargs["stop_identity"] = stop_identity
+        if startup_warmup is not None:
+            run_kwargs["startup_warmup"] = startup_warmup
+        _run_uvicorn(app, **run_kwargs)
     finally:
         try:
             if pid_file.read_text(encoding="ascii").strip() == str(os.getpid()):

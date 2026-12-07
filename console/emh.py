@@ -12,6 +12,7 @@ import os
 import getpass
 import json
 import sys
+from contextvars import ContextVar
 from pathlib import Path
 
 # 引导：将包含 runtime/ingestion 包的工作区根加入 sys.path
@@ -58,6 +59,8 @@ from ingestion.sensitivity import (SECRET_BLOCKED, SEMANTIC_INVALID_INPUT,
 
 
 _SELECTED_ROOT_ROUTES = None
+_CLI_BUSINESS_GATEWAY = ContextVar("emh_cli_business_gateway", default=None)
+_CLI_CONTROL_STORES = ContextVar("emh_cli_control_stores", default=None)
 
 
 def _loop():
@@ -65,6 +68,9 @@ def _loop():
 
 
 def _store():
+    bound = _CLI_BUSINESS_GATEWAY.get()
+    if bound is not None:
+        return CandidateStore(bound.candidate_store_path, lock_root=bound.candidate_lock_root)
     if _SELECTED_ROOT_ROUTES is not None:
         return CandidateStore(_SELECTED_ROOT_ROUTES.candidate_store_path,
                               lock_root=_SELECTED_ROOT_ROUTES.lock_path("candidates"))
@@ -76,10 +82,37 @@ def _relations():
 
 
 def _gateway(**kwargs):
+    bound = _CLI_BUSINESS_GATEWAY.get()
+    if bound is not None and not kwargs:
+        return bound
     from console_runtime.orchestrator import OrchestratorGateway
     if _SELECTED_ROOT_ROUTES is not None:
         kwargs.setdefault("root_routes", _SELECTED_ROOT_ROUTES)
     return OrchestratorGateway(**kwargs)
+
+
+def _cli_business_targets(args):
+    if args.command == "produce-receipt" and not args.submit:
+        # Receipt generation reads engineering context but writes only this file.
+        return ()
+    stores = _CLI_CONTROL_STORES.get() or {}
+    if args.command == "local-connector":
+        return (stores[args.command].directory,)
+    if args.command == "transport-principal":
+        store = stores[args.command]
+        return (store.path, store.actors.path, Path(store._lock.path))
+    gateway = _gateway()
+    if args.command == "actor":
+        return (gateway.actors.path,)
+    if args.command == "project":
+        return (gateway.actor_project_bindings.path,)
+    if args.command in ("produce-receipt", "submit-receipt"):
+        return (gateway.candidate_store_path, gateway.audit.path, gateway.goal_ledger.path,
+                Path(gateway.data_dir), Path(gateway.readmodel_dir))
+    # Other write commands can involve both durable data and runtime/config.
+    # Include each actual route, including legacy routes with no route object.
+    return (gateway.candidate_store_path, gateway.run_dir, gateway.config_root,
+            Path(gateway.data_dir), Path(gateway.readmodel_dir))
 
 
 def _requires_cli_generation_admission(args):
@@ -94,8 +127,8 @@ def _requires_cli_generation_admission(args):
 
 def _migration_read_only_cli(args):
     """Closed installed-CLI read surface while a V3 migration intent is active."""
-    if args.command in ("status", "projects", "rooms", "bootstrap", "search",
-                        "context", "validate-receipt"):
+    if args.command in ("status", "doctor", "epistemic", "protocol-conformance", "projects", "rooms", "bootstrap",
+                        "search", "context", "validate-receipt"):
         return True
     if args.command == "candidate":
         return args.candidate_action in ("list", "show")
@@ -106,7 +139,8 @@ def _migration_read_only_cli(args):
     if args.command == "transport-principal":
         return args.transport_principal_action in ("list", "inspect")
     if args.command == "local-connector":
-        return args.local_connector_action == "status"
+        return (args.local_connector_action == "status"
+                or args.local_connector_area == "client-config")
     return False
 
 
@@ -129,12 +163,20 @@ def _require_cli_generation_admission():
             "console/console_runtime/orchestrator.py": orchestrator.__file__,
             "console/console_runtime/receipt_gateway.py": receipt_gateway.__file__,
             "console/console_runtime/receipt_producer.py": receipt_producer.__file__,
-        })
+        }, request_preflight=True)
 
 
 def _transport_bindings():
     from console_runtime.transport_principal_bindings import \
         TransportPrincipalBindings
+    stores = _CLI_CONTROL_STORES.get() or {}
+    if "transport-principal" in stores:
+        return stores["transport-principal"]
+    bound = _CLI_BUSINESS_GATEWAY.get()
+    if bound is not None:
+        return TransportPrincipalBindings(bound.run_dir, config_root=bound.config_root,
+            actor_registry=bound.actors, lock_root=(None if bound.root_routes is None else
+                bound.root_routes.lock_path("transport-principal-bindings")))
     if _SELECTED_ROOT_ROUTES is not None:
         return TransportPrincipalBindings(
             _SELECTED_ROOT_ROUTES.run_root, config_root=_SELECTED_ROOT_ROUTES.config_root,
@@ -200,7 +242,9 @@ def cmd_setup_init(args):
         result = initialize_setup_state(
             roots, project_id=args.project_id,
             actor_id=args.actor_id, actor_role=args.actor_role,
-            credential=credential)
+            credential=credential,
+            enable_standalone_local_writes=bool(
+                getattr(args, "enable_standalone_local_writes", False)))
     except StateGenesisError as exc:
         result = {
             "schema_version": "EMH_STATE_GENESIS_V1",
@@ -392,6 +436,43 @@ def cmd_transport_principal(args):
     return 0
 
 
+def cmd_mcp_serve(args):
+    """Run the loopback MCP Gateway directly against an explicit local workspace."""
+    from console_runtime import mcp_server
+
+    state_root = Path(args.state_root).resolve(strict=False)
+    install_root = Path(args.install_root).resolve(strict=False) if args.install_root else (state_root / "install")
+    resource_root = Path(args.resource_root).resolve(strict=False) if args.resource_root else (state_root / "resource")
+    routes = ResolvedEmhRoots.resolve(
+        state_root=state_root,
+        install_root=install_root,
+        resource_root=resource_root,
+        data_root=args.data_root,
+        config_root=args.config_root,
+        run_root=args.run_root,
+    )
+    routes.run_root.mkdir(parents=True, exist_ok=True)
+    stop_file = (Path(args.stop_file).resolve(strict=False)
+                 if args.stop_file else (routes.run_root / "gateway-stop.request"))
+    locator_path = (Path(args.locator_path).resolve(strict=False)
+                    if args.locator_path else (routes.run_root / "discovery.json"))
+    argv = [
+        "--host", args.host,
+        "--port", str(args.port),
+        "--delegation-mode", args.delegation_mode,
+        "--stop-file", str(stop_file),
+    ]
+    if args.standalone_local_writes:
+        argv.append("--standalone-local-writes")
+    mcp_server.main(
+        argv,
+        root_routes=routes,
+        locator_path=str(locator_path),
+        standalone_local_writes=bool(args.standalone_local_writes),
+    )
+    return 0
+
+
 def cmd_status(_args):
     health = build_health()
     print("EMH Console V1 — System Health")
@@ -543,10 +624,15 @@ def _connector_credential_stdin(args):
     return value.rstrip("\r\n")
 
 
-def _connector_client_config(profile_id, interpreter):
+def _local_connector_store():
     from console_runtime.local_connector_profiles import \
         LocalConnectorProfileStore
-    store = LocalConnectorProfileStore()
+    stores = _CLI_CONTROL_STORES.get() or {}
+    return stores.get("local-connector") or LocalConnectorProfileStore()
+
+
+def _connector_client_config(profile_id, interpreter):
+    store = _local_connector_store()
     store.load(profile_id)
     roots = DistributionRoots.resolve()
     spec = resolve_carrier(
@@ -580,7 +666,7 @@ def cmd_local_connector(args):
 
     credential = None
     try:
-        store = LocalConnectorProfileStore()
+        store = _local_connector_store()
         if args.local_connector_area == "profile":
             if args.local_connector_action == "provision":
                 result = store.provision(
@@ -970,6 +1056,48 @@ def cmd_material_batch(args):
     return 0 if result.get("candidate") is not None else 2
 
 
+def cmd_doctor(args):
+    from console_runtime.installation import InstallationError, doctor_report
+    try:
+        report = doctor_report(
+            control_root=args.control_root,
+            include_canonical=not args.skip_canonical,
+        )
+    except InstallationError as exc:
+        print(json.dumps({"status": "BLOCKED", "reason_code": exc.code}, ensure_ascii=False))
+        return 2
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0 if report["overall_status"] == "HEALTHY" else 2
+
+
+def cmd_epistemic(args):
+    from ingestion.projection_restore import restore_mode
+    with restore_mode(True):
+        result = _gateway(read_only=True).inspect(
+            kind="epistemic",
+            project_id=args.project,
+            limit=args.limit,
+            identifier=args.entity_id,
+        )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if result.get("status") == "OK" else 2
+
+
+def cmd_protocol_conformance(args):
+    from console_runtime.protocol_conformance import run_conformance_vectors
+    try:
+        report = run_conformance_vectors(args.vectors)
+    except (OSError, json.JSONDecodeError, TypeError, KeyError, ValueError) as exc:
+        print(json.dumps({
+            "implementation": "python-emh-v1",
+            "status": "ERROR",
+            "error": "%s: %s" % (type(exc).__name__, exc),
+        }, indent=2, ensure_ascii=False))
+        return 2
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0 if report["failed"] == 0 else 1
+
+
 def cmd_submit_receipt(args):
     """Submit one JSON Engineering Fact Receipt through the shared Gateway."""
     try:
@@ -1023,6 +1151,9 @@ def build_parser():
     setup_init.add_argument(
         "--credential-stdin", action="store_true",
         help="从显式 stdin 读取一次 credential；不回显、不进入 JSON")
+    setup_init.add_argument(
+        "--enable-standalone-local-writes", action="store_true",
+        help="由 Owner 显式启用独立本机工作区的普通工程回执写入权限（绝不用于托管现网）")
     setup_init.set_defaults(fn=cmd_setup_init)
     setup_run = setup_sub.add_parser(
         "run", help="单一路径初始化/续跑并验证 EMH Ready")
@@ -1065,6 +1196,26 @@ def build_parser():
     p.add_argument("--json", action="store_true",
                    help="输出机器可读 discovery contract")
     p.set_defaults(fn=cmd_discover)
+    p = sub.add_parser(
+        "mcp-serve", help="针对显式本机工作区启动回环 MCP Gateway（支持优雅 stop-file 停服）")
+    p.add_argument("--state-root", required=True)
+    p.add_argument("--install-root", default=None)
+    p.add_argument("--resource-root", default=None)
+    p.add_argument("--data-root", default=None)
+    p.add_argument("--config-root", default=None)
+    p.add_argument("--run-root", default=None)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=18790)
+    p.add_argument(
+        "--delegation-mode",
+        choices=("MANUAL", "DELEGATED", "CONFIRM_ON_HIGH_IMPACT"),
+        default="CONFIRM_ON_HIGH_IMPACT")
+    p.add_argument(
+        "--standalone-local-writes", action="store_true",
+        help="启用已由 Owner 显式授权的独立本机工作区回执写入")
+    p.add_argument("--stop-file", default=None)
+    p.add_argument("--locator-path", default=None)
+    p.set_defaults(fn=cmd_mcp_serve)
     p = sub.add_parser(
         "gateway-lifecycle", help="制品内当前用户 Gateway 生命周期")
     lifecycle_sub = p.add_subparsers(
@@ -1310,12 +1461,40 @@ def build_parser():
         default=SUBMISSION_SCOPE_PROJECT,
         help="System-resolved target scope; GLOBAL_GOVERNANCE is local CLI only")
     p.set_defaults(fn=cmd_submit_receipt)
+    p = sub.add_parser(
+        "doctor",
+        help="只读统一运维诊断：汇聚控制态、载体收敛、自动重启策略、Canonical 状态与下一步建议")
+    p.add_argument("--control-root", default=None, help="控制目录路径（默认读取 EMH_CONTROL_ROOT 或默认控制目录）")
+    p.add_argument("--skip-canonical", action="store_true", help="跳过 Canonical 只读校验（更快）")
+    p.set_defaults(fn=cmd_doctor)
+    p = sub.add_parser(
+        "epistemic",
+        help="只读认知评估：查看项目或单实体的证据资格、适用范围、冲突与待查清单")
+    p.add_argument("--project", required=True, help="工程记录所属的项目 ID")
+    p.add_argument("--entity-id", default=None, help="可选单实体 ID（如 MEM-.../DEC-.../INC-...）")
+    p.add_argument("--limit", type=int, default=50, help="项目汇总最大返回条数")
+    p.set_defaults(fn=cmd_epistemic)
+    p = sub.add_parser(
+        "protocol-conformance",
+        help="只读协议一致性验证：对中立测试向量执行 EMH_PROTOCOL_V1 校验")
+    p.add_argument("--vectors", required=True, help="中立协议一致性测试向量 JSON 文件路径")
+    p.set_defaults(fn=cmd_protocol_conformance)
     return parser
 
 
 def main(argv=None):
     global _SELECTED_ROOT_ROUTES
+    if os.environ.get("EMH_EXPLICIT_PRODUCER_ROOTS") == "1":
+        from console_runtime.paths import validate_producer_environment
+        try:
+            validate_producer_environment()
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"status": "BLOCKED", "reason_code": str(exc)}))
+            return 2
     values = list(sys.argv[1:] if argv is None else argv)
+    if values and values[0] == "root-relocation":
+        from console_runtime.root_relocation import main as relocation_main
+        return relocation_main(values[1:])
     if values and values[0] == "normal-target-handoff":
         # Construction provides a LAB API only. No production execution switch.
         print(json.dumps({"status": "BLOCKED", "reason_code":
@@ -1327,12 +1506,13 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(values)
     previous = _SELECTED_ROOT_ROUTES
+    previous_gateway = _CLI_BUSINESS_GATEWAY.set(None)
     route_environment = {key: os.environ.get(key) for key in (
         "EMH_INSTALL_ROOT", "EMH_RESOURCE_ROOT", "EMH_DATA_ROOT", "EMH_RUNTIME_ROOT",
         "EMH_CONFIG_ROOT", "EMH_CANONICAL_ROOT", "EMH_RUN_DIR", "EMH_READMODEL_DIR",
         "EMH_DISCOVERY_LOCATOR")}
     try:
-        if args.command not in ("setup", "preflight", "discover", "gateway-lifecycle"):
+        if args.command not in ("setup", "preflight", "discover", "gateway-lifecycle", "mcp-serve", "doctor", "protocol-conformance"):
             from console_runtime.installation import (
                 selected_cli_routes, selected_cli_migration_mode, InstallationError)
             try:
@@ -1364,9 +1544,44 @@ def main(argv=None):
                     "canonical_effect": "NONE",
                 }, ensure_ascii=False))
                 return 2
+        if not _migration_read_only_cli(args) and args.command not in ("setup", "preflight", "discover", "gateway-lifecycle", "mcp-serve", "doctor"):
+            from console_runtime import installation
+            gateway = (None if args.command in ("local-connector", "transport-principal")
+                       else _gateway())
+            token = _CLI_BUSINESS_GATEWAY.set(gateway)
+            store_token = None
+            try:
+                stores = {}
+                if args.command == "local-connector":
+                    stores[args.command] = _local_connector_store()
+                elif args.command == "transport-principal":
+                    stores[args.command] = _transport_bindings()
+                store_token = _CLI_CONTROL_STORES.set(stores)
+                targets = _cli_business_targets(args)
+                route_binding = {name: os.environ.get(name) for name in (
+                    "EMH_RUN_DIR", "EMH_CONFIG_ROOT", "EMH_CANONICAL_ROOT", "EMH_READMODEL_DIR",
+                    "EMH_DATA_ROOT", "EMH_RUNTIME_ROOT", "EMH_CONTROL_ROOT")}
+                directories = (() if args.command == "local-connector" or gateway is None or args.command in ("actor", "project") else
+                    (gateway.run_dir, gateway.config_root, Path(gateway.data_dir)))
+                # The original publisher atomically replaces the readmodel leaf.
+                # Classify its actual path, but pin its stable parent location.
+                local_outputs = ((Path(os.path.abspath(args.output)),)
+                    if args.command == "produce-receipt" else ())
+                with installation.cli_business_scope(targets, directories=directories, local_outputs=local_outputs):
+                    if any(os.environ.get(name) != value for name, value in route_binding.items()):
+                        raise installation.InstallationError("CLI_BUSINESS_ROUTE_CHANGED")
+                    return args.fn(args)
+            except installation.InstallationError as exc:
+                print(json.dumps({"status": "BLOCKED", "reason_code": exc.code}))
+                return 2
+            finally:
+                if store_token is not None:
+                    _CLI_CONTROL_STORES.reset(store_token)
+                _CLI_BUSINESS_GATEWAY.reset(token)
         return args.fn(args)
     finally:
         _SELECTED_ROOT_ROUTES = previous
+        _CLI_BUSINESS_GATEWAY.reset(previous_gateway)
         for key, value in route_environment.items():
             if value is None:
                 os.environ.pop(key, None)

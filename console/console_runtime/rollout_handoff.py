@@ -583,10 +583,12 @@ def execute_admitted(manager, card, card_digest):
                 "first_write_admitted":False,"normal_writes_allowed":False}
 
 
-def host_observations(manager, record):
+def host_observations(manager, record, task_bindings=None):
     """Read only; exercise the same Scheduler/WMI/process providers before FENCE."""
+    if task_bindings is None:
+        task_bindings = record["guard"]["generation"]["tasks"]
     tasks = {}
-    for role, binding in record["guard"]["generation"]["tasks"].items():
+    for role, binding in task_bindings.items():
         value = manager.scheduler.observe(binding["name"])
         tasks[role] = None if value is None else {
             key: value[key] for key in ("identity", "enabled", "state", "instances") if key in value}

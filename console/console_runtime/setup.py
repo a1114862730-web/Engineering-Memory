@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -15,7 +16,7 @@ from runtime.engine import JournalEngine
 from runtime.ids import new_event_id, ulid
 from runtime.journal import JournalStore
 from runtime.fts5_discovery import Fts5DiscoveryIndex
-from runtime.readmodel_builder import ReadModelBuilder
+from runtime.readmodel_v2_sharded import ReadModelBuilderV2
 from runtime.sqlite_projection import SQLiteProjection
 
 from .actor_project_bindings import BINDING_FILENAME, BINDING_REGISTRY_VERSION
@@ -35,6 +36,9 @@ GENESIS_SCHEMA_VERSION = "EMH_STATE_GENESIS_V1"
 PRODUCT_SCHEMA_VERSION = "EMH_SETUP_PRODUCT_RESULT_V1"
 TRANSPORT_BINDING_REGISTRY = "transport-principal-bindings.json"
 TRANSPORT_BINDING_STORE_VERSION = "EMH_TRANSPORT_PRINCIPAL_BINDINGS_V1"
+STANDALONE_WRITE_AUTHORITY_FILE = "standalone-write-authority.json"
+STANDALONE_WRITE_AUTHORITY_SCHEMA = "EMH_STANDALONE_WRITE_AUTHORITY_V1"
+STANDALONE_ADMITTED_WRITE_TOOLS = ("emh_submit_engineering_receipt",)
 STATE_CLASSES = (
     "ABSENT", "EMPTY", "RECOGNIZED_COMPLETE_EMH",
     "RECOGNIZED_PARTIAL_EMH", "UNKNOWN_CONTENT",
@@ -48,7 +52,7 @@ _DATA_ENTRIES = frozenset({
 })
 _CONFIG_ENTRIES = frozenset({
     PROJECT_REGISTRY, ACTOR_REGISTRY, BINDING_FILENAME,
-    TRANSPORT_BINDING_REGISTRY,
+    TRANSPORT_BINDING_REGISTRY, STANDALONE_WRITE_AUTHORITY_FILE,
 })
 _RUN_ENTRIES = frozenset({
     "locks", "console.pid", "console.log", "mcp-gateway.pid",
@@ -56,6 +60,47 @@ _RUN_ENTRIES = frozenset({
     "gateway-lifecycle.json", "gateway-lifecycle", "gateway-stop.request",
     "tunnel-generation.json", "tunnel-resident.log",
 })
+_CONSOLE_LIFECYCLE_CONTEXT_KEYS = frozenset({
+    "lifecycle", "role", "expected_run_root", "expected_run_root_identity",
+    "owner_sid", "allow_startup_failure",
+})
+_CONSOLE_ALLOWED_LIFECYCLES = frozenset({"NORMAL_FULL_UPGRADE"})
+_CONSOLE_WRITE_TOKEN_FILE = "write_token"
+_CONSOLE_STARTUP_FAILURE_FILE = "console-startup-failure.json"
+_CONSOLE_WRITE_TOKEN_MAX_BYTES = 128
+_CONSOLE_STARTUP_FAILURE_MAX_BYTES = 2048
+_CONSOLE_STARTUP_STAGES = frozenset((
+    "CONTROL_READ", "ROLE_ADMISSION", "CREDENTIAL_CHECK",
+    "LOGGER", "APP_GRAPH", "PID", "SOCKET", "SERVE",
+))
+_CONSOLE_STARTUP_CLASSES = frozenset((
+    "InstallationError", "WindowsInstallationError",
+    "WriterAlreadyActiveError", "SecurityError", "OSError", "PermissionError",
+    "FileNotFoundError", "RuntimeError", "ValueError",
+))
+_CONSOLE_STARTUP_CODES = frozenset((
+    "UPGRADE_ENTRY_TIMEOUT", "UPGRADE_ENTRY_REVOKED",
+    "UPGRADE_ENTRY_INSTANCE_CHANGED", "UPGRADE_ENTRY_CONTROL_CHANGED",
+    "UPGRADE_RUNTIME_NOT_READY", "CONTROL_LOCK_NOT_REENTRANT",
+    "RESTART_ENTRY_TASK_IDENTITY_INVALID", "RESTART_EXISTING_CREDENTIAL_REQUIRED",
+    "CONTROL_RECORD_INVALID", "RESTART_POLICY_ABSENT",
+    "ROOT_RELOCATION_ENTRY_CONTROLLER_NOT_RETAINED",
+))
+_CONSOLE_STARTUP_FILES = frozenset((
+    "console/console_runtime/server.py",
+    "console/console_runtime/installation.py",
+    "console/console_runtime/security.py",
+    "console/console_runtime/committed_upgrade.py",
+    "console/console_runtime/same_selection_recovery.py",
+    "console/console_runtime/root_relocation.py",
+    "console/console_runtime/windows_installation.py",
+))
+# Any read, write, execute, delete, ACL, or generic permission for an untrusted
+# SID on a private local credential file must fail closed.
+_PRIVATE_CREDENTIAL_DISALLOWED_RIGHTS = (
+    0x80000000 | 0x40000000 | 0x20000000 | 0x10000000
+    | 0x02000000 | 0x01000000 | 0x000F0000 | 0x000001FF
+)
 _CANONICAL_ENTRIES = frozenset({
     "events.jsonl", "journal_head.json", "checkpoints",
     "checkpoint_head.json", "canonical_projection.sqlite3",
@@ -395,7 +440,248 @@ def _decision(roots, state_class, reason_codes, evidence):
     }
 
 
-def _validate_lifecycle_content(roots):
+def _validate_console_lifecycle_context(roots, context):
+    """Validate an explicit product-verified Console lifecycle context (read-only)."""
+    if context is None:
+        return None
+    if (not isinstance(context, dict)
+            or set(context) != _CONSOLE_LIFECYCLE_CONTEXT_KEYS
+            or context["lifecycle"] not in _CONSOLE_ALLOWED_LIFECYCLES
+            or context["role"] != "console"
+            or not isinstance(context["expected_run_root"], str)
+            or not context["expected_run_root"]
+            or not Path(context["expected_run_root"]).is_absolute()
+            or _key(context["expected_run_root"]) != _key(roots.run_root)
+            or not isinstance(context["owner_sid"], str)
+            or not context["owner_sid"]
+            or not isinstance(context["allow_startup_failure"], bool)):
+        raise _ClassificationIssue(
+            "UNKNOWN_CONTENT", "CONSOLE_LIFECYCLE_CONTEXT_INVALID")
+    expected_identity = context["expected_run_root_identity"]
+    if (not isinstance(expected_identity, (list, tuple))
+            or len(expected_identity) != 2
+            or any(type(item) is not int for item in expected_identity)
+            or expected_identity[1] <= 0):
+        raise _ClassificationIssue(
+            "UNKNOWN_CONTENT", "CONSOLE_LIFECYCLE_CONTEXT_INVALID")
+    if sys.platform == "win32":
+        from . import windows_installation as windows
+        if context["owner_sid"] != windows.current_sid():
+            raise _ClassificationIssue(
+                "UNKNOWN_CONTENT", "CONSOLE_LIFECYCLE_CONTEXT_INVALID")
+    try:
+        run_info = os.lstat(roots.run_root)
+    except OSError as exc:
+        raise _ClassificationIssue(
+            "UNKNOWN_CONTENT", "CONSOLE_LIFECYCLE_CONTEXT_INVALID",
+            {"error_type": type(exc).__name__}) from exc
+    if (not stat.S_ISDIR(run_info.st_mode)
+            or roots.run_root.is_symlink()
+            or (getattr(run_info, "st_file_attributes", 0) & 0x400)
+            or (run_info.st_dev, run_info.st_ino) != tuple(expected_identity)):
+        raise _ClassificationIssue(
+            "UNKNOWN_CONTENT", "CONSOLE_LIFECYCLE_CONTEXT_INVALID")
+    return {
+        "lifecycle": context["lifecycle"],
+        "role": context["role"],
+        "expected_run_root": context["expected_run_root"],
+        "expected_run_root_identity": list(expected_identity),
+        "owner_sid": context["owner_sid"],
+        "allow_startup_failure": context["allow_startup_failure"],
+    }
+
+
+def _assert_regular_non_alias(path, *, max_bytes, code):
+    """Verify path is a regular, non-symlink, non-reparse, non-hardlink file."""
+    from .installation import InstallationError
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode)
+            or path.is_symlink()
+            or (getattr(info, "st_file_attributes", 0) & 0x400)
+            or info.st_nlink != 1
+            or info.st_size <= 0
+            or info.st_size > max_bytes):
+        raise InstallationError(code)
+    return info
+
+
+def _validate_descriptor_acl(descriptor, *, owner_sid=None, private=False):
+    """Validate an already-fetched Windows security descriptor (read-only)."""
+    from .installation import InstallationError, windows
+    import win32security as security
+    if private:
+        trusted = {owner_sid, "S-1-5-18", "S-1-5-32-544"}
+        owner = security.ConvertSidToStringSid(descriptor.GetSecurityDescriptorOwner())
+        if owner not in trusted:
+            raise InstallationError("CONSOLE_CREDENTIAL_UNTRUSTED_OWNER")
+        control, _revision = descriptor.GetSecurityDescriptorControl()
+        if not (control & security.SE_DACL_PROTECTED):
+            raise InstallationError("CONSOLE_CREDENTIAL_ACL_NOT_PROTECTED")
+        acl = descriptor.GetSecurityDescriptorDacl()
+        if acl is None:
+            raise InstallationError("CONSOLE_CREDENTIAL_NULL_DACL")
+        trusted_allow = False
+        for index in range(acl.GetAceCount()):
+            (kind, flags), rights, sid = acl.GetAce(index)
+            if flags & 0x8:  # INHERIT_ONLY_ACE has no rights on this file object.
+                continue
+            if kind not in (0, 1):
+                raise InstallationError("CONSOLE_CREDENTIAL_UNSUPPORTED_ACE")
+            sid_str = security.ConvertSidToStringSid(sid)
+            if kind == 0:
+                if sid_str not in trusted and (rights & _PRIVATE_CREDENTIAL_DISALLOWED_RIGHTS):
+                    raise InstallationError("CONSOLE_CREDENTIAL_UNTRUSTED_READER")
+                if sid_str in trusted and rights:
+                    trusted_allow = True
+        if not trusted_allow:
+            raise InstallationError("CONSOLE_CREDENTIAL_ACL_EMPTY")
+        return
+    trusted = {windows.current_sid(), "S-1-5-18", "S-1-5-32-544",
+               "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}
+    owner = security.ConvertSidToStringSid(descriptor.GetSecurityDescriptorOwner())
+    if owner not in trusted:
+        raise InstallationError("UNTRUSTED_PATH_OWNER")
+    acl = descriptor.GetSecurityDescriptorDacl()
+    if acl is None:
+        raise InstallationError("NULL_DACL_REJECTED")
+    write_mask = (0x10000000 | 0x40000000 | 0x10000 | 0x40000 | 0x80000 | 0x40
+                  | 0x2 | 0x4 | 0x10 | 0x100)
+    for index in range(acl.GetAceCount()):
+        (kind, flags), rights, sid = acl.GetAce(index)
+        if flags & 0x8:
+            continue
+        if kind not in (0, 1):
+            raise InstallationError("UNSUPPORTED_ACL_ACE")
+        if kind == 0 and (rights & write_mask) and security.ConvertSidToStringSid(sid) not in trusted:
+            raise InstallationError("CROSS_USER_WRITABLE_PATH")
+
+
+def _read_verified_single_object(path, *, max_bytes, code, private_owner_sid=None):
+    """Verify file identity, non-alias/non-reparse, ACL, and read bytes on ONE opened object."""
+    from .installation import InstallationError
+    lstat_info = _assert_regular_non_alias(path, max_bytes=max_bytes, code=code)
+    if sys.platform == "win32":
+        import win32file
+        import win32security as security
+        # FILE_READ_DATA (0x1) | FILE_READ_ATTRIBUTES (0x80) | READ_CONTROL (0x20000)
+        desired = 0x00000001 | 0x00000080 | 0x00020000
+        share = 0x1 | 0x2 | 0x4  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        # FILE_FLAG_OPEN_REPARSE_POINT (0x00200000): never follow a reparse point.
+        handle = win32file.CreateFile(
+            os.fspath(path), desired, share, None,
+            win32file.OPEN_EXISTING, 0x00200000, None)
+        try:
+            (attrs, _ct, _at, _wt, vol_serial, size_hi, size_lo,
+             nlinks, idx_hi, idx_lo) = win32file.GetFileInformationByHandle(handle)
+            vol_u32 = vol_serial & 0xFFFFFFFF
+            file_size = ((size_hi & 0xFFFFFFFF) << 32) | (size_lo & 0xFFFFFFFF)
+            file_index = ((idx_hi & 0xFFFFFFFF) << 32) | (idx_lo & 0xFFFFFFFF)
+            if ((attrs & 0x10)      # FILE_ATTRIBUTE_DIRECTORY
+                    or (attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+                    or nlinks != 1
+                    or file_size <= 0
+                    or file_size > max_bytes
+                    or (vol_u32, file_index) != (lstat_info.st_dev, lstat_info.st_ino)):
+                raise InstallationError(code)
+            descriptor = security.GetSecurityInfo(
+                handle, security.SE_FILE_OBJECT,
+                security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION)
+            _validate_descriptor_acl(
+                descriptor, owner_sid=private_owner_sid,
+                private=(private_owner_sid is not None))
+            hr, raw = win32file.ReadFile(handle, max_bytes + 1)
+            if hr != 0 or not raw or len(raw) > max_bytes:
+                raise InstallationError(code)
+            return raw, [vol_u32, file_index]
+        finally:
+            win32file.CloseHandle(handle)
+    fd = os.open(os.fspath(path), os.O_RDONLY)
+    try:
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode)
+                or (opened.st_dev, opened.st_ino) != (lstat_info.st_dev, lstat_info.st_ino)
+                or opened.st_nlink != 1
+                or opened.st_size <= 0
+                or opened.st_size > max_bytes):
+            raise InstallationError(code)
+        if private_owner_sid is not None and (opened.st_mode & 0o077):
+            raise InstallationError("CONSOLE_CREDENTIAL_UNTRUSTED_READER")
+        raw = os.read(fd, max_bytes + 1)
+    finally:
+        os.close(fd)
+    if not raw or len(raw) > max_bytes:
+        raise InstallationError(code)
+    return raw, [opened.st_dev, opened.st_ino]
+
+
+def _read_verified_console_write_token(roots, owner_sid):
+    """Verify and read write_token on a single opened handle without exposing secrets."""
+    from .installation import InstallationError, windows
+    from .security import TOKEN_RE
+    token_file = roots.run_root / _CONSOLE_WRITE_TOKEN_FILE
+    if not token_file.exists() and not token_file.is_symlink():
+        return None
+    if sys.platform == "win32":
+        windows.assert_regular(roots.run_root)
+        windows.assert_acl(roots.run_root)
+    raw, file_identity = _read_verified_single_object(
+        token_file, max_bytes=_CONSOLE_WRITE_TOKEN_MAX_BYTES,
+        code="CONSOLE_CREDENTIAL_INVALID", private_owner_sid=owner_sid)
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise InstallationError("CONSOLE_CREDENTIAL_FORMAT_INVALID") from exc
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    if not TOKEN_RE.fullmatch(text):
+        raise InstallationError("CONSOLE_CREDENTIAL_FORMAT_INVALID")
+    return text, file_identity
+
+
+def _validate_console_write_token(roots, owner_sid):
+    """Strictly validate an existing Console write_token without reading secrets into diagnostics."""
+    _read_verified_console_write_token(roots, owner_sid)
+
+
+def _validate_console_startup_failure(roots):
+    """Strictly validate an existing console-startup-failure.json against server.py producer schema."""
+    from .installation import InstallationError, windows
+    diag_file = roots.run_root / _CONSOLE_STARTUP_FAILURE_FILE
+    if not diag_file.exists() and not diag_file.is_symlink():
+        return
+    if sys.platform == "win32":
+        windows.assert_regular(roots.run_root)
+        windows.assert_acl(roots.run_root)
+    raw, _file_identity = _read_verified_single_object(
+        diag_file, max_bytes=_CONSOLE_STARTUP_FAILURE_MAX_BYTES,
+        code="CONSOLE_DIAGNOSTIC_INVALID", private_owner_sid=None)
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InstallationError("CONSOLE_DIAGNOSTIC_FORMAT_INVALID") from exc
+    if (not isinstance(value, dict)
+            or set(value) != {"status", "pid", "stage", "error_class", "reason_code", "frames"}
+            or value["status"] != "FAILED"
+            or type(value["pid"]) is not int or value["pid"] <= 0
+            or value["stage"] not in (_CONSOLE_STARTUP_STAGES | {"UNKNOWN"})
+            or value["error_class"] not in (_CONSOLE_STARTUP_CLASSES | {"Exception"})
+            or value["reason_code"] not in (_CONSOLE_STARTUP_CODES | {"WRITER_ALREADY_ACTIVE", "UNCLASSIFIED"})
+            or not isinstance(value["frames"], list)
+            or len(value["frames"]) > 6):
+        raise InstallationError("CONSOLE_DIAGNOSTIC_FORMAT_INVALID")
+    for frame in value["frames"]:
+        if (not isinstance(frame, dict)
+                or set(frame) != {"file", "line"}
+                or frame["file"] not in _CONSOLE_STARTUP_FILES
+                or type(frame["line"]) is not int
+                or frame["line"] <= 0
+                or frame["line"] >= 10000000):
+            raise InstallationError("CONSOLE_DIAGNOSTIC_FORMAT_INVALID")
+
+
+def _validate_lifecycle_content(roots, *, console_lifecycle_context=None):
     """Recognize owned formats, not merely filenames, without repairing them."""
     from . import gateway_lifecycle as lifecycle
     from .distribution import DistributionRoots
@@ -449,13 +735,17 @@ def _validate_lifecycle_content(roots):
             if any(p.name != "writer.lock" or not p.is_file() or p.is_symlink()
                    or p.stat().st_size > 4096 for p in directory.iterdir()):
                 raise InstallationError("LIFECYCLE_DIRECTORY_CONTENT_UNKNOWN")
+        if console_lifecycle_context is not None:
+            _validate_console_write_token(roots, console_lifecycle_context["owner_sid"])
+            if console_lifecycle_context["allow_startup_failure"]:
+                _validate_console_startup_failure(roots)
     except (OSError, ValueError, TypeError, KeyError, InstallationError,
             lifecycle.GatewayLifecycleError, generations.GenerationConvergenceError) as exc:
         raise _ClassificationIssue("UNKNOWN_CONTENT", "LIFECYCLE_CONTENT_INVALID",
             {"error_code": getattr(exc, "code", type(exc).__name__)}) from exc
 
 
-def classify_setup_state(roots):
+def classify_setup_state(roots, *, console_lifecycle_context=None):
     """Classify one explicit Setup layout without creating or repairing it."""
     if not isinstance(roots, ResolvedEmhRoots):
         raise TypeError("roots must be ResolvedEmhRoots")
@@ -493,6 +783,14 @@ def classify_setup_state(roots):
             raise _ClassificationIssue(
                 "MIXED_RUNTIME_AND_STATE", "PERSISTENT_STATE_IN_RUN_ROOT",
                 {"marker": run_state_marker})
+        verified_console = _validate_console_lifecycle_context(
+            roots, console_lifecycle_context)
+        allowed_run = _RUN_ENTRIES
+        if verified_console is not None:
+            extra_run = {_CONSOLE_WRITE_TOKEN_FILE}
+            if verified_console["allow_startup_failure"]:
+                extra_run.add(_CONSOLE_STARTUP_FAILURE_FILE)
+            allowed_run = _RUN_ENTRIES | extra_run
         routed_top = {
             root.relative_to(roots.state_root).parts[0]
             for root in (roots.data_root, roots.config_root, roots.run_root)
@@ -501,14 +799,15 @@ def classify_setup_state(roots):
             path.name for path in top_entries if path.name not in routed_top)
         unknown_data = _unknown_entries(roots.data_root, _DATA_ENTRIES)
         unknown_config = _unknown_entries(roots.config_root, _CONFIG_ENTRIES)
-        unknown_run = _unknown_entries(roots.run_root, _RUN_ENTRIES)
+        unknown_run = _unknown_entries(roots.run_root, allowed_run)
         unknown = unknown_top + unknown_data + unknown_config + unknown_run
         if unknown:
             raise _ClassificationIssue(
                 "UNKNOWN_CONTENT", "UNKNOWN_STATE_CONTENT",
                 {"entries": unknown[:32]})
 
-        _validate_lifecycle_content(roots)
+        _validate_lifecycle_content(
+            roots, console_lifecycle_context=verified_console)
         registries_complete = _validate_registries(roots.config_root)
         canonical_complete = _canonical_complete(roots.canonical_root)
         if canonical_complete and registries_complete:
@@ -523,14 +822,16 @@ def classify_setup_state(roots):
         return _decision(roots, issue.state_class, [issue.reason_code], evidence)
 
 
-def observe_setup_write_state(roots, *, project_id, require_genesis=False):
+def observe_setup_write_state(roots, *, project_id, require_genesis=False,
+                              console_lifecycle_context=None):
     """Read current integrity, not an assertion that this instance has no history.
 
     Installation holds Candidate + Canonical writer locks when minting authority.
     Ordinary admission rechecks a stable read; it never repairs partial stores.
     """
     from .candidate_store import CandidateStore
-    state = classify_setup_state(roots)
+    state = classify_setup_state(
+        roots, console_lifecycle_context=console_lifecycle_context)
     if state["state_class"] != "RECOGNIZED_COMPLETE_EMH":
         raise StateGenesisError("SETUP_WRITE_STATE_NOT_COMPLETE", "state is not complete")
     head = (roots.canonical_root / "journal_head.json").read_bytes()
@@ -802,7 +1103,7 @@ def _ensure_derived(roots):
         fts = Fts5DiscoveryIndex(
             str(roots.canonical_root), projection=projection)
         fts.rebuild()
-        ReadModelBuilder(
+        ReadModelBuilderV2(
             projection, output_dir=str(roots.readmodel_root)).build()
     finally:
         if fts is not None:
@@ -846,8 +1147,390 @@ def _acceptance(roots, project_id):
     }
 
 
+def _current_owner_identity():
+    if os.name == "nt":
+        from . import windows_installation as windows
+        return windows.current_sid()
+    return f"posix-uid:{os.getuid()}"
+
+
+def _has_managed_runtime_fingerprint(runtime_root=None):
+    root = (Path(runtime_root) if runtime_root is not None
+            else Path(__file__).resolve().parents[2])
+    return any((root / marker).exists() for marker in ("runtime-manifest.json", "python311._pth"))
+
+
+def _paths_overlap_or_alias(path_a, path_b):
+    a = Path(os.path.abspath(path_a))
+    b = Path(os.path.abspath(path_b))
+    try:
+        a_res = a.resolve(strict=False)
+        b_res = b.resolve(strict=False)
+    except OSError:
+        return True
+    for left, right in ((a, b), (a_res, b_res)):
+        if left == right or left.is_relative_to(right) or right.is_relative_to(left):
+            return True
+    if os.name == "nt":
+        from . import windows_installation as windows
+        if windows.same_file_identity(a, b) is True:
+            return True
+    return False
+
+
+def _locator_managed_control_roots():
+    from . import distribution as dist
+
+    locator_path = dist.standard_discovery_locator_path()
+    state, record, reason_code = dist.inspect_discovery_locator(locator_path)
+    if state == "ABSENT":
+        return []
+    if state != "VALID":
+        raise StateGenesisError(
+            "STANDALONE_MANAGED_CONTROL_UNREADABLE",
+            f"standard discovery locator cannot be verified ({reason_code}): {locator_path}",
+        )
+    try:
+        st_loc = os.lstat(locator_path)
+    except OSError as exc:
+        raise StateGenesisError(
+            "STANDALONE_MANAGED_CONTROL_UNREADABLE",
+            f"standard discovery locator stat failed: {locator_path}",
+        ) from exc
+    if stat.S_ISLNK(st_loc.st_mode) or (getattr(st_loc, "st_file_attributes", 0) & 0x400):
+        raise StateGenesisError(
+            "STANDALONE_MANAGED_CONTROL_UNREADABLE",
+            f"standard discovery locator is a symlink or reparse point: {locator_path}",
+        )
+    raw_cli_entry = Path(record["cli_entry"])
+    if not raw_cli_entry.is_absolute():
+        raise StateGenesisError(
+            "STANDALONE_MANAGED_CONTROL_UNVERIFIABLE",
+            f"locator cli_entry is not an absolute path: {locator_path}",
+        )
+    entry_path = Path(os.path.abspath(raw_cli_entry))
+    for parent in entry_path.parents:
+        if parent.name.lower() == "artifacts" and parent.parent != parent:
+            ctrl = parent.parent
+            if not os.path.lexists(ctrl):
+                raise StateGenesisError(
+                    "STANDALONE_MANAGED_CONTROL_UNVERIFIABLE",
+                    f"locator-advertised managed control root is unavailable: {ctrl}",
+                )
+            return [ctrl]
+    if not os.path.lexists(entry_path):
+        raise StateGenesisError(
+            "STANDALONE_MANAGED_CONTROL_UNVERIFIABLE",
+            f"locator-advertised cli_entry is unavailable: {entry_path}",
+        )
+    install_candidate = entry_path.parent.parent if entry_path.parent != entry_path else entry_path.parent
+    if _has_managed_runtime_fingerprint(install_candidate):
+        raise StateGenesisError(
+            "STANDALONE_MANAGED_CONTROL_UNVERIFIABLE",
+            f"locator-advertised managed runtime has no verifiable control root: {install_candidate}",
+        )
+    return []
+
+
+def _managed_control_has_markers(ctrl, record_name):
+    if os.path.lexists(ctrl / record_name):
+        return True
+    try:
+        entries = list(ctrl.iterdir())
+    except OSError as exc:
+        raise StateGenesisError(
+            "STANDALONE_MANAGED_CONTROL_UNREADABLE",
+            f"managed control root cannot be inspected: {ctrl}",
+        ) from exc
+    for entry in entries:
+        name = entry.name.lower()
+        if name in ("artifacts", "launch-intent.json", "incarnation.json", "controller-child.json") or name.endswith(".lock"):
+            return True
+    return False
+
+
+def _assert_disjoint_from_managed_installation(roots):
+    from . import installation as inst
+
+    control_roots = []
+    control_root_index = {}
+
+    def _add_control_root(candidate, *, locator_declared=False):
+        abs_path = Path(os.path.abspath(candidate))
+        key = os.path.normcase(str(abs_path))
+        idx = control_root_index.get(key)
+        if idx is None:
+            control_root_index[key] = len(control_roots)
+            control_roots.append([abs_path, bool(locator_declared)])
+        elif locator_declared:
+            control_roots[idx][1] = True
+
+    explicit = os.environ.get("EMH_CONTROL_ROOT")
+    if explicit:
+        _add_control_root(Path(explicit))
+    try:
+        default_root = inst.default_control_root()
+    except (RuntimeError, OSError) as exc:
+        raise StateGenesisError(
+            "STANDALONE_MANAGED_CONTROL_UNVERIFIABLE",
+            "unable to resolve default managed control root",
+        ) from exc
+    if os.path.lexists(default_root):
+        _add_control_root(default_root)
+    for loc_ctrl in _locator_managed_control_roots():
+        _add_control_root(loc_ctrl, locator_declared=True)
+
+    standalone_paths = (
+        roots.state_root,
+        roots.data_root,
+        roots.config_root,
+        roots.run_root,
+        roots.canonical_root,
+        roots.candidate_store_path,
+        roots.candidate_store_path.parent,
+    )
+    for ctrl, locator_declared in control_roots:
+        for sp in standalone_paths:
+            if _paths_overlap_or_alias(sp, ctrl):
+                raise StateGenesisError(
+                    "STANDALONE_PATH_OVERLAPS_MANAGED_PRODUCTION",
+                    "standalone workspace path overlaps managed control root",
+                )
+        has_markers = _managed_control_has_markers(ctrl, inst.RECORD)
+        try:
+            record = inst.Installation(ctrl, scheduler=object()).read()
+        except Exception as exc:
+            raise StateGenesisError(
+                "STANDALONE_MANAGED_CONTROL_UNREADABLE",
+                f"managed control record cannot be read: {ctrl}",
+            ) from exc
+        if record is None:
+            if has_markers:
+                raise StateGenesisError(
+                    "STANDALONE_MANAGED_CONTROL_UNREADABLE",
+                    f"managed control root has markers but unreadable selection record: {ctrl}",
+                )
+            if locator_declared:
+                raise StateGenesisError(
+                    "STANDALONE_MANAGED_CONTROL_UNVERIFIABLE",
+                    f"locator-advertised managed control root has no verifiable selection record: {ctrl}",
+                )
+            continue
+        if not isinstance(record, dict) or not isinstance(record.get("current"), dict):
+            raise StateGenesisError(
+                "STANDALONE_MANAGED_CONTROL_UNREADABLE",
+                f"managed control record is malformed: {ctrl}",
+            )
+        selected = record["current"]
+        try:
+            mroots = inst._roots(selected)
+            mbinding = inst.production_binding(selected)
+            managed_paths = (
+                mroots.data_root,
+                mroots.runtime_root,
+                mroots.install_root,
+                mroots.config_root,
+                Path(mbinding["path"]),
+            )
+        except Exception as exc:
+            raise StateGenesisError(
+                "STANDALONE_MANAGED_ROOTS_UNRESOLVABLE",
+                f"managed production roots cannot be resolved from selection record: {ctrl}",
+            ) from exc
+        for mp in managed_paths:
+            for sp in standalone_paths:
+                if _paths_overlap_or_alias(sp, mp):
+                    raise StateGenesisError(
+                        "STANDALONE_PATH_OVERLAPS_MANAGED_PRODUCTION",
+                        "standalone workspace path overlaps managed production root",
+                    )
+
+
+def _preflight_standalone_write_eligibility(roots, *, actor_role=None, runtime_root=None):
+    if not isinstance(roots, ResolvedEmhRoots):
+        raise StateGenesisError("STANDALONE_EXPLICIT_ROUTES_REQUIRED", "ResolvedEmhRoots required")
+    if actor_role is not None and actor_role != "OWNER":
+        raise StateGenesisError("STANDALONE_OWNER_ROLE_REQUIRED", "OWNER role required")
+    if os.environ.get("EMH_CONTROL_ROOT"):
+        raise StateGenesisError(
+            "STANDALONE_BLOCKED_BY_MANAGED_CONTROL_ROOT",
+            "managed EMH_CONTROL_ROOT forbids standalone write authority",
+        )
+    if _has_managed_runtime_fingerprint(runtime_root):
+        raise StateGenesisError(
+            "STANDALONE_BLOCKED_BY_MANAGED_RUNTIME",
+            "managed runtime installation forbids standalone write authority",
+        )
+    _assert_disjoint_from_managed_installation(roots)
+
+
+def _bound_directory_identity(path):
+    p = Path(os.path.abspath(path))
+    if not p.is_dir() or p.is_symlink():
+        raise StateGenesisError(
+            "STANDALONE_AUTHORITY_DIRECTORY_INVALID",
+            f"bound directory missing or symlink: {p}",
+        )
+    st = os.stat(p, follow_symlinks=False)
+    if stat.S_ISLNK(st.st_mode):
+        raise StateGenesisError(
+            "STANDALONE_AUTHORITY_DIRECTORY_INVALID",
+            f"bound directory is symlink: {p}",
+        )
+    return {
+        "path": str(p.resolve(strict=True)),
+        "dev": int(st.st_dev),
+        "ino": int(st.st_ino),
+    }
+
+
+def _standalone_bound_root_map(roots):
+    return {
+        "state_root": roots.state_root,
+        "data_root": roots.data_root,
+        "config_root": roots.config_root,
+        "run_root": roots.run_root,
+        "canonical_root": roots.canonical_root,
+        "candidate_store_parent": roots.candidate_store_path.parent,
+    }
+
+
+def _enter_standalone_path_guards(stack, roots):
+    if os.name != "nt":
+        return
+    from . import windows_installation as windows
+    for p in _standalone_bound_root_map(roots).values():
+        try:
+            stack.enter_context(windows.path_guard(p))
+        except Exception as exc:
+            code = getattr(exc, "code", None) or "CROSS_USER_WRITABLE_PATH"
+            raise StateGenesisError(code, str(exc)) from exc
+
+
+def provision_standalone_write_authority(roots, *, actor_id, runtime_root=None):
+    """Owner-explicit standalone local write authority binding for non-managed workspaces."""
+    from contextlib import ExitStack
+
+    _preflight_standalone_write_eligibility(roots, runtime_root=runtime_root)
+
+    roots.candidate_store_path.parent.mkdir(parents=True, exist_ok=True)
+    roots.run_root.mkdir(parents=True, exist_ok=True)
+    roots.config_root.mkdir(parents=True, exist_ok=True)
+
+    with ExitStack() as stack:
+        _enter_standalone_path_guards(stack, roots)
+        bound_roots = {
+            name: _bound_directory_identity(path)
+            for name, path in _standalone_bound_root_map(roots).items()
+        }
+        payload = {
+            "schema_version": STANDALONE_WRITE_AUTHORITY_SCHEMA,
+            "authority_source": "STANDALONE_LOCAL_WORKSPACE",
+            "enabled": True,
+            "owner_sid": _current_owner_identity(),
+            "provisioned_by_actor": normalize_actor_id(actor_id),
+            "provisioned_at": datetime.now(timezone.utc).isoformat(),
+            "allowed_tools": list(STANDALONE_ADMITTED_WRITE_TOOLS),
+            "bound_roots": bound_roots,
+            "candidate_store_path": str(Path(os.path.abspath(roots.candidate_store_path))),
+        }
+        target = roots.config_root / STANDALONE_WRITE_AUTHORITY_FILE
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        try:
+            with tmp.open("wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    return payload
+
+
+def verify_standalone_write_authority(roots, *, tool_name=None, runtime_root=None):
+    """Fail-closed live verification of explicit Owner-provisioned standalone write authority."""
+    from contextlib import ExitStack
+
+    if os.environ.get("EMH_CONTROL_ROOT"):
+        raise StateGenesisError(
+            "STANDALONE_BLOCKED_BY_MANAGED_CONTROL_ROOT",
+            "managed EMH_CONTROL_ROOT forbids standalone writes",
+        )
+    if _has_managed_runtime_fingerprint(runtime_root):
+        raise StateGenesisError(
+            "STANDALONE_BLOCKED_BY_MANAGED_RUNTIME",
+            "managed runtime fingerprint present; never degrade to standalone mode",
+        )
+    if not isinstance(roots, ResolvedEmhRoots):
+        raise StateGenesisError(
+            "STANDALONE_EXPLICIT_ROUTES_REQUIRED",
+            "explicit ResolvedEmhRoots required for standalone writes",
+        )
+    if tool_name is not None and tool_name not in STANDALONE_ADMITTED_WRITE_TOOLS:
+        raise StateGenesisError(
+            "STANDALONE_TOOL_NOT_ADMITTED",
+            f"tool {tool_name} is outside standalone v1 write scope",
+        )
+    _assert_disjoint_from_managed_installation(roots)
+
+    auth_file = roots.config_root / STANDALONE_WRITE_AUTHORITY_FILE
+    if not auth_file.is_file() or auth_file.is_symlink():
+        raise StateGenesisError(
+            "STANDALONE_WRITE_AUTHORITY_NOT_ENABLED",
+            "standalone local writes were not explicitly enabled by Owner",
+        )
+    try:
+        st_auth = os.stat(auth_file, follow_symlinks=False)
+        if st_auth.st_nlink != 1:
+            raise StateGenesisError("STORE_PATH_ALIAS_REJECTED", "authority file has hardlink alias")
+        record = json.loads(auth_file.read_text(encoding="utf-8"))
+    except StateGenesisError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise StateGenesisError("STANDALONE_WRITE_AUTHORITY_INVALID", "invalid standalone authority file") from exc
+
+    if (not isinstance(record, dict)
+            or record.get("schema_version") != STANDALONE_WRITE_AUTHORITY_SCHEMA
+            or record.get("authority_source") != "STANDALONE_LOCAL_WORKSPACE"
+            or record.get("enabled") is not True
+            or record.get("allowed_tools") != list(STANDALONE_ADMITTED_WRITE_TOOLS)):
+        raise StateGenesisError("STANDALONE_WRITE_AUTHORITY_INVALID", "standalone authority contract mismatch")
+    if record.get("owner_sid") != _current_owner_identity():
+        raise StateGenesisError("STANDALONE_OWNER_MISMATCH", "standalone workspace owner SID mismatch")
+
+    expected_roots = record.get("bound_roots")
+    if not isinstance(expected_roots, dict):
+        raise StateGenesisError("STANDALONE_WRITE_AUTHORITY_INVALID", "missing bound_roots")
+
+    with ExitStack() as stack:
+        _enter_standalone_path_guards(stack, roots)
+        for name, path in _standalone_bound_root_map(roots).items():
+            try:
+                live_id = _bound_directory_identity(path)
+            except StateGenesisError as exc:
+                raise StateGenesisError("STANDALONE_AUTHORITY_DIRECTORY_REPLACED", str(exc)) from exc
+            if expected_roots.get(name) != live_id:
+                raise StateGenesisError(
+                    "STANDALONE_AUTHORITY_DIRECTORY_REPLACED",
+                    f"bound directory {name} identity changed since Owner authorization",
+                )
+        cand = Path(os.path.abspath(roots.candidate_store_path))
+        if str(cand) != record.get("candidate_store_path"):
+            raise StateGenesisError("STANDALONE_AUTHORITY_DIRECTORY_REPLACED", "candidate_store_path mismatch")
+        if cand.exists():
+            if cand.is_symlink() or os.stat(cand, follow_symlinks=False).st_nlink != 1:
+                raise StateGenesisError("STORE_PATH_ALIAS_REJECTED", "candidate store alias rejected")
+    return record
+
+
 def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
-                           credential, _before_step=None, _after_step=None,
+                           credential, enable_standalone_local_writes=False,
+                           _before_step=None, _after_step=None,
                            _enter_durable_step=None):
     """Build or monotonically resume one explicitly routed empty EMH state."""
     if not isinstance(roots, ResolvedEmhRoots):
@@ -857,6 +1540,8 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
     actor_id = normalize_actor_id(actor_id)
     actor_role = _normalize_actor_role(actor_role)
     ActorRegistry._validate_credential(credential)
+    if enable_standalone_local_writes:
+        _preflight_standalone_write_eligibility(roots, actor_role=actor_role)
     initial = classify_setup_state(roots)
     state_before = initial["state_class"]
     if initial["status"] == "BLOCKED":
@@ -869,6 +1554,16 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
         identity = _assert_complete_identity(
             roots, project_id, actor_id, credential)
         derived_changed = _ensure_derived(roots)
+        standalone_changed = False
+        if enable_standalone_local_writes:
+            if actor_role != "OWNER":
+                raise StateGenesisError("STANDALONE_OWNER_ROLE_REQUIRED", "OWNER role required")
+            auth_path = roots.config_root / STANDALONE_WRITE_AUTHORITY_FILE
+            if auth_path.is_file():
+                verify_standalone_write_authority(roots)
+            else:
+                provision_standalone_write_authority(roots, actor_id=actor_id)
+                standalone_changed = True
         acceptance = _acceptance(roots, project_id)
         return {
             "schema_version": GENESIS_SCHEMA_VERSION,
@@ -881,9 +1576,10 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
             "actor_role": actor_role,
             "credential_delivery": "COMPLETED_REDACTED",
             "canonical_revision": identity["revision"],
-            "changed": derived_changed,
-            "authority_changed": False,
-            "completed_steps": [],
+            "changed": bool(derived_changed or standalone_changed),
+            "authority_changed": standalone_changed,
+            "standalone_local_writes_enabled": bool(enable_standalone_local_writes or (roots.config_root / STANDALONE_WRITE_AUTHORITY_FILE).is_file()),
+            "completed_steps": ["STANDALONE_WRITE_AUTHORITY"] if standalone_changed else [],
             **acceptance,
         }
     elif state_before not in ("ABSENT", "EMPTY"):
@@ -956,6 +1652,11 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
     if _before_step is not None:
         _before_step("final_readiness")
     _ensure_derived(roots)
+    if enable_standalone_local_writes:
+        if actor_role != "OWNER":
+            raise StateGenesisError("STANDALONE_OWNER_ROLE_REQUIRED", "OWNER role required")
+        provision_standalone_write_authority(roots, actor_id=actor_id)
+        completed.append("STANDALONE_WRITE_AUTHORITY")
     acceptance = _acceptance(roots, project_id)
     return {
         "schema_version": GENESIS_SCHEMA_VERSION,
@@ -970,6 +1671,7 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
         "canonical_revision": canonical_revision,
         "changed": True,
         "authority_changed": True,
+        "standalone_local_writes_enabled": bool(enable_standalone_local_writes),
         "completed_steps": completed,
         **acceptance,
     }
@@ -1361,20 +2063,52 @@ def orchestrate_setup_product(
         raise SetupProductError(
             "BOOTSTRAP_NOT_READY", "BOOTSTRAP_NOT_READY", exit_code=3)
     write_result = None
+    delivery_registration = None
     if write_admission is not None:
+        from . import console_credential_authority as console_cred
         from .installation import Installation, InstallationError, _setup_roots
-        manager = Installation(installation_control_root, scheduler=object())
+        manager = Installation(installation_control_root)
+        fresh_new_delivery = (
+            state_before in ("ABSENT", "EMPTY")
+            and action == "INITIALIZE"
+            and genesis.get("authority_changed") is True
+        )
         try:
             record = manager.read()
             if not record or not record.get("current") or _setup_roots(record["current"]) != roots:
                 raise InstallationError("SETUP_WRITE_ROOT_BINDING_MISMATCH")
             write_result = manager.initialize_setup_writes(
                 project_id=resolved_project, **write_admission)
+            refreshed = manager.read()
+            if write_result.get("written") is True:
+                if fresh_new_delivery:
+                    delivery_registration = console_cred.register_initial_delivery(
+                        manager,
+                        refreshed,
+                        delivered_by=f"setup.orchestrate_setup_product:{Path(__file__).resolve()}",
+                        expected_operation_id=write_admission["operation_id"],
+                    )
+                else:
+                    # Pre-existing complete or partial state gaining local_write for the first time
+                    # cannot prove Console was never previously enabled: read-only, zero eligibility minted.
+                    readback = console_cred.readback_initial_delivery(manager, refreshed)
+                    delivery_registration = {
+                        **readback,
+                        "status": "NOT_ELIGIBLE_PREEXISTING_STATE",
+                        "registered": False,
+                        "state_before": state_before,
+                        "reason_code": "CONSOLE_DELIVERY_REGISTRATION_REQUIRES_FRESH_NEW_DELIVERY",
+                    }
+            else:
+                # Completed-installation or retry reentry is strictly read-only: never backfills eligibility.
+                delivery_registration = console_cred.readback_initial_delivery(
+                    manager, refreshed)
         except InstallationError as exc:
             raise SetupProductError(exc.code, "WRITE_ADMISSION_NOT_ESTABLISHED",
                 evidence={"setup_complete": True, "write_effect_requires_readback": True}) from exc
     return {
         **({"write_admission": write_result} if write_result is not None else {}),
+        **({"console_delivery_registration": delivery_registration} if delivery_registration is not None else {}),
         "schema_version": PRODUCT_SCHEMA_VERSION,
         "setup_status": "OK",
         "result": "EMH_READY",

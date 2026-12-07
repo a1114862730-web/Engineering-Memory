@@ -4,9 +4,10 @@ This is an on-demand Setup/Distribution control plane, not a resident or busines
 registry. Its record owns desired configuration and pending intent only. Task,
 process and listener observations are never committed as a second RUNNING truth.
 """
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 from contextvars import ContextVar
-from functools import wraps
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache, wraps
 import argparse
 import ast
 import copy
@@ -40,6 +41,7 @@ from .distribution import DistributionRoots, standard_discovery_locator_path
 
 VERSION = "EMH_INSTALLATION_SELECTION_V1"
 VERSION_V2 = "EMH_INSTALLATION_SELECTION_V2"
+ROOT_RELOCATION_DRAIN_WRITER_VERSION = "EMH_ROOT_RELOCATION_DRAIN_V1"
 VERSION_V3 = "EMH_INSTALLATION_SELECTION_V3"
 SELECTED_ARTIFACT_RECOVERY_KIND = "SELECTED_ARTIFACT_EXTRA_CLOSURE_RECOVERY_V1"
 GENERAL_GENERATION_ROLLBACK_LIFECYCLE_NOT_ENABLED = \
@@ -64,7 +66,46 @@ _CONTROL_RECORD_WRITE_CAPABILITY = object()
 #: would say "yes" for a lock taken on a DIFFERENT root.  Binding the object and
 #: re-checking `lock.held` plus the root path key closes both.
 _CONTROL_LOCK_OWNED = ContextVar("emh_control_lock_owned", default=None)
+_CONTROL_ROOT_LOCKS = ContextVar("emh_control_root_locks", default=())
 _RESIDENT_CONTROL_ROOT = ContextVar("emh_resident_control_root", default=None)
+_STANDALONE_WRITE_LEASE = ContextVar("emh_standalone_write_lease", default=None)
+_daily_reader_slot = threading.BoundedSemaphore(1)
+
+
+class _StandaloneWriteLease:
+    """Mutable per-request lease shared across any copied ContextVar snapshots.
+
+    Revoking `active` on scope exit invalidates every `contextvars.copy_context()`
+    copy simultaneously, mirroring `_CONTROL_LOCK_OWNED`'s `lock.held` invariant.
+    """
+    __slots__ = ("roots", "authority", "candidate_store_path", "runtime_root", "active")
+
+    def __init__(self, roots, authority, *, runtime_root=None):
+        self.roots = roots
+        self.authority = authority
+        self.candidate_store_path = os.path.abspath(roots.candidate_store_path)
+        self.runtime_root = runtime_root
+        self.active = True
+
+    def close(self):
+        self.active = False
+
+
+@contextmanager
+def standalone_candidate_write_scope(roots, authority, *, runtime_root=None):
+    """Narrow process-local lease for one verified standalone local receipt write.
+
+    Never relaxes managed production guards: `_candidate_role_context` re-verifies
+    live Owner authority, directory identities, owner ACLs, and disjointness from
+    any managed production root before admitting the exact candidate_store_path.
+    """
+    lease = _StandaloneWriteLease(roots, authority, runtime_root=runtime_root)
+    token = _STANDALONE_WRITE_LEASE.set(lease)
+    try:
+        yield
+    finally:
+        lease.close()
+        _STANDALONE_WRITE_LEASE.reset(token)
 
 
 @contextmanager
@@ -88,6 +129,7 @@ RUNTIME_RECORD = "incarnation.json"
 TASK = "EMH-MCP-Gateway"
 CONSOLE_TASK = "EMH-Console-Selected"
 TUNNEL_TASK = "EMH-MCP-Tunnel-Selected"
+RETIRED_ABSENCE_ALLOWED_LEGACY_TASKS = frozenset(("EMH-MCP-Tunnel",))
 TUNNEL_RUNTIME_ATTESTATION = "tunnel-generation.json"
 RUNTIME_RECORD_V2 = "controller-child.json"
 LAUNCH_INTENT = "launch-intent.json"
@@ -129,6 +171,9 @@ OLD_B_ROLLBACK_POLICY = {
 if OLD_B_ROLLBACK_POLICY["OLD_B"]["commit"] != EXACT_LEGACY_COMMIT:  # pragma: no cover
     raise RuntimeError("OLD_B_ROLLBACK_POLICY_IDENTITY_DRIFT")
 _ATTEMPT = ContextVar("emh_gateway_first_write_attempt", default=None)
+_GATEWAY_REQUEST_IDENTITY = ContextVar("emh_gateway_request_identity", default=None)
+# Request provenance only; this marker cannot supply a native lifetime lease.
+_GATEWAY_LIFETIME_ORIGIN = ContextVar("emh_gateway_lifetime_origin", default=None)
 
 
 def old_b_rollback_policy():
@@ -345,15 +390,71 @@ def _execution_identity():
     return (os.getpid(), threading.get_ident(), id(task) if task else None)
 
 
+def bounded_timeout(env_name, default, *, minimum, maximum):
+    """Parse an optional bounded timeout override from the environment.
+
+    Invalid, non-finite, or empty values fall back to `default`; numeric values
+    are strictly clamped into `[minimum, maximum]` so misconfiguration can never
+    disable a deadline or create an unbounded hang.
+    """
+    raw = os.environ.get(env_name)
+    if raw is None or not str(raw).strip():
+        return float(default)
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return float(default)
+    if not math.isfinite(value):
+        return float(default)
+    return float(min(max(value, float(minimum)), float(maximum)))
+
+
+def progressive_poll_sleep(started, deadline, *, fast_step=0.1, medium_step=0.25, slow_step=0.5):
+    """Sleep with progressive backoff bounded by `deadline`.
+
+    Keeps short waits and fast readiness transitions responsive (`0.1s` ticks
+    for the first 2 seconds) while reducing CPU/COM/file-lock contention during
+    multi-second process startup windows.
+    """
+    now = time.monotonic()
+    remaining = deadline - now
+    if remaining <= 0:
+        return
+    elapsed = now - started
+    if elapsed < 2.0:
+        step = fast_step
+    elif elapsed < 10.0:
+        step = medium_step
+    else:
+        step = slow_step
+    time.sleep(min(step, remaining))
+
+
 def gateway_request_boundary(function):
     """A fresh request cannot inherit a permit, including nested submits."""
     @wraps(function)
     def bounded(*args, **kwargs):
         token = _ATTEMPT.set(None)
+        request_token = _GATEWAY_REQUEST_IDENTITY.set(None)
+        lifetime_token = _GATEWAY_LIFETIME_ORIGIN.set((_execution_identity(), None, None))
         try:
+            # Observation only: the original schema still owns rejection and
+            # the Gateway audit/attempt scope still owns every write grant.
+            from .receipt_schema import normalize_receipt
+            from runtime.jcs import canonical_json
+            try:
+                receipt, _ = normalize_receipt(args[1] if len(args) > 1 else kwargs.get("raw_receipt"))
+                _GATEWAY_REQUEST_IDENTITY.set((_execution_identity(), receipt["receipt_id"],
+                    hashlib.sha256(canonical_json(receipt).encode("utf-8")).hexdigest()))
+            except (TypeError, ValueError):
+                pass
             return function(*args, **kwargs)
         finally:
-            _ATTEMPT.reset(token)
+            try:
+                _GATEWAY_LIFETIME_ORIGIN.reset(lifetime_token)
+            finally:
+                _GATEWAY_REQUEST_IDENTITY.reset(request_token)
+                _ATTEMPT.reset(token)
     return bounded
 
 
@@ -364,18 +465,18 @@ def store_token(path):
     so both are checked by one closed validator (`_validate_store_token`).
     """
     from .candidate_store_maintenance import observe_store
-    from .candidate_store import CandidateStore
-    import io
-    observed = observe_store(path)
-    raw = Path(path).read_bytes()
-    if artifacts.digest_bytes(raw) != observed["sha256"]:
+    observed = observe_store(path, include_position=True)
+    second_digest = artifacts.digest_file(path)
+    current = os.stat(path)
+    if (second_digest != observed["sha256"]
+            or [current.st_dev, current.st_ino] != observed["file_identity"]
+            or current.st_size != observed["size"] or current.st_mtime_ns != observed["mtime_ns"]):
         raise InstallationError("STORE_OBSERVATION_CHANGED")
     if observed["physical_class"] in ("CORRUPT", "PARTIAL_TAIL", "LEGACY_NONCANONICAL_FINAL_ROW"):
         raise InstallationError("FIRST_WRITE_STORE_NOT_VALID")
-    decoded = CandidateStore._decode_snapshot(io.BytesIO(raw))
     return {"store_file_identity": observed["file_identity"], "sha256": observed["sha256"],
-        "bytes": len(raw), "rows": len(raw.splitlines()), "physical_class": observed["physical_class"],
-        "last_sequence": decoded[1], "last_record_digest": decoded[2]}
+        "bytes": observed["size"], "rows": observed["rows"], "physical_class": observed["physical_class"],
+        "last_sequence": observed["last_sequence"], "last_record_digest": observed["last_record_digest"]}
 
 
 first_write_token = store_token
@@ -416,7 +517,7 @@ def first_write_request_gate(path):
         return
     with windows.path_guard(root):
         record = Installation(root, scheduler=object()).read()
-    if record and "migration" in record:
+    if record and ("migration" in record or "root_relocation" in record):
         selected_path = record["guard"]["production"]["path"]
         if (windows.path_key(path) == windows.path_key(selected_path)
                 or windows.same_file_identity(path, selected_path) is True):
@@ -429,6 +530,12 @@ def first_write_request_gate(path):
         raise InstallationError("PRODUCTION_WRITE_BLOCKED")
     if upgrade.own_pending(record):
         upgrade.request_gate(record)
+        if (record.get("root_relocation") or {}).get("state") == "ACTIVE":
+            identity = _GATEWAY_REQUEST_IDENTITY.get()
+            expected = record["upgrade"]["card"]["first_request"]
+            if (identity is None or identity[0] != _execution_identity()
+                    or {"receipt_id": identity[1], "request_fingerprint": identity[2]} != expected):
+                raise InstallationError("UPGRADE_FIRST_REQUEST_CHANGED")
         return
     if pending and pending["kind"] == "rollout":
         permit = pending["retirement"].get("first_write")
@@ -507,28 +614,108 @@ def validate_rollout(pending):
         raise InstallationError("ROLLBACK_PREPARED_BINDING_REQUIRED")
 
 
+def _capture_gateway_lifetime(manager):
+    """Record this request's entered scope, never create or grant a lease."""
+    origin = _GATEWAY_LIFETIME_ORIGIN.get()
+    if origin is None or origin[0] != _execution_identity():
+        raise InstallationError("ROLLOUT_COMPLETION_SCOPE_REQUIRED")
+    finalization.require_lease(manager)
+    lease = finalization._LEASE.get()
+    _GATEWAY_LIFETIME_ORIGIN.set(
+        (_execution_identity(), windows.path_key(manager.root), lease[0]))
+
+
+def _require_gateway_mutation_lifetime(root, record):
+    """A later selected mutation cannot borrow another request's native lease."""
+    origin = _GATEWAY_LIFETIME_ORIGIN.get()
+    if origin is None:
+        return  # Keep non-Gateway mutation admission unchanged.
+    from . import root_relocation
+    if not root_relocation.requires_lifetime(record):
+        return
+    if (origin[0] != _execution_identity() or origin[1] != windows.path_key(root)
+            or origin[2] is None):
+        raise InstallationError("ROLLOUT_COMPLETION_SCOPE_REQUIRED")
+    manager = Installation(root, scheduler=object())
+    finalization.require_lease(manager)
+    if finalization._LEASE.get()[0] is not origin[2]:
+        raise InstallationError("ROLLOUT_COMPLETION_SCOPE_REQUIRED")
+
+
+@contextmanager
+def _ordinary_receipt_control_fence(manager, admitted):
+    """Order ordinary selected-store effects with every sanctioned control transition.
+
+    Take the physical control mutex without publishing control-write authority to
+    the receipt pipeline. Upgrade and first-write flows retain their own writers.
+    The caller already owns the selected installation's request lifetime.
+    """
+    marker = admitted.get("root_relocation") or {}
+    if ((marker.get("role"), marker.get("state")) != ("TARGET", "ACTIVE")
+            or admitted.get("pending") is not None
+            or admitted["guard"]["mode"] != "V2_WRITABLE"):
+        yield
+        return
+    finalization.require_lease(manager)
+    with windows.path_guard(manager.root):
+        exclusion = WriterLock(str(manager.root))
+        try:
+            exclusion.acquire()
+        except WriterAlreadyActiveError as exc:
+            raise InstallationError("PRODUCTION_CONTROL_BUSY") from exc
+        except BaseException:
+            if exclusion.held:
+                exclusion.release()
+            raise
+        try:
+            from . import root_relocation
+            fresh = manager.read()
+            if fresh != admitted:
+                raise InstallationError("PRODUCTION_CONTROL_CHANGED")
+            root_relocation.require_original_ingress(manager, fresh)
+            yield fresh
+        finally:
+            exclusion.release()
+
+
 @contextmanager
 def gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
-    root = Path(_explicit_control_root() or default_control_root())
-    if root.exists():
-        manager = Installation(root, scheduler=object())
-        with windows.path_guard(root):
-            record = manager.read()
-        pending = record and record.get("pending")
-        if ((pending and (pending.get("kind") in ("rollout", SETUP_FORWARD_KIND) or upgrade.own_pending(record))
-                or record and "local_write" in record.get("guard", {}))
-                and (windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
-                     or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True)):
-            with finalization.lifetime(manager):
-                # Preserve the legacy rollout's revoked-request precedence.
-                # Setup needs a fresh gate after acquiring the shared lifetime.
-                if not pending or pending.get("kind") != "rollout":
-                    first_write_request_gate(path)
-                with _gateway_attempt_scope(path, attempt, fingerprint, receipt_id) as context:
-                    yield context
-            return
-    with _gateway_attempt_scope(path, attempt, fingerprint, receipt_id) as context:
-        yield context
+    lifetime_token = _GATEWAY_LIFETIME_ORIGIN.set((_execution_identity(), None, None))
+    try:
+        root = Path(_explicit_control_root() or default_control_root())
+        if root.exists():
+            manager = Installation(root, scheduler=object())
+            with windows.path_guard(root):
+                record = manager.read()
+            from . import root_relocation
+            if root_relocation.requires_lifetime(record):
+                selected_path = production_binding(record["current"])["path"]
+                if (windows.path_key(path) == windows.path_key(selected_path)
+                        or windows.same_file_identity(path, selected_path) is True):
+                    with root_relocation.business_scope(manager, mutation_record=record):
+                        _capture_gateway_lifetime(manager)
+                        first_write_request_gate(path)
+                        with _gateway_attempt_scope(path, attempt, fingerprint, receipt_id) as context:
+                            yield context
+                    return
+            pending = record and record.get("pending")
+            if ((pending and (pending.get("kind") in ("rollout", SETUP_FORWARD_KIND) or upgrade.own_pending(record))
+                    or record and "local_write" in record.get("guard", {}))
+                    and (windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
+                         or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True)):
+                with finalization.lifetime(manager):
+                    _capture_gateway_lifetime(manager)
+                    # Preserve the legacy rollout's revoked-request precedence.
+                    # Setup needs a fresh gate after acquiring the shared lifetime.
+                    if not pending or pending.get("kind") != "rollout":
+                        first_write_request_gate(path)
+                    with _gateway_attempt_scope(path, attempt, fingerprint, receipt_id) as context:
+                        yield context
+                return
+        with _gateway_attempt_scope(path, attempt, fingerprint, receipt_id) as context:
+            yield context
+    finally:
+        _GATEWAY_LIFETIME_ORIGIN.reset(lifetime_token)
 
 
 @contextmanager
@@ -545,7 +732,7 @@ def _gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
         manager = Installation(root, scheduler=object())
         with windows.path_guard(root):
             record = manager.read()
-        if record and "migration" in record:
+        if record and ("migration" in record or "root_relocation" in record):
             selected_path = record["guard"]["production"]["path"]
             if (windows.path_key(path) == windows.path_key(selected_path)
                     or windows.same_file_identity(path, selected_path) is True):
@@ -553,6 +740,11 @@ def _gateway_attempt_scope(path, attempt, fingerprint, receipt_id):
         if record and record["version"] == VERSION_V2 and (
                 windows.path_key(path) == windows.path_key(record["guard"]["production"]["path"])
                 or windows.same_file_identity(path, record["guard"]["production"]["path"]) is True):
+            # Re-reading the selected binding must not turn an unrelated
+            # request into a formal write without the original native lease.
+            from . import root_relocation
+            if root_relocation.requires_lifetime(record):
+                finalization.require_lease(manager)
             successor.reject_revoked_request(record, fingerprint, receipt_id)
             correction.reject_revoked_request(record, fingerprint, receipt_id)
             pending = record["pending"]
@@ -671,12 +863,11 @@ def _owned_control_lock(root):
       lock object it carries reports `held == False`;
     * a foreign root: holding root A's lock says nothing about root B.
     """
-    lock = _CONTROL_LOCK_OWNED.get()
-    if lock is None or not lock.held:
-        return None
-    if windows.path_key(lock.data_dir) != windows.path_key(root):
-        return None
-    return lock
+    for lock in (_CONTROL_LOCK_OWNED.get(), *_CONTROL_ROOT_LOCKS.get()):
+        if (lock is not None and lock.held
+                and windows.path_key(lock.data_dir) == windows.path_key(root)):
+            return lock
+    return None
 
 
 def _same_directory(candidate, root):
@@ -741,7 +932,10 @@ def _is_control_record_path(path, record_root=None):
     return identity
 
 
-MAX_CONTROL_RECORD_BYTES = 1024 * 1024
+MAX_CONTROL_RECORD_BYTES = 2 * 1024 * 1024
+_MAX_LEGACY_RECORD_RAW_BYTES = 1024 * 1024
+_MAX_SETUP_SOURCE_RAW_BYTES = 1024 * 1024
+_MAX_SETUP_SOURCE_PROOF_BYTES = 2 * _MAX_SETUP_SOURCE_RAW_BYTES + 4096
 
 
 def control_record_limit(value):
@@ -755,7 +949,8 @@ def control_record_limit(value):
         if (version == upgrade.VERSION and isinstance(previous, dict)
                 and previous.get("stage") == "COMPLETE"):
             return MAX_CONTROL_RECORD_BYTES
-        if version in (upgrade.NORMAL_VERSION, successor.VERSION, correction.VERSION):
+        if version in (upgrade.NORMAL_VERSION, successor.VERSION, correction.VERSION,
+                       correction.READ_READY_VERSION, restart_blocked.VERSION):
             return MAX_CONTROL_RECORD_BYTES
     return 128 * 1024
 
@@ -778,7 +973,7 @@ def _record_replacement_token(path):
 
 
 def atomic_record(path, body, *, control_write_capability=None, record_root=None,
-                  deadline=None):
+                  deadline=None, expected_absent=False):
     """Serialize one record atomically.
 
     The authoritative control record may be persisted ONLY by the sanctioned
@@ -814,6 +1009,8 @@ def atomic_record(path, body, *, control_write_capability=None, record_root=None
         root = Path(record_root) if record_root is not None else path.parent
         if _owned_control_lock(root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
+    if expected_absent and (not control_record or os.path.lexists(path)):
+        raise InstallationError("CONTROL_DIGEST_CONFLICT")
     previous = (_record_replacement_token(path)
                 if control_record and os.name == "nt" else None)
     temporary = path.with_name(".%s.%s.tmp" % (path.name, uuid.uuid4().hex))
@@ -836,7 +1033,7 @@ def atomic_record(path, body, *, control_write_capability=None, record_root=None
                 if deadline is not None and time.monotonic() >= deadline:
                     raise InstallationError("CONTROL_WRITE_DEADLINE_EXCEEDED")
                 try:
-                    win32file.MoveFileEx(str(temporary), str(path), 1 | 8)
+                    win32file.MoveFileEx(str(temporary), str(path), 8 if expected_absent else 1 | 8)
                     break
                 except pywintypes.error as exc:
                     if (not control_record or exc.winerror not in (5, 32, 33)
@@ -860,7 +1057,11 @@ def atomic_record(path, body, *, control_write_capability=None, record_root=None
         else:
             if deadline is not None and time.monotonic() >= deadline:
                 raise InstallationError("CONTROL_WRITE_DEADLINE_EXCEEDED")
-            os.replace(temporary, path)
+            if expected_absent:
+                os.link(temporary, path)
+                temporary.unlink()
+            else:
+                os.replace(temporary, path)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -898,13 +1099,29 @@ def _open_record_for_read(path, *, lifecycle_metadata=False):
     raise first
 
 
+def _record_read_limit(path):
+    return MAX_CONTROL_RECORD_BYTES if Path(path).name == RECORD else _MAX_LEGACY_RECORD_RAW_BYTES
+
+
+def _control_snapshot_digest(root):
+    """Observe the raw selection bytes through the same bounded open as read_record."""
+    with _open_record_for_read(Path(root) / RECORD) as handle:
+        raw = handle.read(MAX_CONTROL_RECORD_BYTES + 1)
+    if len(raw) > MAX_CONTROL_RECORD_BYTES:
+        raise InstallationError("CONTROL_RECORD_TOO_LARGE")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def read_record(path):
     try:
         with _open_record_for_read(path) as handle:
-            raw = handle.read(MAX_CONTROL_RECORD_BYTES + 1)
+            raw = handle.read(_record_read_limit(path) + 1)
     except FileNotFoundError:
         return None
     return _decode_record_snapshot(raw, path)
+
+
+_read_record_impl = read_record
 
 
 _LIFECYCLE_METADATA_NAMES = frozenset((
@@ -912,7 +1129,7 @@ _LIFECYCLE_METADATA_NAMES = frozenset((
     TUNNEL_RUNTIME_ATTESTATION, "gateway-stop.request"))
 
 
-def read_lifecycle_record(path):
+def read_lifecycle_record(path, *, expected_sha256=None):
     """Read a declared atomic lifecycle publication, never a control alias.
 
     The caller selects this interface explicitly. A closed name set and the
@@ -928,9 +1145,11 @@ def read_lifecycle_record(path):
             # publication capability is granted by either reader interface.
             if _is_control_record_path(path):
                 raise InstallationError("LIFECYCLE_METADATA_PATH_INVALID")
-            raw = handle.read(MAX_CONTROL_RECORD_BYTES + 1)
+            raw = handle.read(_MAX_LEGACY_RECORD_RAW_BYTES + 1)
     except FileNotFoundError:
         return None
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise InstallationError("PRODUCTION_LIFECYCLE_OBSERVATION_CHANGED")
     return _decode_record_snapshot(raw, path)
 
 
@@ -952,7 +1171,7 @@ def lifecycle_record_digest(path):
 
 
 def _decode_record_snapshot(raw, path):
-    if len(raw) > MAX_CONTROL_RECORD_BYTES:
+    if len(raw) > _record_read_limit(path):
         raise InstallationError("CONTROL_RECORD_TOO_LARGE")
     try:
         def unique_fields(pairs):
@@ -1026,7 +1245,7 @@ def _live_child_identity(pid, *, expected_executable, expected_parent_pid=None):
 
 
 def tunnel_runtime_attestation_matches(restart, instances, *,
-                                       manifest_sha256=None, runtime_root=None):
+                                       manifest_sha256=None, runtime_root=None, expected_raw=None):
     """Bind the running wrapper, its child incarnation and the bundled Cloudflared.
 
     The attestation file is never trusted on its own: the wrapper and the
@@ -1041,8 +1260,9 @@ def tunnel_runtime_attestation_matches(restart, instances, *,
                 "external_dependency_root"}
     try:
         path = Path(restart["runtime_attestation_locator"])
-        raw = path.read_bytes()
-        if len(raw) > 16384:
+        with path.open("rb") as stream:
+            raw = stream.read(16385)
+        if len(raw) > 16384 or (expected_raw is not None and raw != expected_raw):
             return False
         value = json.loads(raw.decode("utf-8"))
         if (not isinstance(value, dict) or set(value) != required
@@ -1099,6 +1319,134 @@ def tunnel_runtime_attestation_matches(restart, instances, *,
         return False
 
 
+def _selected_last_tunnel_poll(evidence, restart):
+    """Read only the selected child's unique loopback metrics listener, without credentials."""
+    import http.client
+    identity = _attested_child_identity(evidence["child_identity"])
+    if not identity:
+        return None
+    pid = identity["pid"]
+    try:
+        with windows.ProcessHandle(pid) as child:
+            native = child.identity()
+            if (child.exited() or native["creation_time"] != identity["creation_time"]
+                    or native["owner_sid"] != windows.current_sid()
+                    or windows.path_key(native["executable"]) != windows.path_key(restart_client_locator(restart))):
+                return None
+            ports = windows.selected_loopback_listeners(pid)
+            if len(ports) != 1 or windows.listener_pids(ports[0]) != [pid]:
+                return None
+            deadline = time.monotonic() + 0.75
+            client = http.client.HTTPConnection("127.0.0.1", ports[0], timeout=0.75)
+            try:
+                client.request("GET", "/metrics", headers={"Accept": "text/plain"})
+                response = client.getresponse()
+                if response.status != 200 or response.getheader("Content-Encoding"):
+                    return None
+                raw = bytearray()
+                while len(raw) <= 512 * 1024:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    if client.sock is not None:
+                        client.sock.settimeout(remaining)
+                    part = response.read1(16384)
+                    if not part:
+                        break
+                    raw.extend(part)
+                if len(raw) > 512 * 1024:
+                    return None
+            finally:
+                client.close()
+            if child.exited() or child.identity() != native or windows.listener_pids(ports[0]) != [pid]:
+                return None
+            return generations.last_successful_tunnel_poll(raw)
+    except Exception:
+        return None
+
+
+def _tunnel_process_difference(wrappers, clients, expected_wrappers, expected_clients):
+    """Describe the census that made the decision without exporting process identities."""
+    return {"missing_wrapper": len(expected_wrappers - wrappers),
+            "missing_client": len(expected_clients - clients),
+            "extra_wrappers": len(wrappers - expected_wrappers),
+            "extra_clients": len(clients - expected_clients)}
+
+
+def _remote_tunnel_observation(manager, contract, task, selected_match, *, include_poll=False):
+    """Fresh local carrier evidence. Platform reachability is a separate fact."""
+    restart = contract["tunnel_restart"]
+    expected = contract["tasks"]["tunnel"]
+    def report(state, reason):
+        return generations.remote_tunnel_report(state, reason)
+    if not task or task.get("identity") != expected["identity"]:
+        return report("UNKNOWN", "TUNNEL_TASK_IDENTITY_UNPROVEN")
+    instances = task.get("instances")
+    if type(instances) is not list or type(task.get("enabled")) is not bool or type(task.get("state")) is not int:
+        return report("UNKNOWN", "TUNNEL_SCHEDULER_STATE_UNKNOWN")
+    try:
+        locator = restart_client_locator(restart)
+        if not locator or Path(locator).name.casefold() != "tunnel-client.exe":
+            return report("UNKNOWN", "TUNNEL_INVENTORY_COVERAGE_UNKNOWN")
+        path = Path(restart["runtime_attestation_locator"])
+        def marker():
+            with windows.path_guard(path.parent):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    return None
+                with windows.dependency_file_guard(path), path.open("rb") as stream:
+                    raw = stream.read(16385)
+                if len(raw) > 16384:
+                    raise ValueError("TUNNEL_ATTESTATION_TOO_LARGE")
+                return raw
+        before = marker()
+        wrappers, clients = windows.tunnel_process_inventory()
+        closing_task = manager.scheduler.observe(expected["name"])
+        if (closing_task is None or any(closing_task.get(k) != task.get(k)
+                for k in ("identity", "state", "enabled", "instances")) or before != marker()):
+            return report("UNKNOWN", "TUNNEL_OBSERVATION_CHANGED")
+        if not instances:
+            if wrappers or clients or before is not None:
+                return {**report("CONFLICT", "TUNNEL_RESIDUE_PRESENT"),
+                        "process_inventory": _tunnel_process_difference(wrappers, clients, set(), set())}
+            if (task["enabled"], task["state"]) in ((False, 1), (False, 3), (True, 3)):
+                return report("OFFLINE", "TUNNEL_STOPPED_CONFIRMED")
+            return report("UNKNOWN", "TUNNEL_TRANSITION_OR_STATE_UNKNOWN")
+        if not selected_match or len(instances) != 1 or not before:
+            return report("CONFLICT", "TUNNEL_LIVE_PROOF_CONFLICT")
+        if not tunnel_runtime_attestation_matches(restart, instances, expected_raw=before,
+                manifest_sha256=contract["selected_manifest_sha256"], runtime_root=Path(restart["selected_runtime_root"])):
+            return report("CONFLICT", "TUNNEL_LIVE_PROOF_CONFLICT")
+        evidence = json.loads(before)
+        wrapper = instances[0].get("engine_pid")
+        if (type(wrapper) is not int or wrapper != evidence["wrapper_pid"]
+                or wrappers != {wrapper} or clients != {evidence["child_pid"]}):
+            return {**report("CONFLICT", "TUNNEL_PROCESS_SET_CONFLICT"),
+                    "process_inventory": _tunnel_process_difference(
+                        wrappers, clients, {evidence["wrapper_pid"]}, {evidence["child_pid"]})}
+        actions = task.get("actions") or []
+        with windows.ProcessHandle(wrapper) as process:
+            identity = process.identity()
+            interpreter = Path(restart["selected_runtime_root"]) / restart["interpreter"]
+            if (process.exited() or identity["creation_time"] != evidence["wrapper_creation_time"]
+                    or windows.path_key(identity["executable"]) != windows.path_key(interpreter)
+                    or identity["owner_sid"] != windows.current_sid() or len(actions) != 1
+                    or windows.path_key(actions[0]["path"]) != windows.path_key(interpreter)
+                    or not _argv_matches(windows.process_details(wrapper)["argv"],
+                        [actions[0]["path"], *actions[0]["arguments"]])):
+                return report("CONFLICT", "TUNNEL_WRAPPER_BINDING_CONFLICT")
+        result = report("SELECTED_RUNTIME", "SELECTED_TUNNEL_PROCESS_MATCH")
+        if include_poll:
+            result["last_successful_poll_at"] = _selected_last_tunnel_poll(evidence, restart)
+            if result["last_successful_poll_at"] is not None:
+                result["reachability"] = "LAST_SUCCESSFUL_POLL_OBSERVED"
+        return result
+    except Exception:
+        # Diagnostics disclose neither WMI arguments nor any attestation data.
+        return report("UNKNOWN", "TUNNEL_OBSERVATION_UNAVAILABLE")
+
+
 def restart_client_locator(restart):
     """The exact executed external dependency for one restart contract."""
     try:
@@ -1152,9 +1500,209 @@ def _plain_path(path):
 
 def candidate_mutation_context(path):
     """Fresh production admission. An explicit invalid root never falls back."""
+    with _candidate_role_context(path) as (context, root, record):
+        if context is not None:
+            _require_gateway_mutation_lifetime(root, record)
+        return context
+
+
+def _observe_cli_business_targets(targets):
+    """Read physical/control facts; consumers still apply their own write rules."""
+    targets = tuple(Path(value) for value in targets)
+    if not targets:
+        raise InstallationError("CLI_BUSINESS_TARGET_REQUIRED")
+    for target in targets:
+        _plain_path(target)
+        if target.is_file() and target.stat().st_nlink != 1:
+            raise InstallationError("STORE_PATH_ALIAS_REJECTED")
+    explicit = _explicit_control_root()
+    root = Path(explicit) if explicit is not None else default_control_root()
+    if explicit is not None and (not explicit or str(explicit).strip() != str(explicit)
+                                 or not root.is_absolute() or not root.is_dir()):
+        raise InstallationError("CONTROL_ROOT_INVALID")
+    scratch = Path(tempfile.gettempdir()).resolve()
+    isolated = [target.is_relative_to(scratch) for target in targets]
+    if not root.exists():
+        return {"root": root, "control_absent": True,
+                "related": [False for _ in targets], "temporary": isolated}
+    with windows.path_guard(root):
+        record = Installation(root, scheduler=object()).read()
+        if not record or not record.get("current"):
+            raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE")
+        selected = _roots(record["current"])
+        production = (selected.data_root, selected.runtime_root, selected.config_root, root)
+        for directory in production:
+            _plain_path(directory)
+        locator_path = record["current"].get("locator_path")
+        locator_profiles = None
+        if isinstance(locator_path, str) and locator_path:
+            locator_profiles = Path(locator_path).parent / "local-connector-profiles"
+            _plain_path(locator_profiles)
+        related = []
+        for target in targets:
+            matches = False
+            for ancestor in (target, *target.parents):
+                if not ancestor.exists():
+                    continue
+                for directory in production:
+                    same = windows.same_file_identity(ancestor, directory)
+                    if same is False and windows.path_key(ancestor) == windows.path_key(directory):
+                        raise InstallationError("AMBIGUOUS_PRODUCTION_PATH")
+                    matches = matches or same is True
+                if locator_profiles is not None and locator_profiles.exists():
+                    same = windows.same_file_identity(ancestor, locator_profiles)
+                    if same is False and windows.path_key(ancestor) == windows.path_key(locator_profiles):
+                        raise InstallationError("AMBIGUOUS_PRODUCTION_PATH")
+                    matches = matches or same is True
+            if (not matches and locator_profiles is not None
+                    and not locator_profiles.exists() and locator_profiles.parent.exists()):
+                for candidate in (target, *target.parents):
+                    if windows.path_key(candidate) == windows.path_key(locator_profiles):
+                        if candidate.parent.exists() and windows.same_file_identity(
+                                candidate.parent, locator_profiles.parent) is True:
+                            matches = True
+                        break
+            related.append(matches)
+        return {"root": root, "control_absent": False,
+                "related": related, "temporary": isolated}
+
+
+def cli_business_control_root(targets):
+    """Locate a business-store lifetime; ordinary output is not a store permit."""
+    facts = _observe_cli_business_targets(targets)
+    if facts["control_absent"]:
+        if all(facts["temporary"]):
+            return None
+        raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE")
+    if all(facts["related"]):
+        return facts["root"]
+    if not any(facts["related"]) and all(facts["temporary"]):
+        return None
+    raise InstallationError("CLI_BUSINESS_TARGET_SCOPE_UNRESOLVED")
+
+
+def _cli_receipt_output_control_root(outputs):
+    """Classify an explicit Receipt file, never Candidate/Canonical mutation."""
+    facts = _observe_cli_business_targets(outputs)
+    if facts["control_absent"] or not any(facts["related"]):
+        return None
+    if all(facts["related"]):
+        return facts["root"]
+    raise InstallationError("CLI_BUSINESS_TARGET_SCOPE_UNRESOLVED")
+
+
+@contextmanager
+def cli_business_scope(targets, *, directories=(), local_outputs=()):
+    """Pin target locations across dispatch; retain the original formal lifetime."""
+    from contextlib import ExitStack
+    import win32file
+    from . import root_relocation
+    targets = tuple(Path(value) for value in targets)
+    local_outputs = tuple(Path(value) for value in local_outputs)
+    if not targets and not local_outputs:
+        raise InstallationError("CLI_BUSINESS_TARGET_REQUIRED")
+    directories = {Path(value) for value in directories}
+
+    @contextmanager
+    def pin(directory):
+        # Location stability only. This never replaces a mutation's ACL, role,
+        # generation or writer-lock checks, including isolated temporary stores.
+        handles = []
+        try:
+            for part in windows.path_chain(directory):
+                handle = win32file.CreateFile(str(part), 0x81, 3, None, 3,
+                    0x02000000 | 0x00200000, None)
+                handles.append(handle)
+                windows.assert_regular(part)
+            yield
+        finally:
+            for handle in reversed(handles):
+                handle.Close()
+
+    with ExitStack() as stack:
+        parents = {target if target in directories else target.parent for target in (*targets, *local_outputs)}
+        for parent in parents:
+            _plain_path(parent)
+            existing = parent
+            while not existing.exists():
+                existing = existing.parent
+            stack.enter_context(pin(existing))
+        root = cli_business_control_root(targets) if targets else None
+        output_root = _cli_receipt_output_control_root(local_outputs) if local_outputs else None
+        if root is not None and output_root is not None and output_root != root:
+            raise InstallationError("CLI_BUSINESS_TARGET_SCOPE_UNRESOLVED")
+        lifetime_root = root if root is not None else output_root
+        for parent in parents:
+            missing = []
+            existing = parent
+            while not existing.exists():
+                missing.append(existing)
+                existing = existing.parent
+            output_only_parent = (parent in {path.parent for path in local_outputs}
+                                  and parent not in {path if path in directories else path.parent for path in targets})
+            parent_control = ((_cli_receipt_output_control_root((parent,)) if output_only_parent
+                               else cli_business_control_root((parent,))) if missing else None)
+            if missing and parent_control is not None:
+                raise InstallationError("CLI_BUSINESS_TARGET_PARENT_MISSING")
+            for directory in reversed(missing):
+                windows.protect_new_directory(directory)
+            stack.enter_context(pin(parent))
+        # Fresh physical facts after all locations are held; None is not a permit.
+        if targets and cli_business_control_root(targets) != root:
+            raise InstallationError("CLI_BUSINESS_TARGET_CHANGED")
+        if local_outputs and _cli_receipt_output_control_root(local_outputs) != output_root:
+            raise InstallationError("CLI_BUSINESS_TARGET_CHANGED")
+        if lifetime_root is None:
+            yield
+        else:
+            with root_relocation.business_scope(Installation(lifetime_root, scheduler=object())):
+                yield
+
+
+def _observe_first_write_context(path):
+    """Read entry facts only; this result is never a mutation permission."""
+    with _candidate_role_context(path) as (context, _root, _record):
+        return {"first_write": bool(context.get("first_write"))} if context else None
+
+
+def _observe_cli_generation_context(path):
+    """Project ingress facts only; never provide a Candidate mutation scope."""
+    with _candidate_role_context(path) as (context, _root, _record):
+        if context is None:
+            return None
+        facts = {key: context[key] for key in ("control_root", "selection_id", "revision")}
+        if context.get("setup_write"):
+            facts.update(setup_write=True, control_sha256=context["control_sha256"])
+        return facts
+
+
+# One fresh role/control reader; its native path guard spans either caller.
+@contextmanager
+def _candidate_role_context(path):
+    """Fresh production admission. An explicit invalid root never falls back."""
     target = Path(os.path.abspath(path))
     target_key = _plain_path(target)
     explicit = _explicit_control_root()
+    lease = _STANDALONE_WRITE_LEASE.get()
+    if (lease is not None
+            and getattr(lease, "active", False) is True
+            and explicit is None
+            and os.path.abspath(target) == lease.candidate_store_path):
+        from . import setup as _setup
+        try:
+            _setup.verify_standalone_write_authority(
+                lease.roots,
+                tool_name="emh_submit_engineering_receipt",
+                runtime_root=lease.runtime_root,
+            )
+        except _setup.StateGenesisError as exc:
+            raise InstallationError(exc.code) from exc
+        if not lease.active:
+            raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE")
+        if target.is_file() and (target.is_symlink() or target.stat().st_nlink != 1):
+            raise InstallationError("STORE_PATH_ALIAS_REJECTED")
+        yield (None, None, None)
+        return
     try:
         root = Path(explicit) if explicit is not None else default_control_root()
     except RuntimeError as exc:
@@ -1168,7 +1716,8 @@ def candidate_mutation_context(path):
         if target.is_relative_to(scratch) and explicit is None:
             if target.is_file() and target.stat().st_nlink != 1:
                 raise InstallationError("STORE_PATH_ALIAS_REJECTED")
-            return None
+            yield (None, None, None)
+            return
         raise InstallationError("PRODUCTION_CONTROL_UNAVAILABLE")
     with windows.path_guard(root):
         record = Installation(root, scheduler=object()).read()
@@ -1194,7 +1743,8 @@ def candidate_mutation_context(path):
             if target.is_relative_to(Path(tempfile.gettempdir()).resolve()):
                 if target.is_file() and target.stat().st_nlink != 1:
                     raise InstallationError("STORE_PATH_ALIAS_REJECTED")
-                return None
+                yield (None, None, None)
+                return
             raise InstallationError("STORE_ROLE_UNRESOLVED")
         require_no_migration_intent(record)
         if record["version"] != VERSION_V2:
@@ -1203,10 +1753,11 @@ def candidate_mutation_context(path):
         pending = record["pending"]
         if "local_write" in guard:
             _require_setup_write_current(Installation(root, scheduler=object()), record)
-            return {**binding, "control_root": str(root), "revision": guard["revision"],
+            yield ({**binding, "control_root": str(root), "revision": guard["revision"],
                     "selection_id": selected["selection_id"], "mode": guard["mode"],
                     "setup_write": True,
-                    "control_sha256": artifacts.digest_file(root / RECORD)}
+                    "control_sha256": artifacts.digest_file(root / RECORD)}, root, record)
+            return
         first_write = None
         if pending and (pending["kind"] == "rollout" and pending["stage"] == "first_write_attempt_bound" or upgrade.own_pending(record) and pending["stage"] == "ATTEMPT_BOUND"):
             permit = pending["retirement"]["first_write"]
@@ -1219,9 +1770,10 @@ def candidate_mutation_context(path):
                 first_write = dict(attempt)
         if guard["mode"] != "V2_WRITABLE" or pending is not None and first_write is None:
             raise InstallationError("PRODUCTION_WRITE_BLOCKED")
-        return {**binding, "control_root": str(root), "revision": guard["revision"],
+        yield ({**binding, "control_root": str(root), "revision": guard["revision"],
                 "selection_id": selected["selection_id"], "mode": guard["mode"],
-                **({"first_write": first_write} if first_write is not None else {})}
+                **({"first_write": first_write} if first_write is not None else {})}, root, record)
+        return
 
 
 def validate_migration_intent(record, *, control_root=None):
@@ -1272,6 +1824,18 @@ def validate_migration_intent(record, *, control_root=None):
     return record
 
 
+_prevalidated_upgrade = ContextVar("emh_prevalidated_upgrade_record", default=None)
+
+
+@contextmanager
+def _validated_upgrade_scope(record):
+    token = _prevalidated_upgrade.set(record)
+    try:
+        yield
+    finally:
+        _prevalidated_upgrade.reset(token)
+
+
 def validate_control_record_structure(record):
     """The STRUCTURAL invariants of a legal control record, shared by reader and writer.
 
@@ -1287,6 +1851,90 @@ def validate_control_record_structure(record):
     primitive answers "is the result a record the product may hold at all?".  Reason codes are the
     reader's own, so a refusal names the same defect on both sides.
     """
+    from . import readiness_validation as _rv
+    with _rv.relocation_validation_scope():
+        return _validate_control_record_structure(record)
+
+
+_validate_control_record_structure_impl = validate_control_record_structure
+_upgrade_validate_card_impl = upgrade.validate_card
+_control_read_cache_lock = threading.Lock()
+_control_read_cache = {}
+
+
+def _control_read_cache_eligible(record):
+    if (not isinstance(record, dict)
+            or record.get("version") != VERSION_V2
+            or record.get("pending") is not None
+            or any(k in record for k in ("migration", "root_relocation_drain", "setup_full_completion"))
+            or not isinstance(record.get("guard"), dict)
+            or "local_write" in record["guard"]):
+        return False
+    reloc = record.get("root_relocation")
+    if reloc is not None:
+        if (not isinstance(reloc, dict)
+                or (reloc.get("role"), reloc.get("state")) != ("TARGET", "ACTIVE")):
+            return False
+    current = record
+    while isinstance(current, dict) and isinstance(current.get("upgrade"), dict):
+        card = current["upgrade"].get("card")
+        if not isinstance(card, dict):
+            return False
+        source = card.get("source_record")
+        if not isinstance(source, dict):
+            return False
+        if any(k in source for k in ("migration", "root_relocation_drain")):
+            return False
+        sreloc = source.get("root_relocation")
+        if sreloc is not None:
+            if (not isinstance(sreloc, dict)
+                    or (sreloc.get("role"), sreloc.get("state")) not in (("TARGET", "ACTIVE"), ("SOURCE", "ABORTED"))):
+                return False
+        current = source
+    return True
+
+
+def _control_read_live_dynamic_checks(record, control_root):
+    if record.get("owner_sid") != windows.current_sid():
+        raise InstallationError("CONTROL_RECORD_INVALID")
+    if "restart_policy" in record:
+        restart.validate(record["restart_policy"])
+    upgrade.readiness_validation._physical(record)
+    has_reloc = "root_relocation" in record
+    if not has_reloc:
+        cur = record
+        while isinstance(cur, dict) and isinstance(cur.get("upgrade"), dict):
+            cur = cur["upgrade"]["card"]["source_record"]
+            if isinstance(cur, dict) and "root_relocation" in cur:
+                has_reloc = True
+                break
+    if has_reloc:
+        from . import root_relocation
+        seen_reloc = set()
+        with upgrade.readiness_validation.relocation_validation_scope():
+            if "root_relocation" in record:
+                marker = root_relocation.validate(record["root_relocation"])
+                root_relocation.check_control_location(record, control_root)
+                if (marker["role"], marker["state"]) == ("TARGET", "ACTIVE"):
+                    root_relocation.validate_active_binding(record, materialize=False)
+                seen_reloc.add((root_relocation.encoded(marker), windows.path_key(control_root)))
+            cur = record
+            while isinstance(cur, dict) and isinstance(cur.get("upgrade"), dict):
+                card = cur["upgrade"]["card"]
+                source = card["source_record"]
+                if isinstance(source, dict) and "root_relocation" in source:
+                    marker = root_relocation.validate(source["root_relocation"])
+                    node_root = Path(card.get("control_root") or marker["target"]["path"])
+                    reloc_key = (root_relocation.encoded(marker), windows.path_key(node_root))
+                    if reloc_key not in seen_reloc:
+                        root_relocation.check_control_location(source, node_root)
+                        if (marker["role"], marker["state"]) == ("TARGET", "ACTIVE"):
+                            root_relocation.validate_active_binding(source, materialize=False)
+                        seen_reloc.add(reloc_key)
+                cur = source
+
+
+def _validate_control_record_structure(record):
     if record.get("version") not in (VERSION, VERSION_V2, VERSION_V3):
         raise InstallationError("UNSUPPORTED_CONTROL_RECORD_VERSION")
     required = {"version", "owner_sid", "current", "pending", "release_floor"}
@@ -1307,10 +1955,27 @@ def validate_control_record_structure(record):
         validate_setup_completion(record)
     if "upgrade" in record and record["version"] == VERSION_V2:
         required.add("upgrade")
-        upgrade.validate(record)
+        if _prevalidated_upgrade.get() is not record:
+            upgrade.validate(record)
+    if "retired_history_anchor" in record:
+        from . import selection_compaction
+        if record["version"] != VERSION_V2:
+            raise InstallationError("CONTROL_RECORD_INVALID")
+        required.add("retired_history_anchor")
+        selection_compaction.validate_anchor(record["retired_history_anchor"], record)
     if "restart_policy" in record and record["version"] == VERSION_V2:
         required.add("restart_policy")
         restart.validate(record["restart_policy"])
+    if "root_relocation" in record:
+        from . import root_relocation
+        if record["version"] != VERSION_V2:
+            raise InstallationError("ROOT_RELOCATION_REQUIRES_V2")
+        required.add("root_relocation")
+        root_relocation.validate(record["root_relocation"])
+    if "root_relocation_drain" in record:
+        from . import root_relocation
+        required.add(root_relocation.DRAIN_KEY)
+        root_relocation.validate_drain_record(record)
     if set(record) != required:
         raise InstallationError("CONTROL_RECORD_INVALID")
     if "migration" in record:
@@ -1421,7 +2086,8 @@ def _setup_root_identities(control, selection):
     return result
 
 
-def _setup_state(selection, project_id, *, require_genesis=False):
+def _setup_state(selection, project_id, *, require_genesis=False,
+                 console_lifecycle_context=None):
     from .setup import observe_setup_write_state, StateGenesisError
     from .candidate_store import CandidateStoreCorruptError
     try:
@@ -1433,8 +2099,9 @@ def _setup_state(selection, project_id, *, require_genesis=False):
             _plain_path(path)
             if path.is_file() and path.stat().st_nlink != 1:
                 raise InstallationError("SETUP_WRITE_FILE_ALIAS_REJECTED")
-        return observe_setup_write_state(roots,
-            project_id=project_id, require_genesis=require_genesis)
+        return observe_setup_write_state(
+            roots, project_id=project_id, require_genesis=require_genesis,
+            console_lifecycle_context=console_lifecycle_context)
     except (StateGenesisError, CandidateStoreCorruptError, OSError, ValueError) as exc:
         raise InstallationError(getattr(exc, "code", "SETUP_WRITE_STATE_INVALID")) from exc
 
@@ -1486,7 +2153,7 @@ def _setup_lifecycle_source(record, *, control_root=None):
     path = directory / "source.json"
     _plain_path(path)
     with windows.path_guard(path):
-        if not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size > 2 * MAX_CONTROL_RECORD_BYTES + 4096:
+        if not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size > _MAX_SETUP_SOURCE_PROOF_BYTES:
             raise InstallationError("SETUP_LIFECYCLE_SOURCE_PROOF_MISSING")
         try:
             proof = json.loads(path.read_bytes())
@@ -1496,7 +2163,10 @@ def _setup_lifecycle_source(record, *, control_root=None):
                     or proof["control_root"] != _setup_control_identity(control_root)
                     or artifacts.digest_bytes(_canonical_record_bytes(proof))[:32] != pending["id"]):
                 raise ValueError("unbound proof")
-            source = json.loads(bytes.fromhex(proof["source_raw"]))
+            source_raw = bytes.fromhex(proof["source_raw"])
+            if len(source_raw) > _MAX_SETUP_SOURCE_RAW_BYTES:
+                raise ValueError("source raw exceeds setup limit")
+            source = json.loads(source_raw)
         except (ValueError, KeyError, TypeError, UnicodeError) as exc:
             raise InstallationError("SETUP_LIFECYCLE_SOURCE_PROOF_INVALID") from exc
     validate_setup_write_authority(source)
@@ -1786,6 +2456,8 @@ def validate_accepted_v3_control_record(record):
 
 def require_no_migration_intent(record):
     """Fence ordinary effects from the dedicated transitional control subtype."""
+    from . import root_relocation
+    root_relocation.require_writable(record)
     if record is not None and "migration" in record:
         validate_migration_intent(record)
         raise InstallationError("MIGRATION_OPERATION_ACTIVE")
@@ -1801,6 +2473,10 @@ def require_no_migration_claim_on_disk(control_root):
     we refuse it; unreadable/corrupt bytes cannot safely exclude a claim.
     """
     record = read_record(Path(control_root) / RECORD)
+    if isinstance(record, dict) and "root_relocation" in record:
+        from .root_relocation import require_writable, check_control_location
+        check_control_location(record, control_root)
+        require_writable(record)
     if record is not None and "migration" in record:
         validate_migration_intent(record, control_root=control_root)
         raise InstallationError("MIGRATION_OPERATION_ACTIVE")
@@ -1936,7 +2612,21 @@ def selected_cli_routes(carrier_root, *, control_root=None, migration_read_only=
     carrier = Path(carrier_root)
     if not (carrier / "runtime-manifest.json").is_file():
         return None
+    if control_root is None:
+        # When an installed carrier lives under <control_root>/artifacts/<sha256>
+        # and the default user control root has no committed selection record
+        # (e.g. relocated G:\ installation), resolve its owning control root.
+        default_root = default_control_root()
+        if not (default_root / RECORD).is_file():
+            resolved_carrier = carrier.resolve()
+            if (resolved_carrier.parent.name.lower() == "artifacts"
+                    and (resolved_carrier.parent.parent / RECORD).is_file()):
+                control_root = resolved_carrier.parent.parent
+            elif not default_root.is_dir():
+                raise InstallationError("CONTROL_ROOT_NOT_FOUND")
     if control_root is not None:
+        if not Path(control_root).is_dir():
+            raise InstallationError("CONTROL_ROOT_NOT_FOUND")
         # Validate the existing Owner-bound record without constructing the
         # default Scheduler, then use its original private COM cache API.
         probe = Installation(control_root, scheduler=object())
@@ -1951,6 +2641,8 @@ def selected_cli_routes(carrier_root, *, control_root=None, migration_read_only=
             raise InstallationError("CLI_INSTALLATION_NOT_COMMITTED")
         windows.ensure_cache_context(control_root=probe.root)
     installation = Installation(control_root)
+    if not installation.root.is_dir():
+        raise InstallationError("CONTROL_ROOT_NOT_FOUND")
     with windows.path_guard(installation.root):
         record = installation.read()
         if migration_read_only is None:
@@ -1973,10 +2665,360 @@ def selected_cli_routes(carrier_root, *, control_root=None, migration_read_only=
             data_root=roots.data_root, run_root=roots.runtime_root, config_root=roots.config_root)
 
 
+def _daily_runtime_epoch(root, contract):
+    # Control and lifecycle records are independently mutable. Read raw content,
+    # including absence, at both boundaries. No timestamp is a proof.
+    paths = [root / name for name in (RUNTIME_RECORD_V2, RUNTIME_RECORD, LAUNCH_INTENT)]
+    paths.append(Path(contract["tunnel_restart"]["runtime_attestation_locator"]))
+    return (_control_snapshot_digest(root), *(lifecycle_record_digest(path) for path in paths))
+
+
+# Only the measured gateway worker installs a numeric phase recorder.
+_gateway_phases = ContextVar("emh_gateway_phases", default=lambda name: None)
+
+
+def _daily_native_gateway(root, record):
+    mark = _gateway_phases.get()
+    mark("com_open")
+    import pythoncom
+    pythoncom.CoInitialize()
+    try:
+        # No apartment-bound scheduler, callback, lease, or context is shared.
+        mark("manager_init")
+        manager = Installation(root)
+        try:
+            mark("other")
+            return manager.observe_v2(record)
+        finally:
+            mark("com_close")
+            del manager
+    finally:
+        mark("com_close")
+        pythoncom.CoUninitialize()
+
+
+def _receipt_gateway_observers():
+    """Reuse the resident's immutable launch binding within one registered request."""
+    bound = ContextVar("emh_receipt_controller_observation", default=None)
+
+    @contextmanager
+    def scope(root):
+        owner = _execution_identity()
+        live = True
+        prior = None
+
+        def observe(native_root, record):
+            nonlocal prior
+            if native_root != root or not live:
+                return _daily_native_gateway(native_root, record)
+            mark = _gateway_phases.get()
+            contract = record["guard"]["generation"]
+            mark("epoch_open")
+            epoch = _daily_runtime_epoch(root, contract)
+            mark("com_open")
+            import pythoncom
+            manager = None
+            pythoncom.CoInitialize()
+            try:
+                mark("manager_init")
+                manager = Installation(root)
+                mark("prior_check")
+                if prior is not None and prior[0] == epoch and manager.read() == record:
+                    status = prior[1]
+                    mark("task_query")
+                    task = manager.scheduler.observe(record["guard"]["controller"]["task_name"])
+                    mark("prior_check")
+                    if (_daily_gateway_still_selected(manager, record, status, task)
+                            and _daily_runtime_epoch(root, contract) == epoch and manager.read() == record):
+                        # The caller independently verifies the complete current application and
+                        # controller directories during this very observation. The identical
+                        # anchored manifest therefore still selects the same launch template.
+                        return copy.deepcopy(status)
+                mark("other")
+                observed = manager.observe_v2(record)
+                mark("epoch_close")
+                prior = ((epoch, copy.deepcopy(observed)) if observed.get("status") == "RUNNING"
+                         and _daily_runtime_epoch(root, contract) == epoch else None)
+                return observed
+            finally:
+                mark("com_close")
+                del manager
+                pythoncom.CoUninitialize()
+
+        token = bound.set((owner, observe))
+        try:
+            yield
+        finally:
+            live = False
+            prior = None
+            bound.reset(token)
+
+    def reader():
+        current = bound.get()
+        if current is not None and current[0] == _execution_identity():
+            return current[1]
+        return _daily_native_gateway
+    return scope, reader
+
+
+receipt_controller_observation, _receipt_gateway_reader = _receipt_gateway_observers()
+
+
+def _receipt_phase(name):
+    if os.environ.get("EMH_PIPELINE_TELEMETRY") != "1":
+        return nullcontext()
+    from .bootstrap import _generation_phase
+    return _generation_phase(name)
+
+
+def _receipt_generation_scopes():
+    current = ContextVar("emh_registered_receipt_generation", default=None)
+
+    def for_gateway():
+        # One gateway instance retains one fully observed, selected generation.
+        # The native reader semaphore serializes access to this private baseline.
+        baseline = None
+
+        def changed(reason, *, tunnel=False, conflict=False, census=None):
+            remote = generations.remote_tunnel_report("CONFLICT" if conflict else "UNKNOWN", reason)
+            if census:
+                remote["process_inventory"] = census
+            return {"status": "NOT_READY", "reason_code": reason, "selected_generation": None,
+                    "blockers": [reason], "carriers": {}, "legacy_lifecycle_disabled": False,
+                    "observation_errors": [{"role": "tunnel" if tunnel else "receipt", "code": reason}],
+                    "remote_tunnel": remote}
+
+        def reobserve(manager, record, verify_resident, readers):
+            contract = record["guard"]["generation"]
+            expected_tasks = baseline["tasks"]
+            runtime = baseline["runtime"]
+            try:
+                tasks = manager.scheduler.observe_many(expected_tasks)
+                if tasks != expected_tasks:
+                    # An already changed deployment needs the original classifier
+                    # (including the established local-only offline allowance).
+                    return None
+                # Only independent read-only evidence leaves the Owner thread.
+                from .bootstrap import _submit_receipt_reader
+                disk = _submit_receipt_reader(readers, "release", _receipt_release_matches, manager, record)
+                tunnel_task = tasks[contract["tasks"]["tunnel"]["name"]]
+                census = {}
+                roles = _submit_receipt_reader(readers, "roles", _receipt_running_roles_match,
+                    manager.root, record, runtime, tunnel_task, baseline["epoch"], census.update)
+                for name, identity in contract["legacy_tasks"].items():
+                    if identity is not None and tasks[name] is None:
+                        if name not in RETIRED_ABSENCE_ALLOWED_LEGACY_TASKS or not manager.scheduler.observe_retired_absence(name):
+                            return changed("PRODUCTION_RETIRED_TASK_OBSERVATION_CHANGED")
+                if manager.read() != record:
+                    return changed("PRODUCTION_CONTROL_CHANGED")
+                if not disk.result():
+                    return changed("PRODUCTION_DEPENDENCY_OBSERVATION_CHANGED", tunnel=True)
+                mismatch = roles.result()
+                if mismatch is not None:
+                    tunnel = mismatch.startswith("TUNNEL_")
+                    return changed(mismatch, tunnel=tunnel, conflict=tunnel and mismatch.endswith("CONFLICT"), census=census)
+                if verify_resident is not None:
+                    verify_resident(copy.deepcopy(runtime))
+                if manager.scheduler.observe_many(expected_tasks) != tasks:
+                    return changed("PRODUCTION_TASK_OBSERVATION_CHANGED")
+                remote = generations.remote_tunnel_report("SELECTED_RUNTIME", "SELECTED_TUNNEL_PROCESS_MATCH")
+                if not _daily_tunnel_inventory_matches(contract, remote, census.update):
+                    return changed("PRODUCTION_TUNNEL_OBSERVATION_CHANGED", tunnel=True, census=census)
+                if (windows.listener_pids(record["current"]["port"]) != [runtime["process"]["pid"]]
+                        or _daily_runtime_epoch(manager.root, contract) != baseline["epoch"]):
+                    return changed("PRODUCTION_CONTROL_CHANGED")
+                status = generations.evaluate_convergence(contract, copy.deepcopy(baseline["carriers"]))
+                return {**status, "observation_errors": [], "remote_tunnel": remote}
+            except InstallationError:
+                raise
+            except Exception:
+                return changed("PRODUCTION_RECEIPT_OBSERVATION_UNAVAILABLE")
+
+        def observe(manager, record, verify_resident, readers):
+            nonlocal baseline
+            contract = record["guard"]["generation"]
+            if (baseline is not None and manager.root == baseline["root"] and record == baseline["record"]
+                    and not generations.wants_poll_diagnostics()):
+                try:
+                    opened = _daily_runtime_epoch(manager.root, contract)
+                except (OSError, InstallationError, windows.WindowsInstallationError):
+                    baseline = None
+                    return changed("PRODUCTION_RECEIPT_OBSERVATION_UNAVAILABLE")
+                if opened == baseline["epoch"]:
+                    with _receipt_phase("reobserve"):
+                        ready = reobserve(manager, record, verify_resident, readers)
+                    if ready is not None:
+                        if ready["status"] != "CONVERGED":
+                            baseline = None
+                        return ready
+            baseline = None
+            witnesses = []
+            with _receipt_phase("full"):
+                result = manager._observe_generation(record, verify_resident, readers, capture=witnesses.append)
+            if witnesses:
+                baseline = witnesses[0]
+            return result
+
+        @contextmanager
+        def scope(root):
+            owner = _execution_identity()
+            active = True
+            def reader(manager, record, verify_resident, readers):
+                if (active and root == manager.root and owner == _execution_identity()
+                        and type(manager) is Installation and type(manager.scheduler) is windows.Scheduler
+                        and getattr(manager._observe_generation, "__func__", None) is Installation._observe_generation):
+                    return observe(manager, record, verify_resident, readers)
+                with _receipt_phase("full"):
+                    return manager._observe_generation(record, verify_resident, readers)
+            token = current.set(reader)
+            try:
+                with receipt_controller_observation(root):
+                    yield
+            finally:
+                active = False
+                current.reset(token)
+        return scope
+
+    def dispatch(manager, record, verify_resident):
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="emh-observe") as readers:
+            observer = current.get()
+            if observer is None:
+                with _receipt_phase("full"):
+                    return manager._observe_generation(record, verify_resident, readers)
+            return observer(manager, record, verify_resident, readers)
+
+    return for_gateway, dispatch
+
+
+gateway_receipt_observations, _observe_registered_receipt = _receipt_generation_scopes()
+
+
+def _receipt_release_matches(manager, record):
+    # The first full observation also verified the carrier-member mapping and
+    # the launch template. The anchored manifest and entire file set are
+    # authenticated again here; only those pure derivations are reused.
+    selection = record["current"]
+    manager._verify(selection)
+    path = _roots(selection).install_root / "console/console_runtime/installation.py"
+    windows.assert_no_alternate_streams(path)
+    contract = record["guard"]["generation"]
+    expected = contract["tunnel_dependencies"]
+    return generations.observe_external_dependencies(
+        expected, dependency_root=contract["tunnel_dependency_root"]) == [dict(item, status="MATCH") for item in expected]
+
+
+def _receipt_running_roles_match(root, record, runtime, tunnel_task, epoch, report_difference=None):
+    """Read the four selected processes in one native observation without exporting their arguments."""
+    import pythoncom
+    pythoncom.CoInitialize()
+    try:
+        contract = record["guard"]["generation"]
+        restart = contract["tunnel_restart"]
+        marker = Path(restart["runtime_attestation_locator"])
+        with windows.dependency_file_guard(marker):
+            evidence = read_lifecycle_record(marker, expected_sha256=epoch[-1])
+        intent = read_lifecycle_record(root / LAUNCH_INTENT, expected_sha256=epoch[-2])
+        if not isinstance(evidence, dict) or not isinstance(intent, dict):
+            return "PRODUCTION_RUNTIME_EVIDENCE_UNAVAILABLE"
+        controller, gateway = runtime["controller"], runtime["process"]
+        wrapper_pid, client_pid = evidence["wrapper_pid"], evidence["child_pid"]
+        expected_client = _attested_child_identity(evidence["child_identity"])
+        if (expected_client is None or expected_client["pid"] != client_pid
+                or expected_client["parent_pid"] != wrapper_pid
+                or [instance["engine_pid"] for instance in tunnel_task["instances"]] != [wrapper_pid]):
+            return "TUNNEL_LIVE_PROOF_CONFLICT"
+        ids = (controller["pid"], gateway["pid"], wrapper_pid, client_pid)
+        if len(set(ids)) != len(ids):
+            return "PRODUCTION_PROCESS_IDENTITY_CONFLICT"
+        with ExitStack() as pins:
+            handles = {pid: pins.enter_context(windows.ProcessHandle(pid)) for pid in ids}
+            if any(proc.exited() for proc in handles.values()):
+                return "PRODUCTION_RESIDENT_PROCESS_EXITED"
+            wrapper = handles[wrapper_pid].identity()
+            child = handles[client_pid].identity()
+            if handles[controller["pid"]].identity() != controller or handles[gateway["pid"]].identity() != gateway:
+                return "PRODUCTION_GATEWAY_IDENTITY_CONFLICT"
+            if (wrapper["creation_time"] != evidence["wrapper_creation_time"]
+                    or wrapper["owner_sid"] != windows.current_sid()
+                    or windows.path_key(wrapper["executable"]) != windows.path_key(
+                        Path(restart["selected_runtime_root"]) / restart["interpreter"])
+                    or any(child[k] != expected_client[k] for k in ("pid", "creation_time", "owner_sid", "executable"))):
+                return "TUNNEL_LIVE_PROOF_CONFLICT"
+            wrappers, clients = windows.tunnel_process_inventory()
+            if wrappers != {wrapper_pid} or clients != {client_pid}:
+                if report_difference is not None:
+                    report_difference(_tunnel_process_difference(wrappers, clients, {wrapper_pid}, {client_pid}))
+                return "TUNNEL_PROCESS_SET_CONFLICT"
+            rows = windows.selected_process_details(ids)
+            actions = tunnel_task["actions"]
+            if (len(actions) != 1 or not _argv_matches(rows[wrapper_pid]["argv"], [actions[0]["path"], *actions[0]["arguments"]])
+                    or rows[client_pid]["parent_pid"] != wrapper_pid):
+                return "TUNNEL_WRAPPER_BINDING_CONFLICT"
+            if (rows[gateway["pid"]]["parent_pid"] != controller["pid"]
+                    or not _argv_matches(rows[controller["pid"]]["argv"], controller_launch_spec(record["guard"]["controller"], root))
+                    or not _argv_matches(rows[gateway["pid"]]["argv"], intent["expected_child_spec"])
+                    or windows.listener_pids(record["current"]["port"]) != [gateway["pid"]]
+                    or any(proc.exited() for proc in handles.values())):
+                return "PRODUCTION_GATEWAY_OBSERVATION_CHANGED"
+            return None
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _daily_tunnel_inventory_matches(contract, remote, report_difference=None):
+    if not isinstance(remote, dict) or remote.get("state") not in ("OFFLINE", "SELECTED_RUNTIME"):
+        return False
+    wrappers, clients = windows.tunnel_process_inventory()
+    metadata = read_lifecycle_record(Path(contract["tunnel_restart"]["runtime_attestation_locator"]))
+    if remote["state"] == "OFFLINE":
+        if (wrappers or clients) and report_difference is not None:
+            report_difference(_tunnel_process_difference(wrappers, clients, set(), set()))
+        return metadata is None and not wrappers and not clients
+    if (not isinstance(metadata, dict) or type(metadata.get("wrapper_pid")) is not int
+            or type(metadata.get("child_pid")) is not int):
+        return False
+    if wrappers != {metadata["wrapper_pid"]} or clients != {metadata["child_pid"]}:
+        if report_difference is not None:
+            report_difference(_tunnel_process_difference(wrappers, clients, {metadata["wrapper_pid"]}, {metadata["child_pid"]}))
+        return False
+    with windows.ProcessHandle(metadata["wrapper_pid"]) as outer, windows.ProcessHandle(metadata["child_pid"]) as child:
+        child_expected = _attested_child_identity(metadata["child_identity"])
+        live_child = child.identity()
+        return (not outer.exited() and not child.exited() and child_expected is not None
+                and outer.identity()["creation_time"] == metadata["wrapper_creation_time"]
+                and all(live_child[key] == child_expected[key]
+                        for key in ("pid", "creation_time", "owner_sid", "executable")))
+
+
+def _daily_gateway_still_selected(manager, record, observed, closing_task):
+    if observed.get("status") != "RUNNING":
+        return False
+    controller, child = observed["controller"], observed["process"]
+    with windows.ProcessHandle(controller["pid"]) as first, windows.ProcessHandle(child["pid"]) as second:
+        intent = read_lifecycle_record(manager.root / LAUNCH_INTENT)
+        if (not isinstance(intent, dict) or not intent.get("expected_child_spec")
+                or first.exited() or second.exited()
+                or first.identity() != controller or second.identity() != child):
+            return False
+        expected_parent = controller_launch_spec(record["guard"]["controller"], manager.root)
+        current_parent = windows.process_details(first.pid)
+        current_child = windows.process_details(second.pid)
+        return (current_child["parent_pid"] == first.pid
+                and _argv_matches(current_parent["argv"], expected_parent)
+                and _argv_matches(current_child["argv"], intent["expected_child_spec"])
+                and windows.listener_pids(record["current"]["port"]) == [child["pid"]]
+                and closing_task == observed["task"]
+                and not first.exited() and not second.exited())
+
+
 def _require_resident_process_binding(manager, record, executable):
     # observe_v2 proves the complete task/controller/child/launch-intent and
     # incarnation binding. A transport label or an interpreter name is not proof.
     observed = manager.observe_v2(record)
+    _check_observed_resident(manager, record, executable, observed)
+
+
+def _check_observed_resident(manager, record, executable, observed):
     with windows.ProcessHandle(os.getpid()) as process:
         identity = process.identity()
         if (process.exited() or observed.get("status") != "RUNNING"
@@ -2014,7 +3056,8 @@ def require_local_cli_write_generation(path, *, carrier_root, executable,
                     "selection_id": observed["current"]["selection_id"],
                     "revision": observed["guard"]["revision"]}
     if context is None:
-        context = candidate_mutation_context(path)
+        context = (_observe_cli_generation_context(path) if request_preflight
+                   else candidate_mutation_context(path))
     if context is None:
         return {"production_write_ingress_allowed": True,
                 "scope": "NON_PRODUCTION_STORE", "reason_code": None}
@@ -2040,12 +3083,15 @@ def require_local_cli_write_generation(path, *, carrier_root, executable,
             raise InstallationError("CLI_GENERATION_CONTRACT_UNAVAILABLE")
         selected = record["current"]
         selected_manifest = selected["artifact"]["manifest_sha256"]
-        status = manager.production_generation_status(record)
-        active = generations.runtime_contract(carrier_root)
         resident = (not require_cli_launcher and windows.path_key(executable)
                     == windows.path_key(_roots(selected).install_root / "pythonw.exe"))
-        if resident:
-            _require_resident_process_binding(manager, record, executable)
+        if resident and hasattr(manager, "resident_write_generation"):
+            status = manager.resident_write_generation(record, executable)
+        else:
+            status = manager.production_generation_status(record)
+            if resident:
+                _require_resident_process_binding(manager, record, executable)
+        active = generations.runtime_contract(carrier_root)
         admission = generations.classify_local_cli_ingress(
             host_contract=record["guard"]["generation"],
             selected_manifest_sha256=selected_manifest,
@@ -2371,6 +3417,7 @@ _WRITE_INTENT_DECLARATION = (
 )
 # Separate extension; the historical 73-intent taxonomy remains identifiable.
 from . import normal_target_handoff as normal_compat
+from . import restart_blocked_upgrade as restart_blocked
 _HISTORICAL_WRITE_INTENT_DECLARATION = _WRITE_INTENT_DECLARATION
 _WRITE_INTENT_DECLARATION += normal_compat.INTENTS[:1]
 for _name in _WRITE_INTENT_DECLARATION:
@@ -3470,6 +4517,28 @@ del _correction_name
 
 
 def authorize_control_write(intent, authoritative_record, proposed_record):
+    from . import root_relocation, selection_compaction
+    if isinstance(intent, root_relocation.DrainIntent):
+        return root_relocation.drain_transition(intent, authoritative_record, proposed_record)
+    if isinstance(intent, root_relocation.Intent):
+        return root_relocation.transition(intent, authoritative_record, proposed_record)
+    if any(root_relocation.DRAIN_KEY in (r or {}) for r in (authoritative_record, proposed_record)):
+        raise InstallationError("ROOT_RELOCATION_DRAIN_LEGACY_MUTATION_DENIED")
+    restart_blocked_intent = isinstance(intent, restart_blocked.Intent)
+    restore_intent = isinstance(intent, selection_compaction.RestoreIntent)
+    if not restart_blocked_intent and not restore_intent and (not isinstance(intent, WriteIntent) or intent not in RUNTIME_WRITE_INTENTS):
+        raise InstallationError("WRITE_INTENT_UNKNOWN")
+    if (proposed_record.get("root_relocation")
+            != (authoritative_record or {}).get("root_relocation")):
+        raise InstallationError("ROOT_RELOCATION_LEGACY_MUTATION_DENIED")
+    if authoritative_record and "root_relocation" in authoritative_record:
+        root_relocation.require_writable(authoritative_record)
+        if proposed_record.get("root_relocation") != authoritative_record["root_relocation"]:
+            raise InstallationError("ROOT_RELOCATION_LEGACY_MUTATION_DENIED")
+    if restart_blocked_intent:
+        return restart_blocked.transition(intent, authoritative_record, proposed_record)
+    if restore_intent:
+        return selection_compaction.restore_transition(intent, authoritative_record, proposed_record)
     if not isinstance(intent, WriteIntent) or intent not in RUNTIME_WRITE_INTENTS:
         raise InstallationError("WRITE_INTENT_UNKNOWN")
     if intent.name in normal_compat.INTENTS:
@@ -3941,6 +5010,171 @@ class Installation:
                 manifest_sha256=manifest_sha256, destination_parent=parent)
         return {"status": "MATERIALIZED", "path": str(target), "closure": "PASS",
             "selection_mutated": False, "task_mutated": False, "application_started": False}
+
+    def prune_unreferenced_artifacts(self, *, execute=False, keep_latest_extra=0):
+        """Fail-closed garbage collection for obsolete materialized artifacts.
+
+        Protects every artifact referenced anywhere in selection.json,
+        runtime-v2.json, launch-intent.json, or the current Python executable,
+        and refuses to run while any pending lifecycle or migration exists.
+        """
+        if not isinstance(keep_latest_extra, int) or isinstance(keep_latest_extra, bool) or keep_latest_extra < 0:
+            raise InstallationError("INVALID_KEEP_EXTRA")
+        import shutil
+        artifacts_dir = self.root / "artifacts"
+
+        def _collect_digests(obj, out):
+            if isinstance(obj, str):
+                if artifacts.valid_digest(obj):
+                    out.add(obj)
+                else:
+                    parts = Path(obj).parts
+                    for idx, part in enumerate(parts):
+                        if part.lower() == "artifacts" and idx + 1 < len(parts):
+                            cand = parts[idx + 1]
+                            if artifacts.valid_digest(cand):
+                                out.add(cand)
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    _collect_digests(v, out)
+            elif isinstance(obj, (list, tuple)):
+                for item in obj:
+                    _collect_digests(item, out)
+
+        def _dir_usage(path):
+            total_bytes = 0
+            total_files = 0
+            stack = [str(path)]
+            while stack:
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        for entry in it:
+                            try:
+                                if entry.is_symlink():
+                                    continue
+                                if entry.is_dir(follow_symlinks=False):
+                                    stack.append(entry.path)
+                                elif entry.is_file(follow_symlinks=False):
+                                    total_bytes += entry.stat(follow_symlinks=False).st_size
+                                    total_files += 1
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            return total_bytes, total_files
+
+        def _plan():
+            require_no_migration_claim_on_disk(self.root)
+            record = require_no_migration_intent(self.read())
+            if not isinstance(record, dict) or not record.get("current"):
+                raise InstallationError("ARTIFACT_GC_SELECTION_MISSING")
+            if record.get("pending") is not None:
+                raise InstallationError("ARTIFACT_GC_BLOCKED_PENDING_OPERATION")
+            protected = set()
+            for active_key in (
+                "current", "rollback", "previous", "pending", "guard",
+                "root_relocation", "current_generation", "accepted_baseline",
+                "rollback_target",
+            ):
+                if active_key in record:
+                    _collect_digests(record[active_key], protected)
+            upg = record.get("upgrade")
+            if isinstance(upg, dict):
+                _collect_digests(upg.get("target"), protected)
+                _collect_digests(upg.get("generation"), protected)
+                card = upg.get("card")
+                if isinstance(card, dict):
+                    _collect_digests(card.get("carrier"), protected)
+                    src_rec = card.get("source_record")
+                    if isinstance(src_rec, dict):
+                        # Protect the immediate previous (rollback) release only,
+                        # not recursively nested historical source_record chains.
+                        _collect_digests(src_rec.get("current"), protected)
+            for aux_name in (RUNTIME_RECORD_V2, LAUNCH_INTENT):
+                aux_path = self.root / aux_name
+                if aux_path.is_file():
+                    try:
+                        _collect_digests(json.loads(aux_path.read_text(encoding="utf-8")), protected)
+                    except (OSError, json.JSONDecodeError):
+                        raise InstallationError("ARTIFACT_GC_AUX_STATE_UNREADABLE")
+            try:
+                exe_resolved = Path(sys.executable).resolve()
+                _collect_digests(str(exe_resolved), protected)
+            except OSError:
+                pass
+            present = []
+            if artifacts_dir.is_dir():
+                for entry in sorted(os.scandir(artifacts_dir), key=lambda e: e.name):
+                    if entry.is_dir(follow_symlinks=False) and artifacts.valid_digest(entry.name):
+                        try:
+                            mtime_ns = entry.stat(follow_symlinks=False).st_mtime_ns
+                        except OSError:
+                            mtime_ns = 0
+                        present.append((entry.name, Path(entry.path), mtime_ns))
+            unreferenced = [item for item in present if item[0] not in protected]
+            unreferenced.sort(key=lambda item: item[2], reverse=True)
+            extra_kept = [item[0] for item in unreferenced[:keep_latest_extra]]
+            protected.update(extra_kept)
+            prunable = unreferenced[keep_latest_extra:]
+            return record, sorted(protected & {item[0] for item in present}), prunable
+
+        if not execute:
+            _record, protected_present, prunable = _plan()
+            candidates = []
+            total_b = 0
+            total_f = 0
+            for digest, path, _mtime in prunable:
+                b, f = _dir_usage(path)
+                total_b += b
+                total_f += f
+                candidates.append({"archive_sha256": digest, "bytes": b, "files": f})
+            return {
+                "status": "DRY_RUN",
+                "executed": False,
+                "protected": protected_present,
+                "candidates": candidates,
+                "reclaimable_bytes": total_b,
+                "reclaimable_files": total_f,
+                "removed": [],
+                "skipped_locked": [],
+            }
+
+        with self.locked(create=False):
+            _record, protected_present, prunable = _plan()
+            removed = []
+            skipped_locked = []
+            reclaimed_bytes = 0
+            reclaimed_files = 0
+
+            def _handle_readonly(func, path, _exc_info):
+                try:
+                    os.chmod(path, 0o700)
+                    func(path)
+                except OSError:
+                    pass
+
+            for digest, path, _mtime in prunable:
+                b, f = _dir_usage(path)
+                try:
+                    shutil.rmtree(path, onerror=_handle_readonly)
+                    if path.exists():
+                        skipped_locked.append({"archive_sha256": digest, "reason": "RESIDUAL_LOCKED"})
+                    else:
+                        removed.append({"archive_sha256": digest, "bytes": b, "files": f})
+                        reclaimed_bytes += b
+                        reclaimed_files += f
+                except OSError as exc:
+                    skipped_locked.append({"archive_sha256": digest, "reason": type(exc).__name__})
+        return {
+            "status": "PRUNED" if removed else "NO_OP",
+            "executed": True,
+            "protected": protected_present,
+            "removed": removed,
+            "skipped_locked": skipped_locked,
+            "reclaimed_bytes": reclaimed_bytes,
+            "reclaimed_files": reclaimed_files,
+        }
 
     def prepare_v2_rollout(self, *, operation_id, expected_v1_sha256, expected_selection_id,
                            old_artifact, controller_artifact, application_artifact,
@@ -4910,8 +6144,41 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             return self.recover_control(expected_operation_id=operation_id,
                 expected_revision=expected_revision, expected_control_sha256=expected_control_sha256)
 
+    @upgrade.readiness_validation.control_read
     def read(self):
-        record = read_record(self.root / RECORD)
+        use_cache = (
+            read_record is _read_record_impl
+            and validate_control_record_structure is _validate_control_record_structure_impl
+            and upgrade.validate_card is _upgrade_validate_card_impl
+        )
+        raw = None
+        raw_sha = None
+        deps_before = None
+        record_path = self.root / RECORD
+        if use_cache:
+            try:
+                with _open_record_for_read(record_path) as handle:
+                    raw = handle.read(_record_read_limit(record_path) + 1)
+            except FileNotFoundError:
+                upgrade.readiness_validation.bind_control_read(None)
+                return None
+            if len(raw) >= 16384:
+                raw_sha = hashlib.sha256(raw).hexdigest()
+                cache_key = (windows.path_key(self.root), raw_sha)
+                with _control_read_cache_lock:
+                    cached = _control_read_cache.get(cache_key)
+                deps_before = upgrade.readiness_validation._dependencies()
+                if cached is not None and cached["deps"] == deps_before:
+                    record = _decode_record_snapshot(raw, record_path)
+                    upgrade.readiness_validation.bind_control_read(record)
+                    _control_read_live_dynamic_checks(record, self.root)
+                    if upgrade.readiness_validation._dependencies() != deps_before:
+                        raise InstallationError("UPGRADE_VALIDATION_CONTEXT_CHANGED")
+                    return record
+            record = _decode_record_snapshot(raw, record_path)
+        else:
+            record = read_record(record_path)
+        upgrade.readiness_validation.bind_control_read(record)
         if record is None:
             return None
         if record.get("version") not in (VERSION, VERSION_V2, VERSION_V3):
@@ -4941,6 +6208,19 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         if "restart_policy" in record and record["version"] == VERSION_V2:
             required.add("restart_policy")
             restart.validate(record["restart_policy"])
+        if "root_relocation" in record:
+            from . import root_relocation
+            if record["version"] != VERSION_V2:
+                raise InstallationError("ROOT_RELOCATION_REQUIRES_V2")
+            required.add("root_relocation")
+            root_relocation.validate(record["root_relocation"])
+            root_relocation.check_control_location(record, self.root)
+        if "root_relocation_drain" in record:
+            from . import root_relocation
+            required.add(root_relocation.DRAIN_KEY)
+            root_relocation.validate_drain_record(record)
+            if not record.get("root_relocation") and root_relocation.native_root(str(self.root)) != record[root_relocation.DRAIN_KEY]["source"]:
+                raise InstallationError("ROOT_RELOCATION_DRAIN_OWNER_OR_ROOT_CHANGED")
         if (set(record) != required
                 or record["owner_sid"] != windows.current_sid()
                 or type(record["release_floor"]) is not int or record["release_floor"] < 0):
@@ -5025,16 +6305,24 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("CONTROL_RELEASE_FLOOR_CONFLICT")
         legacy_pending = (pending if isinstance(pending, dict) and pending.get("kind")
                           in ("transfer", "start", "stop", "uninstall", "rollout") else None)
+        artifact_reference_root = self.root
+        relocation = record.get("root_relocation") or {}
+        if (relocation.get("role"), relocation.get("state")) == ("TARGET", "PREPARED"):
+            # This is the frozen, inactive historical source image. Its exact
+            # plan-bound reference is readable, while every live-use gate still
+            # refuses PREPARED. Keep the real manager root and target identity.
+            from .root_relocation import prepared_reference_root
+            artifact_reference_root = prepared_reference_root(record, self.root)
         for selection in (record["current"], legacy_pending and legacy_pending["target"],
                           legacy_pending and legacy_pending["before"]):
             if selection is not None and windows.path_key(selection["roots"]["install_root"]) != windows.path_key(
-                    self.root / "artifacts" / selection["artifact"]["archive_sha256"]):
+                    artifact_reference_root / "artifacts" / selection["artifact"]["archive_sha256"]):
                 raise InstallationError("ARTIFACT_OUTSIDE_PROTECTED_INSTALLATION")
         if record["version"] == VERSION_V2:
             validate_guard(record)
             controller = record["guard"]["controller"]
             if windows.path_key(controller["roots"]["install_root"]) != windows.path_key(
-                    self.root / "artifacts" / controller["artifact"]["archive_sha256"]):
+                    artifact_reference_root / "artifacts" / controller["artifact"]["archive_sha256"]):
                 raise InstallationError("ARTIFACT_OUTSIDE_PROTECTED_INSTALLATION")
         elif record["version"] == VERSION_V3:
             # W2 accepts a strictly versioned accepted-control history subtype.
@@ -5047,6 +6335,14 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if windows.path_key(controller["roots"]["install_root"]) != windows.path_key(
                     self.root / "artifacts" / controller["artifact"]["archive_sha256"]):
                 raise InstallationError("ARTIFACT_OUTSIDE_PROTECTED_INSTALLATION")
+        if (use_cache and raw is not None and raw_sha is not None and deps_before is not None
+                and _control_read_cache_eligible(record)
+                and upgrade.readiness_validation._dependencies() == deps_before):
+            cache_key = (windows.path_key(self.root), raw_sha)
+            with _control_read_cache_lock:
+                if len(_control_read_cache) >= 8:
+                    _control_read_cache.pop(next(iter(_control_read_cache)), None)
+                _control_read_cache[cache_key] = {"deps": deps_before}
         return record
 
     @contextmanager
@@ -5072,6 +6368,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 raise InstallationError("CONTROL_LOCK_DEADLINE_EXCEEDED")
             try:
                 token = _CONTROL_LOCK_OWNED.set(lock)
+                roots_token = _CONTROL_ROOT_LOCKS.set((*_CONTROL_ROOT_LOCKS.get(), lock))
             except BaseException:
                 # `.set()` cannot fail for a well-formed ContextVar; if it ever
                 # does, the physical lock must not be stranded.
@@ -5080,6 +6377,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             try:
                 yield
             finally:
+                try:
+                    _CONTROL_ROOT_LOCKS.reset(roots_token)
+                except ValueError:
+                    pass
                 try:
                     _CONTROL_LOCK_OWNED.reset(token)
                 except ValueError:
@@ -5128,7 +6429,20 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         """
         if _owned_control_lock(self.root) is None:
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
-        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE or isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS + upgrade.NORMAL_INTENTS + successor.INTENTS + correction.INTENTS + normal_compat.INTENTS) and expected_control_sha256 is None:
+        from . import root_relocation, selection_compaction
+        relocation_intent = isinstance(intent, root_relocation.Intent)
+        drain_intent = isinstance(intent, root_relocation.DrainIntent)
+        restore_intent = isinstance(intent, selection_compaction.RestoreIntent)
+        if drain_intent and not artifacts.valid_digest(expected_control_sha256):
+            raise InstallationError("CONTROL_DIGEST_CONFLICT")
+        absent = expected_control_sha256 is root_relocation.ABSENT
+        if relocation_intent:
+            if ((intent == root_relocation.Intent.TARGET_PREPARE) != absent
+                    or not absent and not artifacts.valid_digest(expected_control_sha256)):
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+        elif absent:
+            raise InstallationError("CONTROL_DIGEST_CONFLICT")
+        if (intent in RECOVERY_WRITE_INTENTS | HANDOFF_WRITE_INTENTS or intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE or isinstance(intent, restart_blocked.Intent) or restore_intent or isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS + upgrade.NORMAL_INTENTS + successor.INTENTS + correction.INTENTS + normal_compat.INTENTS) and expected_control_sha256 is None:
             raise InstallationError("CONTROL_DIGEST_CONFLICT")
         if intent == WriteIntent.V1_SELECTED_ARTIFACT_RECOVERY_OPEN:
             pending = value.get("pending")
@@ -5136,7 +6450,10 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     or pending["plan"].get("control_sha256") != expected_control_sha256):
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
         path = self.root / RECORD
-        if expected_control_sha256 is not None:
+        if absent:
+            if os.path.lexists(path):
+                raise InstallationError("CONTROL_DIGEST_CONFLICT")
+        elif expected_control_sha256 is not None:
             try:
                 current = artifacts.digest_file(path)
             except FileNotFoundError as exc:
@@ -5180,36 +6497,48 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     != artifacts.digest_file(path)):
                 raise InstallationError("CONTROL_DIGEST_CONFLICT")
         if (authoritative and authoritative.get("restart_policy") is not None
+                and not relocation_intent
+                and not isinstance(intent, restart_blocked.Intent)
                 and isinstance(intent, WriteIntent) and intent.name not in restart.INTENTS
                 and intent.name != upgrade.INTENTS[1]):
             # Existing exact transition plus deterministic revocation in one write.
             value["restart_policy"] = restart.revoked(authoritative, "LEGACY_CONTROL_TRANSITION")
-        authorize_control_write(intent, authoritative, value)
-        if isinstance(intent, WriteIntent) and intent.name in restart.INTENTS:
-            if expected_control_sha256 is None:
-                raise InstallationError("CONTROL_DIGEST_CONFLICT")
-            restart.writer_proof(self, authoritative, value, intent.name)
-        if isinstance(intent, WriteIntent) and intent.name in normal_compat.INTENTS:
-            normal_compat.writer_proof(self, authoritative, value, intent.name)
-        if isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS + upgrade.NORMAL_INTENTS:
-            upgrade.writer_proof(self, authoritative, value, intent.name)
-        if isinstance(intent, WriteIntent) and intent.name in successor.INTENTS:
-            successor.writer_proof(self, authoritative, value, intent.name)
-        if isinstance(intent, WriteIntent) and intent.name in correction.INTENTS:
-            correction.writer_proof(self, authoritative, value, intent.name)
-        if intent in HANDOFF_WRITE_INTENTS:
-            handoff.writer_proof(self, authoritative, value, intent)
-        if intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE:
-            proof = finalization.prove(self, authoritative, expected_control_sha256)
-            if value.get("rollout_completion") != proof:
-                raise InstallationError("ROLLOUT_COMPLETION_PROOF_CHANGED")
-        # VALIDATE -- target-side, after authorization and before the durable commit.
-        if authoritative is not None:
-            validate_control_record_structure(authoritative)
-            if "migration" in authoritative:
-                validate_migration_intent(authoritative, control_root=self.root)
-        validate_control_record_structure(value)
-        if ((value.get("upgrade") or {}).get("version") in (successor.VERSION, correction.VERSION)
+        from . import readiness_validation as _rv
+        with (nullcontext() if relocation_intent or drain_intent
+              else _rv.relocation_validation_scope()):
+            authorize_control_write(intent, authoritative, value)
+            if relocation_intent:
+                root_relocation.writer_proof(self, authoritative, value, intent)
+            if drain_intent:
+                root_relocation.drain_writer_proof(self, authoritative, value, intent)
+            if isinstance(intent, WriteIntent) and intent.name in restart.INTENTS:
+                if expected_control_sha256 is None:
+                    raise InstallationError("CONTROL_DIGEST_CONFLICT")
+                restart.writer_proof(self, authoritative, value, intent.name)
+            if isinstance(intent, WriteIntent) and intent.name in normal_compat.INTENTS:
+                normal_compat.writer_proof(self, authoritative, value, intent.name)
+            if isinstance(intent, WriteIntent) and intent.name in upgrade.INTENTS + upgrade.NORMAL_INTENTS:
+                upgrade.writer_proof(self, authoritative, value, intent.name)
+            if isinstance(intent, WriteIntent) and intent.name in successor.INTENTS:
+                successor.writer_proof(self, authoritative, value, intent.name)
+            if isinstance(intent, WriteIntent) and intent.name in correction.INTENTS:
+                correction.writer_proof(self, authoritative, value, intent.name)
+            if isinstance(intent, restart_blocked.Intent):
+                restart_blocked.writer_proof(self, authoritative, value, intent)
+            if intent in HANDOFF_WRITE_INTENTS:
+                handoff.writer_proof(self, authoritative, value, intent)
+            if intent == WriteIntent.V2_ROLLOUT_SUCCESS_FINALIZE:
+                proof = finalization.prove(self, authoritative, expected_control_sha256)
+                if value.get("rollout_completion") != proof:
+                    raise InstallationError("ROLLOUT_COMPLETION_PROOF_CHANGED")
+            # VALIDATE -- target-side, after authorization and before the durable commit.
+            if authoritative is not None:
+                validate_control_record_structure(authoritative)
+                if "migration" in authoritative:
+                    validate_migration_intent(authoritative, control_root=self.root)
+            validate_control_record_structure(value)
+        if ((value.get("upgrade") or {}).get("version") in (
+                successor.VERSION, correction.VERSION, correction.READ_READY_VERSION, restart_blocked.VERSION)
                 and len(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                    separators=(",", ":")).encode("utf-8")) + 1 > control_record_limit(value)):
             raise InstallationError("SUCCESSOR_RECORD_TOO_LARGE")
@@ -5265,19 +6594,25 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         normal_compat.prepare_owner_control_commit(self, intent, expected_control_sha256, intended)
         if deadline is not None and time.monotonic() >= deadline:
             raise InstallationError("CONTROL_WRITE_DEADLINE_EXCEEDED")
-        atomic_record(path, value, record_root=self.root,
-                      control_write_capability=_CONTROL_RECORD_WRITE_CAPABILITY,
-                      deadline=deadline)
-        written = path.read_bytes()
-        if written != intended or artifacts.digest_bytes(written) != intended_sha:
-            raise InstallationError("CONTROL_RECORD_READBACK_MISMATCH")
-        if deadline is not None and time.monotonic() >= deadline:
-            error = InstallationError(late_effect_code)
-            error.durable_effect = {"control_sha256": intended_sha,
-                                    "pending": value.get("pending"),
-                                    "release_floor": value.get("release_floor")}
-            raise error
-        return written
+        if relocation_intent and intent == root_relocation.Intent.FORWARD_RECOVERY:
+            written = path.read_bytes()
+            if written != intended:
+                raise InstallationError("CONTROL_RECORD_READBACK_MISMATCH")
+            return written
+        with root_relocation.drain_final_guard(self, authoritative, value, intent):
+            atomic_record(path, value, record_root=self.root,
+                          control_write_capability=_CONTROL_RECORD_WRITE_CAPABILITY,
+                          deadline=deadline, expected_absent=absent)
+            written = path.read_bytes()
+            if written != intended or artifacts.digest_bytes(written) != intended_sha:
+                raise InstallationError("CONTROL_RECORD_READBACK_MISMATCH")
+            if deadline is not None and time.monotonic() >= deadline:
+                error = InstallationError(late_effect_code)
+                error.durable_effect = {"control_sha256": intended_sha,
+                                        "pending": value.get("pending"),
+                                        "release_floor": value.get("release_floor")}
+                raise error
+            return written
 
     def save_binding(self, value, *, intent, expected_control_sha256):
         """Compare-and-swap write.  Delegates to `save()` so the control record
@@ -6186,9 +7521,81 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             self._retained_owner(self._runtime_owner, self._controller_identity)
         return observe_controller_child(self, record, launch_readiness=launch_readiness)
 
+    def remote_tunnel_diagnostic(self):
+        """Observe this role for a read-only presentation; it issues no write rights."""
+        try:
+            record = self.read()
+            contract = generations.validate_host_contract(record["guard"]["generation"])
+            if generations.deployment_profile(contract) == generations.LOCAL_CORE:
+                return generations.remote_tunnel_report("NOT_ENABLED", "DEPLOYMENT_LOCAL_CORE")
+            expected = contract["tasks"]["tunnel"]
+            task = self.scheduler.observe(expected["name"])
+            live = bool(task and task.get("identity") == expected["identity"] and
+                        task.get("enabled") is True and task.get("state") == 4 and task.get("instances"))
+            selected = False
+            if live:
+                with artifacts.verification_scope():
+                    self._verify(record["current"])
+                    selected = (record["current"]["artifact"]["manifest_sha256"] == contract["selected_manifest_sha256"]
+                        and all(row["status"] == "MATCH" for row in generations.observe_external_dependencies(
+                            contract["tunnel_dependencies"], dependency_root=contract["tunnel_dependency_root"])))
+            result = _remote_tunnel_observation(self, contract, task, selected, include_poll=True)
+            if self.read() != record:
+                return generations.remote_tunnel_report("UNKNOWN", "TUNNEL_OBSERVATION_CHANGED")
+            return result
+        except Exception:
+            return generations.remote_tunnel_report("UNKNOWN", "TUNNEL_OBSERVATION_UNAVAILABLE")
+
+
     def production_generation_status(self, record=None):
         """Fresh resident and restart-target proof for every production carrier."""
+        with artifacts.verification_scope():
+            return self._production_generation_status(record=record)
+
+    _native_generation = production_generation_status
+    _native_observe_v2 = observe_v2
+
+    def resident_write_generation(self, record, executable):
+        # Custom observation providers may only implement the separate public
+        # checks. Both must pass when there is no joint native observation.
+        if (getattr(self.production_generation_status, "__func__", None)
+                is not getattr(self._native_generation, "__func__", None)):
+            status = self.production_generation_status(record)
+            _require_resident_process_binding(self, record, executable)
+            return status
+        observed_self = False
+        def verify(observation):
+            nonlocal observed_self
+            _check_observed_resident(self, record, executable, observation)
+            observed_self = True
+        with artifacts.verification_scope():
+            result = self._production_generation_status(record, verify_resident=verify)
+        if not observed_self:
+            _require_resident_process_binding(self, record, executable)
+        return result
+
+    def _production_generation_status(self, record=None, *, verify_resident=None):
         record = self.read() if record is None else record
+        marker = (record or {}).get("root_relocation") or {}
+        if (generations.observing_daily_tunnel() and type(self) is Installation
+                and type(self.scheduler) is windows.Scheduler
+                and getattr(self.observe_v2, "__func__", None) is Installation._native_observe_v2
+                and not any(name in vars(self.scheduler) for name in (
+                    "observe", "observe_many", "instances", "task", "_observe_task"))
+                and marker.get("role") == "TARGET" and marker.get("state") == "ACTIVE"
+                and record.get("pending") is None and record.get("guard", {}).get("mode") == "V2_WRITABLE"
+                and (record["guard"].get("generation") or {}).get("contract_version")
+                    == generations.HOST_CONTRACT_VERSION and _daily_reader_slot.acquire(blocking=False)):
+            # Workers obtain read-only host evidence in fresh execution contexts.
+            # The caller retains the only drain, control and business authority.
+            try:
+                return _observe_registered_receipt(self, record, verify_resident)
+            finally:
+                _daily_reader_slot.release()
+        with _receipt_phase("full"):
+            return self._observe_generation(record, verify_resident, None)
+
+    def _observe_generation(self, record, verify_resident, readers, *, capture=None):
         guard = record and record.get("guard")
         contract = guard and guard.get("generation")
         if contract is None:
@@ -6201,39 +7608,78 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             return {"status": "NOT_READY", "reason_code": exc.code,
                     "selected_generation": None, "carriers": {}}
         local_core = generations.deployment_profile(contract) == generations.LOCAL_CORE
-        before_raw = artifacts.digest_file(self.root / RECORD) if local_core else None
+        before_raw = _control_snapshot_digest(self.root) if local_core else None
         def runtime_snapshot():
             return {name: lifecycle_record_digest(self.root / name)
                     for name in (RUNTIME_RECORD_V2, LAUNCH_INTENT)}
         before_runtime = runtime_snapshot() if local_core else None
         generation = contract["generation_id"]
-        application_on_disk = controller_on_disk = False
-        application_root = None
-        try:
-            application = record["current"]
-            controller = guard["controller"]
-            self._verify(application)
-            self._verify(controller)
-            application_root = _roots(application).install_root
-            application_on_disk = (
-                application["artifact"]["manifest_sha256"]
-                == contract["selected_manifest_sha256"])
-            controller_on_disk = (
-                controller["artifact"] == contract["controller_artifact"])
-        except (InstallationError, KeyError, OSError, ValueError, TypeError):
-            pass
+        def observe_artifacts():
+            application_on_disk = controller_on_disk = False
+            application_root = None
+            try:
+                application = record["current"]
+                controller = guard["controller"]
+                self._verify(application)
+                if controller != application:
+                    self._verify(controller)
+                application_root = _roots(application).install_root
+                application_on_disk = (
+                    application["artifact"]["manifest_sha256"]
+                    == contract["selected_manifest_sha256"])
+                controller_on_disk = (
+                    controller["artifact"] == contract["controller_artifact"])
+            except (InstallationError, KeyError, OSError, ValueError, TypeError):
+                pass
+            return application_on_disk, controller_on_disk, application_root
+        if readers is not None:
+            try:
+                opening = _daily_runtime_epoch(self.root, contract)
+            except Exception:
+                # An optional observation cannot pre-empt the serial error policy.
+                return self._observe_generation(record, verify_resident, None)
+            from .bootstrap import _submit_receipt_reader
+            disk_proof = _submit_receipt_reader(readers, "artifacts", observe_artifacts)
+            runtime_proof = _submit_receipt_reader(readers, "gateway", _receipt_gateway_reader(),
+                                                   self.root, record, gateway_phases=_gateway_phases)
+        else:
+            application_on_disk, controller_on_disk, application_root = observe_artifacts()
+            runtime_proof = None
         observations = {}
         observation_errors = []
         def observation_error(role, exc):
             observation_errors.append({"role": role, "exception_type": type(exc).__name__,
                 "code": getattr(exc, "code", None), "hresult": getattr(exc, "hresult", None)})
+        tunnel_task = None
+        scheduled = None
+        batch_error = None
+        observe_many = getattr(self.scheduler, "observe_many", None)
+        if callable(observe_many):
+            names = [value["name"] for value in contract["tasks"].values()]
+            if local_core:
+                names.extend(value["name"] for value in contract["inactive_tasks"].values())
+            names.extend(contract["legacy_tasks"])
+            try:
+                scheduled = observe_many(names)
+            except Exception as exc:
+                batch_error = exc
+
+        def task_observation(name):
+            if batch_error is not None:
+                raise batch_error
+            return self.scheduler.observe(name) if scheduled is None else scheduled[name]
+
+        if readers is not None:
+            application_on_disk, controller_on_disk, application_root = disk_proof.result()
         for role in contract["tasks"]:
             expected = contract["tasks"][role]
             try:
-                task = self.scheduler.observe(expected["name"])
+                task = task_observation(expected["name"])
             except Exception as exc:
                 observation_error(role, exc)
                 task = None
+            if role == "tunnel":
+                tunnel_task = task
             exact = bool(task and task.get("identity") == expected["identity"])
             disk_exact = (application_on_disk and
                           (role != "gateway" or controller_on_disk))
@@ -6254,19 +7700,24 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                 "running": running,
                 "instances": copy.deepcopy((task or {}).get("instances", [])),
             }
-        try:
-            gateway_running = self.observe_v2(record)["status"] == "RUNNING"
-        except Exception as exc:
-            observation_error("gateway_process", exc)
-            gateway_running = False
-        if not gateway_running:
-            observations["gateway"].update(
-                resident_generation=None, running=False)
+        def observe_gateway():
+            try:
+                runtime = (runtime_proof.result() if runtime_proof is not None else self.observe_v2(record))
+                gateway_running = runtime["status"] == "RUNNING"
+            except Exception as exc:
+                observation_error("gateway_process", exc)
+                runtime, gateway_running = {}, False
+            if not gateway_running:
+                observations["gateway"].update(resident_generation=None, running=False)
+            return runtime
+
+        if (verify_resident is None or local_core) and runtime_proof is None:
+            observe_gateway()
         if local_core:
             observations["inactive_tasks"] = {}
             for role, expected in contract["inactive_tasks"].items():
                 try:
-                    task = self.scheduler.observe(expected["name"])
+                    task = task_observation(expected["name"])
                     retired = ((task is None and expected["identity"] is None) or
                         task is not None and task.get("identity") == expected["identity"]
                         and task.get("enabled") is False and task.get("instances") == []
@@ -6276,7 +7727,7 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
                     retired = False
                 observations["inactive_tasks"][role] = {"retired": bool(retired)}
         else:
-            self._observe_tunnel_generation(record, contract, observations, generation)
+            remote = self._observe_tunnel_generation(record, contract, observations, generation, task=tunnel_task)
         for role in contract["tasks"]:
             observations[role].pop("instances", None)
         local_cli = contract["local_cli"]
@@ -6291,44 +7742,116 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
         legacy_disabled = True
         for name, identity in contract["legacy_tasks"].items():
             try:
-                task = self.scheduler.observe(name)
-            except Exception:
+                task = task_observation(name)
+            except Exception as exc:
+                observation_error("legacy:" + name, exc)
                 legacy_disabled = False
                 continue
-            if ((identity is None and task is not None) or identity is not None and (
-                    not task or task.get("identity") != identity
-                    or task.get("enabled") or task.get("instances")
-                    or task.get("state") in (2, 4))):
+            if identity is None:
+                if task is not None:
+                    legacy_disabled = False
+                continue
+            if task is not None:
+                if (task.get("identity") != identity
+                        or task.get("enabled") or task.get("instances")
+                        or task.get("state") in (2, 4)):
+                    legacy_disabled = False
+                continue
+            if name not in RETIRED_ABSENCE_ALLOWED_LEGACY_TASKS:
+                legacy_disabled = False
+                continue
+            observe_retired_absence = getattr(
+                self.scheduler, "observe_retired_absence", None)
+            if not callable(observe_retired_absence):
+                legacy_disabled = False
+                continue
+            try:
+                if observe_retired_absence(name) is not True:
+                    legacy_disabled = False
+            except Exception as exc:
+                observation_error("legacy_absence:" + name, exc)
                 legacy_disabled = False
         observations["legacy_lifecycle_disabled"] = legacy_disabled
         if local_core:
+            last_runtime = {}
             try:
                 last_runtime = self.observe_v2(record)
                 observations["snapshot_consistent"] = (
-                    before_raw == artifacts.digest_file(self.root / RECORD)
+                    before_raw == _control_snapshot_digest(self.root)
                     and before_runtime == runtime_snapshot()
                     and self.read() == record
                     and last_runtime.get("status") == "RUNNING")
             except Exception as exc:
                 observation_error("snapshot", exc)
                 observations["snapshot_consistent"] = False
-        return {**generations.evaluate_convergence(contract, observations),
-                "observation_errors": observation_errors}
+        if runtime_proof is not None:
+            observed = observe_gateway()
+            try:
+                controller_task = record["guard"]["controller"].get("task_name")
+                if scheduled is not None:
+                    closing = observe_many(names)
+                    if closing != scheduled:
+                        raise InstallationError("PRODUCTION_TASK_OBSERVATION_CHANGED")
+                    closing_census = {}
+                    if not _daily_tunnel_inventory_matches(contract, remote, closing_census.update):
+                        if closing_census:
+                            remote = {**generations.remote_tunnel_report("UNKNOWN", "PRODUCTION_TUNNEL_OBSERVATION_CHANGED"),
+                                      "process_inventory": closing_census}
+                        raise InstallationError("PRODUCTION_TUNNEL_OBSERVATION_CHANGED")
+                    closing_task = closing.get(controller_task)
+                else:
+                    closing_task = self.scheduler.observe(controller_task)
+                if not _daily_gateway_still_selected(self, record, observed, closing_task):
+                    observations["gateway"].update(resident_generation=None, running=False)
+            except Exception as exc:
+                observation_error("gateway_closing", exc)
+                observations["gateway"].update(resident_generation=None, running=False)
+            if verify_resident is not None:
+                verify_resident(copy.deepcopy(observed) if capture is not None else observed)
+            try:
+                if opening != _daily_runtime_epoch(self.root, contract):
+                    raise InstallationError("PRODUCTION_CONTROL_CHANGED")
+            except Exception as exc:
+                observation_error("snapshot", exc)
+                observations["gateway"].update(resident_generation=None, running=False)
+        elif verify_resident is not None:
+            verify_resident(last_runtime if local_core else observe_gateway())
+        result = {**generations.evaluate_convergence(contract, observations),
+                  "observation_errors": observation_errors}
+        if local_core:
+            result["remote_tunnel"] = generations.remote_tunnel_report("NOT_ENABLED", "DEPLOYMENT_LOCAL_CORE")
+        elif remote is not None:
+            result["remote_tunnel"] = remote
+        if (capture is not None and readers is not None and runtime_proof is not None and not local_core
+                and result["status"] == "CONVERGED" and not observation_errors
+                and remote is not None and remote["state"] == "SELECTED_RUNTIME"
+                and scheduled is not None and record["current"] == guard["controller"]
+                and windows.path_key(contract["tunnel_restart"]["selected_runtime_root"])
+                    == windows.path_key(_roots(record["current"]).install_root)):
+            capture({"root": self.root, "record": copy.deepcopy(record), "epoch": opening,
+                     "tasks": copy.deepcopy(scheduled), "runtime": copy.deepcopy(observed),
+                     "carriers": copy.deepcopy(observations)})
+        return result
 
-    def _observe_tunnel_generation(self, record, contract, observations, generation):
-        observations["tunnel"]["external_dependencies"] = \
-            generations.observe_external_dependencies(
-                contract["tunnel_dependencies"],
-                dependency_root=contract["tunnel_dependency_root"])
-        tunnel_running = observations["tunnel"]["running"] and \
-            tunnel_runtime_attestation_matches(
-                contract["tunnel_restart"],
-                observations["tunnel"].pop("instances"),
-                manifest_sha256=contract["selected_manifest_sha256"],
+    def _observe_tunnel_generation(self, record, contract, observations, generation, *, task=None):
+        tunnel = observations["tunnel"]
+        expected = contract["tunnel_dependencies"]
+        dependencies = generations.observe_external_dependencies(
+            expected, dependency_root=contract["tunnel_dependency_root"])
+        tunnel["external_dependencies"] = dependencies
+        instances = tunnel.pop("instances")
+        remote = None
+        if callable(getattr(self.scheduler, "tunnel_inventory", None)) or generations.observing_daily_tunnel():
+            configured = tunnel["running"] and dependencies == [{**item, "status": "MATCH"} for item in expected]
+            remote = _remote_tunnel_observation(self, contract, task, configured,
+                include_poll=generations.wants_poll_diagnostics())
+            running = remote["state"] == "SELECTED_RUNTIME"
+        else:
+            running = tunnel["running"] and tunnel_runtime_attestation_matches(
+                contract["tunnel_restart"], instances, manifest_sha256=contract["selected_manifest_sha256"],
                 runtime_root=_roots(record["current"]).install_root)
-        observations["tunnel"].update(
-            running=tunnel_running,
-            resident_generation=generation if tunnel_running else None)
+        tunnel.update(running=running, resident_generation=generation if running else None)
+        return remote
 
     def _quiesce_successor_carriers(self, record):
         contract = record["guard"].get("generation")
@@ -6979,13 +8502,24 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             observed = self.observe(record["current"])
             if observed["status"] not in ("RUNNING", "INSTALLED_STOPPED"):
                 raise InstallationError("OWNERSHIP_CONFLICT")
-            record["pending"] = {"id": uuid.uuid4().hex, "kind": kind,
+            retirement = {key: observed[key] for key in ("process", "incarnation") if key in observed}
+            from . import root_relocation
+            drain = root_relocation.drain_request_marker(self, record, retirement)
+            if drain is not None and kind != "stop":
+                raise InstallationError("ROOT_RELOCATION_DRAIN_ACTION_INVALID")
+            record["pending"] = {"id": drain["operation_id"] if drain is not None else uuid.uuid4().hex, "kind": kind,
                 "before": record["current"], "target": record["current"], "stage": "intent",
-                "retirement": {key: observed[key] for key in ("process", "incarnation") if key in observed}}
+                "retirement": retirement}
             if record["version"] == VERSION_V2:
                 record["guard"]["mode"] = "WRITE_BLOCKED"
                 record["guard"]["revision"] += 1
-            self.save(record, intent=WriteIntent.V2_TRANSFER_REQUEST)
+            if drain is not None:
+                record[root_relocation.DRAIN_KEY] = drain
+            self.save(record,
+                intent=(root_relocation.DrainIntent.REQUEST if drain is not None
+                    else WriteIntent.V2_TRANSFER_REQUEST),
+                **({"expected_control_sha256": drain["source_control_sha256"]}
+                    if drain is not None else {}))
         return self.resume(expected_operation_id=record["pending"]["id"])
 
     def _prove_setup_lifecycle_write(self, before, after, intent):
@@ -7034,8 +8568,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             raise InstallationError("CONTROL_RECORD_WRITE_WITHOUT_LOCK")
         finalization.require_lease(self)
         with _open_record_for_read(self.root / RECORD) as handle:
-            raw = handle.read(MAX_CONTROL_RECORD_BYTES + 1)
-        if len(raw) > MAX_CONTROL_RECORD_BYTES:
+            raw = handle.read(_MAX_SETUP_SOURCE_RAW_BYTES + 1)
+        if len(raw) > _MAX_SETUP_SOURCE_RAW_BYTES:
             raise InstallationError("CONTROL_RECORD_TOO_LARGE")
         source = json.loads(raw)
         validate_setup_write_authority(source)
@@ -7311,6 +8845,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             preparing(mutated=True)
             return result
         initial = require_v1_or_v2_control(self.read())
+        from . import root_relocation
+        root_relocation.drain_resume_gate(self, initial, expected_operation_id)
         if expected_operation_id is not None and (
                 not initial or not initial.get("pending")
                 or initial["pending"]["id"] != expected_operation_id):
@@ -7435,6 +8971,8 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
     def _resume_v2(self, *, timeout, expected_operation_id):
         with self.locked():
             record = require_no_migration_intent(self.read())
+            from . import root_relocation
+            root_relocation.drain_resume_gate(self, record, expected_operation_id)
             pending = record["pending"]
             # Recheck under the writer lock, including direct internal calls.
             # A missing proof must not dispatch through this older controller
@@ -7490,8 +9028,13 @@ print(json.dumps({'module':str(pathlib.Path(module.__file__).resolve()),'candida
             if pending["kind"] == "uninstall":
                 # V2 control/guard must survive; removing its authority is a separate operation.
                 raise InstallationError("V2_CONTROL_UNINSTALL_NOT_AUTHORIZED")
-            fresh["pending"] = None
-            self.save(fresh, intent=WriteIntent.V2_TRANSFER_STOP)
+            from . import root_relocation
+            if root_relocation.DRAIN_KEY in fresh:
+                marker = dict(fresh[root_relocation.DRAIN_KEY], stage="STOPPED")
+                root_relocation._drain_commit(self, fresh, marker, root_relocation.DrainIntent.STOPPED)
+            else:
+                fresh["pending"] = None
+                self.save(fresh, intent=WriteIntent.V2_TRANSFER_STOP)
             return {"status": "INSTALLED_STOPPED"}
 
     def _reconcile_pending_security(self, record):
@@ -7618,16 +9161,50 @@ def child_launch_spec(selection, control_root, incarnation):
     return _child_launch_spec(selection, control_root, incarnation, CHILD_ENTRY)
 
 
+@lru_cache(maxsize=2)
+def _parse_child_entry(raw, parse):
+    """Extract an immutable template from exact source bytes already read by the verifier."""
+    try:
+        tree = parse(raw)
+    except (SyntaxError, UnicodeError, ValueError, RecursionError) as exc:
+        raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN") from exc
+    definitions = [node for node in tree.body if isinstance(node, ast.Assign)
+        and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "CHILD_ENTRY"]
+    bindings = [node for node in ast.walk(tree) if
+        isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+        and node.id == "CHILD_ENTRY" or
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and node.name == "CHILD_ENTRY" or
+        isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) == "CHILD_ENTRY"]
+    if (len(definitions) != 1 or len(bindings) != 1
+            or not isinstance(definitions[0].value, ast.Constant)
+            or not isinstance(definitions[0].value.value, str)):
+        raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN")
+    entry = definitions[0].value.value
+    try:
+        size = len(entry.encode("utf-8"))
+    except UnicodeError as exc:
+        raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN") from exc
+    if not 0 < size <= 16 * 1024:
+        raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN")
+    return entry
+
+
 def _controller_child_entry(controller):
     """Read fixed template DATA from the proven producer, never execute its code."""
+    mark = _gateway_phases.get()
+    mark("launch_template")
     validate_selection(controller)
     root = _roots(controller).install_root
     member = "console/console_runtime/installation.py"
     source = root / member
+    mark("controller_directory")
     with windows.path_guard(root):
         manifest = artifacts.verify_directory(root,
             manifest_sha256=controller["artifact"]["manifest_sha256"],
             require_application_identity=True)
+        mark("launch_template")
         rows = [row for row in manifest["files"] if row["path"] == member]
         if (len(rows) != 1 or member not in manifest["application_paths"]
                 or not 0 < rows[0]["size"] <= 2 * 1024 * 1024):
@@ -7637,30 +9214,7 @@ def _controller_child_entry(controller):
             raw = source.read_bytes()
             if len(raw) != rows[0]["size"] or artifacts.digest_bytes(raw) != rows[0]["sha256"]:
                 raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_CHANGED")
-            try:
-                tree = ast.parse(raw)
-            except (SyntaxError, UnicodeError, ValueError, RecursionError) as exc:
-                raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN") from exc
-            definitions = [node for node in tree.body if isinstance(node, ast.Assign)
-                and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == "CHILD_ENTRY"]
-            bindings = [node for node in ast.walk(tree) if
-                isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
-                and node.id == "CHILD_ENTRY" or
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-                and node.name == "CHILD_ENTRY" or
-                isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) == "CHILD_ENTRY"]
-            if (len(definitions) != 1 or len(bindings) != 1
-                    or not isinstance(definitions[0].value, ast.Constant)
-                    or not isinstance(definitions[0].value.value, str)):
-                raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN")
-            entry = definitions[0].value.value
-            try:
-                size = len(entry.encode("utf-8"))
-            except UnicodeError as exc:
-                raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN") from exc
-            if not 0 < size <= 16 * 1024:
-                raise InstallationError("LAUNCH_PRODUCER_TEMPLATE_UNPROVEN")
+            entry = _parse_child_entry(raw, ast.parse)
             if (artifacts.digest_file(source) != rows[0]["sha256"]
                     or artifacts.digest_file(root / "runtime-manifest.json")
                     != controller["artifact"]["manifest_sha256"]):
@@ -7684,7 +9238,7 @@ def _argv_matches(actual, expected):
                 and actual[1:] == expected[1:])
 
 
-def launch_matches(intent, runtime, record, root):
+def _launch_metadata_matches(intent, runtime, record):
     required = {"operation_id", "selection_id", "application_artifact", "launch_incarnation",
                 "expected_child_spec", "controller_identity", "control_revision", "status"}
     return bool(isinstance(intent, dict) and set(intent) == required
@@ -7696,8 +9250,12 @@ def launch_matches(intent, runtime, record, root):
         and intent["controller_identity"] == runtime.get("controller")
         and intent["control_revision"] == runtime.get("launch_control_revision")
         and (intent["status"] == "LAUNCH_COMPLETE" or
-             record["pending"] is not None and record["pending"]["id"] == intent["operation_id"])
-        and intent["expected_child_spec"] == _observed_child_launch_spec(record, root, runtime["incarnation"]))
+             record["pending"] is not None and record["pending"]["id"] == intent["operation_id"]))
+
+
+def launch_matches(intent, runtime, record, root):
+    return (_launch_metadata_matches(intent, runtime, record) and
+            intent["expected_child_spec"] == _observed_child_launch_spec(record, root, runtime["incarnation"]))
 
 
 def launch_checkpoint(stage):
@@ -7705,21 +9263,31 @@ def launch_checkpoint(stage):
 
 
 def observe_controller_child(manager, record, *, launch_readiness=False):
+    with artifacts.verification_scope():
+        return _observe_controller_child(manager, record, launch_readiness=launch_readiness)
+
+
+def _observe_controller_child(manager, record, *, launch_readiness=False):
+    mark = _gateway_phases.get()
+    mark("control_open")
     validate_guard(record)
     blocked = {"status": "OWNERSHIP_CONFLICT", "reason": "UNKNOWN_RESIDUE"}
-    before_control = artifacts.digest_file(manager.root / RECORD)
+    before_control = _control_snapshot_digest(manager.root)
     if manager.read() != record:
         return blocked
     controller = record["guard"]["controller"]
     application = record["current"]
+    mark("task_query")
     task = manager.scheduler.observe(controller["task_name"])
     if not task or task["identity"] != controller["task_identity"]:
         return {"status": "OWNERSHIP_CONFLICT", "reason": "TASK_IDENTITY"}
+    mark("listener_query")
     listeners = windows.listener_pids(application["port"])
+    mark("lifecycle_read")
     runtime = read_lifecycle_record(manager.root / RUNTIME_RECORD_V2)
     intent = read_lifecycle_record(manager.root / LAUNCH_INTENT)
     if intent is not None:
-        if runtime is None or not launch_matches(intent, runtime, record, manager.root):
+        if runtime is None or not _launch_metadata_matches(intent, runtime, record):
             return blocked
         if intent["status"] != "LAUNCH_COMPLETE" and not launch_readiness:
             return blocked
@@ -7740,7 +9308,16 @@ def observe_controller_child(manager, record, *, launch_readiness=False):
         return blocked
     validate_process(runtime["controller"])
     validate_process(runtime["application"])
+
+    def stopped_child():
+        # A stopped result also needs its persisted launch template. Blocked
+        # observations issue no proof and do not need to parse a template.
+        if listeners or not launch_matches(intent, runtime, record, manager.root):
+            return blocked
+        return {"status": "INSTALLED_STOPPED", "task": task}
+
     try:
+        mark("process_identity")
         with windows.ProcessHandle(runtime["controller"]["pid"]) as owner:
             if owner.exited() or owner.identity() != runtime["controller"]:
                 return blocked
@@ -7757,27 +9334,35 @@ def observe_controller_child(manager, record, *, launch_readiness=False):
             try:
                 with windows.ProcessHandle(runtime["application"]["pid"]) as child:
                     if child.exited():
-                        return blocked if listeners else {"status": "INSTALLED_STOPPED", "task": task}
+                        return stopped_child()
                     details = windows.process_details(child.pid)
+                    mark("launch_template")
                     child_spec = _observed_child_launch_spec(record, manager.root, runtime["incarnation"])
-                    if (child.identity() != runtime["application"] or child.sid != owner.sid
+                    mark("process_identity")
+                    # Compare the persisted intent and the live child's argv to
+                    # the exact same freshly authenticated template.
+                    if (intent["expected_child_spec"] != child_spec
+                            or child.identity() != runtime["application"] or child.sid != owner.sid
                             or windows.path_key(child.identity()["executable"]) != windows.path_key(child_spec[0])
                             or details["parent_pid"] != owner.pid
                             or not _argv_matches(details["argv"], child_spec)
                             or listeners != [child.pid]):
                         return blocked
+                    mark("lifecycle_read")
                     legacy = read_lifecycle_record(manager.root / RUNTIME_RECORD)
                     expected = {"version": VERSION, "selection_id": runtime["selection_id"],
                                 "incarnation": runtime["incarnation"], "process": child.identity()}
                     if legacy != expected:
                         return blocked
-                    if (artifacts.digest_file(manager.root / RECORD) != before_control
+                    mark("control_close")
+                    if (_control_snapshot_digest(manager.root) != before_control
                             or manager.read() != record):
                         return blocked
+                    mark("process_identity")
                     return {"status": "RUNNING", "controller": owner.identity(),
                             "process": child.identity(), "incarnation": runtime["incarnation"], "task": task}
             except windows.ProcessNotRunning:
-                return blocked if listeners else {"status": "INSTALLED_STOPPED", "task": task}
+                return stopped_child()
     except windows.ProcessNotRunning:
         # Parent PID after controller death never establishes a new owner.
         return blocked
@@ -7976,7 +9561,28 @@ def run_controller(manager, record):
                 atomic_record(manager.root / LAUNCH_INTENT, intent)
                 if completion_intent is not None:
                     manager.save(record, intent=completion_intent)
+            native_poll_read = (
+                type(manager) is Installation
+                and getattr(manager.read, "__func__", None) is Installation.read
+            )
+            record_path = manager.root / RECORD
+            last_poll_sig = None
+            last_full_poll_at = 0.0
             while not child.observer.exited(100):
+                if (native_poll_read and last_poll_sig is not None
+                        and (time.monotonic() - last_full_poll_at) < 10.0):
+                    try:
+                        raw_poll = record_path.read_bytes()
+                        if (len(raw_poll), hashlib.sha256(raw_poll).digest()) == last_poll_sig:
+                            continue
+                    except OSError:
+                        pass
+                pre_poll = None
+                if native_poll_read:
+                    try:
+                        pre_poll = record_path.read_bytes()
+                    except OSError:
+                        pre_poll = None
                 fresh = manager.read()
                 pending = fresh["pending"]
                 if (pending is None and fresh.get("restart_policy") is not None
@@ -7986,6 +9592,16 @@ def run_controller(manager, record):
                         "waiting_g3", "first_write_admission_open", "first_write_attempt_bound",
                         "first_write_resolved", "legacy_ready")):
                     break
+                if native_poll_read and pre_poll is not None:
+                    try:
+                        post_poll = record_path.read_bytes()
+                        if post_poll == pre_poll:
+                            last_poll_sig = (len(post_poll), hashlib.sha256(post_poll).digest())
+                            last_full_poll_at = time.monotonic()
+                        else:
+                            last_poll_sig = None
+                    except OSError:
+                        last_poll_sig = None
             else:
                 fresh = manager.read()
                 if fresh.get("restart_policy") is not None and fresh["pending"] is None:
@@ -8122,7 +9738,9 @@ def run_controller(manager, record):
 
 
 def run_selected(control_root, selection_id):
-    startup_deadline = time.monotonic() + 30
+    startup_deadline = time.monotonic() + bounded_timeout(
+        "EMH_STARTUP_DEADLINE_SECONDS", 60.0, minimum=30.0, maximum=180.0
+    )
     def starting():
         if time.monotonic() >= startup_deadline:
             raise InstallationError("STARTUP_DEADLINE_EXCEEDED")
@@ -8209,6 +9827,139 @@ def run_selected(control_root, selection_id):
             lock.release()
 
 
+def doctor_report(control_root=None, *, include_canonical=True, scheduler=None):
+    """Read-only, secret-free operational summary and recommended next action."""
+    resolved_root = Path(control_root) if control_root is not None else Path(
+        _explicit_control_root() or default_control_root())
+    manager = Installation(resolved_root, scheduler=scheduler)
+    with windows.path_guard(resolved_root):
+        record = manager.read()
+    if not record:
+        return {
+            "schema_version": "EMH_DOCTOR_REPORT_V1",
+            "status": "NOT_INSTALLED",
+            "overall_status": "ATTENTION_REQUIRED",
+            "recommended_next_action": "RUN_INSTALLATION_SETUP",
+            "control_root": str(resolved_root),
+            "control": None,
+            "generation": None,
+            "restart_policy": None,
+            "canonical": {"checked": False, "reachable": False},
+        }
+    guard = record.get("guard") or {}
+    current = record.get("current") or {}
+    pending = record.get("pending")
+    upg = record.get("upgrade") or {}
+    rp = record.get("restart_policy")
+    reloc = record.get("root_relocation")
+    with generations.remote_poll_diagnostics():
+        gen_status = manager.production_generation_status(record)
+    canonical_info = {"checked": False, "reachable": False}
+    if include_canonical and current.get("roots"):
+        canonical_info["checked"] = True
+        canonical_dir = _roots(current).data_root / "canonical-main"
+        try:
+            from ingestion.projection_restore import restore_mode
+            from .canonical import CanonicalSession
+            with restore_mode(True), CanonicalSession(str(canonical_dir)) as sess:
+                sess.require_current_projection()
+                latest_cp = sess.engine.checkpoints.latest
+                canonical_info.update(
+                    reachable=True,
+                    canonical_revision=sess.canonical_revision(),
+                    checkpoint_id=(latest_cp["checkpoint_id"] if latest_cp else None),
+                    entity_count=sess.engine.state.entity_count(),
+                    projection_current=True,
+                )
+        except Exception as exc:
+            canonical_info.update(
+                reachable=False,
+                error_type=type(exc).__name__,
+                error_code=getattr(exc, "code", None),
+            )
+    rp_summary = {
+        "enrolled": rp is not None,
+        "enabled": bool(rp.get("enabled")) if rp else False,
+        "epoch": rp.get("epoch") if rp else None,
+        "used_attempts": rp.get("used_attempts") if rp else None,
+        "max_attempts": rp.get("max_attempts") if rp else None,
+        "attempt_stage": ((rp.get("attempt") or {}).get("stage") if rp else None),
+        "revocation_reason": rp.get("revocation_reason") if rp else None,
+    }
+    mode = guard.get("mode")
+    upg_stage = upg.get("stage") if upg else None
+    converged = gen_status.get("status") == "CONVERGED"
+    rp_blocked = bool(
+        rp and (
+            (not rp.get("enabled") and rp.get("revocation_reason") in ("OWNER_REVOKED", "STOP"))
+            or (rp.get("enabled") and rp.get("used_attempts", 0) >= rp.get("max_attempts", 0)
+                and (rp.get("attempt") or {}).get("stage") == "FAILED")
+        )
+    )
+    if mode == "WRITE_BLOCKED" and rp_blocked and pending is None:
+        overall, next_action = "BLOCKED", "RUN_UPGRADE_RESTART_BLOCKED_PLAN"
+    elif pending is not None and pending.get("kind") == "upgrade":
+        if upg_stage in ("TARGET_BOUND", "TASKS_READY", "READ_READY", "INTERRUPTED"):
+            overall, next_action = "ATTENTION_REQUIRED", "RUN_UPGRADE_RESUME"
+        elif upg_stage == "ADMISSION_OPEN":
+            overall, next_action = "ATTENTION_REQUIRED", "SUBMIT_FIRST_BOUND_RECEIPT"
+        elif upg_stage == "ATTEMPT_BOUND":
+            overall, next_action = "ATTENTION_REQUIRED", "RUN_UPGRADE_FINALIZE"
+        else:
+            overall, next_action = "ATTENTION_REQUIRED", "INSPECT_UPGRADE_STATUS"
+    elif not converged:
+        overall, next_action = "ATTENTION_REQUIRED", "INSPECT_CARRIER_CONVERGENCE"
+    elif mode != "V2_WRITABLE":
+        overall, next_action = "BLOCKED", "INSPECT_WRITE_MODE"
+    elif include_canonical and not canonical_info.get("reachable"):
+        overall, next_action = "BLOCKED", "INSPECT_CANONICAL_PROJECTION"
+    elif not rp_summary["enrolled"]:
+        overall, next_action = "ATTENTION_REQUIRED", "RUN_RESTART_POLICY_ENROL"
+    elif not rp_summary["enabled"]:
+        overall, next_action = "ATTENTION_REQUIRED", "INSPECT_RESTART_POLICY"
+    else:
+        overall, next_action = "HEALTHY", "NONE"
+    carriers_summary = {}
+    for name, info in (gen_status.get("carriers") or {}).items():
+        if isinstance(info, dict):
+            carriers_summary[name] = {
+                k: info[k] for k in ("status", "running", "enabled", "resident_generation", "restart_generation")
+                if k in info
+            }
+    return {
+        "schema_version": "EMH_DOCTOR_REPORT_V1",
+        "status": overall,
+        "overall_status": overall,
+        "recommended_next_action": next_action,
+        "control_root": str(resolved_root),
+        "control": {
+            "version": record.get("version"),
+            "revision": guard.get("revision"),
+            "release_order": current.get("release_order"),
+            "release_floor": record.get("release_floor"),
+            "selection_id": current.get("selection_id"),
+            "write_mode": mode,
+            "pending": ({"id": pending.get("id"), "kind": pending.get("kind"), "stage": pending.get("stage")}
+                        if isinstance(pending, dict) else None),
+            "upgrade_stage": upg_stage,
+            "relocation": ({"active": reloc.get("state") == "ACTIVE", "role": reloc.get("role"),
+                            "state": reloc.get("state"), "operation_id": reloc.get("operation_id")}
+                           if isinstance(reloc, dict) else None),
+        },
+        "generation": {
+            "status": gen_status.get("status"),
+            "generation_id": (guard.get("generation") or {}).get("generation_id"),
+            "reason_code": gen_status.get("reason_code"),
+            "carriers": carriers_summary,
+            "remote_tunnel": gen_status.get("remote_tunnel") or generations.remote_tunnel_report(
+                "UNKNOWN", "TUNNEL_OBSERVATION_UNAVAILABLE"),
+            "observation_errors": gen_status.get("observation_errors", []),
+        },
+        "restart_policy": rp_summary,
+        "canonical": canonical_info,
+    }
+
+
 def _record_run_failure(args, exc, result):
     from .native_startup_diagnostics import record
     record(args, exc, result)
@@ -8222,13 +9973,24 @@ def main(argv=None):
         "launch-rollout-handoff-preflight", "no-effect-rollout-handoff-preflight",
         "launch-selected-artifact-recovery", "recovery-plan", "recovery-approve",
         "recovery-execute", "recovery-resume", "recovery-status",
-        "initialize-setup-writes", "promote-setup-writes", "prepare-setup-full",
+        "initialize-setup-writes", "initialize-console-credential",
+        "promote-setup-writes", "prepare-setup-full",
         "advance-setup-full", "setup-full-status",
         "upgrade-plan", "upgrade-preflight", "upgrade-apply", "upgrade-resume", "upgrade-status", "upgrade-finalize", "upgrade-verify",
         "upgrade-successor-plan", "upgrade-successor-preflight", "upgrade-successor-apply", "upgrade-successor-resume", "upgrade-successor-status",
         "upgrade-unbound-plan", "upgrade-unbound-preflight", "upgrade-unbound-apply", "upgrade-unbound-resume", "upgrade-unbound-status",
+        "upgrade-read-ready-plan", "upgrade-read-ready-preflight", "upgrade-read-ready-apply", "upgrade-read-ready-resume", "upgrade-read-ready-status",
+        "upgrade-restart-blocked-plan", "upgrade-restart-blocked-preflight", "upgrade-restart-blocked-apply", "upgrade-restart-blocked-resume", "upgrade-restart-blocked-status",
         "owner-policy-init", "owner-task-approve", "owner-task-continue", "owner-task-inspect", "owner-task-revoke", "owner-task-forward",
-        "restart-policy-status", "restart-policy-enrol", "restart-policy-revoke"))
+        "restart-policy-status", "restart-policy-enrol", "restart-policy-revoke",
+        "artifact-gc",
+        "doctor"))
+    parser.add_argument("--skip-canonical", action="store_true",
+                        help="Skip read-only CanonicalSession verification in doctor")
+    parser.add_argument("--execute", action="store_true",
+                        help="Execute destructive cleanup for artifact-gc (default is dry-run)")
+    parser.add_argument("--keep-extra", type=int, default=0,
+                        help="Keep N newest unreferenced artifacts in artifact-gc")
     parser.add_argument("--project-id")
     parser.add_argument("--host-contract", help="Existing FULL host contract JSON; live proof still required")
     parser.add_argument("--setup-tunnel-plan", help="Public tunnel references and dependency identities; no secret values")
@@ -8268,6 +10030,20 @@ def main(argv=None):
     parser.add_argument("--allow-no-effect-forward", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.action == "doctor":
+            result = doctor_report(
+                control_root=args.control_root,
+                include_canonical=not args.skip_canonical,
+            )
+            print(json.dumps(result, ensure_ascii=True))
+            return 0 if result["overall_status"] == "HEALTHY" else 2
+        if args.action == "artifact-gc":
+            result = Installation(args.control_root, scheduler=object()).prune_unreferenced_artifacts(
+                execute=bool(args.execute),
+                keep_latest_extra=int(args.keep_extra),
+            )
+            print(json.dumps(result, ensure_ascii=True))
+            return 0
         if args.action.startswith("owner-"):
             from . import normal_owner_authority as personal
             if args.action != "owner-policy-init" and args.owner_mode is not None:
@@ -8289,6 +10065,16 @@ def main(argv=None):
             result = installation.initialize_setup_writes(project_id=args.project_id,
                 operation_id=args.operation_id, expected_control_sha256=args.expected_control_sha256)
             print(json.dumps(result, ensure_ascii=False))
+            return 0
+        if args.action == "initialize-console-credential":
+            from . import console_credential_authority as console_cred
+            if not args.execution_card:
+                raise InstallationError("CONSOLE_FIRST_ENABLE_CARD_REQUIRED")
+            if not args.card_sha256:
+                return console_cred.launch(installation, args.execution_card)
+            result = console_cred.child_action(
+                installation, args.execution_card, args.card_sha256)
+            print(json.dumps(result, ensure_ascii=True))
             return 0
         if args.action == "promote-setup-writes":
             result = installation.promote_setup_writes(

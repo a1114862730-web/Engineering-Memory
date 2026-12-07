@@ -4,6 +4,8 @@ import hashlib
 from contextlib import asynccontextmanager
 from datetime import timedelta
 import json
+import logging
+import os
 from pathlib import Path
 import sys
 import time
@@ -39,6 +41,9 @@ _KNOWN_AUTH_FAILURES = frozenset({
     "ACTOR_CREDENTIAL_INVALID", "ACTOR_DISABLED",
     "ACTOR_CREDENTIAL_REQUIRED",
 })
+
+
+_DELIVERY_LOG = logging.getLogger("emh.connector.receipt_delivery")
 
 
 class LocalConnectorError(RuntimeError):
@@ -202,15 +207,32 @@ class GatewayProxy:
         return result
 
     async def call_tool(self, name, arguments):
+        is_submit = (name == "emh_submit_engineering_receipt" and isinstance(arguments, dict)
+                     and arguments.get("status_only") is not True)
+        timed = is_submit and os.environ.get("EMH_PIPELINE_TELEMETRY") == "1"
+        if timed:
+            started = time.perf_counter()
         result = await self._call_once(name, arguments)
+        if not is_submit:
+            return result
+        if timed:
+            first_ms = round((time.perf_counter() - started) * 1000)
         body = _semantic_body(result)
-        if (name != "emh_submit_engineering_receipt" or not isinstance(arguments, dict)
-                or arguments.get("status_only") is True
-                or not isinstance(body, dict) or body.get("result_state") != "UNKNOWN"):
-            return result
-        source = arguments.get("receipt")
+        state = body.get("result_state") if isinstance(body, dict) else None
+        if state == "UNKNOWN":
+            result, confirmed = await self._confirm_receipt(name, arguments.get("receipt"), result)
+            route = "STATUS_CONFIRMED" if confirmed else "UNRESOLVED"
+        else:
+            route = "NOT_SENT" if state == "NOT_SENT" else "DIRECT"
+        if timed:
+            total_ms = round((time.perf_counter() - started) * 1000)
+            _DELIVERY_LOG.info("EMH_RECEIPT_DELIVERY route=%s submit_ms=%d confirmation_ms=%d elapsed_ms=%d",
+                               route, first_ms, total_ms - first_ms if state == "UNKNOWN" else 0, total_ms)
+        return result
+
+    async def _confirm_receipt(self, name, source, result):
         if not isinstance(source, dict) or not (source.get("receipt_version") == "EMH_ENGINEERING_FACT_RECEIPT_V1" or source.get("submission_key")):
-            return result
+            return result, False
         # Never send a status flag to an old server: older input parsers might
         # ignore unknown fields and accidentally execute a second submission.
         deadline = time.monotonic() + self.confirmation_seconds
@@ -224,9 +246,9 @@ class GatewayProxy:
                              and capability.get("read_only") is True
                              and capability.get("resubmit") is False)
             if negotiation.cancel_called or not supported:
-                return result
+                return result, False
         except LocalConnectorError:
-            return result
+            return result, False
         last = result
         confirmation_status = "DEADLINE_REACHED"
         while time.monotonic() < deadline:
@@ -244,7 +266,7 @@ class GatewayProxy:
             original = confirmation["result"]
             if confirmation.get("query_status") == "RESOLVED":
                 return CallToolResult(content=[TextContent(type="text", text=json.dumps(original, ensure_ascii=False))],
-                                      structuredContent=original, isError=False)
+                                      structuredContent=original, isError=False), True
             state = original.get("result_state")
             if state in ("PROCESSING", "CONFIRMING", "UNRESOLVED"):
                 last = _error_result(original)
@@ -258,7 +280,7 @@ class GatewayProxy:
                              "request_digest": hashlib.sha256(json.dumps(
                                  source, sort_keys=True, ensure_ascii=False,
                                  separators=(",", ":")).encode("utf8")).hexdigest()},
-        })
+        }), False
 
 
 def build_proxy_server(proxy, *, initialized_event=None):
@@ -362,6 +384,10 @@ async def _serve(profile_id):
 
 
 def main(argv=None):
+    if os.environ.get("EMH_PIPELINE_TELEMETRY") == "1":
+        _DELIVERY_LOG.setLevel(logging.INFO)
+        if not _DELIVERY_LOG.hasHandlers():
+            _DELIVERY_LOG.addHandler(logging.StreamHandler(sys.stderr))
     parser = argparse.ArgumentParser(prog="emh-stdio-connector")
     parser.add_argument("--profile-id", required=True)
     args = parser.parse_args(argv)

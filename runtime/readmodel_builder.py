@@ -369,10 +369,97 @@ def _parse_date(value):
             return None
 
 
+_PERSISTENT_SCAN_CACHE = {}
+_PERSISTENT_SCAN_RULES = None
+_PERSISTENT_SCAN_CACHE_MAX = 262144
+_DEFAULT_SCAN_RULES = (tuple(HIGH_RISK_SECRET_PATTERNS), tuple(KEYWORD_ONLY_PATTERNS))
+# Exact necessary-condition prefilter for the default 19 HIGH_RISK_SECRET_PATTERNS.
+# Every default pattern requires at least one of these literal/character triggers;
+# if none is present, running the 19 individual regexes is mathematically guaranteed
+# to yield zero hits. Bypassed automatically if rule lists are modified at runtime.
+_HIGH_RISK_PREFILTER = re.compile(
+    r"[:=\\]"
+    r"|(?i:(?:sk|pk|ghp|gho|ghu|github_pat|xox[baprs]|glpat)-)"
+    r"|(?:github_pat|ghp|sk_live|npm)_"
+    r"|AKIA|AIza|eyJ|-----BEGIN "
+    r"|(?i:(?:bearer|authorization)\s)"
+)
+_KEYWORD_PREFILTER = re.compile(
+    "|".join(f"(?:{p.pattern[4:] if p.pattern.startswith('(?i)') else p.pattern})" for p in KEYWORD_ONLY_PATTERNS),
+    re.IGNORECASE,
+)
+
+
+_ENTITY_ENTRY_CACHE = {}
+_ENTITY_ENTRY_CACHE_MAX = 16384
+
+
+def _entry_cache_key(snapshot, entity_type, eid, entity, as_of_date, rel_index, prov_index):
+    digest = entity.get("entity_digest")
+    if not isinstance(digest, str) or len(digest) != 64:
+        return None
+    sup_out = tuple(sorted(r["to_entity_id"] for r in rel_index["supersedes_out"].get(eid, ())))
+    sup_in = tuple(sorted(r["from_entity_id"] for r in rel_index["supersedes_in"].get(eid, ())))
+    contradicts = tuple(sorted(
+        r["relation_id"] for r in rel_index.get("contradicts", {}).get(eid, ())
+    )) if "contradicts" in rel_index else ()
+    refs = sorted(set((entity.get("provenance_refs") or []) + (entity.get("evidence_refs") or [])))
+    prov_sig = tuple(
+        (ref, (snapshot["entities"].get(ref) or {}).get("entity_digest"))
+        for ref in refs
+    )
+    ref_by_sig = tuple(prov_index.get(eid, ())) if entity_type == "PROVENANCE" and prov_index is not None else None
+    room_id = entity.get("room_id") or entity.get("source_room_id") or entity.get("room_scope")
+    room_status = None
+    if room_id in snapshot["rooms"]:
+        room_status = snapshot["rooms"][room_id].get("status")
+    rules = (tuple(HIGH_RISK_SECRET_PATTERNS), tuple(KEYWORD_ONLY_PATTERNS))
+    return (
+        entity_type, eid, digest, entity.get("sensitivity_class"),
+        as_of_date, sup_out, sup_in, contradicts, prov_sig, ref_by_sig,
+        room_status, rules,
+    )
+
+
 def _scan_text(text):
-    """文本扫描 -> (high_risk_hits, keyword_hits)。"""
-    high = [p.pattern for p in HIGH_RISK_SECRET_PATTERNS if p.search(text)]
-    kw = [p.pattern for p in KEYWORD_ONLY_PATTERNS if p.search(text)]
+    """文本扫描 -> (high_risk_hits, keyword_hits)。
+
+    Memoizes pure regex scan results per immutable string for the current
+    (HIGH_RISK_SECRET_PATTERNS, KEYWORD_ONLY_PATTERNS) rule tuple, avoiding
+    redundant rescans of immutable historical entities across builds.
+    """
+    global _PERSISTENT_SCAN_RULES
+    rules = (tuple(HIGH_RISK_SECRET_PATTERNS), tuple(KEYWORD_ONLY_PATTERNS))
+    if _PERSISTENT_SCAN_RULES != rules:
+        _PERSISTENT_SCAN_CACHE.clear()
+        _PERSISTENT_SCAN_RULES = rules
+    is_plain_str = type(text) is str
+    if is_plain_str and len(text) <= 32768:
+        cached = _PERSISTENT_SCAN_CACHE.get(text)
+        if cached is not None:
+            return list(cached[0]), list(cached[1])
+    if rules == _DEFAULT_SCAN_RULES:
+        if len(text) < 4:
+            high, kw = [], []
+        else:
+            if _HIGH_RISK_PREFILTER.search(text) is None:
+                high = []
+            else:
+                high = [p.pattern for p in HIGH_RISK_SECRET_PATTERNS if p.search(text)]
+            if _KEYWORD_PREFILTER.search(text) is None:
+                kw = []
+            else:
+                kw = [p.pattern for p in KEYWORD_ONLY_PATTERNS if p.search(text)]
+    else:
+        high = [p.pattern for p in HIGH_RISK_SECRET_PATTERNS if p.search(text)]
+        kw = [p.pattern for p in KEYWORD_ONLY_PATTERNS if p.search(text)]
+    if is_plain_str and len(text) <= 32768:
+        if len(_PERSISTENT_SCAN_CACHE) >= _PERSISTENT_SCAN_CACHE_MAX:
+            # Evict oldest half rather than clearing everything mid-build.
+            drop_n = _PERSISTENT_SCAN_CACHE_MAX // 2
+            for old_key in list(_PERSISTENT_SCAN_CACHE.keys())[:drop_n]:
+                _PERSISTENT_SCAN_CACHE.pop(old_key, None)
+        _PERSISTENT_SCAN_CACHE[text] = (tuple(high), tuple(kw))
     return high, kw
 
 
@@ -407,6 +494,8 @@ def _scan_engineering_receipt_claim(text, high, kw):
     return True
 
 
+_BUILD_SCAN_MAX_ENTRIES = 262144
+_BUILD_SCAN_MAX_CHARACTERS = 64_000_000
 _BUILD_SCAN_CACHE = ContextVar('readmodel_build_scan_cache', default=None)
 
 
@@ -421,22 +510,61 @@ def _reuse_build_scans(function):
     return scoped
 
 
-def _canonical_dump_present(content, dump, starts):
-    """Exact substring check, reusing positions in this immutable output only.
+_ENTITY_DIGEST_MARKER = '"entity_digest":"'
+_ENTITY_DIGEST_MARKER_LEN = len(_ENTITY_DIGEST_MARKER)
 
-    A complete dump must begin at one of its prefix positions. Prefix matches
-    are only candidates; the complete match remains the rejection condition.
+
+def _build_digest_position_index(content):
+    """Single-pass C-speed index mapping 64-hex entity_digest -> offsets of '\"entity_digest\":\"<hex>\"'.
+
+    Every canonical entity JSON with a 64-char entity_digest contains the exact
+    82-char substring '\"entity_digest\":\"<hex>\"'. Indexing its occurrences once
+    per output file makes checking thousands of canonical entity dumps O(|content| + sum(|dump|))
+    instead of O(N * |content|), while remaining 100% mathematically equivalent to `dump in content`.
     """
-    prefix = dump[:16]
-    positions = starts.get(prefix)
-    if positions is None:
-        positions = []
-        offset = content.find(prefix)
-        while offset != -1:
-            positions.append(offset)
-            offset = content.find(prefix, offset + 1)
-        starts[prefix] = positions
-    return any(content.startswith(dump, offset) for offset in positions)
+    positions = {}
+    pos = content.find(_ENTITY_DIGEST_MARKER)
+    content_len = len(content)
+    while pos != -1:
+        val_start = pos + _ENTITY_DIGEST_MARKER_LEN
+        val_end = val_start + 64
+        if val_end < content_len and content[val_end] == '"':
+            digest = content[val_start:val_end]
+            bucket = positions.get(digest)
+            if bucket is None:
+                positions[digest] = [pos]
+            else:
+                bucket.append(pos)
+        pos = content.find(_ENTITY_DIGEST_MARKER, pos + _ENTITY_DIGEST_MARKER_LEN)
+    return positions
+
+
+def _canonical_dump_present(content, dump, starts, *, entity_digest=None):
+    """Exact substring check accelerated by a per-file entity_digest position index.
+
+    Mathematically equivalent to `dump in content` for every canonical JSON
+    object dump, with full fallback when entity_digest is absent.
+    """
+    if isinstance(entity_digest, str) and len(entity_digest) == 64:
+        needle = _ENTITY_DIGEST_MARKER + entity_digest + '"'
+        rel = dump.find(needle)
+        if rel != -1:
+            index = starts.get("_digest_index")
+            if index is None:
+                index = _build_digest_position_index(content)
+                starts["_digest_index"] = index
+            hits = index.get(entity_digest)
+            if not hits:
+                return False
+            dump_len = len(dump)
+            content_len = len(content)
+            for pos in hits:
+                start = pos - rel
+                end = start + dump_len
+                if start >= 0 and end <= content_len and content[start:end] == dump:
+                    return True
+            return False
+    return dump in content
 
 
 def _scan_content(value, high=None, kw=None):
@@ -464,8 +592,8 @@ def _scan_content(value, high=None, kw=None):
             keywords.update(k)
         # Bound only reuse storage, never the amount of text inspected. Beyond
         # the bound, the unchanged scanner still runs for every occurrence.
-        if (cache is not None and len(cache['values']) < 32768
-                and cache['characters'] + len(value) <= 16_000_000):
+        if (cache is not None and len(cache['values']) < _BUILD_SCAN_MAX_ENTRIES
+                and cache['characters'] + len(value) <= _BUILD_SCAN_MAX_CHARACTERS):
             cache['values'][value] = (frozenset(hits), frozenset(keywords))
             cache['characters'] += len(value)
         high.update(hits)
@@ -554,19 +682,29 @@ class ReadModelBuilder:
     # ======================================================================
     def _load_snapshot(self):
         meta = self._projection.metadata()
-        rows = self._projection.entities()
+        parsed = (self._projection.entities_parsed()
+                  if hasattr(self._projection, "entities_parsed") else None)
         entities = {}
-        for row in rows:
-            try:
-                entity = json.loads(row["canonical_json"])
-            except json.JSONDecodeError as exc:
-                raise ReadModelBuilderError(
-                    "投影行 %s canonical_json 损坏" % row["entity_id"]) from exc
-            entities[row["entity_id"]] = {
-                "entity_type": row["entity_type"],
-                "entity": entity,
-                "entity_digest": row["entity_digest"],
-            }
+        if parsed is not None:
+            for eid, etype, entity, edig in parsed:
+                entities[eid] = {
+                    "entity_type": etype,
+                    "entity": entity,
+                    "entity_digest": edig,
+                }
+        else:
+            rows = self._projection.entities()
+            for row in rows:
+                try:
+                    entity = json.loads(row["canonical_json"])
+                except json.JSONDecodeError as exc:
+                    raise ReadModelBuilderError(
+                        "投影行 %s canonical_json 损坏" % row["entity_id"]) from exc
+                entities[row["entity_id"]] = {
+                    "entity_type": row["entity_type"],
+                    "entity": entity,
+                    "entity_digest": row["entity_digest"],
+                }
         rooms = {}
         global_room_id = None
         for eid, rec in entities.items():
@@ -583,16 +721,16 @@ class ReadModelBuilder:
             "global_room_id": global_room_id,
         }
 
+    def _bound_checkpoint(self, snapshot):
+        store = CheckpointStore(self._projection.data_dir)
+        store.load(read_only=True)
+        return store.get_by_digest(snapshot["meta"]["source_checkpoint_digest"])
+
     def _resolve_as_of(self, snapshot):
         if self.as_of is not None:
             return self.as_of
-        digest = snapshot["meta"]["source_checkpoint_digest"]
-        store = CheckpointStore(self._projection.data_dir)
-        store.load(read_only=True)  # 只读链解析；失败不写盘
-        for record in store.all_checkpoints:
-            if record["checkpoint_digest"] == digest:
-                return record.get("created_at")
-        return None  # checkpoint 记录不可得 -> temporal 不锚定（确定性输出）
+        checkpoint = self._bound_checkpoint(snapshot)
+        return checkpoint.get("created_at") if checkpoint else None
 
     # ======================================================================
     # Room 归属解析（与 FTS 同构的单值语义；RELATION 为双端点并集）
@@ -776,23 +914,68 @@ class ReadModelBuilder:
     # ======================================================================
     # 条目渲染（字段白名单 + 派生 + eligibility + provenance 摘要）
     # ======================================================================
+    @staticmethod
+    def _build_provenance_used_by_index(snapshot):
+        id_fields = {
+            "MEMORY": "memory_id",
+            "DECISION": "decision_id",
+            "INCIDENT": "incident_id",
+            "RELATION": "relation_id",
+            "PROMOTION": "promotion_id",
+        }
+        used_by = {}
+        for rec in snapshot["entities"].values():
+            id_field = id_fields.get(rec["entity_type"])
+            if id_field is None:
+                continue
+            ent = rec["entity"]
+            ref_owner = ent.get(id_field)
+            if ref_owner is None:
+                continue
+            refs = list(ent.get("provenance_refs") or ()) + list(ent.get("evidence_refs") or ())
+            if not refs:
+                continue
+            for ref in set(refs):
+                bucket = used_by.get(ref)
+                if bucket is None:
+                    used_by[ref] = [ref_owner]
+                else:
+                    bucket.append(ref_owner)
+        return {ref: sorted(owners) for ref, owners in used_by.items()}
+
     def _entry(self, snapshot, entity_type, entity, as_of_date, rel_index):
         eid = entity[entity_type.lower() + "_id"] if entity_type != "ROOM" else entity["room_id"]
         id_field = {"MEMORY": "memory_id", "DECISION": "decision_id", "INCIDENT": "incident_id",
                     "RELATION": "relation_id", "PROMOTION": "promotion_id",
                     "PROVENANCE": "provenance_id", "ROOM": "room_id"}[entity_type]
+        prov_index = None
+        if entity_type == "PROVENANCE":
+            prov_index = snapshot.get("_provenance_used_by")
+            if prov_index is None:
+                prov_index = self._build_provenance_used_by_index(snapshot)
+                snapshot["_provenance_used_by"] = prov_index
+        cache_key = _entry_cache_key(snapshot, entity_type, eid, entity, as_of_date, rel_index, prov_index)
+        if cache_key is not None:
+            cached = _ENTITY_ENTRY_CACHE.get(cache_key)
+            if cached is not None:
+                return dict(cached[0]), set(cached[1])
         high, kw = _scan_content(entity)
         sensitivity = entity.get("sensitivity_class")
         if high or sensitivity in SENSITIVITY_BLOCKED:
             reason = "secret_pattern_hit" if high else "sensitivity_redacted"
-            return {
+            entry = {
                 "entity_id": eid,
                 "entity_type": entity_type,
                 "publish_status": "READMODEL_PUBLISH_BLOCKED",
                 "publish_reason": reason,
                 "sensitivity_class": sensitivity,
                 "fields": {id_field: eid, "entity_digest": entity.get("entity_digest")},
-            }, kw
+            }
+            if cache_key is not None:
+                if len(_ENTITY_ENTRY_CACHE) >= _ENTITY_ENTRY_CACHE_MAX:
+                    _ENTITY_ENTRY_CACHE.clear()
+                _ENTITY_ENTRY_CACHE[cache_key] = (entry, frozenset(kw))
+            return dict(entry), kw
         policy = READMODEL_FIELD_POLICY[entity_type]
         fields = {}
         for field, action in policy.items():
@@ -805,16 +988,7 @@ class ReadModelBuilder:
             "superseded_by": superseded_by,
         }
         if entity_type == "PROVENANCE":
-            used_by = []
-            for rec in snapshot["entities"].values():
-                ent = rec["entity"]
-                refs = (ent.get("provenance_refs") or []) + (ent.get("evidence_refs") or [])
-                if eid in refs:
-                    used_by.append(rec["entity"].get(
-                        {"MEMORY": "memory_id", "DECISION": "decision_id",
-                         "INCIDENT": "incident_id", "RELATION": "relation_id",
-                         "PROMOTION": "promotion_id"}.get(rec["entity_type"])))
-            derived["referenced_by"] = sorted(x for x in used_by if x is not None)
+            derived["referenced_by"] = list(prov_index.get(eid, ()))
         provenance = self._provenance_summary(snapshot, entity)
         eligibility = self.evaluate(snapshot, entity_type, entity, as_of_date, rel_index)
         entry = {
@@ -827,7 +1001,11 @@ class ReadModelBuilder:
             "provenance": provenance,
             "eligibility": eligibility,
         }
-        return entry, kw
+        if cache_key is not None:
+            if len(_ENTITY_ENTRY_CACHE) >= _ENTITY_ENTRY_CACHE_MAX:
+                _ENTITY_ENTRY_CACHE.clear()
+            _ENTITY_ENTRY_CACHE[cache_key] = (entry, frozenset(kw))
+        return dict(entry), kw
 
     def _provenance_summary(self, snapshot, entity):
         refs = (entity.get("provenance_refs") or []) + (entity.get("evidence_refs") or [])
@@ -1399,11 +1577,21 @@ class ReadModelBuilder:
                     "READ MODEL INVALID: 输出文件 %s 命中高风险 pattern %s"
                     % (path, sorted(high)))
         # §12 禁止 dump 完整 canonical_json：逐实体机械校验
-        dump_starts = {path: {} for path in files}
+        file_indices = []
+        for path, content in files.items():
+            idx = _build_digest_position_index(content)
+            file_indices.append((path, content, {"_digest_index": idx}, idx))
         for eid, rec in sorted(self._snapshot_cache.items()):
-            dump = canonical_json(rec["entity"])
-            for path, content in files.items():
-                if _canonical_dump_present(content, dump, dump_starts[path]):
+            entity = rec["entity"]
+            digest = entity.get("entity_digest")
+            has_digest = isinstance(digest, str) and len(digest) == 64
+            dump = None
+            for path, content, starts, idx in file_indices:
+                if has_digest and digest not in idx:
+                    continue
+                if dump is None:
+                    dump = canonical_json(entity)
+                if _canonical_dump_present(content, dump, starts, entity_digest=digest):
                     raise BuildInvalidError(
                         "READ MODEL INVALID: %s 包含完整 canonical_json dump（%s）" % (path, eid))
 
@@ -1418,14 +1606,7 @@ class ReadModelBuilder:
                 continue
             file_hashes[path] = _sha256_text(files[path])
         output_digest = jcs_sha256_hex({"files": file_hashes})
-        checkpoint = None
-        digest = meta["source_checkpoint_digest"]
-        store = CheckpointStore(self._projection.data_dir)
-        store.load(read_only=True)
-        for record in store.all_checkpoints:
-            if record["checkpoint_digest"] == digest:
-                checkpoint = record
-                break
+        checkpoint = self._bound_checkpoint(snapshot)
         return {
             "readmodel_schema_version": READMODEL_SCHEMA_VERSION,
             "builder_version": BUILDER_VERSION,

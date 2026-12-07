@@ -38,7 +38,7 @@ from .receipt_producer import (
 WRITE_FRONTDOOR_CONTRACT_VERSION = "EMH_WRITE_FRONTDOOR_CONTRACT_V1"
 WRITE_CONTRACT_SECTIONS = (
     "FULL", "INDEX", "ONBOARDING", "RECEIPT_FIRST", "RECEIPT_PRODUCER",
-    "GIT", "CANDIDATE", "RELATION", "SECURITY",
+    "GIT", "CANDIDATE", "RELATION", "SECURITY", "EPISTEMIC", "PROTOCOL",
 )
 
 WRITE_ACTIONS = frozenset({
@@ -858,6 +858,8 @@ def _section_index():
             "CANDIDATE": "Controlled Candidate exception route and lifecycle.",
             "RELATION": "Relation preparation and trusted confirmation boundary.",
             "SECURITY": "Authority, secret and routine-record invariants.",
+            "EPISTEMIC": "Evidence qualification, applicability scope, conflicts, UNKNOWN and effect classification.",
+            "PROTOCOL": "Platform-independent EMH_PROTOCOL_V1 spec, JCS profile, error precedence and policy-diff attribution.",
         },
         "unknown_section": {
             "result": "REJECTED",
@@ -953,6 +955,67 @@ def _compact_observation_binding_contract():
         },
         "authority_elevation": False,
         "detail_section": "RECEIPT_FIRST",
+    }
+
+
+def _epistemic_contract():
+    from .epistemic import (
+        AUTHORITY_COMPARISON_RULE,
+        EPISTEMIC_ASSESSMENT_VERSION,
+        PRIMARY_AUTHORITY_LEVELS,
+        SECONDARY_AUTHORITY_LEVELS,
+        SYNTHETIC_AUTHORITY_LEVELS,
+    )
+    from .receipt_schema import APPLICABILITY_SCOPE_VERSION
+    return {
+        "assessment_version": EPISTEMIC_ASSESSMENT_VERSION,
+        "canonical_schema_mutated": False,
+        "inspection_entry": {
+            "mcp": "emh_inspect(kind='epistemic', identifier='<entity_id_or_null>')",
+            "cli": "emh epistemic [--project <project_id>] [--entity-id <entity_id>]",
+            "recall_and_explain": "emh_recall and emh_explain attach compact epistemic status, active conflicts, and required_checks.",
+        },
+        "evidence_qualification": {
+            "authority_comparison_rule": AUTHORITY_COMPARISON_RULE,
+            "primary_authority_levels": sorted(PRIMARY_AUTHORITY_LEVELS),
+            "secondary_authority_levels": sorted(SECONDARY_AUTHORITY_LEVELS),
+            "synthetic_floor": sorted(SYNTHETIC_AUTHORITY_LEVELS),
+            "claim_domains": ["INTERPRETATION", "POLICY", "RUNTIME", "SOURCE"],
+            "verification_statuses": ["VERIFIED", "PARTIAL", "UNVERIFIED", "FAILED", "SYNTHETIC"],
+            "agent_report_default": "OPERATIONAL_SECONDARY / INTERPRETATION / UNVERIFIED",
+        },
+        "applicability_scope": {
+            "observation_extension": "receipt.extensions.observation",
+            "optional_applicability_extension": {
+                "path": "receipt.extensions.applicability",
+                "version": APPLICABILITY_SCOPE_VERSION,
+                "required_fields": ["version", "scope"],
+                "optional_fields": [
+                    "applies_to_environment", "applies_to_version",
+                    "valid_from", "valid_to", "preconditions", "exclusions",
+                ],
+                "time_order_rule": "valid_from <= valid_to when both present",
+                "unknown_fields": "REJECTED (INVALID_APPLICABILITY_SCOPE)",
+            },
+            "freshness_orthogonal_to_lifecycle": True,
+        },
+        "conflicts_and_corrections": {
+            "contradiction_relation": "CONTRADICTS",
+            "disputed_auto_winner_selected": False,
+            "supersession_relation": "SUPERSEDES (direction: new -> old)",
+            "resolution_requires": "Explicit verified evidence + SUPERSEDES relation or Owner ruling; never inferred.",
+        },
+        "effect_classification_and_unknown": {
+            "classification_version": "EMH_EFFECT_CLASSIFICATION_V1",
+            "canonical_effect_states": ["COMMITTED", "NONE", "UNKNOWN"],
+            "missing_result_not_proof_of_no_effect": True,
+            "unknown_recovery": "Query emh_submit_engineering_receipt(receipt=<unchanged>, status_only=True) before any retry; never change receipt_id or submission_key.",
+            "strict_separations": [
+                "CANONICAL_HISTORY_VS_DERIVED_PROJECTION",
+                "FACT_AUTHORITY_VS_ACTION_PERMISSION",
+                "FACT_CORRECTION_VS_FORWARD_PERMIT_VS_UNKNOWN_EFFECT_RECOVERY",
+            ],
+        },
     }
 
 
@@ -1238,6 +1301,7 @@ def build_write_frontdoor_contract(section="INDEX"):
         "candidate_lifecycle_detail_section": "CANDIDATE",
     }
     full.pop("repair_record", None)
+    full["epistemic_contract"] = _epistemic_contract()
     full.update(_section_metadata("FULL"))
     if section == "FULL":
         return full
@@ -1250,7 +1314,7 @@ def build_write_frontdoor_contract(section="INDEX"):
         receipt_first = dict(full["receipt_first"])
         receipt_first["receipt_semantics"] = _compact_receipt_semantics()
         example = dict(receipt_first["request_shape"]["receipt"])
-        example.update(project_id="project:x", goal_id=None, task_id="TASK", actor="CODEX",
+        example.update(project_id="project:example", goal_id=None, task_id="TASK", actor="CODEX",
                        outcome={"result": "PASS", "resulting_state": {}},
                        facts=[{"fact": "Example."}], friction=[],
                        next_actions=[], constraints=[])
@@ -1326,5 +1390,16 @@ def build_write_frontdoor_contract(section="INDEX"):
             **metadata,
             "security_boundaries": full["security_boundaries"],
             "architecture_invariants": full["architecture_invariants"],
+        }
+    if section == "EPISTEMIC":
+        return {
+            **metadata,
+            "epistemic_contract": full["epistemic_contract"],
+        }
+    if section == "PROTOCOL":
+        from .protocol_conformance import protocol_contract_summary
+        return {
+            **metadata,
+            "protocol_contract": protocol_contract_summary(),
         }
     raise ValueError("UNKNOWN_WRITE_CONTRACT_SECTION")

@@ -359,9 +359,7 @@ class NormalLabOperationLedger:
                 _fail("SOURCE_LAB_FACTORY_REQUIRED")
             self.lab_environment.validate(self.root, module_file=__file__)
         else:
-            lab = Path("C:/Users/Administrator/EMH-G14-Qualified-20261007/MCA03/repair/runs").resolve()
-            if self.root == lab or not self.root.is_relative_to(lab):
-                _fail("NORMAL_OWNER_LAB_ROOT_REQUIRED")
+            _fail("NORMAL_OWNER_LAB_ROOT_REQUIRED")
         _plain_path(self.root)
         self.path = self.root / "normal-owner-use.sqlite"
         if self.path.exists():

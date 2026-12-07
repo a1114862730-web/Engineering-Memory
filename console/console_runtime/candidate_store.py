@@ -21,9 +21,11 @@ claim_domain, evidence, evidence_attachments, revision, created_at})——任何
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -66,6 +68,18 @@ _RECORD_DIGEST_PREFIX = b'"record_digest":"'
 _CHAINED_RECORD_PREFIX = ('{"%s"' % _STORE_RECORD_KEY).encode("ascii")
 _COMPACTION_DELTA_RECORDS = 1024
 _COMPACTION_DELTA_BYTES = 64 * 1024 * 1024
+_INCREMENTAL_CACHE_MIN_BYTES = 256 * 1024
+_CANDIDATE_SNAPSHOT_CACHE_MAX = 4
+_PREFIX_BLOCK_BYTES = 256 * 1024
+_PREFIX_MAX_READERS = 4
+# Concurrent receipts can always verify on their own open handle. At most one
+# reader per process fans out, so parallelism never scales with client count.
+_parallel_prefix_slot = threading.BoundedSemaphore(1)
+_PROJECTION_CANDIDATE_FIELDS = (
+    "candidate_id", "candidate_type", "project_id", "room_id", "status",
+    "claim", "created_at", "prepared_at", "approved_at", "rejected_at",
+    "evidence", "intake_source", "canonical_refs", "normalize_params",
+)
 
 
 def _new_io_metrics():
@@ -216,6 +230,158 @@ def _legacy_record_digest(raw_line, sequence, previous_record_digest):
     return hashlib.sha256(prefix + raw_line.strip()).hexdigest()
 
 
+class _PrefixWitness:
+    """Ordered SHA-256 block digests for the exact bytes consumed by the decoder."""
+
+    def __init__(self):
+        self.blocks = []
+        self.partial = hashlib.sha256()
+        self.used = 0
+        self.ends_at_newline = False
+
+    def update(self, data):
+        if not data:
+            return
+        self.ends_at_newline = data[-1] == 10
+        view = memoryview(data)
+        while view:
+            take = min(len(view), _PREFIX_BLOCK_BYTES - self.used)
+            self.partial.update(view[:take])
+            self.used += take
+            view = view[take:]
+            if self.used == _PREFIX_BLOCK_BYTES:
+                self.blocks.append(self.partial.digest())
+                self.partial = hashlib.sha256()
+                self.used = 0
+
+    def copy(self):
+        other = _PrefixWitness()
+        other.blocks = self.blocks.copy()
+        other.partial = self.partial.copy()
+        other.used = self.used
+        other.ends_at_newline = self.ends_at_newline
+        return other
+
+    def matches(self, handle, st, length):
+        expected = self.blocks + ([self.partial.digest()] if self.used else [])
+        if length != len(self.blocks) * _PREFIX_BLOCK_BYTES + self.used:
+            return False
+        readers = min(_PREFIX_MAX_READERS, os.cpu_count() or 1, len(expected) // 4)
+        if (readers > 1 and st.st_dev and st.st_ino and stat.S_ISREG(st.st_mode)
+                and _parallel_prefix_slot.acquire(blocking=False)):
+            try:
+                # Each range reads a separate handle to the identical file.
+                # Keep the anchor open until all ranges finish. A pathname
+                # replacement or failed worker falls back to this anchor.
+                identity = st.st_dev, st.st_ino
+                results = [(None, 0)] * readers
+
+                def open_regular(path, flags):
+                    # A renamed POSIX path may briefly point at a pipe. Check
+                    # its identity without waiting for a writer on that pipe.
+                    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+                def read_range(worker):
+                    begin = len(expected) * worker // readers
+                    end = len(expected) * (worker + 1) // readers
+                    try:
+                        with open(handle.name, "rb", buffering=0, opener=open_regular) as stream:
+                            current = os.fstat(stream.fileno())
+                            if stat.S_ISREG(current.st_mode) and (current.st_dev, current.st_ino) == identity:
+                                results[worker] = _verify_prefix_range(stream, length, expected, begin, end)
+                    except OSError:
+                        pass
+
+                try:
+                    with ThreadPoolExecutor(max_workers=readers) as pool:
+                        list(pool.map(read_range, range(readers)))
+                except (OSError, RuntimeError):
+                    # Thread availability is optional. The original descriptor
+                    # still supports complete, independent byte verification.
+                    pass
+                _record_io("bytes_read", sum(count for _, count in results))
+                if all(ok is not None for ok, _ in results):
+                    return all(ok for ok, _ in results)
+            finally:
+                _parallel_prefix_slot.release()
+        matched, checked = _verify_prefix_range(handle, length, expected, 0, len(expected))
+        _record_io("bytes_read", checked)
+        return matched
+
+
+def _verify_prefix_range(stream, length, expected, begin, end):
+    buf = memoryview(bytearray(min(_PREFIX_BLOCK_BYTES, length)))
+    checked = 0
+    try:
+        stream.seek(begin * _PREFIX_BLOCK_BYTES)
+        for index in range(begin, end):
+            need = min(_PREFIX_BLOCK_BYTES, length - index * _PREFIX_BLOCK_BYTES)
+            read = 0
+            while read < need:
+                size = stream.readinto(buf[read:need])
+                if not size:
+                    return False, checked
+                read += size
+                checked += size
+            if hashlib.sha256(buf[:need]).digest() != expected[index]:
+                return False, checked
+    except OSError:
+        return None, checked
+    return True, checked
+
+
+def _snapshot_cache():
+    entries = {}
+    lock = threading.RLock()
+
+    def read(store, handle, st, cache_key):
+        with lock:
+            cached = entries.get(cache_key)
+        previous = None
+        if cached is not None and cached["identity"] == (st.st_dev, st.st_ino):
+            prior = cached["state"]
+            if st.st_size >= prior[3]:
+                proof = cached["proof"]
+                # An append proves nothing about the existing bytes. Only a
+                # complete prefix match lets us reuse the decoded records.
+                if proof.matches(handle, st, prior[3]):
+                    if st.st_size == prior[3]:
+                        return prior[:7]
+                    if proof.ends_at_newline:
+                        handle.seek(prior[3])
+                        witness = proof.copy()
+                        previous = prior
+        if previous is None:
+            handle.seek(0)
+            witness = _PrefixWitness()
+            previous = ({}, 0, None, 0, False, 0, 0, False)
+        records, seq, digest, offset, _, delta_records, delta_bytes, chained = previous
+        state = store._decode_lines(
+            handle, records=dict(records), record_sequence=seq, record_digest=digest,
+            last_good_offset=offset, saw_chained_record=chained, delta_records=delta_records,
+            delta_bytes=delta_bytes, start_index=seq + 1, witness=witness)
+        if not state[4] and state[3] == st.st_size:
+            # Published witnesses are private and are only extended by copy.
+            entry = {"identity": (st.st_dev, st.st_ino), "state": state, "proof": witness}
+            with lock:
+                # A reader finishing late must not overwrite a newer reader's
+                # snapshot. Its own result still describes its open file.
+                if entries.get(cache_key) is cached:
+                    if cached is None and len(entries) >= _CANDIDATE_SNAPSHOT_CACHE_MAX:
+                        entries.pop(next(iter(entries)))
+                    entries[cache_key] = entry
+        return state[:7]
+
+    def discard(key):
+        with lock:
+            entries.pop(key, None)
+
+    return read, discard
+
+
+_read_large_snapshot, _discard_snapshot = _snapshot_cache()
+
+
 class CandidateStore:
     """进程安全 JSONL candidate 队列（排他锁 + durable chained append）。"""
 
@@ -248,21 +414,28 @@ class CandidateStore:
             _IO_METRICS.reset(token)
 
     def _load(self):
-        (self._candidates, self._record_sequence, self._record_digest,
+        (records, self._record_sequence, self._record_digest,
          self._last_good_offset, self._partial_tail, self._delta_records,
          self._delta_bytes) = self._read_state(retry_sharing=False)
+        # Existing rows are detached individually before a writer changes them.
+        self._candidates = dict(records)
+
+    def _candidate_for_update(self, candidate_id):
+        previous = self._candidates.get(candidate_id)
+        if previous is None:
+            raise KeyError("candidate 不存在: %s" % candidate_id)
+        candidate = detach_json_snapshot(previous)
+        self._candidates[candidate_id] = candidate
+        return candidate
 
     @staticmethod
-    def _decode_snapshot(lines):
-        records = {}
-        record_sequence = 0
-        record_digest = None
-        last_good_offset = 0
+    def _decode_lines(lines, *, records, record_sequence, record_digest,
+                      last_good_offset, saw_chained_record, delta_records,
+                      delta_bytes, start_index=1, witness=None):
         partial_tail = False
-        saw_chained_record = False
-        delta_records = 0
-        delta_bytes = 0
-        for index, raw_line in enumerate(lines, 1):
+        for index, raw_line in enumerate(lines, start_index):
+            if witness is not None:
+                witness.update(raw_line)
             _record_io("bytes_read", len(raw_line))
             line = raw_line.strip()
             if not line:
@@ -333,6 +506,16 @@ class CandidateStore:
             last_good_offset += len(raw_line)
             _record_io("records_loaded")
         return (records, record_sequence, record_digest, last_good_offset,
+                partial_tail, delta_records, delta_bytes, saw_chained_record)
+
+    @classmethod
+    def _decode_snapshot(cls, lines):
+        (records, record_sequence, record_digest, last_good_offset,
+         partial_tail, delta_records, delta_bytes, _) = cls._decode_lines(
+            lines, records={}, record_sequence=0, record_digest=None,
+            last_good_offset=0, saw_chained_record=False,
+            delta_records=0, delta_bytes=0, start_index=1)
+        return (records, record_sequence, record_digest, last_good_offset,
                 partial_tail, delta_records, delta_bytes)
 
     @_timed_io("load_ms")
@@ -346,15 +529,21 @@ class CandidateStore:
         gaps, stale generations and digest mismatches always fail closed.
         """
         _record_io("load_operations")
+        cache_key = os.path.abspath(self._path)
         deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
         while True:
             try:
                 with open(self._path, "rb") as handle:
+                    st = os.fstat(handle.fileno())
+                    if st.st_size >= _INCREMENTAL_CACHE_MIN_BYTES:
+                        return _read_large_snapshot(self, handle, st, cache_key)
                     return self._decode_snapshot(handle)
             except FileNotFoundError:
                 if not os.path.exists(self._path):
+                    _discard_snapshot(cache_key)
                     return {}, 0, None, 0, False, 0, 0
             except CandidateStoreCorruptError:
+                _discard_snapshot(cache_key)
                 raise
             except OSError:
                 if not retry_sharing or time.monotonic() >= deadline:
@@ -376,6 +565,7 @@ class CandidateStore:
                 handle.flush()
                 os.fsync(handle.fileno())
         self._partial_tail = False
+        _discard_snapshot(os.path.abspath(self._path))
         _record_io("partial_tail_recoveries")
 
     def _write_append(self, payload_bytes):
@@ -448,6 +638,7 @@ class CandidateStore:
         self._partial_tail = False
         self._delta_records = 0
         self._delta_bytes = 0
+        _discard_snapshot(os.path.abspath(self._path))
 
     def _compact_if_needed(self):
         if (self._delta_records >= _COMPACTION_DELTA_RECORDS
@@ -460,16 +651,28 @@ class CandidateStore:
         os.makedirs(parent, exist_ok=True)
         candidate = self._candidates[candidate_id]
         sequence = self._record_sequence + 1
-        digest = _store_record_digest(
-            candidate, sequence, self._record_digest)
-        stored = _copy(candidate)
+        stored = dict(candidate)
         stored[_STORE_RECORD_KEY] = {
             "version": _STORE_RECORD_VERSION,
             "sequence": sequence,
             "previous_record_digest": self._record_digest,
-            "record_digest": digest,
+            "record_digest": _EMPTY_RECORD_DIGEST,
         }
-        payload_bytes = (canonical_json(stored) + "\n").encode("utf-8")
+        zeroed_bytes = canonical_json(stored).encode("utf-8")
+        digest = hashlib.sha256(zeroed_bytes).hexdigest()
+        placeholder = _RECORD_DIGEST_PREFIX + _EMPTY_RECORD_DIGEST.encode("ascii") + b'"'
+        marker_pos = zeroed_bytes.find(placeholder)
+        if zeroed_bytes.startswith(_CHAINED_RECORD_PREFIX) and marker_pos >= 0:
+            value_start = marker_pos + len(_RECORD_DIGEST_PREFIX)
+            payload_bytes = (
+                zeroed_bytes[:value_start]
+                + digest.encode("ascii")
+                + zeroed_bytes[value_start + 64:]
+                + b"\n"
+            )
+        else:
+            stored[_STORE_RECORD_KEY]["record_digest"] = digest
+            payload_bytes = (canonical_json(stored) + "\n").encode("utf-8")
         _record_io("append_operations")
         _record_io("records_written")
         _record_io("bytes_written", len(payload_bytes))
@@ -536,17 +739,85 @@ class CandidateStore:
     def get(self, candidate_id):
         _record_io("get_operations")
         rec = self._read_snapshot().get(candidate_id)
-        return None if rec is None else _copy(rec)
+        return None if rec is None else detach_json_snapshot(rec)
 
-    def all(self, status=None, candidate_type=None):
+    def all(self, status=None, candidate_type=None, project_id=None):
         _record_io("all_operations")
         records = self._read_snapshot()
         out = [records[cid] for cid in sorted(records)]
+        if project_id is not None:
+            out = [c for c in out if c.get("project_id") == project_id]
         if status is not None:
             out = [c for c in out if c["status"] == status]
         if candidate_type is not None:
             out = [c for c in out if c["candidate_type"] == candidate_type]
         return [detach_json_snapshot(c) for c in out]
+
+    def recent_for_project(self, project_id, limit=50):
+        """Return detached snapshots for up to the last ``limit`` candidates of a project.
+
+        Filters and slices before detaching so large stores do not deep-copy
+        records discarded by the wire limit.
+        """
+        _record_io("all_operations")
+        limit = max(1, int(limit))
+        records = self._read_snapshot()
+        matched_ids = [
+            cid for cid in sorted(records)
+            if records[cid].get("project_id") == project_id
+        ][-limit:]
+        return [detach_json_snapshot(records[cid]) for cid in matched_ids]
+
+    def projection_candidates(self, project_id=None):
+        """Return lightweight detached candidate slices for context projection and health.
+
+        Skips deep-copying large envelope/review_packet blobs that projection
+        and health never read, while preserving exact field semantics and immutability.
+        """
+        _record_io("all_operations")
+        records = self._read_snapshot()
+        out = []
+        for cid in sorted(records):
+            rec = records[cid]
+            if project_id is not None and rec.get("project_id") != project_id:
+                continue
+            slim = {
+                key: detach_json_snapshot(rec[key])
+                for key in _PROJECTION_CANDIDATE_FIELDS
+                if key in rec
+            }
+            cr = rec.get("commit_report")
+            if isinstance(cr, dict) and "approval" in cr:
+                slim["commit_report"] = {"approval": detach_json_snapshot(cr["approval"])}
+            out.append(slim)
+        return out
+
+    def lookup_for_receipt(self, *, project_id, room_id, receipt_id, payload_hash):
+        """Find an existing Candidate matching receipt_id or (room_id, payload_hash).
+
+        Avoids deep-copying all non-matching candidates in large stores.
+        Returns (matched_candidate_copy_or_None, same_id_conflict, candidates_read).
+        """
+        _record_io("all_operations")
+        records = self._read_snapshot()
+        same_id = False
+        candidates_read = 0
+        for cid in sorted(records):
+            candidate = records[cid]
+            candidates_read += 1
+            if candidate.get("project_id") != project_id:
+                continue
+            fetch = (candidate.get("intake_source") or {}).get("fetch") or {}
+            evidence_hash = (candidate.get("evidence") or {}).get("content_hash")
+            if fetch.get("report_id") == receipt_id:
+                same_id = True
+                if (candidate.get("room_id") == room_id
+                        and evidence_hash == payload_hash):
+                    return detach_json_snapshot(candidate), False, candidates_read
+            elif (candidate.get("room_id") == room_id
+                  and evidence_hash == payload_hash):
+                return detach_json_snapshot(candidate), False, candidates_read
+        return None, same_id, candidates_read
 
     def by_receipt_id(self, receipt_id):
         """Return exact Candidate bindings for one Receipt identity."""
@@ -555,7 +826,7 @@ class CandidateStore:
             fetch = (candidate.get("intake_source") or {}).get("fetch") or {}
             if fetch.get("report_id") == receipt_id:
                 out.append(candidate)
-        return [_copy(candidate) for candidate in sorted(
+        return [detach_json_snapshot(candidate) for candidate in sorted(
             out, key=lambda item: item.get("candidate_id") or "")]
 
     def needs_review(self):
@@ -575,7 +846,7 @@ class CandidateStore:
         if not matches:
             return None
         matches.sort(key=lambda item: item["candidate_id"])
-        return _copy(matches[0])
+        return detach_json_snapshot(matches[0])
 
     # ---- 变更 ----
     def create(self, *, candidate_type, project_id, room_id, claim, claim_domain,
@@ -643,9 +914,7 @@ class CandidateStore:
     def update(self, candidate_id, expected_candidate_digest=None, **fields):
         _record_io("mutation_operations")
         with self._mutation():
-            rec = self._candidates.get(candidate_id)
-            if rec is None:
-                raise KeyError("candidate 不存在: %s" % candidate_id)
+            rec = self._candidate_for_update(candidate_id)
             if (expected_candidate_digest is not None
                     and rec.get("candidate_digest") != expected_candidate_digest):
                 raise CandidateConflictError(
@@ -722,9 +991,7 @@ class CandidateStore:
         if "normalize_params" in supplied:
             supplied["normalize_params"] = dict(supplied["normalize_params"] or {})
         with self._mutation():
-            rec = self._candidates.get(candidate_id)
-            if rec is None:
-                raise KeyError("candidate 不存在: %s" % candidate_id)
+            rec = self._candidate_for_update(candidate_id)
             self._assert_mutable(rec)
             changed = [key for key, value in supplied.items()
                        if rec.get(key) != value]
@@ -761,9 +1028,7 @@ class CandidateStore:
             "attached_at": now_iso(),
         }
         with self._mutation():
-            rec = self._candidates.get(candidate_id)
-            if rec is None:
-                raise KeyError("candidate 不存在: %s" % candidate_id)
+            rec = self._candidate_for_update(candidate_id)
             self._assert_mutable(rec)
             attachments = list(rec.get("evidence_attachments") or [])
             identity = (evidence.get("source_ref"), evidence.get("source_revision"),

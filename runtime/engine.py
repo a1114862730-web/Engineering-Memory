@@ -94,9 +94,15 @@ class JournalEngine:
 
             # 全量重放（deterministic rebuild）：Empty State + events（sequence 升序已由链校验保证）
             state = CanonicalState(schema_gate=self._schema_gate)
-            for ev in events:
-                state.validate_payload(ev["event_type"], ev["payload"])
-                state.apply_event(ev["event_type"], ev["payload"])
+            state.enable_replay_digest_cache()
+            try:
+                for ev in events:
+                    state.validate_payload(ev["event_type"], ev["payload"])
+                    state.apply_event(ev["event_type"], ev["payload"])
+            finally:
+                # Always clear replay cache before final checkpoint digest check
+                # and before exposing state outside open().
+                state.disable_replay_digest_cache()
 
             if latest is not None:
                 rebuilt = state.aggregate_digest()
@@ -181,10 +187,13 @@ class JournalEngine:
             raise EngineError("engine 未 open")
         if not self._write_mode:
             raise EngineError("engine 以 read-only 打开，禁止创建 checkpoint")
+        proven_digest = None
         if getattr(self, "_state_commitment_on_checkpoint", False):
-            self.publish_state_commitment()
+            commitment = self.publish_state_commitment()
+            if isinstance(commitment, dict):
+                proven_digest = (commitment.get("payload") or {}).get("state_digest")
         return self.checkpoints.create(
-            state_digest=self._state.aggregate_digest(),
+            state_digest=(proven_digest if proven_digest is not None else self._state.aggregate_digest()),
             journal_head=self.journal.head,
             now_iso=now_iso(),
             event_schema_version=("0.2" if any(event["event_type"] == "STATE_COMMITMENT"
@@ -217,24 +226,32 @@ class JournalEngine:
         base = getattr(self, "_commitment_base", None)
         if base is not None:
             try:
-                verified, sequence = restore_proven_snapshot(base, events, self._schema_gate)
+                verified, sequence = restore_proven_snapshot(
+                    base, events, self._schema_gate, keep_replay_digests=True)
             except (ValueError, TypeError, KeyError):
                 # Cache bytes never establish authority; a rejected base only
                 # makes proof generation fall back to fresh semantic replay.
                 verified, sequence = CanonicalState(schema_gate=self._schema_gate), 0
-        for event in events[sequence:]:
-            verified.validate_payload(event["event_type"], event["payload"])
-            verified.apply_event(event["event_type"], event["payload"])
-        digest = verified.aggregate_digest()
-        if (digest != self._state.aggregate_digest()
-                or set(verified.entity_ids()) != set(self._state.entity_ids())
-                or any(verified.get(key) != self._state.get(key)
+        if verified._replay_digests is None:
+            verified.enable_replay_digest_cache()
+        try:
+            for event in events[sequence:]:
+                verified.validate_payload(event["event_type"], event["payload"])
+                verified.apply_event(event["event_type"], event["payload"])
+            digest = verified.aggregate_digest()
+        finally:
+            verified.disable_replay_digest_cache()
+        # Exact structural equality on every entity proves caller _state is
+        # bit-for-bit identical to Journal-derived `verified`, avoiding a
+        # redundant O(N) JCS aggregate_digest recomputation on self._state.
+        if (set(verified.entity_ids()) != set(self._state.entity_ids())
+                or any(verified._entities.get(key) != self._state._entities.get(key)
                        for key in verified.entity_ids())):
             raise StateMismatchError("COMMITMENT_CALLER_STATE_NOT_JOURNAL_DERIVED")
         if not events:
             return None
         if events[-1]["event_type"] == COMMITMENT_EVENT:
-            self._commitment_base = snapshot(verified, len(events))
+            self._commitment_base = snapshot(verified, len(events), _trusted_canonical_json=True)
             return dict(events[-1])
         payload = {"proof_version": PROOF_VERSION, "prefix_sequence": len(events),
                    "prefix_event_digest": events[-1]["event_digest"],
@@ -247,7 +264,7 @@ class JournalEngine:
         # Replace a possibly stale in-memory Journal mirror with the fresh scan.
         self.journal = fresh
         self.journal.append(event)
-        self._commitment_base = snapshot(verified, len(events) + 1)
+        self._commitment_base = snapshot(verified, len(events) + 1, _trusted_canonical_json=True)
         return dict(event)
 
     # ---- 平台耐久性事实（如实报告，不冒充 power-loss durable）----

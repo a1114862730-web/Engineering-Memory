@@ -3,6 +3,7 @@
 The receipt fixes the transport envelope while leaving business content inside
 the list fields open.  It never accepts a caller-selected Room identifier.
 """
+from datetime import datetime
 import re
 
 from runtime.jcs import canonical_json, jcs_sha256_hex
@@ -13,6 +14,15 @@ RECEIPT_ID_PREFIX = "EFR-"
 MAX_RECEIPT_BYTES = 1024 * 1024
 MAX_ITEMS_PER_SECTION = 256
 MAX_TEXT_CHARS = 32768
+APPLICABILITY_SCOPE_VERSION = "EMH_APPLICABILITY_SCOPE_V1"
+_APPLICABILITY_REQUIRED_FIELDS = frozenset({"version", "scope"})
+_APPLICABILITY_OPTIONAL_FIELDS = frozenset({
+    "applies_to_environment", "applies_to_version",
+    "valid_from", "valid_to", "preconditions", "exclusions",
+})
+_APPLICABILITY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_APPLICABILITY_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
 
 ACTOR_ROLES = frozenset({
     "CONSTRUCTOR", "READ_ONLY_REVIEWER", "DESIGNER", "ORCHESTRATOR", "OTHER",
@@ -187,6 +197,103 @@ def _goal_node(value, receipt_goal_id):
     }
 
 
+def _parse_applicability_time(value, field):
+    if value is None:
+        return None, None
+    if not isinstance(value, str) or not value.strip():
+        raise ReceiptValidationError(
+            "INVALID_APPLICABILITY_SCOPE", "%s must be an RFC3339 date/timestamp or null" % field)
+    text = value.strip()
+    if _APPLICABILITY_DATE_RE.fullmatch(text):
+        try:
+            dt = datetime.fromisoformat(text + "T00:00:00+00:00")
+        except ValueError as exc:
+            raise ReceiptValidationError(
+                "INVALID_APPLICABILITY_SCOPE", "%s is not a valid calendar date" % field) from exc
+        return text, dt
+    if _APPLICABILITY_DATETIME_RE.fullmatch(text):
+        try:
+            dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+        except ValueError as exc:
+            raise ReceiptValidationError(
+                "INVALID_APPLICABILITY_SCOPE", "%s is not a valid RFC3339 timestamp" % field) from exc
+        return text, dt
+    raise ReceiptValidationError(
+        "INVALID_APPLICABILITY_SCOPE", "%s must be YYYY-MM-DD or timezone-aware RFC3339 timestamp" % field)
+
+
+def _applicability_string_list(value, field):
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > 16:
+        raise ReceiptValidationError(
+            "INVALID_APPLICABILITY_SCOPE", "%s must be a list of at most 16 non-empty strings" % field)
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or len(item.strip()) > 512:
+            raise ReceiptValidationError(
+                "INVALID_APPLICABILITY_SCOPE", "%s items must be bounded non-empty strings" % field)
+        out.append(item.strip())
+    return out
+
+
+def _applicability_scope(value):
+    if not isinstance(value, dict):
+        raise ReceiptValidationError(
+            "INVALID_APPLICABILITY_SCOPE", "extensions.applicability must be an object")
+    allowed = _APPLICABILITY_REQUIRED_FIELDS | _APPLICABILITY_OPTIONAL_FIELDS
+    unknown = sorted(set(value) - allowed)
+    missing = sorted(_APPLICABILITY_REQUIRED_FIELDS - set(value))
+    if unknown:
+        raise ReceiptValidationError(
+            "INVALID_APPLICABILITY_SCOPE",
+            "extensions.applicability has unsupported fields: %s" % ", ".join(unknown))
+    if missing:
+        raise ReceiptValidationError(
+            "INVALID_APPLICABILITY_SCOPE",
+            "extensions.applicability is missing fields: %s" % ", ".join(missing))
+    if value.get("version") != APPLICABILITY_SCOPE_VERSION:
+        raise ReceiptValidationError(
+            "INVALID_APPLICABILITY_SCOPE", "unsupported extensions.applicability version")
+    scope = value.get("scope")
+    if not isinstance(scope, str) or not scope.strip() or len(scope.strip()) > 256:
+        raise ReceiptValidationError(
+            "INVALID_APPLICABILITY_SCOPE", "extensions.applicability.scope must be bounded non-empty text")
+    env_val = value.get("applies_to_environment")
+    if env_val is not None:
+        if not isinstance(env_val, str) or not env_val.strip() or len(env_val.strip()) > 256:
+            raise ReceiptValidationError(
+                "INVALID_APPLICABILITY_SCOPE", "applies_to_environment must be bounded text or null")
+        env_val = env_val.strip()
+    ver_val = value.get("applies_to_version")
+    if ver_val is not None:
+        if not isinstance(ver_val, str) or not ver_val.strip() or len(ver_val.strip()) > 256:
+            raise ReceiptValidationError(
+                "INVALID_APPLICABILITY_SCOPE", "applies_to_version must be bounded text or null")
+        ver_val = ver_val.strip()
+    valid_from, dt_from = _parse_applicability_time(
+        value.get("valid_from"), "extensions.applicability.valid_from")
+    valid_to, dt_to = _parse_applicability_time(
+        value.get("valid_to"), "extensions.applicability.valid_to")
+    if dt_from is not None and dt_to is not None and dt_from > dt_to:
+        raise ReceiptValidationError(
+            "INVALID_APPLICABILITY_SCOPE", "valid_from must not be later than valid_to")
+    preconditions = _applicability_string_list(
+        value.get("preconditions"), "extensions.applicability.preconditions")
+    exclusions = _applicability_string_list(
+        value.get("exclusions"), "extensions.applicability.exclusions")
+    return {
+        "version": APPLICABILITY_SCOPE_VERSION,
+        "scope": scope.strip(),
+        "applies_to_environment": env_val,
+        "applies_to_version": ver_val,
+        "valid_from": valid_from,
+        "valid_to": valid_to,
+        "preconditions": preconditions,
+        "exclusions": exclusions,
+    }
+
+
 def _extensions(value, receipt_goal_id):
     normalized = _json_value(value or {}, "extensions")
     if not isinstance(normalized, dict):
@@ -198,6 +305,9 @@ def _extensions(value, receipt_goal_id):
                 "INVALID_GOAL_NODE", "goal_node requires receipt.goal_id")
         normalized["goal_node"] = _goal_node(
             normalized["goal_node"], receipt_goal_id)
+    if "applicability" in normalized:
+        normalized["applicability"] = _applicability_scope(
+            normalized["applicability"])
     return normalized
 
 

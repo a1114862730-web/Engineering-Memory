@@ -146,13 +146,40 @@ class GatewayAudit:
         limit = max(1, min(int(limit), 200))
         if not self.path.exists():
             return []
+        chunk_size = 65536
         rows = []
-        with self.path.open("r", encoding="utf-8") as handle:
-            for line in handle:
+        with self.path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            pos = handle.tell()
+            carry = b""
+            while pos > 0 and len(rows) < limit:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                handle.seek(pos)
+                data = handle.read(read_size) + carry
+                lines = data.splitlines()
+                if pos > 0:
+                    carry = lines[0]
+                    lines = lines[1:]
+                else:
+                    carry = b""
+                for raw in reversed(lines):
+                    if not raw.strip():
+                        continue
+                    try:
+                        row = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(row, dict):
+                        rows.append(row)
+                        if len(rows) >= limit:
+                            break
+            if carry.strip() and len(rows) < limit:
                 try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
+                    row = json.loads(carry.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    row = None
                 if isinstance(row, dict):
                     rows.append(row)
+        rows.reverse()
         return rows[-limit:]

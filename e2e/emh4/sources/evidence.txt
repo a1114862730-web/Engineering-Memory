@@ -1,3 +1,0 @@
-GOAL-EMH-4 adapter matrix evidence
-git committed file: adapter contract closure
-line count: 4

@@ -46,6 +46,9 @@ eligibility / authority / as_of 必须由上层读取 canonical entity 后独立
   （内部引号加倍），杜绝 MATCH DSL 注入（引号/星号/减号/括号/NEAR/OR 均为
   字面量）。bm25 仅表示搜索相关度，不参与任何 authority 裁决。
 """
+import copy
+import functools
+import hashlib
 import json
 import os
 import sqlite3
@@ -62,6 +65,7 @@ from .sqlite_projection import (
     HEALTH_UNSUPPORTED_SCHEMA,
     SQLiteProjection,
     _open_read_only_snapshot,
+    _unsafe_sidecar_state,
 )
 
 DEFAULT_FTS_FILENAME = "fts5_discovery.sqlite3"
@@ -158,11 +162,8 @@ class FtsSyncError(FtsDiscoveryError):
     """sync/rebuild 失败（事务已回滚，FTS 保持原状态；Projection 不受影响）。"""
 
 
-def probe_fts5_capability():
-    """§3 机械探测：真实创建临时 FTS5 table（不只看 compile option）。
-
-    返回：sqlite_version / fts5 是否可建表 / 各 tokenizer 是否可建表。
-    """
+@functools.lru_cache(maxsize=1)
+def _cached_fts5_capability():
     report = {
         "sqlite_version": None,
         "fts5": False,
@@ -190,6 +191,14 @@ def probe_fts5_capability():
     return report
 
 
+def probe_fts5_capability():
+    """§3 机械探测：真实创建临时 FTS5 table（不只看 compile option）。
+
+    返回：sqlite_version / fts5 是否可建表 / 各 tokenizer 是否可建表。
+    """
+    return copy.deepcopy(_cached_fts5_capability())
+
+
 class Fts5DiscoveryIndex:
     """可丢弃、可重建的 FTS5 Discovery Index（SQLite Projection -> FTS 单向派生）。"""
 
@@ -210,6 +219,8 @@ class Fts5DiscoveryIndex:
         self._projection = (projection if projection is not None
                             else SQLiteProjection(data_dir, read_only=read_only))
         self._conn = None
+        self._ro_witness_cache = None
+        self._ro_health_result = None
 
     # ======================================================================
     # 生命周期：open / create / close / discard
@@ -231,7 +242,7 @@ class Fts5DiscoveryIndex:
         try:
             cur = conn.execute("PRAGMA journal_mode=WAL")
             cur.fetchall()
-            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=2000")
         except sqlite3.Error:
             conn.close()
@@ -315,6 +326,8 @@ class Fts5DiscoveryIndex:
 
     def close(self):
         """关闭连接（幂等）。"""
+        self._ro_health_result = None
+        self._ro_witness_cache = None
         if self._conn is not None:
             self._conn.close()
             self._conn = None
@@ -460,10 +473,20 @@ class Fts5DiscoveryIndex:
             return from_rooms | to_rooms
         return None  # 未知类型防御
 
+    def _room_rows(self):
+        conn = getattr(self._projection, "_conn", None)
+        if conn is not None:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT entity_id, entity_type, canonical_json, entity_digest, updated_sequence"
+                    " FROM canonical_entities WHERE entity_type='ROOM'"
+                )
+            ]
+        return [r for r in self._projection.entities() if r["entity_type"] == "ROOM"]
+
     def _global_room_id(self):
-        for row in self._projection.entities():
-            if row["entity_type"] != "ROOM":
-                continue
+        for row in self._room_rows():
             entity = json.loads(row["canonical_json"])
             if entity.get("room_type") == "GLOBAL":
                 return row["entity_id"]
@@ -472,17 +495,15 @@ class Fts5DiscoveryIndex:
     def _room_context(self):
         """room_id -> (status, default_detail_search, room_type)；基于投影 ROOM 实体。"""
         rooms = {}
-        for row in self._projection.entities():
-            if row["entity_type"] != "ROOM":
-                continue
+        for row in self._room_rows():
             entity = json.loads(row["canonical_json"])
             rooms[row["entity_id"]] = (
                 entity.get("status"), bool(entity.get("default_detail_search")),
                 entity.get("room_type"))
         return rooms
 
-    def _document(self, row, rooms):
-        """canonical_entities 行 -> search document dict；不可索引返回 None。"""
+    def _scoped_entity(self, row):
+        """Resolve membership from the current projection for indexing and verification."""
         try:
             entity = json.loads(row["canonical_json"])
         except json.JSONDecodeError:
@@ -503,6 +524,14 @@ class Fts5DiscoveryIndex:
             if scope is None:
                 return None  # 无 room 归属 -> 不索引
             room_ids = (scope,)
+        return entity, scope, room_ids
+
+    def _document(self, row, rooms):
+        scoped = self._scoped_entity(row)
+        if scoped is None:
+            return None
+        entity, scope, room_ids = scoped
+        entity_type = row["entity_type"]
         room_status = "UNKNOWN"
         if scope in rooms:
             room_status = rooms[scope][0]
@@ -655,31 +684,48 @@ class Fts5DiscoveryIndex:
         REBUILD_REQUIRED），Projection 文件与状态完全不受影响（独立文件）。
         """
         self._assert_writable("sync")
-        self._assert_projection_usable()
-        self.create()
+        self.create()  # Includes the current projection and tokenizer checks.
         conn = self._conn
         try:
             conn.execute("BEGIN IMMEDIATE")
             meta = self._load_metadata(conn)
             last_indexed = meta["last_indexed_sequence"]
-            proj_rows = self._projection.entities()
             existing = {
                 r["entity_id"]: dict(r)
                 for r in conn.execute(
                     "SELECT rowid, entity_id, source_entity_digest FROM search_documents")
             }
             rooms = self._room_context()
-            # 需要重同步的行：sequence 推进 或 digest 与投影不一致（防御性修复）
+            # 需要重同步的行：先只扫轻量元数据列，仅对发生变更的实体加载 canonical_json
+            proj_conn = getattr(self._projection, "_conn", None)
             changed = []
             seen = set()
-            for row in proj_rows:
-                old = existing.get(row["entity_id"])
-                if (row["updated_sequence"] > last_indexed
-                        or (old is not None and old["source_entity_digest"] != row["entity_digest"])):
-                    changed.append(row)
-                    seen.add(row["entity_id"])
+            if proj_conn is not None:
+                proj_ids = set()
+                changed_ids = []
+                for r in proj_conn.execute(
+                        "SELECT entity_id, entity_digest, updated_sequence FROM canonical_entities"):
+                    eid = r["entity_id"]
+                    proj_ids.add(eid)
+                    old = existing.get(eid)
+                    if (r["updated_sequence"] > last_indexed
+                            or (old is not None and old["source_entity_digest"] != r["entity_digest"])):
+                        changed_ids.append(eid)
+                        seen.add(eid)
+                for eid in changed_ids:
+                    full_row = self._projection.get_entity(eid)
+                    if full_row is not None:
+                        changed.append(full_row)
+            else:
+                proj_rows = self._projection.entities()
+                proj_ids = {r["entity_id"] for r in proj_rows}
+                for row in proj_rows:
+                    old = existing.get(row["entity_id"])
+                    if (row["updated_sequence"] > last_indexed
+                            or (old is not None and old["source_entity_digest"] != row["entity_digest"])):
+                        changed.append(row)
+                        seen.add(row["entity_id"])
             # 孤儿文档防御（投影中已不存在的实体）
-            proj_ids = {r["entity_id"] for r in proj_rows}
             for eid, old in existing.items():
                 if eid not in proj_ids:
                     conn.execute("DELETE FROM search_documents WHERE rowid=?", (old["rowid"],))
@@ -821,10 +867,9 @@ class Fts5DiscoveryIndex:
             if (doc["source_entity_digest"] != row["entity_digest"]
                     and doc["updated_sequence"] <= meta["last_indexed_sequence"]):
                 errors.append("stale doc digest: %s" % eid)
-        rooms = self._room_context()
         for eid, row in proj_rows.items():
-            current = self._document(row, rooms)
-            if current is None:
+            scoped = self._scoped_entity(row)
+            if scoped is None:
                 continue  # 不可索引（如 RELATION 端点不可解析）
             doc = docs.get(eid)
             if doc is None:
@@ -834,20 +879,52 @@ class Fts5DiscoveryIndex:
             if (doc["source_entity_digest"] != row["entity_digest"]
                     and row["updated_sequence"] <= meta["last_indexed_sequence"]):
                 errors.append("stale doc digest: %s" % eid)
+            _, _, room_ids = scoped
             if (sdr_map is not None
-                    and set(sdr_map.get(eid, ())) != set(current["room_ids"])):
+                    and set(sdr_map.get(eid, ())) != set(room_ids)):
                 errors.append("stale room scope: %s" % eid)
         return (not errors), errors
 
     # ======================================================================
     # 健康状态（§10）
     # ======================================================================
+    def _fts_file_witness(self):
+        fts_path = Path(self.db_path)
+        if not fts_path.is_file():
+            return None
+        fkind, _ = _unsafe_sidecar_state(fts_path)
+        if fkind != "safe":
+            return None
+        try:
+            with open(fts_path, "rb") as stream:
+                fts_digest = hashlib.file_digest(stream, "sha256").digest()
+            fts_wal = Path(str(fts_path) + "-wal")
+            fts_wal_digest = None
+            if fts_wal.is_file() and fts_wal.stat().st_size > 0:
+                with open(fts_wal, "rb") as stream:
+                    fts_wal_digest = hashlib.file_digest(stream, "sha256").digest()
+            return (fts_digest, fts_wal_digest)
+        except OSError:
+            return None
+
     def health(self):
         """五态：EMPTY / CURRENT_AT_PROJECTION / LAGGING / REBUILD_REQUIRED / UNAVAILABLE。
 
         Projection 自身不健康 -> UNAVAILABLE；索引内容与投影不一致 -> 
         REBUILD_REQUIRED；内容一致但落后 -> LAGGING。
         """
+        fts_witness = None
+        if self._read_only and self._projection_pinned:
+            if self._ro_health_result is not None:
+                return self._ro_health_result
+            if self._ro_witness_cache is not None:
+                cached_entry = self._ro_witness_cache.get("fts_health", {}).get(self._tokenizer)
+                if cached_entry is not None:
+                    fts_witness = self._fts_file_witness()
+                    if (isinstance(cached_entry, tuple) and len(cached_entry) == 2
+                            and fts_witness is not None and cached_entry[0] == fts_witness):
+                        self._ro_health_result = cached_entry[1]
+                        return cached_entry[1]
         capability = probe_fts5_capability()
         if not capability["fts5"] or not capability["tokenizers"].get(self._tokenizer):
             return FTS_HEALTH_UNAVAILABLE
@@ -881,6 +958,14 @@ class Fts5DiscoveryIndex:
         if (meta["last_indexed_sequence"] != proj_meta["last_applied_sequence"]
                 or meta["source_projection_state_digest"] != self._projection.state_digest()):
             return FTS_HEALTH_LAGGING
+        if self._read_only and self._projection_pinned:
+            self._ro_health_result = FTS_HEALTH_CURRENT_AT_PROJECTION
+            if self._ro_witness_cache is not None:
+                if fts_witness is None:
+                    fts_witness = self._fts_file_witness()
+                if fts_witness is not None:
+                    self._ro_witness_cache.setdefault("fts_health", {})[self._tokenizer] = (
+                        fts_witness, FTS_HEALTH_CURRENT_AT_PROJECTION)
         return FTS_HEALTH_CURRENT_AT_PROJECTION
 
     # ======================================================================
@@ -895,13 +980,27 @@ class Fts5DiscoveryIndex:
         """
         return '"' + query.replace('"', '""') + '"'
 
-    def search(self, query, allowed_room_scope=None, entity_types=None, limit=20):
+    @staticmethod
+    def _eligibility_params(eligible_ids):
+        """Freeze the caller's restriction once for the entire discovery operation."""
+        if eligible_ids is None:
+            return {}
+        if not isinstance(eligible_ids, (list, tuple, set, frozenset)):
+            raise FtsQueryError("eligible_ids 必须为实体 ID 集合")
+        ids = tuple(eligible_ids)
+        if any(not isinstance(eid, str) or not eid.strip() or "\x00" in eid for eid in ids):
+            raise FtsQueryError("eligible_ids 必须包含有效的非空字符串")
+        return {"eligible_ids": json.dumps(ids)}
+
+    def search(self, query, allowed_room_scope=None, entity_types=None, limit=20,
+               *, eligible_ids=None):
         """literal discovery search（v1 无 raw MATCH mode）。
 
         allowed_room_scope=None -> 默认 Detail Search 空间（GLOBAL +
         default_detail_search=true 的 ALWAYS/ACTIVE Room，schema 语义）；
         显式提供 room id 列表 -> 仅这些 Room 的 detail（CLOSED/ARCHIVED 必须
-        显式列入才返回）。
+        显式列入才返回）。eligible_ids 在截断前进一步限定候选，None 不限制，
+        空集合不返回候选。
 
         返回 candidates（entity_id / entity_type / rank / score / excerpt /
         room 元数据）+ index_state + scope_applied；绝不包含 current-answer
@@ -909,10 +1008,13 @@ class Fts5DiscoveryIndex:
         """
         if not isinstance(query, str):
             raise FtsQueryError("query 必须为字符串")
+        restriction = self._eligibility_params(eligible_ids)
         health = self.health()
-        return self._search_validated(query, allowed_room_scope, entity_types, limit, health)
+        return self._search_validated(
+            query, allowed_room_scope, entity_types, limit, health, **restriction)
 
-    def search_many(self, queries, allowed_room_scope=None, entity_types=None, limit=20):
+    def search_many(self, queries, allowed_room_scope=None, entity_types=None, limit=20,
+                    *, eligible_ids=None):
         """One closed discovery operation, with no validation proof escaping it.
 
         Both SQLite read transactions pin the full artifact contents (including
@@ -927,6 +1029,7 @@ class Fts5DiscoveryIndex:
                 not isinstance(query, str) for query in queries):
             raise FtsQueryError("queries 必须为字符串列表")
         queries = tuple(queries)
+        restriction = self._eligibility_params(eligible_ids)
         if not queries:
             return []
         if self._read_only:
@@ -964,7 +1067,8 @@ class Fts5DiscoveryIndex:
                 conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
             health = self.health()
             results = [self._search_validated(
-                query, allowed_room_scope, entity_types, limit, health) for query in queries]
+                query, allowed_room_scope, entity_types, limit, health, **restriction)
+                for query in queries]
         # Check outside the read transactions: inside, data_version is snapshot-bound.
         # 只对**本操作自己开的事务**做这项检查；外层 pin 的快照没有可释放的事务，
         # 对它做同样检查会在"另一连接此刻恰好提交"时误报状态变化，因此用
@@ -995,8 +1099,9 @@ class Fts5DiscoveryIndex:
         return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
                 conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0])
 
-    def _search_validated(self, query, allowed_room_scope, entity_types, limit, health):
-        """Internal query body; caller owns the health check and its read scope."""
+    def _search_validated(self, query, allowed_room_scope, entity_types, limit, health,
+                          *, eligible_ids=None):
+        """Caller owns the health check and read scope. eligible_ids is a bound JSON array."""
         if health == FTS_HEALTH_UNAVAILABLE:
             raise FtsIndexNotReadyError("FTS UNAVAILABLE -> 无法搜索")
         if health == FTS_HEALTH_REBUILD_REQUIRED:
@@ -1040,6 +1145,19 @@ class Fts5DiscoveryIndex:
                 " JOIN search_documents sd ON sd.rowid = fts5_discovery.rowid"
                 " WHERE fts5_discovery MATCH ?")
             params = [literal]
+            # Trigram MATCH cannot represent a two-character phrase. Exact
+            # substring lookup only within an explicit eligibility set keeps
+            # this path scoped; it has no BM25 score or generated snippet.
+            if eligible_ids is not None and self._tokenizer == "trigram" and len(query) == 2:
+                sql = (
+                    "SELECT sd.entity_id, sd.entity_type, sd.room_scope, sd.room_status,"
+                    " sd.lifecycle_status, 0.0 AS score, '' AS excerpt"
+                    " FROM search_documents sd WHERE instr(sd.searchable_text, ?) > 0")
+                params = [query]
+            if eligible_ids is not None:
+                # One parameter regardless of set size, with no writes to either snapshot.
+                sql += " AND sd.entity_id IN (SELECT value FROM json_each(?))"
+                params.append(eligible_ids)
             if entity_types is not None:
                 sql += " AND sd.entity_type IN (%s)" % ",".join("?" * len(entity_types))
                 params += list(entity_types)
@@ -1054,7 +1172,7 @@ class Fts5DiscoveryIndex:
                 "      AND sdr.room_id NOT IN (%s))))"
                 % (scope_placeholders, scope_placeholders, ",".join("?" * len(exempt))))
             params += scope_ids + scope_ids + exempt
-            sql += " ORDER BY bm25(fts5_discovery), sd.entity_id LIMIT ?"
+            sql += " ORDER BY score, sd.entity_id LIMIT ?"
             params.append(limit)
             rows = self._conn.execute(sql, params).fetchall()
             for position, row in enumerate(rows, start=1):

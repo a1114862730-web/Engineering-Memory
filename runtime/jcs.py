@@ -15,7 +15,47 @@
 - 输出紧凑（逗号/冒号无空白），UTF-8 编码
 """
 import hashlib
+import json as _json
 from json.encoder import encode_basestring
+
+_C_JSON_ENCODE = _json.JSONEncoder(
+    skipkeys=False,
+    ensure_ascii=False,
+    check_circular=True,
+    allow_nan=False,
+    sort_keys=True,
+    separators=(",", ":"),
+).encode
+
+
+def _is_fast_jcs_safe(v):
+    """Verify v is strictly within the C-encoder-identical RFC 8785 subset.
+
+    Enforces G2 safe integer bounds and rejects floats/subclasses/non-ASCII dict
+    keys back to the reference `_dump_value` path.
+    """
+    t = type(v)
+    if t is str or v is None or v is True or v is False:
+        return True
+    if t is int:
+        if not (SAFE_INT_MIN <= v <= SAFE_INT_MAX):
+            raise JcsNumberDomainError(
+                "JCS number 超出 safe integer 域 [%d, %d]: %d"
+                % (SAFE_INT_MIN, SAFE_INT_MAX, v))
+        return True
+    if t is dict:
+        for k, val in v.items():
+            if type(k) is not str or not k.isascii():
+                return False
+            if not _is_fast_jcs_safe(val):
+                return False
+        return True
+    if t is list or t is tuple:
+        for x in v:
+            if not _is_fast_jcs_safe(x):
+                return False
+        return True
+    return False
 
 # G2: JCS_NUMERIC_DOMAIN 边界 = ±(2^53 - 1)（IEEE-754 double 可无损表示的最大整数，
 # 跨运行时一致；超出即依赖实现特定的 arbitrary precision，契约禁止）
@@ -67,16 +107,35 @@ def _dump_string(s):
 
 
 def _dump_value(v):
+    t = type(v)
+    if t is str:
+        return encode_basestring(v)
     if v is None:
         return "null"
     if v is True:
         return "true"
     if v is False:
         return "false"
+    if t is int:
+        # bool 已先行捕获；任意精度整数超出跨运行时安全域 -> REJECT BEFORE JCS DIGEST
+        if not (SAFE_INT_MIN <= v <= SAFE_INT_MAX):
+            raise JcsNumberDomainError(
+                "JCS number 超出 safe integer 域 [%d, %d]: %d"
+                % (SAFE_INT_MIN, SAFE_INT_MAX, v))
+        return str(v)
+    if t is dict:
+        if all(type(k) is str and k.isascii() for k in v):
+            return "{" + ",".join(
+                encode_basestring(k) + ":" + _dump_value(val)
+                for k, val in sorted(v.items())
+            ) + "}"
+        items = sorted(v.items(), key=lambda kv: _utf16_sort_key(kv[0]))
+        return "{" + ",".join(_dump_string(k) + ":" + _dump_value(val) for k, val in items) + "}"
+    if t is list or t is tuple:
+        return "[" + ",".join(_dump_value(x) for x in v) + "]"
     if isinstance(v, str):
         return _dump_string(v)
     if isinstance(v, int):
-        # bool 已先行捕获；任意精度整数超出跨运行时安全域 -> REJECT BEFORE JCS DIGEST
         if not (SAFE_INT_MIN <= v <= SAFE_INT_MAX):
             raise JcsNumberDomainError(
                 "JCS number 超出 safe integer 域 [%d, %d]: %d"
@@ -96,6 +155,8 @@ def _dump_value(v):
 
 def canonical_json(obj):
     """返回 RFC 8785 canonical JSON 字符串（无空白、键排序、最短转义）。"""
+    if _is_fast_jcs_safe(obj):
+        return _C_JSON_ENCODE(obj)
     return _dump_value(obj)
 
 

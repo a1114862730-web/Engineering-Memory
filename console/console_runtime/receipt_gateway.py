@@ -8,15 +8,16 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
-from ingestion.receipt import load_receipt
+from ingestion.receipt import ReceiptError
 from ingestion.projection_restore import measure_restore
 from ingestion.sensitivity import (SEMANTIC_SECRET_BLOCKED,
                                    classify_source_content)
 from runtime.jcs import canonical_json
 
 from .canonical import CanonicalSession, ProjectRoomBindingError
+from .candidate_store_maintenance import store_observation_scope
 from .actor_project_bindings import ActorProjectBindings
 from .actor_registry import ActorRegistry, ENABLED
 from .contracts import receipt_candidate_type, receipt_semantic_profile
@@ -63,6 +64,8 @@ _INCOMPLETE_INGESTION_STATUSES = frozenset({
     "COMMITTED_UNCHECKPOINTED",
     "DOWNSTREAM_PROJECTION_FAILED",
 })
+_HISTORICAL_RECEIPT_META_CACHE = {}
+_HISTORICAL_RECEIPT_META_CACHE_MAX = 8192
 
 
 def _telemetry_enabled():
@@ -179,6 +182,130 @@ def _finalize_timing_hierarchy(telemetry, total_ms):
     }
 
 
+def _resident_receipt_request():
+    """Bind one registered receipt to its existing native writer lifetime."""
+    from contextvars import ContextVar
+    from . import installation
+    from . import windows_installation as windows
+    active = ContextVar("emh_resident_receipt_request", default=None)
+
+    @contextmanager
+    def open_request(manager, candidate_path, source, actor):
+        installation.finalization.require_lease(manager)
+        lease = installation.finalization._LEASE.get()[0]
+        execution = installation._execution_identity()
+        binding = None
+        request_identity = None
+        consumed = False
+        negative_lookup = None
+        opened = True
+        with ExitStack() as pin:
+            def require_owner():
+                if (not opened or execution != installation._execution_identity() or not lease.held
+                        or installation.finalization._LEASE.get() != (lease, execution)):
+                    raise InstallationError("RESIDENT_RECEIPT_OWNER_CHANGED")
+
+            def records(store, identity, fingerprint):
+                nonlocal binding, negative_lookup
+                from . import submission_identity as operations
+                require_owner()
+                if binding is None:
+                    key = operations.normalize_submission_key(source["submission_key"])
+                    binding = (operations._digest([operations.VERSION, actor, source["project_id"], key]),
+                               operations._digest({k: v for k, v in source.items() if k != "submission_key"}))
+                if binding != (identity, fingerprint) or Path(store._path) != candidate_path:
+                    raise InstallationError("RESIDENT_RECEIPT_BINDING_CHANGED")
+                # Only confirmed absence can be reused. Keep the exact Candidate file and its
+                # ancestor chain pinned against modification until lookup or scope exit.
+                pin.close()
+                negative_lookup = None
+                try:
+                    pin.enter_context(windows.dependency_file_guard(candidate_path))
+                except (windows.WindowsInstallationError, OSError):
+                    return store._read_snapshot()
+                # Only the verified on-disk store can populate the absence index.
+                from .candidate_store import CandidateStore
+                snapshot = CandidateStore(candidate_path, read_only=True)._read_snapshot()
+                ids = set()
+                hashes = set()
+                for row in snapshot.values():
+                    project = row.get("project_id")
+                    fetch = (row.get("intake_source") or {}).get("fetch") or {}
+                    if isinstance(project, str):
+                        report_id = fetch.get("report_id")
+                        content_hash = (row.get("evidence") or {}).get("content_hash")
+                        if isinstance(report_id, str):
+                            ids.add((project, report_id))
+                        if isinstance(row.get("room_id"), str) and isinstance(content_hash, str):
+                            hashes.add((project, row["room_id"], content_hash))
+                negative_lookup = (frozenset(ids), frozenset(hashes), len(snapshot))
+                return snapshot
+
+            def bind(receipt, payload_hash, transport_actor):
+                nonlocal request_identity
+                from . import submission_identity as operations
+                require_owner()
+                ext = (receipt.get("extensions") or {}).get(operations.EXTENSION) or {}
+                now = (execution, receipt["receipt_id"], payload_hash)
+                if (transport_actor != actor or binding is None or
+                        (ext.get("identity"), ext.get("payload")) != binding or
+                        not operations.operation_is_internal(receipt) or
+                        installation._GATEWAY_REQUEST_IDENTITY.get() != now or request_identity is not None):
+                    raise InstallationError("RESIDENT_RECEIPT_BINDING_CHANGED")
+                request_identity = now
+
+            def absence(receipt, digest, room, path):
+                nonlocal negative_lookup
+                require_owner()
+                if request_identity != (execution, receipt["receipt_id"], digest) or path is None or Path(path) != candidate_path:
+                    raise InstallationError("RESIDENT_RECEIPT_BINDING_CHANGED")
+                try:
+                    if negative_lookup is not None:
+                        ids, hashes, count = negative_lookup
+                        if ((receipt["project_id"], receipt["receipt_id"]) not in ids and
+                                (receipt["project_id"], room, digest) not in hashes):
+                            return count
+                finally:
+                    negative_lookup = None
+                    pin.close()
+                return None
+
+            def final(receipt_id, digest, path):
+                nonlocal consumed
+                require_owner()
+                if (consumed or request_identity != (execution, receipt_id, digest)
+                        or Path(path) != candidate_path or installation._GATEWAY_REQUEST_IDENTITY.get() != request_identity):
+                    raise InstallationError("RESIDENT_RECEIPT_BINDING_CHANGED")
+                consumed = True
+
+            callbacks = (records, bind, absence, final)
+            token = active.set(callbacks)
+            try:
+                yield
+            finally:
+                opened = False
+                active.reset(token)
+
+    def recover(store, identity, fingerprint):
+        current = active.get()
+        return store._read_snapshot() if current is None else current[0](store, identity, fingerprint)
+
+    def bind_and_check(receipt, digest, actor):
+        current = active.get()
+        if current is not None:
+            current[1](receipt, digest, actor)
+
+    def absent(receipt, digest, room, path):
+        current = active.get()
+        return None if current is None else current[2](receipt, digest, room, path)
+
+    def final_check(receipt_id, digest, path):
+        current = active.get()
+        if current is not None:
+            current[3](receipt_id, digest, path)
+    return open_request, recover, bind_and_check, absent, final_check
+
+
 class ReceiptGateway:
     """Validate, bind and commit routine engineering receipts through WriteLoop."""
 
@@ -194,6 +321,8 @@ class ReceiptGateway:
         self.readmodel_dir = str(Path(readmodel_dir).resolve())
         self.candidate_store_path = Path(
             candidate_store_path or self.run_dir / "candidates.jsonl")
+        (self.resident_request, self._recovery_records, self._bind_resident_receipt,
+         self._resident_absence, self._check_resident_effect) = _resident_receipt_request()
         self.write_loop = write_loop
         self.policy = policy
         self.audit = audit
@@ -210,6 +339,7 @@ class ReceiptGateway:
             lock_root=goal_ledger_lock_root)
 
     @gateway_request_boundary
+    @store_observation_scope()
     def submit(self, raw_receipt, *, transport="MCP",
                submission_scope=SUBMISSION_SCOPE_PROJECT,
                transport_actor=None, working_dir=None):
@@ -261,6 +391,18 @@ class ReceiptGateway:
                                    else sum(item["tail_replay_ms"] for item in canonical_opens)),
                 "full_replay_fallbacks": sum(item["full_replay_fallbacks"] for item in canonical_opens),
             }
+        # Measure through first-write cleanup and response assembly.
+        intent_at = telemetry.pop("_intent_at", None)
+        outcome_at = telemetry.pop("_outcome_at", None)
+        intent = None if intent_at is None else round((intent_at - telemetry_started) * 1000)
+        outcome = None if outcome_at is None else round((outcome_at - telemetry_started) * 1000)
+        total = _elapsed_ms(telemetry_started)
+        telemetry["request_phases_ms"] = {
+            "entry_to_intent": intent,
+            "intent_to_outcome": None if intent is None or outcome is None else outcome - intent,
+            "outcome_to_return": None if outcome is None else total - outcome,
+            "total": total,
+        }
         return result
 
     def _check_receipt_semantics(self, receipt, *, transport, transport_actor):
@@ -417,6 +559,11 @@ class ReceiptGateway:
                 "receipt_bytes": len(payload),
             }
         payload_hash = hashlib.sha256(payload).hexdigest()
+        try:
+            self._bind_resident_receipt(receipt, payload_hash, transport_actor)
+        except InstallationError as exc:
+            return self._base(receipt=receipt, digest=digest, transport_status=TRANSPORT_OK,
+                              ingestion_status=INGESTION_REJECTED, reason_code=exc.code, canonical_effect="NONE")
         stage_started = time.perf_counter()
         if telemetry is not None:
             telemetry["_active_detail"] = ("project_binding_ms", stage_started)
@@ -583,6 +730,7 @@ class ReceiptGateway:
             input_reference=input_ref, policy=policy, canonical_before=before,
             actor=self._audit_actor(transport_actor))
         if telemetry is not None:
+            telemetry["_intent_at"] = time.perf_counter()
             telemetry["timing_ms"]["audit_intent_ms"] = \
                 _elapsed_ms(stage_started)
         candidate = None
@@ -592,6 +740,7 @@ class ReceiptGateway:
         try:
             attempt_scope.enter_context(gateway_attempt_scope(
                 self.write_loop.store._path, attempt, payload_hash, receipt["receipt_id"]))
+            self._check_resident_effect(receipt["receipt_id"], payload_hash, self.write_loop.store._path)
             candidate_prepare_started = time.perf_counter()
             if telemetry is not None:
                 telemetry["_active_top"] = ("candidate_prepare_ms", candidate_prepare_started)
@@ -784,7 +933,7 @@ class ReceiptGateway:
                 telemetry["_active_top"] = ("audit_outcome_ms", stage_started)
             body["audit_receipt"], warning = self._audit_outcome(
                 attempt, project, scope, input_ref, policy, before, after, body,
-                transport_actor=transport_actor)
+                transport_actor=transport_actor, telemetry=telemetry)
             if telemetry is not None:
                 telemetry["timing_ms"]["audit_outcome_ms"] = \
                     _elapsed_ms(stage_started)
@@ -804,7 +953,7 @@ class ReceiptGateway:
                 message="rollout first-write admission denied")
             body["audit_receipt"], warning = self._audit_outcome(
                 attempt, project, scope, input_ref, policy, before, self._safe_snapshot(before), body,
-                transport_actor=transport_actor)
+                transport_actor=transport_actor, telemetry=telemetry)
             if warning:
                 body["warnings"].append(warning)
             return self._stamp_identity(body, receipt, transport_actor, transport, policy)
@@ -821,7 +970,7 @@ class ReceiptGateway:
                 message=type(exc).__name__)
             body["audit_receipt"], warning = self._audit_outcome(
                 attempt, project, scope, input_ref, policy, before, after, body,
-                transport_actor=transport_actor)
+                transport_actor=transport_actor, telemetry=telemetry)
             if warning:
                 body["warnings"].append(warning)
             return self._stamp_identity(
@@ -846,7 +995,7 @@ class ReceiptGateway:
                 }
             body["audit_receipt"], warning = self._audit_outcome(
                 attempt, project, scope, input_ref, policy, before, after, body,
-                transport_actor=transport_actor)
+                transport_actor=transport_actor, telemetry=telemetry)
             if warning:
                 body["warnings"].append(warning)
             return self._stamp_identity(
@@ -867,7 +1016,7 @@ class ReceiptGateway:
             body["candidate_created"] = candidate_created
             body["audit_receipt"], warning = self._audit_outcome(
                 attempt, project, scope, input_ref, policy, before, after, body,
-                transport_actor=transport_actor)
+                transport_actor=transport_actor, telemetry=telemetry)
             if warning:
                 body["warnings"].append(warning)
             raise
@@ -960,9 +1109,21 @@ class ReceiptGateway:
             return dict(fallback)
 
     def _existing_candidate(self, receipt, payload_hash, room_id):
+        store = self.write_loop.store
+        absent_count = self._resident_absence(receipt, payload_hash, room_id, getattr(store, "_path", None))
+        if absent_count is not None:
+            return None, False, {"candidates_read": 0, "pinned_snapshot_candidates": absent_count}
+        if hasattr(store, "lookup_for_receipt"):
+            matched, same_id, candidates_read = store.lookup_for_receipt(
+                project_id=receipt["project_id"],
+                room_id=room_id,
+                receipt_id=receipt["receipt_id"],
+                payload_hash=payload_hash,
+            )
+            return matched, same_id, {"candidates_read": candidates_read}
         same_id = []
         candidates_read = 0
-        for candidate in self.write_loop.store.all():
+        for candidate in store.all():
             candidates_read += 1
             if candidate.get("project_id") != receipt["project_id"]:
                 continue
@@ -994,15 +1155,33 @@ class ReceiptGateway:
                 continue
             for path in sorted(receipts.glob("*.json")):
                 files_read += 1
-                bytes_read += path.stat().st_size
-                receipt = load_receipt(str(root), path.stem)
-                envelope = (receipt or {}).get("envelope") or {}
-                attempted_room = ((receipt or {}).get("admission") or {}).get("room_id") \
-                    or envelope.get("requested_room_id")
-                if (envelope.get("source_content_hash") == payload_hash
-                        and attempted_room == room_id):
-                    found = {"ingestion_id": path.stem,
-                             "status": (receipt or {}).get("status")}
+                # Restoring or replacing a receipt can preserve both size and
+                # mtime. Hash and parse the same read; cache only its metadata.
+                raw = path.read_bytes()
+                bytes_read += len(raw)
+                cache_key = hashlib.sha256(raw).digest()
+                cached = _HISTORICAL_RECEIPT_META_CACHE.get(cache_key)
+                if cached is None:
+                    try:
+                        receipt = json.loads(raw.decode("utf-8"))
+                    except ValueError as exc:
+                        raise ReceiptError("receipt JSON 损坏: %s: %s" % (path, exc)) from exc
+                    envelope = (receipt or {}).get("envelope") or {}
+                    attempted_room = (
+                        ((receipt or {}).get("admission") or {}).get("room_id")
+                        or envelope.get("requested_room_id")
+                    )
+                    cached = (
+                        envelope.get("source_content_hash"),
+                        attempted_room,
+                        (receipt or {}).get("status"),
+                    )
+                    if len(_HISTORICAL_RECEIPT_META_CACHE) >= _HISTORICAL_RECEIPT_META_CACHE_MAX:
+                        _HISTORICAL_RECEIPT_META_CACHE.clear()
+                    _HISTORICAL_RECEIPT_META_CACHE[cache_key] = cached
+                source_hash, attempted_room, status = cached
+                if source_hash == payload_hash and attempted_room == room_id:
+                    found = {"ingestion_id": path.stem, "status": status}
         return found, {"files_read": files_read, "bytes_read": bytes_read}
 
     def _replay(self, receipt, digest, project, room, scope, snapshot,
@@ -1214,6 +1393,7 @@ class ReceiptGateway:
         body["executor_actor"] = executor
         if policy is not None:
             body["policy"] = policy
+        body["effect_classification"] = cls.classify_receipt_effect(body)
         return body
 
     @classmethod
@@ -1284,6 +1464,69 @@ class ReceiptGateway:
         return parsed.tzinfo is not None
 
     @staticmethod
+    def classify_receipt_effect(body):
+        """Deterministic effect classification separating facts, permissions, and unknown effects."""
+        ingestion_status = body.get("ingestion_status")
+        canonical_effect = body.get("canonical_effect") or "NONE"
+        reason_code = body.get("reason_code")
+        transport_status = body.get("transport_status")
+
+        if canonical_effect == "CANONICAL_COMMITTED":
+            outcome_class = "CONFIRMED_COMMIT"
+            effect_state = "COMMITTED"
+            safe_retry = False
+            next_action = (
+                "Commit confirmed; do not resubmit. Use emh_inspect(kind='exact_lookup') "
+                "or emh_inspect(kind='epistemic') to verify provenance and scope."
+            )
+        elif (canonical_effect == "UNKNOWN_REQUIRES_RECONCILIATION"
+              or transport_status == TRANSPORT_RETRYABLE):
+            outcome_class = "EFFECT_UNKNOWN_VERIFY_BEFORE_RETRY"
+            effect_state = "UNKNOWN"
+            safe_retry = False
+            next_action = (
+                "Actual effect is UNKNOWN; never assume no-effect and never change "
+                "receipt_id/submission_key. Query status_only=True or "
+                "emh_inspect(kind='receipt_candidate') first."
+            )
+        elif ingestion_status == INGESTION_REVIEW:
+            outcome_class = "REVIEW_PENDING_NO_COMMIT"
+            effect_state = "NONE"
+            safe_retry = False
+            next_action = (
+                "Candidate recorded for human review with NO Canonical write; "
+                "inspect the review packet and wait for explicit approval."
+            )
+        elif ingestion_status == INGESTION_CONFLICT:
+            outcome_class = "CONFLICT_NO_WRITE"
+            effect_state = "NONE"
+            safe_retry = False
+            next_action = (
+                "Conflict blocked before Canonical mutation (%s); re-read current "
+                "canonical_revision / Git HEAD or conflicting record before deciding."
+                % (reason_code or "CONFLICT")
+            )
+        else:
+            outcome_class = "KNOWN_REJECTION"
+            effect_state = "NONE"
+            safe_retry = False
+            next_action = (
+                "Request rejected with NO Canonical effect (%s); fix the cited "
+                "contract/scope/evidence violation before submitting a new request."
+                % (reason_code or "REJECTED")
+            )
+
+        return {
+            "classification_version": "EMH_EFFECT_CLASSIFICATION_V1",
+            "authority_class": "FACT_RECORD",
+            "canonical_effect_state": effect_state,
+            "outcome_class": outcome_class,
+            "fact_vs_permission_boundary": "FACT_RECORDING_DOES_NOT_GRANT_ACTION_PERMISSION",
+            "safe_to_blindly_retry": safe_retry,
+            "next_verification_action": next_action,
+        }
+
+    @staticmethod
     def _claim(receipt, git_verification):
         head = [
             "ENGINEERING_FACT_RECEIPT_V1",
@@ -1307,6 +1550,17 @@ class ReceiptGateway:
                     observation["target_revision"]
                     if observation["target_revision"] is not None else "null"),
             ])
+        applicability = (receipt.get("extensions") or {}).get("applicability")
+        if applicability is not None:
+            head.append("applicability_scope=%s" % applicability["scope"])
+            if applicability.get("applies_to_environment") is not None:
+                head.append("applicability_environment=%s" % applicability["applies_to_environment"])
+            if applicability.get("applies_to_version") is not None:
+                head.append("applicability_version=%s" % applicability["applies_to_version"])
+            if applicability.get("valid_from") is not None:
+                head.append("applicability_valid_from=%s" % applicability["valid_from"])
+            if applicability.get("valid_to") is not None:
+                head.append("applicability_valid_to=%s" % applicability["valid_to"])
         if git_verification.get("reason_code"):
             head.append("git_verification_reason=%s" %
                         git_verification["reason_code"])
@@ -1358,9 +1612,9 @@ class ReceiptGateway:
             body, receipt, transport_actor, transport, policy)
 
     def _audit_outcome(self, attempt, project, scope, input_ref, policy,
-                       before, after, result, transport_actor=None):
+                       before, after, result, transport_actor=None, telemetry=None):
         try:
-            return self.audit.outcome(
+            outcome = self.audit.outcome(
                 attempt_receipt=attempt, action="receipt.submit",
                 project=project, scope=scope, input_reference=input_ref,
                 policy=policy, canonical_before=before,
@@ -1373,7 +1627,10 @@ class ReceiptGateway:
                         "canonical_effect": result.get("canonical_effect"),
                         "approved_by": result.get("approved_by"),
                         "exception_class": result.get("exception_class")},
-                actor=self._audit_actor(transport_actor)), None
+                actor=self._audit_actor(transport_actor))
+            if telemetry is not None:
+                telemetry["_outcome_at"] = time.perf_counter()
+            return outcome, None
         except Exception as exc:
             pending = dict(attempt)
             pending.update({"audit_pending": True,

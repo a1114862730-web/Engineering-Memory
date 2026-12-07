@@ -863,28 +863,56 @@ class IngestionPipeline:
                 }
             rm = None
             if self.readmodel_dir:
-                builder_class = (_TimedReadModelBuilder if telemetry is not None
-                                 else ReadModelBuilder)
-                builder = builder_class(proj, output_dir=self.readmodel_dir)
-                stage_started = time.perf_counter()
-                rm = builder.build(commit=True)
-                if telemetry is not None:
-                    readmodel_total = _elapsed_ms(stage_started)
-                    telemetry["timing_ms"].update({
-                        "readmodel_build_ms": round(
-                            max(0, readmodel_total - builder.publish_ms)),
-                        "readmodel_publish_ms": builder.publish_ms,
-                        "readmodel_ms": readmodel_total,
-                    })
-                    telemetry["data_amplification"]["readmodel"] = {
-                        "entities_read": entity_count,
-                        "entities_written": entity_count,
-                        "files_read": 0,
-                        "files_written": builder.files_written,
-                        "bytes_read": None,
-                        "bytes_read_reason": "EVIDENCE_GAP",
-                        "bytes_written": builder.bytes_written,
-                    }
+                rm_format = os.environ.get("EMH_READMODEL_FORMAT", "v2").strip().lower()
+                if rm_format == "v1":
+                    builder_class = (_TimedReadModelBuilder if telemetry is not None
+                                     else ReadModelBuilder)
+                    builder = builder_class(proj, output_dir=self.readmodel_dir)
+                    stage_started = time.perf_counter()
+                    rm = builder.build(commit=True)
+                    if telemetry is not None:
+                        readmodel_total = _elapsed_ms(stage_started)
+                        telemetry["timing_ms"].update({
+                            "readmodel_build_ms": round(
+                                max(0, readmodel_total - builder.publish_ms)),
+                            "readmodel_publish_ms": builder.publish_ms,
+                            "readmodel_ms": readmodel_total,
+                        })
+                        telemetry["data_amplification"]["readmodel"] = {
+                            "entities_read": entity_count,
+                            "entities_written": entity_count,
+                            "files_read": 0,
+                            "files_written": builder.files_written,
+                            "bytes_read": None,
+                            "bytes_read_reason": "EVIDENCE_GAP",
+                            "bytes_written": builder.bytes_written,
+                        }
+                else:
+                    from runtime.readmodel_v2_sharded import ReadModelBuilderV2
+                    builder = ReadModelBuilderV2(proj, output_dir=self.readmodel_dir)
+                    stage_started = time.perf_counter()
+                    rm = builder.build(commit=True)
+                    if telemetry is not None:
+                        readmodel_total = _elapsed_ms(stage_started)
+                        st = builder.stats or {}
+                        telemetry["timing_ms"].update({
+                            "readmodel_build_ms": int(st.get("build_ms", max(0, readmodel_total - builder.publish_ms))),
+                            "readmodel_publish_ms": int(st.get("publish_ms", builder.publish_ms)),
+                            "readmodel_ms": readmodel_total,
+                        })
+                        telemetry["data_amplification"]["readmodel"] = {
+                            "entities_read": entity_count,
+                            "entities_written": entity_count,
+                            "files_read": 0,
+                            "files_written": int(st.get("files_written", builder.files_written)),
+                            "files_hardlinked": int(st.get("files_hardlinked", 0)),
+                            "bytes_read": None,
+                            "bytes_read_reason": "EVIDENCE_GAP",
+                            "bytes_written": int(st.get("bytes_written", builder.bytes_written)),
+                            "bytes_hardlinked": int(st.get("bytes_hardlinked", 0)),
+                            "shards_reused": int(st.get("shards_reused", 0)),
+                            "shards_rebuilt": int(st.get("shards_rebuilt", 0)),
+                        }
             return {
                 "projection": {"health": health,
                                 "state_digest": state_digest},

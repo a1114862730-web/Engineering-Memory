@@ -6,12 +6,25 @@ Canonical, mutates Candidate lifecycle state, consumes chat text, or treats a
 Handoff Snapshot as fact.
 """
 import json
+import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ingestion.envelope import payload_to_bytes, validate_envelope
-from ingestion.receipt import load_envelope
+from ingestion.receipt import _envelope_dir, load_envelope
 from runtime.jcs import canonical_json
+
+from .json_snapshot import detach_json_snapshot
+
+_DEFAULT_LOAD_ENVELOPE = load_envelope
+_RECEIPT_CACHE = {}
+_RECEIPT_CACHE_LOCK = threading.RLock()
+_RECEIPT_CACHE_MAX = 8192
+_PROJECTION_RECEIPT_FIELDS = (
+    "receipt_id", "project_id", "goal_id", "task_id", "receipt_type",
+    "outcome", "decisions", "next_actions", "unresolved", "extensions",
+)
 
 from .contracts import (
     CURRENT_CONTEXT_LANE_STATES, MAINLINE_NAVIGATION_REQUIRED_FIELDS,
@@ -197,12 +210,44 @@ def _load_candidate_receipt(data_dir, candidate):
     if not (isinstance(ingestion_id, str) and ingestion_id
             and isinstance(report_id, str) and report_id.startswith("EFR-")):
         return None
-    envelope = load_envelope(str(Path(data_dir) / "ingestion"), ingestion_id)
+    root = str(Path(data_dir) / "ingestion")
+    stat_key = None
+    if load_envelope is _DEFAULT_LOAD_ENVELOPE:
+        env_path = os.path.join(_envelope_dir(root), ingestion_id + ".json")
+        try:
+            st = os.stat(env_path)
+            stat_key = (env_path, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        except OSError:
+            return None
+        with _RECEIPT_CACHE_LOCK:
+            cached = _RECEIPT_CACHE.get(stat_key)
+        if cached is not None:
+            cached_rid, cached_pid, cached_slim = cached
+            if (cached_rid != report_id
+                    or cached_pid != candidate.get("project_id")):
+                return None
+            return detach_json_snapshot(cached_slim)
+    envelope = load_envelope(root, ingestion_id)
     if envelope is None:
         return None
     validate_envelope(envelope)
     raw = json.loads(payload_to_bytes(envelope["payload"]).decode("utf-8"))
     receipt, _digest = normalize_receipt(raw)
+    if stat_key is not None:
+        slim = {
+            key: detach_json_snapshot(receipt[key])
+            for key in _PROJECTION_RECEIPT_FIELDS
+            if key in receipt
+        }
+        entry = (
+            receipt.get("receipt_id"),
+            receipt.get("project_id"),
+            slim,
+        )
+        with _RECEIPT_CACHE_LOCK:
+            if len(_RECEIPT_CACHE) >= _RECEIPT_CACHE_MAX:
+                _RECEIPT_CACHE.pop(next(iter(_RECEIPT_CACHE)))
+            _RECEIPT_CACHE[stat_key] = entry
     if (receipt.get("receipt_id") != report_id
             or receipt.get("project_id") != candidate.get("project_id")):
         return None
@@ -804,7 +849,11 @@ def project_from_gateway(gateway, *, recall, project_id,
                          canonical_revision, canonical_decision=None):
     """Read existing operational evidence through the configured gateway state."""
     try:
-        candidates = gateway.write_loop.store.all()
+        store = gateway.write_loop.store
+        if hasattr(store, "projection_candidates"):
+            candidates = store.projection_candidates(project_id)
+        else:
+            candidates = store.all()
         data_dir = gateway.data_dir
     except Exception:
         result = build_current_context_projection(

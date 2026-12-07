@@ -1,13 +1,25 @@
 """Distribution roots and executable identity for source and release carriers."""
 from dataclasses import dataclass
 from enum import Enum
+import json
 import os
 from pathlib import Path
+import re
 
 from . import paths
 
 
 DISCOVERY_LOCATOR_ENV = "EMH_DISCOVERY_LOCATOR"
+DISCOVERY_LOCATOR_VERSION = "EMH_DISCOVERY_LOCATOR_V1"
+DISCOVERY_PROTOCOL = "MCP_STREAMABLE_HTTP"
+SAFE_DISCOVERY_GATEWAY = re.compile(
+    r"^http://(?:127\.0\.0\.1|localhost|\[::1\]):(?P<port>\d{1,5})/mcp$")
+DISCOVERY_LOCATOR_FIELDS = frozenset({
+    "contract_version", "installed", "instance_id", "protocol", "gateway",
+    "onboarding", "cli_entry", "project_discovery", "project_id_required",
+    "project_membership_embedded", "secret_material", "runtime_status",
+    "locator_semantics",
+})
 
 
 class DistributionMode(str, Enum):
@@ -35,6 +47,49 @@ def standard_discovery_locator_path(*, environ=None, home_dir=None):
         return Path(base) / "emh" / "locator.json"
     home = Path.home() if home_dir is None else Path(home_dir)
     return home / ".config" / "emh" / "locator.json"
+
+
+def inspect_discovery_locator(locator_path):
+    """Single closed-contract validator shared by Gateway discovery and standalone guards.
+
+    Returns a 3-tuple `(state, record, reason_code)`:
+    - `("ABSENT", None, "EMH_LOCATOR_NOT_AVAILABLE")`: file does not exist.
+    - `("UNREADABLE", None, "EMH_LOCATOR_NOT_AVAILABLE")`: exists but unreadable/bad JSON.
+    - `("INVALID", None, "EMH_LOCATOR_INVALID")`: exists and parsed, but violates the closed contract.
+    - `("VALID", record, None)`: exact closed-contract record (extra keys stripped).
+    """
+    path = Path(locator_path)
+    if not os.path.lexists(path):
+        return ("ABSENT", None, "EMH_LOCATOR_NOT_AVAILABLE")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return ("UNREADABLE", None, "EMH_LOCATOR_NOT_AVAILABLE")
+    expected = DISCOVERY_LOCATOR_FIELDS
+    gateway = value.get("gateway") if isinstance(value, dict) else None
+    gateway_match = (SAFE_DISCOVERY_GATEWAY.fullmatch(gateway)
+                     if isinstance(gateway, str) else None)
+    cli_entry = value.get("cli_entry") if isinstance(value, dict) else None
+    if (not isinstance(value, dict)
+            or value.get("contract_version") != DISCOVERY_LOCATOR_VERSION
+            or set(value) != expected
+            or value.get("installed") is not True
+            or value.get("instance_id") != "EMH_LOCAL_USER_DEFAULT"
+            or value.get("protocol") != DISCOVERY_PROTOCOL
+            or value.get("onboarding") != "AVAILABLE"
+            or gateway_match is None
+            or not 1 <= int(gateway_match.group("port")) <= 65535
+            or not isinstance(cli_entry, str) or not 1 <= len(cli_entry) <= 4096
+            or "\n" in cli_entry or "\r" in cli_entry
+            or Path(cli_entry).name.casefold() != "emh.py"
+            or value.get("project_discovery") != "emh_project_discover"
+            or value.get("project_id_required") is not False
+            or value.get("project_membership_embedded") is not False
+            or value.get("secret_material") is not False
+            or value.get("runtime_status") != "CONFIGURED"
+            or value.get("locator_semantics") != "STANDARD_USER_CONFIG_HOME"):
+        return ("INVALID", None, "EMH_LOCATOR_INVALID")
+    return ("VALID", {key: value[key] for key in expected}, None)
 
 
 def is_within(path, root):

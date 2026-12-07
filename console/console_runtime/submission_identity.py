@@ -180,12 +180,75 @@ def _bound_commit_evidence(report, ingestion_id):
     return checkpoint, expected
 
 
-def _recover(gateway, identity, fingerprint, *, initializing=False):
+def _verified_operation_bindings():
+    """Cache only the lookup hint from successfully normalized exact payloads.
+
+    The Candidate snapshot and envelope are verified on every scan. A positive
+    match still goes through the original receipt, journal and checkpoint proof.
+    No candidate, outcome or reference to mutable receipt data enters the cache.
+    """
+    from collections import OrderedDict
+    from threading import Lock
+    from . import readiness_validation
+    capacity = 2048
+    cache = OrderedDict()
+    mutex = Lock()
+    current = None
+
+    def rules():
+        return (normalize_receipt, getattr(normalize_receipt, "__code__", None),
+                EXTENSION, readiness_validation._dependencies())
+
+    def scan():
+        nonlocal current
+        initial = rules()
+        with mutex:
+            if current is None or current[0] != initial:
+                cache.clear()
+                current = (initial, object())
+            epoch = current[1]
+        pending = {}
+
+        def lookup(raw):
+            key = (len(raw), hashlib.sha256(raw).digest())
+            with mutex:
+                found = cache.get(key) if current[1] is epoch else None
+                if found is not None:
+                    cache.move_to_end(key)
+                    return found
+            receipt, _ = normalize_receipt(json.loads(raw.decode("utf-8")))
+            operation = (receipt.get("extensions") or {}).get(EXTENSION) or {}
+            identity = operation.get("identity")
+            # Only scalar identity can match a valid requested digest.
+            hint = bool(operation), identity if type(identity) is str else None
+            if len(pending) < capacity:
+                pending[key] = hint
+            return hint
+
+        def finish():
+            if rules() != initial:
+                raise SubmissionIdentityError("SUBMISSION_RECOVERY_BINDING_INVALID")
+            with mutex:
+                if current[1] is epoch:
+                    cache.update(pending)
+                    while len(cache) > capacity:
+                        cache.popitem(last=False)
+        return lookup, finish
+    return scan
+
+
+_operation_binding_scan = _verified_operation_bindings()
+
+
+def _recover(gateway, identity, fingerprint, *, initializing=False, read_pinned=None):
     matches = []
     # Decode one verified Candidate snapshot. Do not normalize and deep-copy
     # every historical full Receipt just to search a tiny operation binding.
     # This freshly decoded map is private to this call, never a mutable cache.
-    candidates = gateway.read_candidate_store()._read_snapshot()
+    store = gateway.read_candidate_store()
+    candidates = (store._read_snapshot() if read_pinned is None else
+                  read_pinned(store, identity, fingerprint))
+    lookup_binding, finish_scan = _operation_binding_scan()
     for candidate in candidates.values():
         fetch = (candidate.get('intake_source') or {}).get('fetch') or {}
         if not str(fetch.get('report_id', '')).startswith('EFR-'):
@@ -196,14 +259,12 @@ def _recover(gateway, identity, fingerprint, *, initializing=False):
         if envelope is None:
             continue
         validate_envelope(envelope)
-        found = json.loads(payload_to_bytes(envelope['payload']).decode('utf-8'))
-        found, _digest_unused = normalize_receipt(found)
-        binding = (found.get('extensions') or {}).get(EXTENSION) or {}
-        if initializing and binding:
+        present, candidate_identity = lookup_binding(payload_to_bytes(envelope['payload']))
+        if initializing and present:
             # Existing effect evidence forbids silently replacing a lost ledger,
             # even when the new request carries a different operation identity.
             raise SubmissionIdentityError('SUBMISSION_LEDGER_UNAVAILABLE')
-        if binding.get('identity') == identity:
+        if candidate_identity == identity:
             _ingestion_id(candidate)
             found = gateway.goal_ledger._resolve_receipt(candidate, require_goal=False)
             if found is None:
@@ -216,6 +277,7 @@ def _recover(gateway, identity, fingerprint, *, initializing=False):
             if binding.get('payload') != fingerprint:
                 raise SubmissionIdentityError('IDEMPOTENCY_KEY_PAYLOAD_MISMATCH')
             matches.append({'receipt': found, 'candidate': candidate})
+    finish_scan()
     if len(matches) > 1:
         raise SubmissionIdentityError("SUBMISSION_RECOVERY_AMBIGUOUS")
     return matches[0] if matches else None
@@ -300,12 +362,14 @@ def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
         raise
     conn = None
     try:
-        ledger = OperationLedger(root, before_initialize=lambda: _recover(
-            gateway, identity, fingerprint, initializing=True))
+        def recover(*, initializing=False):
+            return _recover(gateway, identity, fingerprint, initializing=initializing,
+                            read_pinned=gateway.receipts._recovery_records)
+        ledger = OperationLedger(root, before_initialize=lambda: recover(initializing=True))
         try:
             conn = ledger.open()
         except (sqlite3.Error, OSError, SubmissionIdentityError):
-            recovered = _recover(gateway, identity, fingerprint)
+            recovered = recover()
             if recovered:
                 proven = _proof(gateway, recovered["receipt"], recovered["candidate"])
                 if proven:
@@ -338,7 +402,7 @@ def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
                         proven["candidate_created"] = False
                         return gateway.receipts._stamp_identity(proven, compiled, transport_actor, transport, policy)
 
-        recovered = _recover(gateway, identity, fingerprint)
+        recovered = recover()
         if recovered:
             proven = _proof(gateway, recovered["receipt"], recovered["candidate"])
             if proven:

@@ -199,7 +199,7 @@ def committed_receipt(manager, record, permit):
     return _committed_receipt_evidence(manager, record, permit)
 
 
-def historical_committed_receipt(manager, record, permit):
+def historical_committed_receipt(manager, record, permit, *, physical_context=None):
     """A completed receipt survives ordinary atomic CandidateStore compaction.
 
     Completion and every durable evidence anchor remain mandatory. The original
@@ -211,26 +211,47 @@ def historical_committed_receipt(manager, record, permit):
     if u["stage"] != "COMPLETE" or permit != u["first_write"]:
         error("ROLLOUT_HISTORICAL_COMPLETION_REQUIRED")
     path = record["guard"]["production"]["path"]
-    before = observe_store(path)
+    cached_candidates = None
+    cached_stat = None
+    if physical_context is not None:
+        from .root_relocation import checked_history_context, _plan_file_stat
+        ctx = checked_history_context(physical_context, manager, record)
+        path, cached_stat, before, by_receipt = ctx.observed_candidate_store(manager, record)
+        cached_candidates = [copy.deepcopy(item) for item in by_receipt.get(permit["receipt_id"], ())]
+    else:
+        before = observe_store(path)
     if before["physical_class"] not in (PURE_LEGACY, VALID_CHAIN):
         error("ROLLOUT_HISTORICAL_STORE_UNVERIFIED")
-    actual = _committed_receipt_evidence(manager, record, permit)
+    actual = (_committed_receipt_evidence(manager, record, permit) if physical_context is None else
+              _committed_receipt_evidence(manager, record, permit, physical_context=physical_context,
+                                          preloaded_candidates=cached_candidates))
     completion = u["completion"]["success"]
     if any(actual[k] != completion[k] for k in ("candidate_id", "project_id", "canonical_refs")):
         error("ROLLOUT_HISTORICAL_COMPLETION_CHANGED")
-    if observe_store(path) != before:
+    if physical_context is not None:
+        if cached_stat is None or _plan_file_stat(path) != cached_stat:
+            if observe_store(path) != before:
+                error("ROLLOUT_COMPLETION_STORE_IDENTITY_CHANGED")
+    elif observe_store(path) != before:
         error("ROLLOUT_COMPLETION_STORE_IDENTITY_CHANGED")
     return actual
 
 
-def _committed_receipt_evidence(manager, record, permit):
+def _committed_receipt_evidence(manager, record, permit, *, physical_context=None, preloaded_candidates=None, canonical_session=None):
     """Common exact approved Candidate, source, journal and provenance proof."""
     from . import installation as i
     from .candidate_store import CandidateStore
     from .canonical import CanonicalSession
     from ingestion.receipt import load_receipt
     guard = record["guard"]
-    candidates = CandidateStore(guard["production"]["path"], read_only=True).by_receipt_id(permit["receipt_id"])
+    candidate_path = guard["production"]["path"]
+    context = None
+    if physical_context is not None:
+        from .root_relocation import checked_history_context
+        context = checked_history_context(physical_context, manager, record)
+        candidate_path = context.candidate_path(manager, record)
+    candidates = (preloaded_candidates if preloaded_candidates is not None else
+                  CandidateStore(candidate_path, read_only=True).by_receipt_id(permit["receipt_id"]))
     if len(candidates) != 1:
         error("ROLLOUT_COMPLETION_CANDIDATE_BINDING_INVALID")
     candidate = candidates[0]
@@ -239,6 +260,8 @@ def _committed_receipt_evidence(manager, record, permit):
         error("ROLLOUT_COMPLETION_CANDIDATE_NOT_APPROVED")
     roots = i._roots(record["current"])
     canonical_root = roots.data_root / "canonical-main"
+    if context is not None:
+        canonical_root = context.canonical_root(manager, record)
     report = load_receipt(str(canonical_root / "ingestion"), refs["ingestion_id"])
     checkpoint = (report or {}).get("checkpoint") or {}
     if (checkpoint.get("checkpoint_id") != refs.get("checkpoint_id")
@@ -257,8 +280,7 @@ def _committed_receipt_evidence(manager, record, permit):
     receipt = json.loads(source)
     if receipt.get("project_id") != candidate["project_id"]:
         error("ROLLOUT_COMPLETION_PROJECT_BINDING_INVALID")
-    with CanonicalSession(str(canonical_root)) as session:
-        session.require_current_projection()
+    def _verify_with_session(session):
         matches = [cp for cp in session.engine.checkpoints.all_checkpoints
             if cp["checkpoint_id"] == refs.get("checkpoint_id")
             and "journal:" + cp["checkpoint_digest"] == refs.get("canonical_revision")]
@@ -292,5 +314,13 @@ def _committed_receipt_evidence(manager, record, permit):
         room = session.active_project_room(candidate["project_id"])
         if not room or room["room_id"] != candidate["room_id"]:
             error("ROLLOUT_COMPLETION_PROJECT_BINDING_INVALID")
+
+    if (canonical_session is not None
+            and Path(canonical_session.data_dir).resolve() == Path(canonical_root).resolve()):
+        _verify_with_session(canonical_session)
+    else:
+        with CanonicalSession(str(canonical_root)) as session:
+            session.require_current_projection()
+            _verify_with_session(session)
     return {"candidate_id": candidate["candidate_id"], "project_id": candidate["project_id"],
             "canonical_refs": copy.deepcopy(refs)}

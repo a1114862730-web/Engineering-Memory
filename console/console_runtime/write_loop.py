@@ -74,6 +74,32 @@ def _preflight_structured_material(raw, context=None, project_roots=()):
                 "INVALID_SEMANTIC_INPUT:%s" % inspection["reason_code"])
 
 
+def _compact_persisted_report(report):
+    """Strip fields already persisted at candidate top level to bound JSONL bloat.
+
+    The full report is still returned to callers; candidate top-level fields
+    (review_packet, review_packet_digest, normalize_params) remain authoritative
+    and unchanged, so candidate_digest and approval bindings are unaffected.
+    """
+    if not isinstance(report, dict):
+        return report
+    compact = {
+        key: value for key, value in report.items()
+        if key not in ("review_packet", "normalize_params")
+    }
+    downstream = compact.get("downstream")
+    if isinstance(downstream, dict) and isinstance(downstream.get("read_model"), dict):
+        rm = downstream["read_model"]
+        slim_rm = {
+            key: value for key, value in rm.items()
+            if key not in ("files", "blocked_entities", "shard_fingerprints")
+        }
+        if "blocked_entities" in rm and isinstance(rm["blocked_entities"], list):
+            slim_rm["blocked_entity_count"] = len(rm["blocked_entities"])
+        compact["downstream"] = {**downstream, "read_model": slim_rm}
+    return compact
+
+
 class WriteLoopError(ValueError):
     """write loop 层错误（状态机非法 / 配置错误）。"""
 
@@ -792,7 +818,7 @@ class WriteLoop:
                 sensitivity=report["sensitivity"],
                 admission=report["admission"],
                 authority_proposal=report["authority_decided"],
-                prepare_report=report,
+                prepare_report=_compact_persisted_report(report),
                 prepared_at=now_iso())
         except CandidateConflictError as exc:
             raise WriteLoopError(str(exc)) from exc
@@ -935,7 +961,7 @@ class WriteLoop:
             approved_candidate = self.store.update(
                 candidate_id,
                 expected_candidate_digest=candidate["candidate_digest"],
-                status="APPROVED", commit_report=report,
+                status="APPROVED", commit_report=_compact_persisted_report(report),
                 canonical_refs=refs, approved_at=now_iso())
             if report.get("telemetry") is not None:
                 report["telemetry"].setdefault("timing_ms", {})[

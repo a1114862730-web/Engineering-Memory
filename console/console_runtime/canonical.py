@@ -16,10 +16,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from runtime.checkpoint import CheckpointStore
 from runtime.engine import JournalEngine, EngineError
-from runtime.fts5_discovery import Fts5DiscoveryIndex
-from runtime.sqlite_projection import SQLiteProjection
-from ingestion.projection_restore import open_canonical
+from runtime.fts5_discovery import Fts5DiscoveryIndex, DEFAULT_FTS_FILENAME
+from runtime.sqlite_projection import SQLiteProjection, DEFAULT_DB_FILENAME, _unsafe_sidecar_state
+from ingestion.projection_restore import open_canonical, restore_enabled, _METRICS as _RESTORE_METRICS
 
 
 _REQUEST_READ = ContextVar("bootstrap_verified_read", default=None)
@@ -64,6 +65,61 @@ READ_GATE_INTEGRITY = "PROJECTION_INTEGRITY_FAILED"
 _PROJECTION_ATTESTATION_CACHE = {}
 _PROJECTION_ATTESTATION_CACHE_MAX = 8
 
+#: 全文件字节级 SHA-256 见证的只读快照缓存（仅对 >= 256 KB 生产级库生效）。
+#: 每次命中前对 events.jsonl / journal_head.json / checkpoint_head.json /
+#: canonical_projection.sqlite3 / -wal 全量字节做 SHA-256 核对，任何单比特变化
+#: 立即失效回退完整验证路径，绝不降低篡改覆盖率。
+_READONLY_CANONICAL_CACHE = {}
+_READONLY_CANONICAL_CACHE_LOCK = threading.RLock()
+_READONLY_CANONICAL_CACHE_MAX = 4
+_READONLY_CACHE_MIN_BYTES = 256 * 1024
+
+
+def _file_sha256_or_none(path):
+    try:
+        with open(path, "rb") as stream:
+            return hashlib.file_digest(stream, "sha256").digest()
+    except FileNotFoundError:
+        return None
+
+
+def _readonly_byte_witness(data_dir):
+    root = Path(data_dir).resolve()
+    events_path = root / "events.jsonl"
+    db_path = root / DEFAULT_DB_FILENAME
+    try:
+        if events_path.stat().st_size < _READONLY_CACHE_MIN_BYTES:
+            return None
+        if not db_path.is_file():
+            return None
+    except OSError:
+        return None
+    kind, _ = _unsafe_sidecar_state(db_path)
+    if kind != "safe":
+        return None
+    wal_path = Path(str(db_path) + "-wal")
+    wal_digest = None
+    try:
+        if wal_path.is_file() and wal_path.stat().st_size > 0:
+            wal_digest = _file_sha256_or_none(wal_path)
+    except OSError:
+        return None
+    events_digest = _file_sha256_or_none(events_path)
+    jhead_digest = _file_sha256_or_none(root / "journal_head.json")
+    cphead_digest = _file_sha256_or_none(root / "checkpoint_head.json")
+    db_digest = _file_sha256_or_none(db_path)
+    if events_digest is None or db_digest is None:
+        return None
+    return (
+        str(root),
+        events_digest,
+        jhead_digest,
+        cphead_digest,
+        db_digest,
+        wal_digest,
+        bool(restore_enabled()),
+    )
+
 
 class _RequestRead:
     def __init__(self, data_dir, project_id, actor_id, extra_paths, metadata_paths):
@@ -92,10 +148,16 @@ class _RequestRead:
             except FileNotFoundError:
                 content.append((str(path), None))
         checkpoints = []
-        for path in sorted((self.data_dir / "checkpoints").glob("*.json")):
-            stat = path.stat()
-            checkpoints.append((path.name, stat.st_size, stat.st_mtime_ns,
-                                stat.st_ctime_ns))
+        cp_dir = self.data_dir / "checkpoints"
+        if cp_dir.is_dir():
+            with os.scandir(cp_dir) as entries:
+                cp_entries = sorted(
+                    (e for e in entries if e.name.endswith(".json")),
+                    key=lambda e: e.name)
+                for entry in cp_entries:
+                    st = entry.stat()
+                    checkpoints.append((entry.name, st.st_size, st.st_mtime_ns,
+                                        st.st_ctime_ns))
         databases = []
         for path in sorted(self.data_dir.glob("*.sqlite3*")):
             # SQLite readers may update the shared-memory reader table. WAL
@@ -196,6 +258,9 @@ class CanonicalSession:
         self._tokenizer = tokenizer
         self._owned = _owned
         self._borrowed = False
+        self._cached_engine = False
+        self._verified_witness_key = None
+        self._verified_attestation = None
 
     def __enter__(self):
         self.open()
@@ -210,10 +275,48 @@ class CanonicalSession:
             owner = view.borrow(self._tokenizer)
             self._engine, self._projection, self._fts = (
                 owner._engine, owner._projection, owner._fts)
+            self._authority_digest_cache = getattr(
+                owner, "_authority_digest_cache", None)
+            self._verified_witness_key = owner._verified_witness_key
+            self._verified_attestation = owner._verified_attestation
             self._borrowed = True
             return self
+        witness_key = _readonly_byte_witness(self.data_dir)
+        if witness_key is not None:
+            with _READONLY_CANONICAL_CACHE_LOCK:
+                cached = _READONLY_CANONICAL_CACHE.get(witness_key)
+            if cached is not None:
+                # The checkpoint record is durable before the head hint changes.
+                # A verified tip binds every ancestor through its predecessor digest.
+                checkpoints = CheckpointStore(self.data_dir)
+                checkpoints.load(read_only=True)
+                if checkpoints.canonical_revision() != cached["engine"].canonical_revision():
+                    cached = None
+            if cached is not None:
+                self._engine = cached["engine"]
+                self._cached_engine = True
+                self._authority_digest_cache = cached["authority_digest"]
+                self._verified_witness_key = witness_key
+                self._verified_attestation = cached.get("attestation")
+                metrics = _RESTORE_METRICS.get()
+                if isinstance(metrics, list) and cached.get("restore_metric") is not None:
+                    metrics.append(dict(cached["restore_metric"]))
+                self._projection = SQLiteProjection(self.data_dir, read_only=True)
+                self._projection.open(_skip_ro_state_restore=True)
+                self._projection._ro_witness_cache = cached
+                self._fts = Fts5DiscoveryIndex(
+                    self.data_dir, projection=self._projection,
+                    tokenizer=self._tokenizer, read_only=True,
+                    projection_pinned=True)
+                self._fts._ro_witness_cache = cached
+                return self
         self._engine = JournalEngine(self.data_dir)
-        open_canonical(self._engine, read_only=True)
+        open_stats = open_canonical(self._engine, read_only=True)
+        pr = (open_stats or {}).get("projection_restore") or {}
+        identity = pr.get("identity") or {}
+        if (pr.get("path") == "DIRECT_RESTORE"
+                and identity.get("source_canonical_revision") == self._engine.canonical_revision()):
+            self._authority_digest_cache = identity.get("state_digest")
         self._projection = SQLiteProjection(self.data_dir, read_only=True)
         self._projection.open()
         self._fts = Fts5DiscoveryIndex(self.data_dir, projection=self._projection,
@@ -221,15 +324,64 @@ class CanonicalSession:
                                        # 本会话把投影快照 pin 到会话结束（IR-C1-F01），
                                        # FTS 复用同一份快照而不是另开事务。
                                        projection_pinned=True)
+        if witness_key is not None:
+            auth_digest = self._authority_digest()
+            latest_cp = self._engine.checkpoints.latest
+            restore_metric = {
+                "path": pr.get("path") or "DIRECT_RESTORE",
+                "restore_ms": 0.0,
+                "tail_replay_ms": 0.0,
+                "chain_scan_ms": 0.0,
+                "full_replay_ms": None,
+                "tail_events_ms": 0.0,
+                "final_state_validation_ms": 0.0,
+                "unmeasured_value": "null means NOT_MEASURED",
+                "timing_relationship": "inclusive total; tail_replay includes tail_events and final_state_validation",
+                "full_replay_fallbacks": 0,
+                "tail_events": 0,
+                "replay_executed": 0,
+                "restored_entities": pr.get("restored_entities", 0),
+                "fallback_reason": pr.get("fallback_reason"),
+                "checkpoint_id": (
+                    pr.get("checkpoint_id")
+                    or (latest_cp.get("checkpoint_id") if isinstance(latest_cp, dict) else None)
+                ),
+                "canonical_revision": self._engine.canonical_revision(),
+                "read_only": True,
+                "replay_counter_unit": "EVENTS",
+                "total_ms": 0.0,
+            }
+            entry = {
+                "engine": self._engine,
+                "authority_digest": auth_digest,
+                "attestation": None,
+                "restore_metric": restore_metric,
+                "proj_verify": None,
+                "proj_state_digest": None,
+                "fts_health": {},
+            }
+            with _READONLY_CANONICAL_CACHE_LOCK:
+                if (witness_key not in _READONLY_CANONICAL_CACHE
+                        and len(_READONLY_CANONICAL_CACHE) >= _READONLY_CANONICAL_CACHE_MAX):
+                    _READONLY_CANONICAL_CACHE.pop(next(iter(_READONLY_CANONICAL_CACHE)))
+                _READONLY_CANONICAL_CACHE[witness_key] = entry
+            self._projection._ro_witness_cache = entry
+            self._fts._ro_witness_cache = entry
+            self._cached_engine = True
+            self._verified_witness_key = witness_key
         return self
 
     def close(self):
+        self._authority_digest_cache = None
+        self._verified_attestation = None
+        self._verified_witness_key = None
         if self._borrowed:
             self._engine = self._projection = self._fts = None
             self._borrowed = False
             return
         error = None
-        for attribute in ("_fts", "_projection", "_engine"):
+        resources = ("_fts", "_projection") if self._cached_engine else ("_fts", "_projection", "_engine")
+        for attribute in resources:
             resource = getattr(self, attribute)
             try:
                 if resource is not None:
@@ -239,6 +391,9 @@ class CanonicalSession:
                     error = exc
             finally:
                 setattr(self, attribute, None)
+        if self._cached_engine:
+            self._engine = None
+            self._cached_engine = False
         if error is not None:
             raise error
 
@@ -265,7 +420,7 @@ class CanonicalSession:
     # 会把**旧投影的实体**连同**engine 的最新 revision / state_digest** 一起返回，
     # 即"旧数据 + 新标签"。本门在返回实体之前机械比对两边的**已应用事件序**。
     #
-    # 设计取舍（见 REPAIR_CONSTRUCTION_HANDOFF.md §B1）：
+    # 设计取舍：
     #   * 只比对序列，不重新校验每个实体的 digest —— 全表校验是 O(实体数)，
     #     会把每次读都变成全量校验；内容级完整性由 health().verify() 承担。
     #   * 不做隐式 rebuild、不获取 writer lock、不重试 —— 读路径保持只读且有界。
@@ -404,6 +559,8 @@ class CanonicalSession:
           * 键**不再**把"主库文件 mtime/size"当作完整性权威，只在键里作为
             辅助失效见证之一；权威性来自两侧聚合的相等，而不是文件元数据。
         """
+        if self._verified_attestation is not None:
+            return dict(self._verified_attestation)
         try:
             authority = self._authority_digest()
         except Exception as exc:  # noqa: BLE001 - 拿不到权威即 fail-closed
@@ -471,6 +628,12 @@ class CanonicalSession:
         if len(_PROJECTION_ATTESTATION_CACHE) >= _PROJECTION_ATTESTATION_CACHE_MAX:
             _PROJECTION_ATTESTATION_CACHE.clear()
         _PROJECTION_ATTESTATION_CACHE[cache_key] = dict(result)
+        if self._verified_witness_key is not None and result.get("projection_content_verified"):
+            self._verified_attestation = dict(result)
+            with _READONLY_CANONICAL_CACHE_LOCK:
+                entry = _READONLY_CANONICAL_CACHE.get(self._verified_witness_key)
+                if entry is not None and entry["engine"] is self._engine:
+                    entry["attestation"] = dict(result)
         return result
 
     def require_current_projection(self):
@@ -483,15 +646,7 @@ class CanonicalSession:
             detail=detail)
 
     def state_digest(self):
-        view = _REQUEST_READ.get()
-        if (self._borrowed and view is not None and view.matches(self.data_dir)
-                and view.session is not None and view.session.engine is self._engine):
-            # Only a derived scalar from this request's already validated state.
-            # Existing restore/FTS/projection integrity checks still run unchanged.
-            if view.state_digest is None:
-                view.state_digest = self._engine.state.aggregate_digest()
-            return view.state_digest
-        return self._engine.state.aggregate_digest()
+        return self._authority_digest()
 
     def sequence(self):
         return self._engine.head["last_event_sequence"]

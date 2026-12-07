@@ -7,6 +7,8 @@ import re
 import subprocess
 import sys
 import time
+import traceback
+from contextvars import ContextVar
 from ctypes import wintypes
 from pathlib import Path
 
@@ -28,7 +30,25 @@ RUNTIME_ATTESTATION_FILE = "tunnel-generation.json"
 PROFILE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 CREDENTIAL_TARGET_PATTERN = re.compile(
     r"^EMH/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_LOG_FIELDS = frozenset(("profile", "returncode", "error_code"))
+_LOG_FIELDS = frozenset(("profile", "returncode", "error_code", "stage", "reason_code", "frames"))
+_STARTUP_STAGE = ContextVar("tunnel_startup_stage", default="UNKNOWN")
+_STARTUP_STAGES = frozenset(("UNKNOWN", "CONTROL_CONTEXT", "ROLE_ADMISSION",
+    "CARRIER_ATTESTATION", "CARRIER_MEMBERS", "DEPENDENCIES", "KEY_LOCATION",
+    "DEPENDENCY_GUARD", "ACTOR_CREDENTIAL", "CHILD_COMMAND", "CHILD_START",
+    "RUNTIME_WITNESS", "CHILD_WAIT", "COMPLETE"))
+_FAILURE_TYPES = frozenset(("WriterAlreadyActiveError", "InstallationError",
+    "WindowsInstallationError", "RecoveryContractError", "GenerationConvergenceError",
+    "RuntimeError", "OSError", "ValueError", "TypeError", "PermissionError",
+    "FileNotFoundError", "SecurityError"))
+_FAILURE_REASONS = frozenset(("UPGRADE_ENTRY_TIMEOUT", "UPGRADE_ENTRY_TIMEOUT_INVALID",
+    "UPGRADE_ENTRY_REVOKED", "UPGRADE_ENTRY_INSTANCE_CHANGED", "UPGRADE_RUNTIME_NOT_READY",
+    "RESTART_ENTRY_TASK_IDENTITY_INVALID", "RESTART_ENTRY_ROOTS_MISMATCH",
+    "CONTROL_LOCK_NOT_REENTRANT", "CONTROL_RECORD_LOCKED", "CONTROL_RECORD_BUSY",
+    "RESTART_POLICY_ABSENT", "ROOT_RELOCATION_ENTRY_CONTROLLER_NOT_RETAINED"))
+_FRAME_FILES = frozenset(["console/console_runtime/" + name for name in (
+    "tunnel_resident.py", "committed_upgrade.py", "same_selection_recovery.py",
+    "restart_policy.py", "root_relocation.py", "installation.py", "windows_installation.py")] +
+    ["runtime/writer_lock.py"])
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _CHILD_TERMINATION_TIMEOUT_SECONDS = 5
@@ -113,12 +133,59 @@ def _log(run_dir, status, **fields):
     # Keep the log schema closed.  In particular, never serialize a child
     # environment or exception message: either can contain the runtime key.
     safe = {key: value for key, value in fields.items() if key in _LOG_FIELDS}
+    if "stage" in safe:
+        safe["stage"] = safe["stage"] if safe["stage"] in _STARTUP_STAGES else "UNKNOWN"
+    if "reason_code" in safe:
+        safe["reason_code"] = (safe["reason_code"] if safe["reason_code"] in
+            _FAILURE_REASONS | {"WRITER_ALREADY_ACTIVE"} else "UNCLASSIFIED")
+    if "frames" in safe:
+        safe["frames"] = [{"file": row["file"], "line": row["line"]}
+            for row in safe["frames"] if isinstance(row, dict)
+            and row.get("file") in _FRAME_FILES and type(row.get("line")) is int
+            and 0 < row["line"] < 10000000][-6:]
     row = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
            "status": status, **safe}
     path = Path(run_dir) / LOG_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def _startup_failure(exc):
+    """Closed diagnostic facts only; never format an exception or read source."""
+    safe = {"error_code": "Exception", "stage": "UNKNOWN",
+            "reason_code": "UNCLASSIFIED", "frames": []}
+    try:
+        kind = type(exc).__name__
+        safe["error_code"] = kind if kind in _FAILURE_TYPES else "Exception"
+        stage = _STARTUP_STAGE.get()
+        safe["stage"] = stage if stage in _STARTUP_STAGES else "UNKNOWN"
+        reason = getattr(exc, "code", None)
+        if isinstance(reason, str) and reason in _FAILURE_REASONS:
+            safe["reason_code"] = reason
+        elif kind == "WriterAlreadyActiveError":
+            safe["reason_code"] = "WRITER_ALREADY_ACTIVE"
+        root = Path(__file__).absolute().parents[2]
+        known = {os.path.normcase(os.path.abspath(root / name)): name for name in _FRAME_FILES}
+        # extract_tb would consult linecache for arbitrary traceback filenames.
+        for index, (frame, line) in enumerate(traceback.walk_tb(exc.__traceback__)):
+            if index >= 32:
+                break
+            name = known.get(os.path.normcase(os.path.abspath(frame.f_code.co_filename)))
+            if name is not None:
+                safe["frames"].append({"file": name, "line": int(line)})
+        safe["frames"] = safe["frames"][-6:]
+    except Exception:
+        pass
+    return safe
+
+
+def _record_startup_failure(run_dir, exc):
+    # Diagnostic I/O must not replace the original failure or its exit status.
+    try:
+        _log(run_dir, "FAILED", **_startup_failure(exc))
+    except Exception:
+        pass
 
 
 def _load_job_api():
@@ -368,13 +435,16 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
     if not CREDENTIAL_TARGET_PATTERN.fullmatch(actor_credential_target or ""):
         raise RuntimeError("actor credential target is invalid")
     from .same_selection_recovery import admit_entry
+    _STARTUP_STAGE.set("ROLE_ADMISSION")
     permit = admit_entry("tunnel", control_root=installation_control_root,
         run_root=run_dir, selected_runtime_root=selected_runtime_root)
+    _STARTUP_STAGE.set("CARRIER_ATTESTATION")
     _validate_carrier_generation(expected_generation, selected_runtime_root)
     # Metadata equality is not runtime identity: prove the actual materialized
     # carrier bytes before any dependency execution, child spawn or MATCH
     # publication.  Every failure here is fail-closed.
     try:
+        _STARTUP_STAGE.set("CARRIER_MEMBERS")
         _require_carrier_members(selected_runtime_root, carrier_manifest_sha256)
     except GenerationConvergenceError as exc:
         raise RuntimeError(exc.code) from exc
@@ -382,6 +452,7 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
         raise RuntimeError("TUNNEL_CARRIER_VERIFICATION_UNAVAILABLE") from exc
     executable = Path(tunnel_client)
     try:
+        _STARTUP_STAGE.set("DEPENDENCIES")
         dependencies = validate_external_dependencies(external_dependencies)
         tunnel = next(item for item in dependencies
                       if item["name"] == "tunnel-client")
@@ -394,6 +465,7 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
             executable, bundled_cloudflared)
     except GenerationConvergenceError as exc:
         raise RuntimeError(exc.code) from exc
+    _STARTUP_STAGE.set("KEY_LOCATION")
     runtime_key = Path(runtime_key_file).resolve()
     expected_runtime_key = DEFAULT_RUNTIME_KEY_FILE.resolve()
     if runtime_key != expected_runtime_key or not runtime_key.is_file():
@@ -401,11 +473,13 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
     if runtime_key.is_symlink():
         raise RuntimeError("tunnel runtime key file must not be a symlink")
     try:
+        _STARTUP_STAGE.set("DEPENDENCY_GUARD")
         with guarded_external_dependencies(
                 dependencies,
                 dependency_root=external_dependency_root):
             if permit:
                 permit.check()
+            _STARTUP_STAGE.set("ACTOR_CREDENTIAL")
             actor_credential = read_generic_credential(actor_credential_target)
             environment = os.environ.copy()
             environment.pop("CONTROL_PLANE_API_KEY", None)
@@ -415,6 +489,7 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
             _log(run_dir, "DOCTOR_STARTING" if doctor else "STARTING",
                  profile=profile)
             try:
+                _STARTUP_STAGE.set("CHILD_COMMAND")
                 command = ([str(executable), "doctor", "--profile", profile,
                             "--explain"] if doctor else
                            [str(executable), "run", "--profile", profile])
@@ -437,16 +512,20 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                         "%s: %s" % (name, value)])
                 runtime_attestation = None
                 if doctor:
-                    result = subprocess.run(
-                        command,
-                        env=environment, stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        creationflags=flags)
+                    from contextlib import nullcontext
+                    _STARTUP_STAGE.set("CHILD_START")
+                    with permit.guarded() if permit else nullcontext():
+                        result = subprocess.run(
+                            command,
+                            env=environment, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=flags)
                     returncode = result.returncode
                 else:
                     # Bind before spawn so there is no CreateProcess-to-Assign race.
                     # The child inherits job membership, but never the job handle.
                     from contextlib import nullcontext
+                    _STARTUP_STAGE.set("CHILD_START")
                     with permit.guarded() if permit else nullcontext():
                         _bind_current_process_to_kill_on_close_job()
                         process = subprocess.Popen(
@@ -457,15 +536,18 @@ def run_tunnel(tunnel_client, profile, runtime_key_file, run_dir, *,
                     # Observe the accepted child incarnation from the OS; neither
                     # pid nor path is ever trusted from the caller.  Publication
                     # happens only after a complete identity is observed.
-                    client_identity = _observe_spawned_child(
-                        process.pid, dependencies=dependencies)
-                    runtime_attestation = _write_runtime_attestation(
-                        run_dir, generation_id=expected_generation,
-                        dependencies=dependencies,
-                        dependency_root=external_dependency_root,
-                        client_identity=client_identity,
-                        bundled_cloudflared=observed_bundled)
                     try:
+                        client_identity = _observe_spawned_child(
+                            process.pid, dependencies=dependencies)
+                        _STARTUP_STAGE.set("RUNTIME_WITNESS")
+                        with permit.guarded() if permit else nullcontext():
+                            runtime_attestation = _write_runtime_attestation(
+                                run_dir, generation_id=expected_generation,
+                                dependencies=dependencies,
+                                dependency_root=external_dependency_root,
+                                client_identity=client_identity,
+                                bundled_cloudflared=observed_bundled)
+                        _STARTUP_STAGE.set("CHILD_WAIT")
                         returncode = process.wait()
                     except BaseException:
                         _terminate_spawned_child(process)
@@ -504,6 +586,7 @@ def main(argv=None):
     parser.add_argument("--external-dependency", action="append", required=True)
     parser.add_argument("--doctor", action="store_true")
     args = parser.parse_args(argv)
+    stage_token = _STARTUP_STAGE.set("CONTROL_CONTEXT")
     try:
         from .windows_installation import ensure_cache_context, path_guard
         from .installation import read_record, require_no_migration_intent, RECORD, _roots
@@ -530,8 +613,10 @@ def main(argv=None):
                           installation_control_root=args.installation_control_root,
                           doctor=args.doctor)
     except Exception as exc:
-        _log(args.run_dir, "FAILED", error_code=type(exc).__name__)
+        _record_startup_failure(args.run_dir, exc)
         code = 2
+    finally:
+        _STARTUP_STAGE.reset(stage_token)
     raise SystemExit(code)
 
 

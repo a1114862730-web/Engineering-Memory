@@ -18,7 +18,6 @@ from pathlib import Path
 from runtime.writer_lock import WriterLock, WriterAlreadyActiveError
 from . import windows_installation as host
 
-ROOT = Path("C:/Users/Administrator/EMH-G14-Qualified-20261007/MCA03/carrier-fix/runs")
 POLICY = "EMH_PERSONAL_LOCAL_INSTALLATION_POLICY_V1"
 TASK = "EMH_PERSONAL_LOCAL_TASK_AUTHORIZATION_V1"
 REQUEST = "EMH_PERSONAL_LOCAL_TASK_REQUEST_V1"
@@ -54,7 +53,7 @@ def checked_root(root):
     # Reject outside/UNC/traversal inputs lexically before any filesystem probe.
     # Even metadata lookup of an untrusted UNC could trigger authentication.
     if (not root.is_absolute() or root.drive.startswith("\\\\")
-            or ".." in root.parts or root == ROOT):
+            or ".." in root.parts):
         fail("PERSONAL_ISOLATED_INSTALLATION_REQUIRED")
     if _MANAGEMENT.get() is not None:
         require_management_root(root)
@@ -68,15 +67,7 @@ def checked_root(root):
         if root == laboratory.root or not root.is_relative_to(laboratory.root):
             fail("PERSONAL_QUALIFIED_MANAGEMENT_REQUIRED")
         return laboratory.validate(root, module_file=__file__)
-    if not root.is_relative_to(ROOT):
-        fail("PERSONAL_QUALIFIED_MANAGEMENT_REQUIRED")
-    _plain_path(root)
-    root = root.resolve()
-    if root == ROOT.resolve() or not root.is_relative_to(ROOT.resolve()):
-        fail("PERSONAL_ISOLATED_INSTALLATION_REQUIRED")
-    if Path(__file__).resolve() != ROOT.parent / "candidate/console/console_runtime/normal_owner_authority.py":
-        fail("PERSONAL_MODULE_ORIGIN_CHANGED")
-    return root
+    fail("PERSONAL_QUALIFIED_MANAGEMENT_REQUIRED")
 
 
 def require_management_root(root):

@@ -179,12 +179,10 @@ UNKNOWN_RECEIPT_SEMANTIC_PROFILE = _receipt_profile(
     "EXPLICIT_REMEMBER", "INTERPRETATION", ("HISTORY", "EVIDENCE"),
     current_context_eligibility="CONDITIONAL", retrospective=True)
 
-# Stage 1 compatibility is read-time only: no Canonical rewrite, deletion or
-# duplicate Receipt.  The exact entity was historically ingested as
-# MEMORY/SUMMARY because the old Gateway fell through to TASK_CLOSEOUT.
-LEGACY_RECEIPT_SEMANTIC_OVERRIDES = {
-    "MEM-3Q9ENDCTCSMXPEYCS3PM1XEZMS": "INCIDENT_HISTORY",
-}
+# Read-time compatibility map for legacy receipt entities ingested before
+# semantic routing was finalized. Public distributions ship empty by default;
+# private deployments may inject deployment-specific entity overrides locally.
+LEGACY_RECEIPT_SEMANTIC_OVERRIDES = {}
 
 
 def receipt_semantic_profile(receipt_type):

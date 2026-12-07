@@ -4,10 +4,12 @@ The source operation is retained byte-for-value in the new card. A distinct
 operation owns the corrected permit and carrier; no historical card is edited.
 """
 import copy
+import hashlib
 import json
 import os
 import sys
 import time
+import threading
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 from pathlib import Path
@@ -18,6 +20,10 @@ from . import committed_upgrade as u, upgrade_successor as s
 
 VERSION = "EMH_UNBOUND_FIRST_REQUEST_CORRECTION_V1"
 CARD_VERSION = "EMH_UNBOUND_FIRST_REQUEST_CORRECTION_CARD_V1"
+READ_READY_VERSION = "EMH_READ_READY_CORRECTION_V1"
+READ_READY_CARD_VERSION = "EMH_READ_READY_CORRECTION_CARD_V1"
+_OLD_READER_CONTROL_BYTES = 1024 * 1024
+_CONTROL_HEADROOM = 64 * 1024
 INTENTS = ("V2_UNBOUND_REQUEST_FENCE", "V2_UNBOUND_REQUEST_BIND")
 PROJECTIONS = {
     INTENTS[0]: ("upgrade/stage", "pending", "guard/mode", "guard/revision"),
@@ -30,38 +36,148 @@ VALIDATION_FIELDS = {"status", "rule_version", "receipt_id", "receipt_digest", "
     "sensitivity_classification", "mutation_performed", "authority_issued", "network_authentication_verified"}
 _AUTHORITY = ContextVar("unbound_request_authority", default=None)
 _OWNER = ContextVar("unbound_request_local_owner", default=None)
+_READ_WORK = ContextVar("unbound_verified_read_work", default=None)
 
 
 def error(code):
     u.error(code)
 
 
+def is_read_ready(card):
+    return isinstance(card, dict) and card.get("schema") == READ_READY_CARD_VERSION
+
+
+def _read_witness(root):
+    """Content and physical identity of reused Canonical read work only.
+
+    Candidate/audit/ingestion and other historical roots are never cached.
+    SHM and absent/empty WAL contain no committed SQLite content.
+    """
+    paths = {root / name for name in ("events.jsonl", "journal_head.json",
+        "checkpoint_head.json", "canonical_projection.sqlite3", "fts5_discovery.sqlite3")}
+    paths.update((root / "checkpoints").glob("*.json"))
+    paths.update(p for p in root.glob("*.sqlite3*") if not p.name.endswith("-shm")
+        and not (p.name.endswith("-wal") and p.stat().st_size == 0))
+    identity = root.lstat()
+    if root.is_symlink() or getattr(identity, "st_file_attributes", 0) & 0x400:
+        error("UNBOUND_READ_VIEW_SOURCE_CHANGED")
+    rows = [(str(root), identity.st_dev, identity.st_ino)]
+    checkpoints = root / "checkpoints"
+    if checkpoints.exists():
+        info = checkpoints.lstat()
+        if checkpoints.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+            error("UNBOUND_READ_VIEW_SOURCE_CHANGED")
+        rows.append((str(checkpoints), info.st_dev, info.st_ino))
+    else:
+        rows.append((str(checkpoints), None))
+    for path in sorted(paths):
+        try:
+            before = path.lstat()
+            if path.is_symlink() or getattr(before, "st_file_attributes", 0) & 0x400:
+                error("UNBOUND_READ_VIEW_SOURCE_CHANGED")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            after = path.lstat()
+            if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                error("UNBOUND_READ_VIEW_SOURCE_CHANGED")
+            rows.append((str(path), after.st_dev, after.st_ino, after.st_size, digest))
+        except FileNotFoundError:
+            rows.append((str(path), None))
+    return rows
+
+
+@contextmanager
+def _verified_read_work(manager, card):
+    from . import installation as i
+    from .canonical import bootstrap_read_scope, _REQUEST_READ
+    incoming = _REQUEST_READ.get()
+    if incoming is not None and incoming.active:
+        error("UNBOUND_READ_VIEW_OUTSIDE_OPERATION")
+    root = i._roots(card["source_record"]["current"]).data_root / "canonical-main"
+    witness = _read_witness(root)
+    paths = [Path(row[0]) for row in witness[2:] if row[1] is not None]
+    with bootstrap_read_scope(root, card["request"]["project_id"],
+            actor_id=card["sender"]["actor_id"], extra_paths=paths) as view:
+        work = dict(manager=manager, card_digest=u.control_digest(card),
+            execution=i._execution_identity(), thread=threading.get_ident(), root=root,
+            witness=witness, view=view, validated=False)
+        token = _READ_WORK.set(work)
+        try:
+            yield work
+        finally:
+            _READ_WORK.reset(token)
+
+
+def _check_read_work(manager, card, *, finish=False):
+    from . import installation as i
+    work = _READ_WORK.get()
+    if work is None:
+        from .canonical import _REQUEST_READ
+        incoming = _REQUEST_READ.get()
+        if incoming is not None and incoming.active:
+            error("UNBOUND_READ_VIEW_OUTSIDE_OPERATION")
+        return  # No eligible ambient view: original full fresh validation.
+    if (work["manager"] is not manager or work["card_digest"] != u.control_digest(card)
+            or work["execution"] != i._execution_identity()
+            or work["thread"] != threading.get_ident() or not work["view"].active
+            or not work["view"].matches(work["root"])
+            or not work["validated"] or work["view"].session is None
+            or _read_witness(work["root"]) != work["witness"]):
+        error("UNBOUND_READ_VIEW_SOURCE_CHANGED")
+    work["view"].check_current()
+    if finish:
+        # Destroy read work before the sole writer persists. Write leases stay
+        # owned by the existing original scopes; this is never authorization.
+        work["view"].close()
+        _READ_WORK.set(None)
+
+
 def validate_card(card, *, template=False):
     from . import installation as i
     from .receipt_schema import normalize_receipt
     from .receipt_gateway import ReceiptGateway
-    if not isinstance(card, dict) or set(card) != CARD_FIELDS or card.get("schema") != CARD_VERSION:
+    if (not isinstance(card, dict) or set(card) != CARD_FIELDS
+            or card.get("schema") not in (CARD_VERSION, READ_READY_CARD_VERSION)):
         error("UNBOUND_CARD_INVALID")
+    read_ready = is_read_ready(card)
     source = card["source_record"]
     if (not isinstance(source, dict) or source.get("version") != i.VERSION_V2
             or source.get("restart_policy") is not None or "migration" in source
-            or source.get("guard", {}).get("mode") != "V2_WRITABLE"
+            or source.get("guard", {}).get("mode") != ("WRITE_BLOCKED" if read_ready else "V2_WRITABLE")
             or source["guard"].get("operation") is not None):
         error("UNBOUND_SOURCE_OUTSIDE_SUPPORT")
     old = u.validate(source)
-    if (old["version"] not in (u.VERSION, s.VERSION) or old["stage"] != "ADMISSION_OPEN"
+    if read_ready:
+        if (old["version"] != u.VERSION or old["card"]["schema"] not in (u.CARD_VERSION, u.COLD_CARD_VERSION)
+                or old["stage"] != "READ_READY" or not u.own_pending(source)
+                or not old["attempt"] or old["first_write"] is not None
+                or old["completion"] is not None):
+            error("READ_READY_SOURCE_OUTSIDE_SUPPORT")
+        if "root_relocation" in source:
+            from . import root_relocation
+            marker = source.get("root_relocation")
+            if not isinstance(marker, dict) or (marker.get("role"), marker.get("state")) != ("TARGET", "ACTIVE"):
+                error("READ_READY_SOURCE_OUTSIDE_SUPPORT")
+            root_relocation.check_control_location(source, Path(card["control_root"]))
+            root_relocation.validate_active_binding(source, materialize=False)
+    elif (old["version"] not in (u.VERSION, s.VERSION) or old["stage"] != "ADMISSION_OPEN"
             or not old["attempt"] or old["completion"] is not None or not old["first_write"]
             or old["first_write"]["bound_attempt_id"] is not None
             or old["first_write"]["receipt_id"] is not None):
         error("UNBOUND_SOURCE_OUTSIDE_SUPPORT")
-    i.validate_control_record_structure(source)
+    with i._validated_upgrade_scope(source):
+        i.validate_control_record_structure(source)
     i.validate_guard(source)
-    base = {k: copy.deepcopy(card[k]) for k in u.CARD_FIELDS}
+    base = {k: copy.deepcopy(card[k]) for k in u.CARD_FIELDS if k != "source_record"}
     predecessor = old["card"]
     while predecessor["schema"] == s.CARD_VERSION:
         predecessor = predecessor["source_record"]["upgrade"]["card"]
     base.update(schema=u.CARD_VERSION, source_record=predecessor["source_record"])
-    u.validate_card(base)
+    if predecessor.get("schema") in (u.CARD_VERSION, u.COLD_CARD_VERSION):
+        with u._validated_source_scope(predecessor["source_record"], predecessor.get("control_root")):
+            u.validate_card(base)
+    else:
+        u.validate_card(base)
     prior = old["card"]["first_request"]
     if (card["owner_sid"] != source["owner_sid"]
             or card["control_root"] != old["card"]["control_root"]
@@ -71,6 +187,8 @@ def validate_card(card, *, template=False):
             or card["first_request"]["request_fingerprint"] == prior["request_fingerprint"]
             or type(card["permit_revision"]) is not int or card["permit_revision"] != 1
             or card["predecessor_binding_digest"] != u.control_digest(prior)):
+        error("UNBOUND_DISTINCT_BINDING_REQUIRED")
+    if read_ready and card["release_order"] <= source["release_floor"]:
         error("UNBOUND_DISTINCT_BINDING_REQUIRED")
     receipt, _ = normalize_receipt(card["request"])
     if ReceiptGateway._validate_observation(receipt) is None:
@@ -82,6 +200,7 @@ def validate_card(card, *, template=False):
             or not isinstance(card["sender"]["actor_id"], str) or not card["sender"]["actor_id"]):
         error("UNBOUND_REQUEST_BYTES_OR_SENDER_INVALID")
     if template and card["no_effect_proof"] is None and card["request_validation"] is None:
+        _old_reader_capacity(card)
         return card
     proof = card["no_effect_proof"]
     validation = card["request_validation"]
@@ -91,7 +210,7 @@ def validate_card(card, *, template=False):
             or not i.artifacts.valid_digest(proof["audit_sha256"])
             or type(proof["audit_bytes"]) is not int or proof["audit_bytes"] < 0
             or not isinstance(proof["boot"], str) or not proof["boot"]
-            or proof["store_token"] != old["first_write"]["before_store_token"]
+            or not read_ready and proof["store_token"] != old["first_write"]["before_store_token"]
             or not isinstance(validation, dict) or set(validation) != VALIDATION_FIELDS
             or validation.get("status") != "RECEIPT_PREFLIGHT_PASS"
             or validation.get("rule_version") != "EMH_RECEIPT_SEMANTIC_PREFLIGHT_V1"
@@ -102,6 +221,18 @@ def validate_card(card, *, template=False):
             or any(validation.get(key) is not False for key in
                    ("mutation_performed", "authority_issued", "network_authentication_verified"))):
         error("UNBOUND_PROOF_REQUIRED")
+    if read_ready:
+        token = proof["store_token"]
+        if (not isinstance(token, dict) or set(token) != {"store_file_identity", "sha256", "bytes", "rows",
+                "physical_class", "last_sequence", "last_record_digest"}
+                or not i.artifacts.valid_digest(token["sha256"])
+                or not isinstance(token["store_file_identity"], list) or len(token["store_file_identity"]) != 2
+                or any(type(x) is not int or x < 0 for x in token["store_file_identity"])
+                or any(type(token[k]) is not int or token[k] < 0 for k in ("bytes", "rows", "last_sequence"))
+                or token["physical_class"] not in ("PURE_LEGACY_UNIQUE_CANDIDATE_SNAPSHOT", "V2_OR_MIXED_VALID_CHAIN")
+                or token["last_record_digest"] is not None and not i.artifacts.valid_digest(token["last_record_digest"])):
+            error("READ_READY_STORE_TOKEN_INVALID")
+    _old_reader_capacity(card)
     return card
 
 
@@ -115,6 +246,44 @@ def reservation(card):
     return after
 
 
+def _old_reader_capacity(card, raw=None):
+    """Keep every old-readable image within the old reader and its reserve."""
+    if not is_read_ready(card):
+        return
+    from . import installation as i
+    images = (card["source_record"], reservation(card))
+    if (any(len(i._canonical_record_bytes(value)) + _CONTROL_HEADROOM > _OLD_READER_CONTROL_BYTES
+            for value in images)
+            or raw is not None and len(raw) + _CONTROL_HEADROOM > _OLD_READER_CONTROL_BYTES):
+        error("UPGRADE_CONTROL_CAPACITY_INSUFFICIENT")
+    if raw is not None and i.artifacts.digest_bytes(raw) != card["source_control_sha256"]:
+        error("UNBOUND_SOURCE_CHANGED")
+
+
+def _old_reader_source_capacity(manager, card):
+    if not is_read_ready(card):
+        return
+    from . import installation as i
+    with i._open_record_for_read(manager.root / i.RECORD) as handle:
+        raw = handle.read(_OLD_READER_CONTROL_BYTES + 1)
+    _old_reader_capacity(card, raw)
+
+
+def _old_reader_fence_capacity(manager, card, record):
+    """Recheck the actual old-reader fence snapshot before retirement effects."""
+    if not is_read_ready(card):
+        return
+    from . import installation as i
+    with i._open_record_for_read(manager.root / i.RECORD) as handle:
+        raw = handle.read(_OLD_READER_CONTROL_BYTES + 1)
+    if len(raw) + _CONTROL_HEADROOM > _OLD_READER_CONTROL_BYTES:
+        error("UPGRADE_CONTROL_CAPACITY_INSUFFICIENT")
+    expected = reservation(card)
+    # The sole writer published these exact bytes, not the original source RAW.
+    if record != expected or raw != i._canonical_record_bytes(expected):
+        error("UNBOUND_BRIDGE_CHANGED")
+
+
 def bridge(record, card):
     return record == reservation(card)
 
@@ -122,7 +291,7 @@ def bridge(record, card):
 def image(before, card, target, generation, tunnel):
     from . import installation as i
     after = s.image(before, card, target, generation, tunnel)
-    after["upgrade"]["version"] = VERSION
+    after["upgrade"]["version"] = READ_READY_VERSION if is_read_ready(card) else VERSION
     if len(json.dumps(after, ensure_ascii=False, sort_keys=True,
                       separators=(",", ":")).encode("utf-8")) + 1 > i.control_record_limit(after):
         error("SUCCESSOR_RECORD_TOO_LARGE")
@@ -131,7 +300,7 @@ def image(before, card, target, generation, tunnel):
 
 def reject_revoked_request(record, fingerprint, receipt_id):
     upgrade = record.get("upgrade") or {}
-    if upgrade.get("version") != VERSION:
+    if upgrade.get("version") not in (VERSION, READ_READY_VERSION):
         return
     card = validate_card(upgrade["card"])
     source = card["source_record"]
@@ -143,6 +312,25 @@ def reject_revoked_request(record, fingerprint, receipt_id):
 
 def installation_binding(manager, card):
     s.installation_binding(manager, card)
+
+
+def source_runtime(manager, card, source):
+    """The owned old controller is alive before the readable retirement fence.
+
+    Failed optional roles need not converge. Their Task definitions stay pinned;
+    the controller/child native observation and its sole Scheduler instance do.
+    """
+    if not is_read_ready(card):
+        return u.require_runtime(manager, source, converged=True)
+    u.assert_target_tasks(manager, source)
+    runtime = u.require_runtime(manager, source)
+    expected = source["guard"]["generation"]["tasks"]["gateway"]
+    observed = manager.scheduler.observe(expected["name"])
+    if (not observed or observed["identity"] != expected["identity"]
+            or observed["state"] != 4 or len(observed["instances"]) != 1
+            or observed["instances"][0]["engine_pid"] != runtime["controller"]["pid"]):
+        error("READ_READY_OLD_CONTROLLER_OWNERSHIP_UNKNOWN")
+    return runtime
 
 
 def no_effect(manager, card):
@@ -183,6 +371,34 @@ def no_effect(manager, card):
                         error("UNBOUND_INGESTION_EFFECT_PRESENT")
                 except (ValueError, OSError):
                     error("UNBOUND_INGESTION_EFFECT_UNKNOWN")
+    if is_read_ready(card):
+        from runtime.jcs import jcs_sha256_hex
+        roots = i._roots(card["source_record"]["current"])
+        # Both layouts may contain historical audits. A missing first-write
+        # permit is never used as a substitute for this joint physical proof.
+        audits = []
+        for label, path in (("legacy", roots.runtime_root / "gateway-audit" / "receipts.jsonl"),
+                            ("current", roots.data_root / "audit" / "receipts.jsonl")):
+            i._plain_path(path)
+            raw = path.read_bytes() if path.exists() else b""
+            try:
+                for line in raw.splitlines():
+                    if not line.strip(): continue
+                    row = json.loads(line)
+                    if not isinstance(row, dict): error("UNBOUND_AUDIT_UNKNOWN")
+                    if row.get("input_reference") not in {"receipt:" + value for value in ids}: continue
+                    if row.pop("receipt_digest", None) != jcs_sha256_hex(row): error("UNBOUND_AUDIT_UNKNOWN")
+                    result = row.get("result", {})
+                    if (row.get("action") == "receipt.submit" and (
+                            row.get("metadata", {}).get("audit_phase") is not None
+                            or result.get("canonical_write") is not False
+                            or result.get("ingestion_status") not in ("REJECTED", "CONFLICT")
+                            or row.get("canonical_before") != row.get("canonical_after"))):
+                        error("UNBOUND_AUDIT_EFFECT_UNKNOWN")
+            except (ValueError, TypeError, AttributeError, OSError):
+                error("UNBOUND_AUDIT_UNKNOWN")
+            audits.append({"layout": label, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+        proof.update(audit_sha256=u.control_digest(audits), audit_bytes=sum(row["bytes"] for row in audits))
     return proof
 
 
@@ -226,12 +442,13 @@ def preflight(manager, card, *, template=False):
     source = manager.read()
     if source != card["source_record"] or i.artifacts.digest_file(manager.root / i.RECORD) != card["source_control_sha256"]:
         error("UNBOUND_SOURCE_CHANGED")
-    u.require_runtime(manager, source, converged=True)
+    _old_reader_source_capacity(manager, card)
+    source_runtime(manager, card, source)
     target, generation, tunnel = u.target_plan(manager, card)
     manager._verify_stores(target)
     proof = no_effect(manager, card)
     validation = semantic_preflight(manager, card, target)
-    if proof["store_token"] != source["upgrade"]["first_write"]["before_store_token"]:
+    if not is_read_ready(card) and proof["store_token"] != source["upgrade"]["first_write"]["before_store_token"]:
         error("UNBOUND_STORE_BASELINE_CHANGED")
     if not template and (proof != card["no_effect_proof"] or validation != card["request_validation"]):
         error("UNBOUND_PRECONDITION_CHANGED")
@@ -328,11 +545,13 @@ def writer_proof(manager, before, after, name):
     card = validate_card(scope[1])
     installation_binding(manager, card)
     u.qualify(manager, card, child=True)
+    _check_read_work(manager, card)
     if no_effect(manager, card) != card["no_effect_proof"]:
         error("UNBOUND_NO_EFFECT_BASELINE_CHANGED")
     target, generation, tunnel = u.target_plan(manager, card)
     if semantic_preflight(manager, card, target) != card["request_validation"]:
         error("UNBOUND_REQUEST_VALIDATION_CHANGED")
+    _check_read_work(manager, card, finish=True)
     if name == INTENTS[0]:
         owner = _OWNER.get()
         if (not owner or owner[:3] != (manager.root.resolve(), u.operation(card), i._execution_identity())
@@ -341,10 +560,12 @@ def writer_proof(manager, before, after, name):
             error("UNBOUND_LOCAL_OWNER_CONFIRMATION_REQUIRED")
         if i.artifacts.digest_file(manager.root / i.RECORD) != card["source_control_sha256"]:
             error("UNBOUND_SOURCE_CHANGED")
-        u.require_runtime(manager, before, converged=True)
+        _old_reader_source_capacity(manager, card)
+        source_runtime(manager, card, before)
     else:
         if not scope[3] or not scope[3].held:
             error("UNBOUND_OLD_RUNTIME_OWNER_ACTIVE")
+        _old_reader_fence_capacity(manager, card, before)
         s.quiescent(manager, card["source_record"], disabled=True, retained=True)
         if after != image(before, card, target, generation, tunnel):
             error("UNBOUND_TARGET_CHANGED")
@@ -356,21 +577,29 @@ def apply(manager, card):
     installation_binding(manager, card)
     u.qualify(manager, card, child=True)
     before = manager.read()
+    if bridge(before, card):
+        _old_reader_fence_capacity(manager, card, before)
     if before == card["source_record"]:
-        preflight(manager, card)
-        with local_confirmation(manager, card), leases(manager, card, retired=False):
-            before = manager.read()
-            target, generation, tunnel = u.target_plan(manager, card)
-            image(reservation(card), card, target, generation, tunnel)
-            u.commit(manager, reservation(card), INTENTS[0])
+        with _verified_read_work(manager, card) as work:
+            preflight(manager, card)
+            work["validated"] = True
+            _check_read_work(manager, card)
+            with local_confirmation(manager, card), leases(manager, card, retired=False):
+                before = manager.read()
+                target, generation, tunnel = u.target_plan(manager, card)
+                image(reservation(card), card, target, generation, tunnel)
+                u.commit(manager, reservation(card), INTENTS[0])
     before = manager.read()
     if not bridge(before, card):
         error("UNBOUND_BRIDGE_CHANGED")
+    _old_reader_fence_capacity(manager, card, before)
     # Exact task identity checks precede every reversible disable. No hard stop.
     for task in card["source_record"]["guard"]["generation"]["tasks"].values():
         with manager.locked(timeout=10):
-            if not bridge(manager.read(), card):
+            before = manager.read()
+            if not bridge(before, card):
                 error("UNBOUND_BRIDGE_CHANGED")
+            _old_reader_fence_capacity(manager, card, before)
             manager.scheduler.enable(task["name"], task["identity"], False)
     # Disabling a Scheduler definition does not retire its existing instance.
     # The Gateway's original controller first drains its own child. Console and
@@ -386,6 +615,7 @@ def apply(manager, card):
         before = manager.read()
         if not bridge(before, card):
             error("UNBOUND_BRIDGE_CHANGED")
+        _old_reader_fence_capacity(manager, card, before)
         manager._quiesce_successor_carriers(before)
     deadline = time.monotonic() + 45
     while True:
@@ -407,12 +637,17 @@ def apply(manager, card):
         before = manager.read()
         if not bridge(before, card):
             error("UNBOUND_BRIDGE_CHANGED")
+        _old_reader_fence_capacity(manager, card, before)
         target, generation, tunnel = u.target_plan(manager, card)
         u.commit(manager, image(before, card, target, generation, tunnel), INTENTS[1])
     return u.resume(manager, card)
 
 
 def action(manager, card, name):
+    prefix = "upgrade-read-ready-" if is_read_ready(card) else "upgrade-unbound-"
+    if name not in {prefix + suffix for suffix in ("plan", "preflight", "apply", "resume", "status")}:
+        error("UNBOUND_EXPLICIT_ENTRY_REQUIRED")
+    name = "upgrade-unbound-" + name[len(prefix):]
     if name == "upgrade-unbound-plan":
         return preflight(manager, card, template=True)
     if name == "upgrade-unbound-preflight":

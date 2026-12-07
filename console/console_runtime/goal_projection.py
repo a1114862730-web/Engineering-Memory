@@ -13,9 +13,12 @@ def canonical_sequences(data_dir):
     """Verified checkpoint revision -> Journal sequence, read-only."""
     with CanonicalSession(data_dir) as canon:
         canon.require_current_projection()
+        checkpoints = canon.engine.checkpoints
+        if hasattr(checkpoints, "checkpoint_sequences"):
+            return checkpoints.checkpoint_sequences()
         return {
             "journal:" + item["checkpoint_digest"]: item["last_event_sequence"]
-            for item in canon.engine.checkpoints.all_checkpoints
+            for item in checkpoints.all_checkpoints
         }
 
 
@@ -233,11 +236,11 @@ class GoalTreeProjection:
         forest = self._forest(project_id)
         roots = [node for node in forest["nodes"].values()
                  if node["relation_type"] == "ROOT"]
-        live = [node for node in roots
-                if self._root_lifecycle(node, forest["nodes"])
-                in ("ACTIVE", "WAITING_REVIEW", "READY_FOR_CLOSEOUT", "BLOCKED")]
-        candidates = live if live else roots
-        if not candidates:
+        states = {node["goal_id"]: self._root_lifecycle(node, forest["nodes"])
+                  for node in roots}
+        # Preserve the single historical root fallback. Multiple proven
+        # closeouts leave no current root. UNKNOWN is not proof of closure.
+        if not roots or (len(roots) > 1 and all(s == "CLOSED" for s in states.values())):
             return {
                 "status": ("STRUCTURE_INVALID" if forest["errors"]
                            else "NOT_FOUND"),
@@ -248,9 +251,12 @@ class GoalTreeProjection:
                 "blocker": None,
                 "next_action": None,
                 "evidence_gaps": sorted(set(
-                    forest["evidence_gaps"] + ["NO_STRUCTURED_ROOT"])),
+                    forest["evidence_gaps"] + ([] if roots else ["NO_STRUCTURED_ROOT"]))),
                 "structure_errors": list(forest["errors"]),
             }
+        live = [node for node in roots if states[node["goal_id"]]
+                in ("ACTIVE", "WAITING_REVIEW", "READY_FOR_CLOSEOUT", "BLOCKED")]
+        candidates = live if live else roots
         if len(candidates) != 1:
             return {
                 "status": "EVIDENCE_GAP",
@@ -295,7 +301,7 @@ class GoalTreeProjection:
             "status": "OK" if not forest["errors"] else "STRUCTURE_INVALID",
             "project_id": project_id,
             "root_goal_id": root_id,
-            "root_lifecycle": self._root_lifecycle(root, forest["nodes"]),
+            "root_lifecycle": states[root_id],
             "active_leaf": active_leaf,
             "blocker": blocker,
             "next_action": next_action,
@@ -378,7 +384,17 @@ class GoalTreeProjection:
         }
 
     def _forest(self, project_id):
-        records = self.goal_ledger.projection_inputs(project_id)
+        ledger = self.goal_ledger
+        use_slim = (
+            hasattr(ledger, "projection_inputs_for_forest")
+            and "projection_inputs" not in vars(ledger)
+            and getattr(type(ledger).projection_inputs, "__qualname__", None)
+                == "GoalLedgerStore.projection_inputs"
+        )
+        if use_slim:
+            records = ledger.projection_inputs_for_forest(project_id)
+        else:
+            records = ledger.projection_inputs(project_id)
         sequence_by_revision = getattr(
             self.goal_ledger, "sequence_by_revision", None)
         if sequence_by_revision is None:

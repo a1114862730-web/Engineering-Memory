@@ -23,7 +23,7 @@ GROUPS = {
     # imports in the supported x64 launcher. This does NOT admit shim engines,
     # custom SDB payloads, other AppCompat modules or caller-selected profiles.
     "windows_host_compatibility": "apphelp",
-    "python_win32_core": "ntdll kernel32 kernelbase ucrtbase vcruntime140 vcruntime140_1 msvcrt msvcp_win advapi32 sechost bcrypt bcryptprimitives version user32 win32u gdi32 gdi32full imm32 shell32 shlwapi kernel.appcore userenv profapi powrprof setupapi cfgmgr32 ntmarta",
+    "python_win32_core": "ntdll kernel32 kernelbase ucrtbase vcruntime140 vcruntime140_1 msvcrt msvcp_win advapi32 sechost bcrypt bcryptprimitives version user32 win32u gdi32 gdi32full imm32 shell32 shlwapi kernel.appcore userenv profapi powrprof setupapi cfgmgr32 ntmarta wintypes",
     "scheduler_com": "ole32 oleaut32 combase clbcatq taskschd oleacc urlmon iertutil windows.storage uxtheme sxs rpcrt4",
     "host_network_security_observation": "ws2_32 iphlpapi mswsock secur32 sspicli ntdsapi netapi32 logoncli netutils srvcli sfc sfc_os",
     "wmi_process_observation": "xmllite shcore wbemcomn amsi",

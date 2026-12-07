@@ -341,6 +341,12 @@ def run(*, roots, port=8790, storage_layout="split_setup",
         raise GatewayLifecycleError("UNKNOWN_STORAGE_LAYOUT", "unknown layout")
     for name, value in roots.release_environment().items():
         os.environ[name] = value
+    if control_root is not None:
+        from .installation import read_record, RECORD
+        record = read_record(Path(control_root) / RECORD)
+        if isinstance(record, dict) and "root_relocation" in record:
+            from .windows_installation import ensure_cache_context
+            ensure_cache_context(control_root=control_root)
     stop_file = _stop_path(roots)
     from . import mcp_server
     arguments = [

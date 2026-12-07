@@ -1,4 +1,0 @@
-RUNTIME_RECEIPT
-service=readmodel-builder
-status=running
-timestamp=2026-08-11T00:00:00Z

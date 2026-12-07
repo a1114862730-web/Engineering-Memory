@@ -61,12 +61,28 @@ def validate(policy):
     return policy
 
 
+def _active_relocation_marker(record):
+    marker = record.get("root_relocation")
+    if (isinstance(marker, dict) and (marker.get("role"), marker.get("state")) == ("TARGET", "ACTIVE")
+            and "rollout_completion" not in record and "upgrade" not in record
+            and "retired_history_anchor" not in record):
+        return marker
+    return None
+
+
 def binding(record, root):
     g = record["guard"]
+    completion = (record.get("upgrade") or {}).get("completion", record.get("rollout_completion"))
+    if completion is None and isinstance(record.get("retired_history_anchor"), dict):
+        completion = record["retired_history_anchor"].get("latest_completion")
+    marker = _active_relocation_marker(record)
+    if marker is not None:
+        # The writer still proves terminal history through the immutable activation.
+        completion = {"root_relocation": marker}
     return {"installation_root": str(Path(root).resolve()), "owner_sid": record["owner_sid"],
             "selection": digest(record["current"]), "controller": digest(g["controller"]),
             "production": digest(g["production"]), "generation": digest(g.get("generation")),
-            "completion": digest((record.get("upgrade") or {}).get("completion", record.get("rollout_completion")))}
+            "completion": digest(completion)}
 
 
 def require_policy(record, root=None):
@@ -148,7 +164,8 @@ def transition(name, before, after):
         if (before["pending"] is not None or before["guard"]["operation"] is not None
                 or before["guard"]["mode"] != "V2_WRITABLE" or "migration" in before
                 or p is not None or not (before.get("rollout_completion")
-                    or (before.get("upgrade") or {}).get("stage") == "COMPLETE")):
+                    or (before.get("upgrade") or {}).get("stage") == "COMPLETE"
+                    or _active_relocation_marker(before) is not None)):
             error("RESTART_ENROL_PRECONDITION")
         expected = {"version": VERSION, "policy_id": q["policy_id"], "enabled": True,
             "epoch": 1, "binding": binding(before, q["binding"]["installation_root"]),
@@ -213,22 +230,32 @@ def transition(name, before, after):
         error("RESTART_TRANSITION_INVALID")
 
 
-def terminal_history(manager, record):
+def terminal_history(manager, record, *, physical_context=None):
     """Read-only completed history proof, including legal later selection IDs."""
     from . import installation as i
     from .candidate_store import CandidateStore
     from .canonical import CanonicalSession
     from ingestion.receipt import load_receipt
+    if physical_context is None and (record.get("root_relocation") or {}).get("state") == "ACTIVE":
+        from .root_relocation import completed_history
+        return completed_history(manager, record)
+    context = None
+    original_root = str(manager.root.resolve())
+    if physical_context is not None:
+        from .root_relocation import checked_history_context
+        context = checked_history_context(physical_context, manager, record)
+        original_root = context.original_root(manager, record)
     if "upgrade" in record:
         from . import committed_upgrade
-        return committed_upgrade.terminal_history(manager, record)
+        return (committed_upgrade.terminal_history(manager, record) if physical_context is None else
+                committed_upgrade.terminal_history(manager, record, physical_context=physical_context))
     c = record.get("rollout_completion")
     if not c:
         error("RESTART_TERMINAL_COMPLETION_MISSING")
     i.finalization.validate(c)
     g, current = record["guard"], record["current"]
     controller = g["controller"]
-    if (c["installation_root"] != str(manager.root.resolve())
+    if (c["installation_root"] != original_root
             or c["controller_digest"] != digest(controller)
             or c["production_digest"] != digest(g["production"])
             or c["generation_digest"] != digest(g.get("generation"))
@@ -248,7 +275,8 @@ def terminal_history(manager, record):
         if (marker["status"] != "PREPARED" or op != c["operation_id"]
                 or fp != c["request_fingerprint"] or marker.get("target_artifact") != current["artifact"]):
             error("RESTART_TERMINAL_MARKER_CONFLICT")
-    candidates = CandidateStore(g["production"]["path"], read_only=True).by_receipt_id(c["receipt_id"])
+    candidate_path = g["production"]["path"] if context is None else context.candidate_path(manager, record)
+    candidates = CandidateStore(candidate_path, read_only=True).by_receipt_id(c["receipt_id"])
     if len(candidates) != 1:
         error("RESTART_TERMINAL_CANDIDATE_MISSING")
     candidate = candidates[0]
@@ -257,6 +285,8 @@ def terminal_history(manager, record):
             or candidate.get("canonical_refs") != refs or candidate["project_id"] != c["project_id"]):
         error("RESTART_TERMINAL_CANDIDATE_CONFLICT")
     canonical = i._roots(current).data_root / "canonical-main"
+    if context is not None:
+        canonical = context.canonical_root(manager, record)
     report = load_receipt(str(canonical / "ingestion"), refs["ingestion_id"])
     cp = (report or {}).get("checkpoint", {})
     approval = (report or {}).get("approval", {})
@@ -304,7 +334,8 @@ def task_bindings(manager, record):
     if record["owner_sid"] != i.windows.current_sid():
         error("RESTART_OWNER_CHANGED")
     manager._verify(record["current"])
-    manager._verify(record["guard"]["controller"])
+    if record["guard"]["controller"] != record["current"]:
+        manager._verify(record["guard"]["controller"])
     manager._verify_stores(record["current"])
     for role, expected in record["guard"]["generation"]["tasks"].items():
         task = manager.scheduler.observe(expected["name"])
@@ -334,6 +365,8 @@ def writer_proof(manager, before, after, name):
             if manager.read() != before:
                 error("CONTROL_DIGEST_CONFLICT")
             terminal_history(manager, before)
+            from . import same_selection_recovery as run
+            run._publish_upgrade_boot(manager, before, after)
         finally:
             lock.release()
         return
@@ -343,7 +376,8 @@ def writer_proof(manager, before, after, name):
     from . import same_selection_recovery as run
     run.controller_identity(manager, before)
     if name == INTENTS[2]:
-        run.require_dead_child(manager, before)
+        run._require_dead_child(manager, before,
+                                logon=after["restart_policy"]["attempt"]["cause"] == "LOGON")
     elif name == INTENTS[5] and before["pending"] is None:
         run.require_dead_child(manager, before)
     elif name == INTENTS[3]:
@@ -357,8 +391,12 @@ def writer_proof(manager, before, after, name):
             run.require_runtime(manager, before)
     elif name in (INTENTS[4], INTENTS[6]):
         run.require_runtime(manager, before)
-        if manager.production_generation_status(before)["status"] != "CONVERGED":
-            error("RESTART_GENERATION_NOT_READY")
+        observation = manager.production_generation_status(before)
+        if observation["status"] != "CONVERGED":
+            exc = i.InstallationError("RESTART_GENERATION_NOT_READY")
+            exc.restart_intent = name
+            exc.generation_status = observation
+            raise exc
         if name == INTENTS[6]:
             run.require_stability(manager, before)
 
@@ -394,7 +432,9 @@ def configure(manager, action, expected_sha=None):
             error("CONTROL_DIGEST_CONFLICT")
         after = copy.deepcopy(before)
         if action == "enrol":
-            after["restart_policy"] = {"version": VERSION, "policy_id": uuid.uuid4().hex,
+            from . import same_selection_recovery as run
+            policy_id = run._enrol_id(manager, before) or uuid.uuid4().hex
+            after["restart_policy"] = {"version": VERSION, "policy_id": policy_id,
                 "enabled": True, "epoch": 1, "binding": binding(before, manager.root),
                 "causes": CAUSES, "max_attempts": 3, "used_attempts": 0,
                 "attempt": None, "revocation_reason": None}

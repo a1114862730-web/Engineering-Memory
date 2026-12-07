@@ -37,6 +37,56 @@ def _explicit_absolute(value, field):
     return path.resolve(strict=False)
 
 
+def declared_root(name, fallback, *, strict=False):
+    """Explicit producer declarations are strict; retain legacy empty defaults."""
+    if name not in os.environ:
+        return fallback()
+    value = os.environ[name]
+    if value == "" and not strict and os.environ.get("EMH_EXPLICIT_PRODUCER_ROOTS") != "1":
+        return fallback()
+    path = Path(value)
+    if (not value or value != value.strip() or not path.is_absolute()
+            or ".." in path.parts or value.startswith("\\\\")):
+        raise ValueError("%s_INVALID_EXPLICIT_ROOT" % name)
+    return path
+
+
+def _bind_process_temporary_roots(temporary, alternate):
+    """Route a process only after its caller pins both real private roots."""
+    import tempfile
+    os.environ["TEMP"] = str(temporary)
+    os.environ["TMP"] = str(alternate)
+    os.environ["TMPDIR"] = str(temporary)
+    tempfile.tempdir = str(temporary)
+
+
+def validate_producer_environment():
+    """Opt-in explicit entry contract. Resolve and pin every declared native root.
+
+    This is routing preflight, never installation or Canonical write authority.
+    It creates nothing, changes no identity and does not consult profile defaults.
+    """
+    from contextlib import ExitStack
+    from . import windows_installation as host
+    names = (INSTALL_ROOT_ENV, RESOURCE_ROOT_ENV, DATA_ROOT_ENV, RUNTIME_ROOT_ENV,
+             CONFIG_ROOT_ENV, "EMH_CANONICAL_ROOT", "EMH_CONTROL_ROOT",
+             "EMH_MANAGEMENT_CACHE_ROOT", "TEMP", "TMP")
+    roots = {}
+    with ExitStack() as guards:
+        for name in names:
+            if name not in os.environ:
+                raise ValueError("%s_REQUIRED" % name)
+            root = declared_root(name, lambda: None, strict=True)
+            if root == Path(root.anchor) or not root.is_dir():
+                raise ValueError("%s_UNAVAILABLE" % name)
+            guards.enter_context(host.path_guard(root))
+            roots[name] = root
+        if roots["EMH_CANONICAL_ROOT"] != roots[DATA_ROOT_ENV] / CANONICAL_ROOT_NAME:
+            raise ValueError("EMH_CANONICAL_ROOT_LAYOUT_CONFLICT")
+        _bind_process_temporary_roots(roots["TEMP"], roots["TMP"])
+    return roots
+
+
 @dataclass(frozen=True)
 class ResolvedEmhRoots:
     """Explicit future-Setup routing; resolution never creates a path.
@@ -129,50 +179,42 @@ def workspace_root() -> Path:
 
 def install_root() -> Path:
     """Immutable distribution carrier; source mode defaults to the checkout."""
-    override = os.environ.get(INSTALL_ROOT_ENV)
-    return Path(override) if override else workspace_root()
+    return declared_root(INSTALL_ROOT_ENV, workspace_root)
 
 
 def resource_root() -> Path:
     """Immutable schemas/static assets; release mode may separate this root."""
-    override = os.environ.get(RESOURCE_ROOT_ENV)
-    return Path(override) if override else install_root()
+    return declared_root(RESOURCE_ROOT_ENV, install_root)
 
 
 def data_root() -> Path:
     """Persistent product data parent; no directory is created by resolution."""
-    override = os.environ.get(DATA_ROOT_ENV)
-    return Path(override) if override else workspace_root()
+    return declared_root(DATA_ROOT_ENV, workspace_root)
 
 
 def runtime_root() -> Path:
     """Ephemeral PID/log/lock root; preserves the source-mode legacy default."""
-    override = os.environ.get(RUNTIME_ROOT_ENV)
-    return Path(override) if override else console_root() / RUN_DIR_NAME
+    return declared_root(RUNTIME_ROOT_ENV, lambda: console_root() / RUN_DIR_NAME)
 
 
 def config_root() -> Path:
     """Product-owned configuration root; explicit in release layouts."""
-    override = os.environ.get(CONFIG_ROOT_ENV)
-    return Path(override) if override else data_root()
+    return declared_root(CONFIG_ROOT_ENV, data_root)
 
 
 def canonical_root() -> Path:
     """Canonical Journal root（可由 env EMH_CANONICAL_ROOT 覆盖，测试隔离用）。"""
-    override = os.environ.get("EMH_CANONICAL_ROOT")
-    return Path(override) if override else data_root() / CANONICAL_ROOT_NAME
+    return declared_root("EMH_CANONICAL_ROOT", lambda: data_root() / CANONICAL_ROOT_NAME)
 
 
 def run_dir() -> Path:
     """Runtime 运行目录（PID / token / log；可 env 覆盖，测试隔离用）。"""
-    override = os.environ.get("EMH_RUN_DIR")
-    return Path(override) if override else runtime_root()
+    return declared_root("EMH_RUN_DIR", runtime_root)
 
 
 def readmodel_dir() -> Path:
     """本地 Read Model candidate 目录（Builder 输出，只读消费）。"""
-    override = os.environ.get("EMH_READMODEL_DIR")
-    return Path(override) if override else data_root() / "readmodel" / "generated-v0.1"
+    return declared_root("EMH_READMODEL_DIR", lambda: data_root() / "readmodel" / "generated-v0.1")
 
 
 def ensure_run_dir() -> Path:

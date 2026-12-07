@@ -1,46 +1,131 @@
-# Engineering Memory Hub
+# Engineering Memory Hub (EMH)
 
-Engineering Memory Hub（EMH）接收执行 AI 主动提交的结构化工程事实回执，经项目隔离与证据校验后进入同一 Receipt Gateway。机器合同完整、非 `MANUAL` 的 routine record 由 `EMH_MACHINE_CONTRACT` 通过既有 digest-bound WriteLoop/Pipeline 自动晋升；`MANUAL`、机器合同不完整或真正 high-impact 的操作仍停在人类确认边界。
+Engineering Memory Hub (EMH) is a local-first, verifiable engineering memory runtime and MCP gateway. It accepts structured engineering fact receipts (`ENGINEERING_FACT_RECEIPT_V1`), validates project/room scope, evidence, sensitivity, and idempotency through a shared Receipt Gateway, commits canonical state into an append-only Canonical Journal, and builds deterministic SQLite/FTS5 read models for authenticated recall.
 
 ```text
-Engineering Task → Executor AI → ENGINEERING_FACT_RECEIPT_V1
-    → Receipt Gateway → Project/Room Binding → Candidate
-    → routine machine-contract promotion | MANUAL/high-impact human boundary
-    → Canonical/Journal → Read Model → Future AI Readback
+Engineering Task -> Executor / AI Client -> EMH_RECEIPT_PRODUCER_INPUT_V1
+    -> Receipt Gateway (project/room binding, sensitivity, idempotency)
+    -> Candidate Store -> Routine machine-contract promotion | Human confirmation boundary
+    -> Canonical Journal -> Deterministic SQLite / FTS5 Read Model -> Authenticated Recall / MCP
 ```
 
-执行 AI 只负责交账，不负责宣布 Canonical truth。工程仍不依赖 Runtime Event、emitter、daemon 或 resident worker；EMH Core 不增加 mandatory LLM。
+## Architecture
 
-Executor 稳定入口：[`docs/EMH_EXECUTOR_FRONTDOOR_V1.md`](docs/EMH_EXECUTOR_FRONTDOOR_V1.md)。Receipt 合同：[`docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md`](docs/contracts/ENGINEERING_FACT_RECEIPT_V1.md)。提交协议：[`docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md`](docs/contracts/EMH_SUBMISSION_PROTOCOL_V1.md)。未来项目接入与历史捕获的标准入口：[`docs/EMH_ROUTINE_CAPTURE_PIPELINE_V1.md`](docs/EMH_ROUTINE_CAPTURE_PIPELINE_V1.md)。Conversation extraction 的唯一协议来源：[`docs/EMH_CONVERSATION_EXTRACTION_PROTOCOL_V1.md`](docs/EMH_CONVERSATION_EXTRACTION_PROTOCOL_V1.md)。
+EMH processes engineering records through a three-stage post-hoc mainline: **Material Intake（取料）** -> **Memory Synthesis（炒菜）** -> **Memory Publishing（上菜）**.
 
-## 当前架构
-
-| 层 | 入口 | 责任 |
+| Layer | Module | Responsibility |
 |---|---|---|
-| Receipt Intake | `console/console_runtime/receipt_gateway.py` | 固定信封、项目解析、Room 硬绑定、digest/重放、baseline/Git 冲突、transport/ingestion 分层 |
-| Controlled Admission & Promotion | `console/console_runtime/write_loop.py` + `ingestion/` | 既有 envelope/sensitivity/admission/normalize、Candidate、routine machine-contract promotion 与保留的人类确认边界 |
-| Memory Publishing | frozen `runtime/` + `readmodel/` | Journal、Checkpoint、SQLite、FTS、Read Model、Publish Gate |
-| Readback | `console/console_runtime/recall.py` + API/MCP | Current / History / Why / Decision / Evidence / Provenance / Timeline |
+| Receipt Intake | `console_runtime.receipt_gateway`, `console_runtime.receipt_producer` | Producer compilation, project/room binding, digest & idempotent replay, conflict guards |
+| Admission & Promotion | `console_runtime.write_loop`, `ingestion` | Sensitivity gate, normalization, Candidate Store, routine promotion & human confirmation boundary |
+| Canonical & Read Model | `runtime` | Append-only Canonical Journal, checkpoints, SQLite projection, FTS5 index, Publish Gate |
+| CLI & MCP Gateway | `emh`, `console_runtime.mcp_server`, `console_runtime.recall` | Loopback HTTP/MCP gateway, bearer authentication, live write-admission status, authorized write & recall |
 
-Raw material intake/synthesis 继续作为 legacy import、recovery 和 unstructured fallback，不是正常 Receipt 主链。Canonical 合同：[`docs/CANONICAL_MEMORY_CONTRACT_V0_1.md`](docs/CANONICAL_MEMORY_CONTRACT_V0_1.md)。
+## Requirements
 
-Legacy fallback 的兼容链继续保留：`Material Intake（取料） → Memory Synthesis（炒菜） → Memory Publishing（上菜）`。该链用于旧项目导入和非结构化材料恢复，不参与正常 Receipt-first CURRENT 判定。
+- Python `>= 3.11`
+- Runtime dependencies declared in `pyproject.toml` (`cryptography`, `fastapi`, `httpx`, `jsonschema`, `mcp`, `pydantic`, `referencing`, `uvicorn`, and `pywin32` on Windows).
 
-## 安全与权威边界
+## Installation
 
-- Adapter 只获取来源并形成统一 envelope；不直接写 canonical。
-- Secret rejection 保持 zero-footprint；未知或矛盾事实不得静默折成成功结论。
-- Agent interpretation 不等于 Human Ruling，人工批准也不自动改变来源 authority。
-- Canonical write 只通过既有路径 A（事实类 `IngestionPipeline._commit`）或路径 B（RELATION `RelationWork._commit_record`）；Receipt Gateway 不建路径 C，approval 继续绑定 candidate/review-packet digest。
-- `runtime/` 与 `schema/v0.1/` 是冻结核心；派生 Read Model 可重建，Publish Gate 独立校验。
-- generated 与最终 publish tree 均由同一独立字节级 sanitization oracle 校验；语义 gate 不能替代敏感内容 gate。
+Install into a fresh virtual environment:
 
-## 测试执行合同
+```bash
+python -m venv .venv
+# Linux / macOS: source .venv/bin/activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+pip install engineering-memory-hub
+```
 
-从仓库根运行 `tools/run_tests.ps1 -Python <python.exe> -Suite full`。也可显式设置 `EMH_TEST_PYTHON`，或使用项目本地 `.venv\Scripts\python.exe`；runner 不猜 PATH、不自动安装依赖或创建环境。`-Suite targeted` 只运行本轮 Material Mainline 定向回归，不能替代 full closeout evidence。
+Or install from a local wheel archive:
 
-## 历史路线
+```bash
+pip install ./dist/engineering_memory_hub-*.whl
+```
 
-Runtime Event / Runtime Capture 已退出 active product path。两份原协议文档仅作为历史记录，说明曾经探索的安全不变量；旧 capture CLI、activation mode、emitter/collector/outbox wiring 不是当前入口。
+Verify the CLI is installed:
 
-GOAL-0 fixture、旧 catalog、历史 final reports 与旧 E2E 仍可用于回归和考古，但不代表当前产品事实。
+```bash
+emh --help
+```
+
+## Quickstart: Private Local Workspace, Startup, Authorized Write & Recall, and Restart Recovery
+
+All runtime state is stored externally inside a **user-private directory** (for example `$HOME\.emh-workspace` on Windows or `~/.emh-workspace` on Linux/macOS)—never inside the installed package and never inside a shared cross-user temp directory.
+
+### 1. Initialize a User-Private Workspace and Explicitly Enable Standalone Local Writes
+
+Generate a fresh random Owner credential locally (never reuse a hardcoded example token) and pass it via `stdin`:
+
+```powershell
+# Windows PowerShell (on Linux/macOS use $HOME/.emh-workspace and openssl rand -hex 24)
+$ROOT = Join-Path $HOME ".emh-workspace"
+$OWNER_TOKEN = python -c "import secrets; print(secrets.token_urlsafe(24))"
+New-Item -ItemType Directory -Force -Path "$ROOT\install", "$ROOT\resource" | Out-Null
+
+$OWNER_TOKEN | emh setup init `
+  --state-root "$ROOT\state" `
+  --install-root "$ROOT\install" `
+  --resource-root "$ROOT\resource" `
+  --project-id "project:demo" `
+  --actor-id "LOCAL_OWNER" `
+  --actor-role "OWNER" `
+  --enable-standalone-local-writes `
+  --credential-stdin
+```
+
+Verify the initialized state (read-only):
+
+```powershell
+emh setup status `
+  --state-root "$ROOT\state" `
+  --install-root "$ROOT\install" `
+  --resource-root "$ROOT\resource"
+```
+
+### 2. Start the Local Loopback MCP Gateway
+
+Start the loopback-only MCP Gateway directly against your initialized workspace:
+
+```powershell
+emh mcp-serve `
+  --state-root "$ROOT\state" `
+  --install-root "$ROOT\install" `
+  --resource-root "$ROOT\resource" `
+  --host 127.0.0.1 `
+  --port 18790 `
+  --delegation-mode DELEGATED `
+  --standalone-local-writes
+```
+
+> **Security boundary**: `--standalone-local-writes` applies ONLY to an Owner-authorized standalone workspace that is physically disjoint from any managed EMH installation. It never degrades a managed installation into standalone mode, and v1 standalone mode admits only `emh_submit_engineering_receipt` (high-impact `emh_memory_work` and `emh_relation_work` writes remain behind existing review boundaries).
+
+### 3. Authorized Write, Correction, and Authenticated Recall
+
+Connect any MCP Streamable HTTP client to `http://127.0.0.1:18790/mcp` with `Authorization: Bearer <your-generated-token>`:
+
+1. **Unauthenticated requests fail closed**: calling `emh_actor_context` or `emh_recall` without a valid Bearer token returns `ACTOR_CREDENTIAL_REQUIRED` (and an unrecognized or revoked token returns `ACTOR_CREDENTIAL_INVALID` / `ACTOR_DISABLED`).
+2. **Check live write eligibility**: call `emh_write_contract` — the response separates the supported receipt format from `result.write_admission` (`writable`, `write_authority_source`, `admitted_write_tools`, `denial_reason_code`). Actual writes always re-verify authority, credentials, project bindings, and directory identities right before commit.
+3. **Record a lesson and a later correction**: call `emh_submit_engineering_receipt` with `producer_input_version: "EMH_RECEIPT_PRODUCER_INPUT_V1"`. If a call times out or its outcome is unknown, query with `status_only=True` using the exact same `submission_key` instead of blindly resubmitting.
+4. **Recall across sessions**: call `emh_recall(project_id="project:demo", query="...", intent="CURRENT_CONTEXT", include_history=True, include_provenance=True)` to retrieve prior lessons, subsequent corrections, and verifiable evidence.
+
+### 4. Graceful Stop, Restart, and Recovery Verification
+
+1. Request a graceful shutdown by creating the stop-file inside the workspace run directory (or pressing `Ctrl+C`):
+
+```powershell
+Set-Content -Path "$ROOT\state\run\gateway-stop.request" -Value "{}" -Encoding UTF8
+```
+
+2. Confirm the gateway process exits cleanly (`exit code 0`), then start `emh mcp-serve` again against the exact same `--state-root`.
+3. Re-authenticate (including from a second authorized AI actor bound to `project:demo`) and call `emh_recall`: previously committed records and corrections remain durable and retrievable across restarts, while actors bound only to a different project cannot read `project:demo`.
+
+## Security and Authority Invariants
+
+- **Local-first & loopback-only**: the MCP gateway binds exclusively to loopback (`127.0.0.1`).
+- **Two explicit, non-degrading write-authority sources**: managed installations enforce strict artifact-manifest & generation convergence; standalone local workspaces require explicit Owner opt-in, owner-private directory ACLs, and live directory-identity verification.
+- **Zero-footprint secret rejection**: detected secrets fail closed before canonical persistence.
+- **Reproducible read models**: derived SQLite/FTS5 projections are rebuildable from the Canonical Journal and verified by the Publish Gate.
+
+## License
+
+Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) for the full license text and [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt) for third-party dependency notices (including `certifi` under `MPL-2.0`).

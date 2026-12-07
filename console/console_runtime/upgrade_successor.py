@@ -43,13 +43,15 @@ def validate_card(card, *, template=False):
             or old["stage"] != "TASKS_READY"
             or any(old[k] is not None for k in ("attempt", "first_write", "completion"))):
         error("SUCCESSOR_SOURCE_OUTSIDE_SUPPORT")
-    i.validate_control_record_structure(source)
+    with i._validated_upgrade_scope(source):
+        i.validate_control_record_structure(source)
     i.validate_guard(source)
     # Validate the inherited fields against the original committed predecessor;
     # the real source remains the complete TASKS_READY record in this card.
     base = {k: copy.deepcopy(v) for k, v in card.items() if k != "no_effect_proof"}
     base.update(schema=u.CARD_VERSION, source_record=old["card"]["source_record"])
-    u.validate_card(base)
+    with u._validated_source_scope(old["card"]["source_record"], old["card"].get("control_root")):
+        u.validate_card(base)
     if (card["owner_sid"] != source["owner_sid"]
             or card["control_root"] != old["card"]["control_root"]
             or card["release_order"] <= source["current"]["release_order"]
@@ -164,6 +166,7 @@ def no_effect(manager, card):
     from .candidate_store import CandidateStore
     from .canonical import CanonicalSession
     from runtime.jcs import jcs_sha256_hex
+    boot = i.windows.boot_session_identity()
     source = card["source_record"]
     old_request = source["upgrade"]["card"]["first_request"]
     requests = (old_request, card["first_request"])
@@ -208,9 +211,11 @@ def no_effect(manager, card):
     if i.first_write_token(path) != token:
         error("SUCCESSOR_STORE_CHANGED")
     u.source_history(manager, source["upgrade"]["card"])
+    if i.windows.boot_session_identity() != boot:
+        error("SUCCESSOR_BOOT_SESSION_CHANGED")
     return {"store_token": token, "canonical_revision": revision,
         "audit_sha256": i.artifacts.digest_bytes(raw), "audit_bytes": len(raw),
-        "boot": i.windows.boot_identity()}
+        "boot": boot}
 
 
 def check_capacity(source, reserved, bound):

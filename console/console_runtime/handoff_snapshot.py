@@ -95,3 +95,29 @@ class HandoffSnapshotStore:
             except (OSError, json.JSONDecodeError):
                 continue
         return rows
+
+    def recent_for_project(self, project_id, limit=50):
+        """Return up to the last ``limit`` snapshots for ``project_id`` in sorted order."""
+        limit = max(1, int(limit))
+        if not self.root.is_dir():
+            return []
+        try:
+            names = sorted(
+                entry.name for entry in os.scandir(self.root)
+                if entry.name.startswith("HOF-") and entry.name.endswith(".json")
+                and entry.is_file()
+            )
+        except OSError:
+            return []
+        matched = []
+        for name in reversed(names):
+            try:
+                row = json.loads((self.root / name).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(row, dict) and row.get("project_id") == project_id:
+                matched.append(row)
+                if len(matched) >= limit:
+                    break
+        matched.reverse()
+        return matched

@@ -19,7 +19,6 @@ SCHEMA = "EMH_NORMAL_FIXED_TARGET_LAB_CARD_V1"
 PERSONAL_SCHEMA = "EMH_NORMAL_FIXED_TARGET_PERSONAL_CARD_V1"
 MANAGED_PERSONAL_SCHEMA = "EMH_NORMAL_FIXED_TARGET_PRIVATE_PERSONAL_CARD_V1"
 INTENTS = ("V2_NORMAL_COMPAT_BIND",)
-LAB_ROOT = Path("C:/Users/Administrator/EMH-G14-Qualified-20261007/MCA03/repair/runs")
 TARGET = {
     "source_commit": "cc88b8a31220a45334fa1762d5e1b50c6655ce38",
     "source_tree": "fc6c94e7f5653712eac532356c98915755d29bf8",
@@ -220,10 +219,9 @@ def _lab(manager, card):
     root = manager.root.resolve()
     from . import owner_forward_permit as permits
     laboratory = permits.source_lab_environment()
-    if laboratory is not None:
-        laboratory.validate(root, module_file=__file__)
-    elif not root.is_relative_to(LAB_ROOT.resolve()) or root == LAB_ROOT.resolve():
+    if laboratory is None:
         u.error("NORMAL_COMPAT_LAB_SCOPE_REQUIRED")
+    laboratory.validate(root, module_file=__file__)
     if (Path(card["control_root"]).resolve() != root
             or card["owner_sid"] != "synthetic-owner"
             or card["source_record"]["guard"]["local_write"]["initial_state"]["project_id"]

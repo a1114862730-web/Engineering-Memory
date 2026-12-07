@@ -9,8 +9,15 @@
 canonical identity 不依赖文件名/offset/segment id：事件 digest 不含物理信息
 （SEGMENT_ROLLING: DEFERRED，不假装支持 sealed segment）。
 """
+import hashlib
 import json
 import os
+import threading
+
+_JOURNAL_PREFIX_CACHE = {}
+_JOURNAL_PREFIX_CACHE_LOCK = threading.RLock()
+_JOURNAL_PREFIX_CACHE_MAX = 8
+_JOURNAL_PREFIX_CACHE_MIN_BYTES = 64 * 1024
 
 from .atomic_files import replace_synced_file
 
@@ -25,6 +32,24 @@ from .state_commitment import COMMITMENT_EVENT, verify_prefix
 
 SEGMENT_FILENAME = "events.jsonl"
 HEAD_FILENAME = "journal_head.json"
+
+
+def _publish_verified_prefix(cache_key, observed, entry):
+    with _JOURNAL_PREFIX_CACHE_LOCK:
+        if _JOURNAL_PREFIX_CACHE.get(cache_key) is not observed:
+            return
+        if observed is None and len(_JOURNAL_PREFIX_CACHE) >= _JOURNAL_PREFIX_CACHE_MAX:
+            _JOURNAL_PREFIX_CACHE.pop(next(iter(_JOURNAL_PREFIX_CACHE)))
+        _JOURNAL_PREFIX_CACHE[cache_key] = entry
+
+
+def _copy_decoded_json(value):
+    """Detach mutable containers in a tree from json.loads; its leaves are immutable."""
+    if type(value) is dict:
+        return {key: _copy_decoded_json(item) for key, item in value.items()}
+    if type(value) is list:
+        return [_copy_decoded_json(item) for item in value]
+    return value
 
 
 class JournalError(Exception):
@@ -93,32 +118,6 @@ class JournalStore:
     def last_event(self):
         return None if not self._events else dict(self._events[-1])
 
-    # ---- 扫描 ----
-    def _scan(self):
-        """扫描 segment：返回 (events, last_good_offset, partial)。partial=None 表示文件完整。"""
-        events = []
-        last_good = 0
-        partial = None
-        if not os.path.exists(self.events_path):
-            return events, last_good, partial
-        with open(self.events_path, "rb") as f:
-            while True:
-                off = f.tell()
-                line = f.readline()
-                if not line:
-                    break
-                stripped = line.strip()
-                if not stripped:
-                    last_good = off + len(line)
-                    continue
-                try:
-                    ev = json.loads(stripped)
-                except json.JSONDecodeError:
-                    partial = (off, line)
-                    break
-                events.append(ev)
-                last_good = off + len(line)
-        return events, last_good, partial
 
     # ---- 链校验 ----
     @staticmethod
@@ -129,66 +128,7 @@ class JournalStore:
         same id diff digest -> CORRUPTION；diff id same digest -> INTEGRITY_ANOMALY。
         纯函数（不访问实例状态）；SQLite Projection full rebuild 复用同一校验。
         """
-        seen_ids = {}
-        seen_digests = {}
-        seen_seqs = set()
-        for i, ev in enumerate(events):
-            if not isinstance(ev, dict):
-                raise CorruptionError("事件不是对象: %r" % (ev,))
-            for field in REQUIRED_ENVELOPE_FIELDS:
-                if field not in ev:
-                    raise CorruptionError("事件 %s 缺字段 %s" % (i + 1, field))
-            if not EVT_ID_RE.match(ev["event_id"]):
-                raise CorruptionError("事件 event_id 格式非法: %r" % (ev["event_id"],))
-            if ev["event_type"] not in EVENT_TYPES:
-                raise CorruptionError("未知 event_type: %r" % (ev["event_type"],))
-            if ev["producer"] not in PRODUCERS:
-                raise CorruptionError("未知 producer: %r" % (ev["producer"],))
-            if ev["event_schema_version"] != event_version(ev["event_type"]):
-                raise CorruptionError("不支持的 event_schema_version: %r" % (ev["event_schema_version"],))
-            if (not isinstance(ev["sequence_number"], int)
-                    or isinstance(ev["sequence_number"], bool)
-                    or not (SEQUENCE_MIN <= ev["sequence_number"] <= RUNTIME_COUNTER_MAX)):
-                raise CorruptionError(
-                    "sequence_number 非法（超出 runtime counter 域）: %r"
-                    % (ev.get("sequence_number"),))
-            if not SHA256_RE.match(ev["event_digest"]):
-                raise CorruptionError("event_digest 格式非法: %r" % (ev.get("event_digest"),))
-            # digest 自洽
-            preimage = {k: v for k, v in ev.items() if k != "event_digest"}
-            if jcs_sha256_hex(preimage) != ev["event_digest"]:
-                raise CorruptionError("事件 %s event_digest 自校验失败（内容被篡改）" % (i + 1,))
-            # sequence：唯一且严格 +1（重复 -> REJECT；缺口/乱序 -> CORRUPTION）
-            expected = i + 1
-            if ev["sequence_number"] in seen_seqs:
-                raise RejectedError("duplicate sequence -> REJECT: %d" % ev["sequence_number"])
-            if ev["sequence_number"] != expected:
-                raise CorruptionError("sequence gap / 乱序: 期望 %d 实际 %d" % (expected, ev["sequence_number"]))
-            seen_seqs.add(ev["sequence_number"])
-            # duplicate event_id
-            if ev["event_id"] in seen_ids:
-                if seen_ids[ev["event_id"]] != ev["event_digest"]:
-                    raise CorruptionError("same event_id different digest -> CORRUPTION: %s" % ev["event_id"])
-                raise RejectedError("same event_id same digest -> REJECT_AS_DUPLICATE_HISTORY: %s" % ev["event_id"])
-            # different event_id same digest -> INTEGRITY_ANOMALY
-            if ev["event_digest"] in seen_digests:
-                raise IntegrityAnomalyError(
-                    "different event_id same digest -> INTEGRITY_ANOMALY_HASH_COLLISION: %s vs %s"
-                    % (seen_digests[ev["event_digest"]], ev["event_id"]))
-            # hash chain 连续性
-            if i == 0:
-                if ev["previous_event_digest"] is not None:
-                    raise CorruptionError("genesis 事件 previous_event_digest 必须为 null")
-            else:
-                if ev["previous_event_digest"] != events[i - 1]["event_digest"]:
-                    raise CorruptionError("事件 %d previous_event_digest 链断裂" % (i + 1,))
-            seen_ids[ev["event_id"]] = ev["event_digest"]
-            seen_digests[ev["event_digest"]] = ev["event_id"]
-            if ev["event_type"] == COMMITMENT_EVENT:
-                try:
-                    verify_prefix(ev, events)
-                except ValueError as exc:
-                    raise CorruptionError(str(exc)) from exc
+        JournalStore._validate_events(events, enumerate(events), {}, {}, set())
 
     # ---- head ----
     def _load_head_file(self):
@@ -238,6 +178,92 @@ class JournalStore:
             f.flush()
             os.fsync(f.fileno())
 
+    @staticmethod
+    def _validate_events(events, indexed_events, seen_ids, seen_digests, seen_seqs):
+        """Validate each indexed event against its full chain and the verified prefix indices."""
+        for i, ev in indexed_events:
+            if not isinstance(ev, dict):
+                raise CorruptionError("事件不是对象: %r" % (ev,))
+            for field in REQUIRED_ENVELOPE_FIELDS:
+                if field not in ev:
+                    raise CorruptionError("事件 %s 缺字段 %s" % (i + 1, field))
+            if not EVT_ID_RE.match(ev["event_id"]):
+                raise CorruptionError("事件 event_id 格式非法: %r" % (ev["event_id"],))
+            if ev["event_type"] not in EVENT_TYPES:
+                raise CorruptionError("未知 event_type: %r" % (ev["event_type"],))
+            if ev["producer"] not in PRODUCERS:
+                raise CorruptionError("未知 producer: %r" % (ev["producer"],))
+            if ev["event_schema_version"] != event_version(ev["event_type"]):
+                raise CorruptionError("不支持的 event_schema_version: %r" % (ev["event_schema_version"],))
+            if (not isinstance(ev["sequence_number"], int)
+                    or isinstance(ev["sequence_number"], bool)
+                    or not (SEQUENCE_MIN <= ev["sequence_number"] <= RUNTIME_COUNTER_MAX)):
+                raise CorruptionError(
+                    "sequence_number 非法（超出 runtime counter 域）: %r"
+                    % (ev.get("sequence_number"),))
+            if not SHA256_RE.match(ev["event_digest"]):
+                raise CorruptionError("event_digest 格式非法: %r" % (ev.get("event_digest"),))
+            preimage = {k: v for k, v in ev.items() if k != "event_digest"}
+            if jcs_sha256_hex(preimage) != ev["event_digest"]:
+                raise CorruptionError("事件 %s event_digest 自校验失败（内容被篡改）" % (i + 1,))
+            expected = i + 1
+            if ev["sequence_number"] in seen_seqs:
+                raise RejectedError("duplicate sequence -> REJECT: %d" % ev["sequence_number"])
+            if ev["sequence_number"] != expected:
+                raise CorruptionError("sequence gap / 乱序: 期望 %d 实际 %d" % (expected, ev["sequence_number"]))
+            seen_seqs.add(ev["sequence_number"])
+            if ev["event_id"] in seen_ids:
+                if seen_ids[ev["event_id"]] != ev["event_digest"]:
+                    raise CorruptionError("same event_id different digest -> CORRUPTION: %s" % ev["event_id"])
+                raise RejectedError("same event_id same digest -> REJECT_AS_DUPLICATE_HISTORY: %s" % ev["event_id"])
+            if ev["event_digest"] in seen_digests:
+                raise IntegrityAnomalyError(
+                    "different event_id same digest -> INTEGRITY_ANOMALY_HASH_COLLISION: %s vs %s"
+                    % (seen_digests[ev["event_digest"]], ev["event_id"]))
+            if i == 0:
+                if ev["previous_event_digest"] is not None:
+                    raise CorruptionError("genesis 事件 previous_event_digest 必须为 null")
+            else:
+                if ev["previous_event_digest"] != events[i - 1]["event_digest"]:
+                    raise CorruptionError("事件 %d previous_event_digest 链断裂" % (i + 1,))
+            seen_ids[ev["event_id"]] = ev["event_digest"]
+            seen_digests[ev["event_digest"]] = ev["event_id"]
+            if ev["event_type"] == COMMITMENT_EVENT:
+                try:
+                    verify_prefix(ev, events)
+                except ValueError as exc:
+                    raise CorruptionError(str(exc)) from exc
+
+    @staticmethod
+    def _scan_bytes(raw, base_offset=0):
+        events = []
+        last_good = base_offset
+        partial = None
+        pos = 0
+        n = len(raw)
+        while pos < n:
+            nl = raw.find(b"\n", pos)
+            if nl == -1:
+                line = raw[pos:]
+                end = n
+            else:
+                line = raw[pos:nl + 1]
+                end = nl + 1
+            stripped = line.strip()
+            if not stripped:
+                last_good = base_offset + end
+                pos = end
+                continue
+            try:
+                ev = json.loads(stripped)
+            except json.JSONDecodeError:
+                partial = (base_offset + pos, line)
+                break
+            events.append(ev)
+            last_good = base_offset + end
+            pos = end
+        return events, last_good, partial
+
     # ---- load ----
     def load(self, committed_event_count=None, read_only=False):
         """加载 segment + 校验链 + 重建 head + 恢复 partial tail。
@@ -248,9 +274,70 @@ class JournalStore:
         （仅内存重建；供 read-only scan/replay 与 writer 并存）。
         返回 (events, head, stats)。
         """
-        events, last_good, partial = self._scan()
-        if events:
-            self.validate_chain(events)
+        events = None
+        last_good = 0
+        partial = None
+        if os.path.exists(self.events_path):
+            cache_key = os.path.abspath(self.events_path)
+            with open(self.events_path, "rb") as f:
+                raw = f.read()
+            raw_len = len(raw)
+            if raw_len >= _JOURNAL_PREFIX_CACHE_MIN_BYTES:
+                with _JOURNAL_PREFIX_CACHE_LOCK:
+                    cached = _JOURNAL_PREFIX_CACHE.get(cache_key)
+                prefix_hash = None
+                if cached is not None and raw_len >= cached["prefix_len"]:
+                    prefix_len = cached["prefix_len"]
+                    # A complete final JSON value may have been written without a newline.
+                    # If more bytes follow it, the parser must reconsider that last line.
+                    if raw_len == prefix_len or raw[prefix_len - 1:prefix_len] == b"\n":
+                        prefix_hash = hashlib.sha256(memoryview(raw)[:prefix_len])
+                if prefix_hash is not None and prefix_hash.digest() == cached["prefix_sha256"]:
+                    # Keep the verified event values private to the cache.
+                    events = [_copy_decoded_json(ev) for ev in cached["events"]]
+                    if raw_len == cached["prefix_len"]:
+                        last_good = cached["prefix_len"]
+                    else:
+                        tail_events, last_good, partial = self._scan_bytes(
+                            raw[cached["prefix_len"]:], base_offset=cached["prefix_len"])
+                        events.extend(tail_events)
+                        if tail_events:
+                            seen_ids = dict(cached["seen_ids"])
+                            seen_digests = dict(cached["seen_digests"])
+                            seen_seqs = set(cached["seen_seqs"])
+                            self._validate_events(
+                                events, enumerate(tail_events, start=len(cached["events"])),
+                                seen_ids, seen_digests, seen_seqs)
+                            if partial is None:
+                                prefix_hash.update(memoryview(raw)[cached["prefix_len"]:last_good])
+                                new_entry = {
+                                    "prefix_len": last_good,
+                                    "prefix_sha256": prefix_hash.digest(),
+                                    "events": cached["events"] + tuple(map(_copy_decoded_json, tail_events)),
+                                    "seen_ids": seen_ids,
+                                    "seen_digests": seen_digests,
+                                    "seen_seqs": seen_seqs,
+                                }
+                                _publish_verified_prefix(cache_key, cached, new_entry)
+            if events is None:
+                events, last_good, partial = self._scan_bytes(raw, base_offset=0)
+                if events:
+                    seen_ids = {}
+                    seen_digests = {}
+                    seen_seqs = set()
+                    self._validate_events(events, enumerate(events), seen_ids, seen_digests, seen_seqs)
+                    if partial is None and last_good >= _JOURNAL_PREFIX_CACHE_MIN_BYTES:
+                        new_entry = {
+                            "prefix_len": last_good,
+                            "prefix_sha256": hashlib.sha256(raw[:last_good]).digest(),
+                            "events": tuple(map(_copy_decoded_json, events)),
+                            "seen_ids": seen_ids,
+                            "seen_digests": seen_digests,
+                            "seen_seqs": seen_seqs,
+                        }
+                        _publish_verified_prefix(cache_key, cached, new_entry)
+        else:
+            events, last_good, partial = [], 0, None
         self._events = events
         self._by_id = {ev["event_id"]: ev for ev in events}
 

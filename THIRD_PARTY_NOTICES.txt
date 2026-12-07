@@ -1,0 +1,30 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+Engineering Memory Hub (EMH)
+
+This package is licensed under the Apache License, Version 2.0 (see LICENSE).
+The pure-Python wheel distribution of Engineering Memory Hub does NOT bundle
+third-party library code; third-party runtime dependencies are declared in
+pyproject.toml and installed separately by the user's package manager.
+
+If you redistribute a standalone bundle that includes third-party runtime
+dependencies (such as an offline runtime archive), you must preserve the
+applicable notices and license obligations of each bundled component, including:
+
+1. Mozilla Public License 2.0 (MPL-2.0) component:
+   - certifi (Python package providing Mozilla's CA Bundle)
+     License: MPL-2.0 (https://www.mozilla.org/en-US/MPL/2.0/)
+     Source availability: https://github.com/certifi/python-certifi
+     If redistributed in bundled form, keep the MPL-2.0 notice intact and
+     ensure recipients can obtain the corresponding source form of certifi per
+     MPL-2.0 Section 3.2.
+
+2. Permissive runtime dependencies (MIT / MIT-0 / BSD-3-Clause / Apache-2.0 / PSF-2.0):
+   - annotated-doc, annotated-types, anyio, attrs, cffi, click, colorama,
+     cryptography, fastapi, h11, httpcore, httpx, httpx-sse, idna, jsonschema,
+     jsonschema-specifications, mcp, pycparser, pydantic, pydantic-core,
+     pydantic-settings, pyjwt, python-dotenv, python-multipart, pywin32,
+     referencing, rpds-py, sniffio, sse-starlette, starlette, typing-extensions,
+     typing-inspection, uvicorn.
+
+Refer to each upstream distribution's metadata and LICENSE file for full
+copyright and license texts.

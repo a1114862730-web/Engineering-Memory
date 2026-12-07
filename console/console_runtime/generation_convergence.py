@@ -8,6 +8,7 @@ only authority is an exact, request-scoped runtime-manifest attestation.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -16,6 +17,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 
 
 ARTIFACT_CONTRACT_VERSION_V1 = "EMH_PRODUCTION_GENERATION_CONVERGENCE_V1"
@@ -1036,12 +1038,119 @@ def require_bundled_cloudflared(executable, expected):
     return observed
 
 
+_observe_dependency_version_impl = _observe_dependency_version
+_digest_file_impl = digest_file
+_subprocess_run_impl = subprocess.run
+_EXT_DEP_WATCHER_MIN_BYTES = 1_000_000
+_EXT_DEP_WATCHER_MAX = 8
+_ext_dep_watcher_lock = threading.RLock()
+_ext_dep_watchers = {}  # (norm_root, norm_path, sha256, version) -> dict
+_ext_dep_releaser_registered = False
+
+
+def _release_ext_dep_watchers(norm_root=None):
+    from . import artifact_verification as av
+    with _ext_dep_watcher_lock:
+        for key in list(_ext_dep_watchers):
+            if norm_root is None or key[0] == norm_root or key[0].startswith(norm_root + os.sep):
+                entry = _ext_dep_watchers.pop(key, None)
+                if entry is not None:
+                    av._close_watcher_handle(entry.get("handle"))
+
+
+def _ext_dep_stat(path):
+    info = path.lstat()
+    if info.st_size < _EXT_DEP_WATCHER_MIN_BYTES or (getattr(info, "st_file_attributes", 0) & 0x400):
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            getattr(info, "st_file_attributes", 0))
+
+
 def observe_external_dependencies(value, *, dependency_root):
+    global _ext_dep_releaser_registered
+    from . import artifact_verification as av
+    from . import windows_installation as windows
     expected = validate_external_dependencies(value)
     root = validate_external_dependency_root(dependency_root)
+    root_path = Path(root)
+    norm_root = os.path.normcase(os.path.abspath(root))
+    unpatched = (
+        os.name == "nt"
+        and windows.assert_regular is getattr(windows, "_assert_regular_impl", None)
+        and windows.assert_acl is getattr(windows, "_assert_acl_impl", None)
+        and _observe_dependency_version is _observe_dependency_version_impl
+        and digest_file is _digest_file_impl
+        and subprocess.run is _subprocess_run_impl
+    )
+    if unpatched and not _ext_dep_releaser_registered:
+        with _ext_dep_watcher_lock:
+            if not _ext_dep_releaser_registered:
+                av._extra_watcher_releasers.append(_release_ext_dep_watchers)
+                _ext_dep_releaser_registered = True
     observed = []
     for item in expected:
         path = Path(item["locator"])
+        w_key = (norm_root, os.path.normcase(os.path.abspath(path)), item["sha256"], item["version"])
+        if unpatched:
+            k = av._kernel32()
+            if k is not None:
+                hit_entry = None
+                with _ext_dep_watcher_lock:
+                    entry = _ext_dep_watchers.get(w_key)
+                    if entry is not None:
+                        try:
+                            signaled = k.WaitForSingleObject(entry["handle"], 0)
+                        except Exception:
+                            signaled = -1
+                        if signaled == av._WAIT_TIMEOUT:
+                            hit_entry = entry
+                        else:
+                            if _ext_dep_watchers.get(w_key) is entry:
+                                _ext_dep_watchers.pop(w_key, None)
+                                av._close_watcher_handle(entry.get("handle"))
+                if hit_entry is not None:
+                    matched = False
+                    try:
+                        rstat = root_path.lstat()
+                        rid = (rstat.st_dev, rstat.st_ino)
+                        fstat = _ext_dep_stat(path)
+                        if rid == hit_entry["root_id"] and fstat == hit_entry["file_stat"]:
+                            windows.assert_regular(root_path)
+                            for ancestor in windows.path_chain(root_path):
+                                windows.assert_acl(ancestor, ancestor=ancestor != root_path)
+                            with _ext_dep_watcher_lock:
+                                if _ext_dep_watchers.get(w_key) is hit_entry:
+                                    try:
+                                        matched = k.WaitForSingleObject(hit_entry["handle"], 0) == av._WAIT_TIMEOUT
+                                    except Exception:
+                                        matched = False
+                                    if not matched:
+                                        _ext_dep_watchers.pop(w_key, None)
+                                        av._close_watcher_handle(hit_entry.get("handle"))
+                    except (OSError, windows.WindowsInstallationError):
+                        matched = False
+                    if matched:
+                        observed.append({**item, "status": "MATCH"})
+                        continue
+                    with _ext_dep_watcher_lock:
+                        if _ext_dep_watchers.get(w_key) is hit_entry:
+                            _ext_dep_watchers.pop(w_key, None)
+                            av._close_watcher_handle(hit_entry.get("handle"))
+        new_h = None
+        rid_before = None
+        fstat_before = None
+        if unpatched:
+            k = av._kernel32()
+            if k is not None:
+                try:
+                    rstat = root_path.lstat()
+                    if not (getattr(rstat, "st_file_attributes", 0) & 0x400):
+                        fstat_before = _ext_dep_stat(path)
+                        if fstat_before is not None:
+                            rid_before = (rstat.st_dev, rstat.st_ino)
+                            new_h = av._watch_directory(root_path)
+                except OSError:
+                    new_h = None
         status = "MATCH"
         try:
             _assert_protected_dependency_path(path, root)
@@ -1055,6 +1164,27 @@ def observe_external_dependencies(value, *, dependency_root):
             status = "UNKNOWN"
         except OSError:
             status = "UNKNOWN"
+        if new_h is not None:
+            k = av._kernel32()
+            if status == "MATCH" and k is not None:
+                with _ext_dep_watcher_lock:
+                    if k.WaitForSingleObject(new_h, 0) == av._WAIT_TIMEOUT:
+                        if w_key not in _ext_dep_watchers and len(_ext_dep_watchers) >= _EXT_DEP_WATCHER_MAX:
+                            old_k = next(iter(_ext_dep_watchers))
+                            old_e = _ext_dep_watchers.pop(old_k, None)
+                            if old_e is not None:
+                                av._close_watcher_handle(old_e.get("handle"))
+                        prev_e = _ext_dep_watchers.pop(w_key, None)
+                        if prev_e is not None:
+                            av._close_watcher_handle(prev_e.get("handle"))
+                        _ext_dep_watchers[w_key] = {
+                            "handle": new_h,
+                            "root_id": rid_before,
+                            "file_stat": fstat_before,
+                        }
+                        new_h = None
+            if new_h is not None:
+                av._close_watcher_handle(new_h)
         observed.append({**item, "status": status})
     return observed
 
@@ -1313,7 +1443,7 @@ def classify_local_cli_ingress(*, host_contract, selected_manifest_sha256,
                 "reason_code": "CLI_SELECTED_MANIFEST_MISMATCH",
                 "generation_status": "NOT_READY"}
     status = convergence_status if isinstance(convergence_status, dict) else {}
-    if status.get("status") != "CONVERGED":
+    if not ordinary_generation_allowed(contract, status):
         return {"production_write_ingress_allowed": False,
                 "reason_code": status.get("reason_code") or
                     "CLI_PRODUCTION_GENERATION_NOT_CONVERGED",
@@ -1361,10 +1491,67 @@ def classify_local_cli_ingress(*, host_contract, selected_manifest_sha256,
     return {
         "production_write_ingress_allowed": True,
         "reason_code": None,
-        "generation_status": "CONVERGED",
+        "generation_status": status["status"],
         "selected_generation": contract["generation_id"],
         "write_policy": contract["local_cli"]["write_policy"],
     }
+
+
+def last_successful_tunnel_poll(raw):
+    """Extract one unambiguous Prometheus gauge; no metric labels are returned."""
+    import math
+    name = b"commands_poll_last_successful_timestamp_seconds"
+    values = []
+    for line in raw.splitlines():
+        if line.startswith(name + b" ") or line.startswith(name + b"{"):
+            try:
+                value = float(line.rsplit(None, 1)[1])
+            except (IndexError, ValueError):
+                return None
+            if not math.isfinite(value) or not 0 < value <= datetime.now(timezone.utc).timestamp():
+                return None
+            values.append(value)
+    if len(values) == 1:
+        return datetime.fromtimestamp(values[0], timezone.utc).isoformat(timespec="seconds")
+    return None
+
+
+def remote_tunnel_report(state, reason):
+    return {"state": state, "reason_code": reason,
+            "reachability": "OFFLINE" if state == "OFFLINE" else "UNKNOWN",
+            "last_successful_poll_at": None,
+            "observed_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds")}
+
+
+_daily_observation = ContextVar("emh_daily_tunnel_observation", default=False)
+_poll_diagnostics = ContextVar("emh_tunnel_poll_diagnostics", default=False)
+
+
+@contextmanager
+def remote_poll_diagnostics():
+    token = _poll_diagnostics.set(True)
+    try:
+        yield
+    finally:
+        _poll_diagnostics.reset(token)
+
+
+def wants_poll_diagnostics():
+    return _poll_diagnostics.get() is True
+
+
+def observing_daily_tunnel():
+    return _daily_observation.get() is True
+
+
+@contextmanager
+def daily_tunnel_observation():
+    # This switch requests more observation and confers no permission.
+    token = _daily_observation.set(True)
+    try:
+        yield
+    finally:
+        _daily_observation.reset(token)
 
 
 def evaluate_convergence(host_contract, observations):
@@ -1500,25 +1687,39 @@ def local_connector_request(*, host_contract, selected_root, owner_sid,
     expected = validate_host_contract(host_contract)
     if deployment_profile(expected) != LOCAL_CORE:
         raise GenerationConvergenceError("LOCAL_CONNECTOR_PROFILE_REQUIRED")
+    with _selected_connector_peer(expected, selected_root, owner_sid, request, attestation) as (admission, identity, check):
+        check()
+        yield {**admission, "ingress_scope": "LOCAL_CONNECTOR", "transport_process_identity": identity}
+
+
+@contextmanager
+def _selected_connector_peer(expected, selected_root, owner_sid, request, attestation):
+    from . import windows_installation as windows
     admission = classify_external_ingress(
         artifact_contract=expected["artifact_contract"],
         selected_manifest_sha256=expected["selected_manifest_sha256"],
         attestation=attestation)
     if not admission["production_write_ingress_allowed"]:
         raise GenerationConvergenceError(admission["reason_code"])
+    stage = "scope"
     with ExitStack() as stack:
         try:
             scope = request.scope
             client, server = scope["client"], scope["server"]
+            stage = "socket_owner"
             pid = windows.loopback_connection_owner(client, server)
+            stage = "process_handle"
             process = stack.enter_context(windows.ProcessHandle(pid))
+            stage = "identity"
             identity = process.identity()
             # distribution.resolve_carrier(STDIO_CONNECTOR) selects pythonw.
             executable = Path(selected_root) / "pythonw.exe"
             if (identity["owner_sid"] != owner_sid
                     or windows.path_key(identity["executable"]) != windows.path_key(executable)):
                 raise GenerationConvergenceError("LOCAL_CONNECTOR_PROCESS_MISMATCH")
+            stage = "process_details"
             argv = windows.process_details(pid)["argv"]
+            stage = "argv_match"
             if (len(argv) != 7 or windows.path_key(argv[0]) != windows.path_key(executable)
                     or argv[1:6] != ["-I", "-B", "-m", "console_runtime.stdio_connector", "--profile-id"]
                     or not isinstance(argv[6], str) or not argv[6]
@@ -1528,7 +1729,89 @@ def local_connector_request(*, host_contract, selected_root, owner_sid,
         except GenerationConvergenceError:
             raise
         except Exception as exc:
+            import logging
+            logging.getLogger("emh.gateway.provenance").warning(
+                "LOCAL_CONNECTOR_PROVENANCE_UNAVAILABLE stage=%s exc_type=%s code=%s winerror=%s",
+                stage, type(exc).__name__, getattr(exc, "code", None), getattr(exc, "winerror", None))
             raise GenerationConvergenceError("LOCAL_CONNECTOR_PROVENANCE_UNAVAILABLE") from exc
-        # Product exceptions retain their original effect classification.
-        yield {**admission, "ingress_scope": "LOCAL_CONNECTOR",
-               "transport_process_identity": identity}
+        def check():
+            recheck_stage = "recheck_exited"
+            try:
+                if process.exited():
+                    raise GenerationConvergenceError("LOCAL_CONNECTOR_PROCESS_MISMATCH")
+                recheck_stage = "recheck_identity"
+                if process.identity() != identity:
+                    raise GenerationConvergenceError("LOCAL_CONNECTOR_PROCESS_MISMATCH")
+                recheck_stage = "recheck_socket_owner"
+                if windows.loopback_connection_owner(client, server) != pid:
+                    raise GenerationConvergenceError("LOCAL_CONNECTOR_PROCESS_MISMATCH")
+            except GenerationConvergenceError:
+                raise
+            except Exception as exc:
+                import logging
+                logging.getLogger("emh.gateway.provenance").warning(
+                    "LOCAL_CONNECTOR_PROVENANCE_UNAVAILABLE stage=%s exc_type=%s code=%s winerror=%s",
+                    recheck_stage, type(exc).__name__, getattr(exc, "code", None), getattr(exc, "winerror", None))
+                raise GenerationConvergenceError("LOCAL_CONNECTOR_PROVENANCE_UNAVAILABLE") from exc
+        yield admission, identity, check
+
+
+def _daily_receipt_observer():
+    # Only the registered Gateway binds an authenticated transport request.
+    # Retain a process handle, never a verdict. Every use checks live evidence.
+    bound = ContextVar("daily_selected_receipt_observer", default=None)
+
+    @contextmanager
+    def scope(manager, original, request, attestation):
+        from . import installation as i
+        contract = original["guard"]["generation"]
+        image = _json_bytes(original)
+        execution = i._execution_identity()
+        with ExitStack() as pins, daily_tunnel_observation():
+            peer = None
+            def allows(host_contract, status):
+                nonlocal peer
+                full = status.get("status") == "CONVERGED"
+                remote = status.get("remote_tunnel")
+                if (not isinstance(remote, dict) or host_contract != contract
+                        or execution != i._execution_identity() or status.get("observation_errors") != []):
+                    return False
+                if full:
+                    return remote.get("state") == "SELECTED_RUNTIME"
+                if (remote.get("state") != "OFFLINE" or
+                        status.get("blockers") != ["TUNNEL_GENERATION_NOT_READY"] or
+                        status.get("legacy_lifecycle_disabled") is not True):
+                    return False
+                carriers = status.get("carriers") or {}
+                if any((carriers.get(role) or {}).get("status") != "MATCH"
+                       for role in ("console", "gateway", "local_cli")):
+                    return False
+                checks = (carriers.get("tunnel") or {}).get("checks") or {}
+                if not all(checks.get(name) is True for name in (
+                        "successor_present", "task_name", "task_identity", "restart_generation",
+                        "restart_contract", "external_dependencies")):
+                    return False
+                if _json_bytes(manager.read()) != image:
+                    return False
+                try:
+                    if peer is None:
+                        _, _, peer = pins.enter_context(_selected_connector_peer(
+                            contract, original["current"]["roots"]["install_root"], original["owner_sid"],
+                            request, attestation))
+                    peer()
+                except GenerationConvergenceError:
+                    return False
+                return True
+            token = bound.set(allows)
+            try:
+                yield
+            finally:
+                bound.reset(token)
+
+    def allowed(host_contract, status):
+        check = bound.get()
+        return status.get("status") == "CONVERGED" if check is None else check(host_contract, status)
+    return scope, allowed
+
+
+ordinary_receipt_origin, ordinary_generation_allowed = _daily_receipt_observer()

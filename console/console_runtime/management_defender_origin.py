@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from ctypes import wintypes as t
 import hashlib
 import json
+import ntpath
 from pathlib import Path, PureWindowsPath
 import re
 import struct
@@ -21,6 +22,8 @@ SERVER = "SOFTWARE\\Classes\\CLSID\\" + CLSID + "\\InprocServer32"
 TRUSTED = frozenset(("S-1-5-18", "S-1-5-32-544",
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"))
 MAX_IMAGE = 32 * 1024 * 1024
+FOLDERID_PROGRAM_DATA = "62AB5D82-FDC1-4DC3-A9DD-070D1D495D97"
+FOLDERID_PROGRAM_FILES = "905E63B6-C1BF-494E-B29C-65B732D3D21A"
 
 
 def fail(suffix):
@@ -44,20 +47,26 @@ def check_acl(owner, aces):
             fail("REGISTRY_WRITABLE")
 
 
-def registered_path(value, common, *, expandable=False):
+def registered_path(value, common, *, expandable=False, inbox=False):
     if not isinstance(value, str) or len(value) > 32767:
         fail("REGISTRATION_PATH")
     if value.startswith('"') and value.endswith('"'):
         value = value[1:-1]
     # COM's fixed machine registration commonly uses this placeholder. Resolve
     # only this exact leading token from Known Folder, never ExpandEnvironmentStrings.
-    if expandable and value[:14].casefold() == '%programdata%\\':
-        value = str(PureWindowsPath(common)) + '\\' + value[14:]
+    token = '%programfiles%\\' if inbox else '%programdata%\\'
+    if expandable and value[:len(token)].lower() == token:
+        value = str(PureWindowsPath(common)) + '\\' + value[len(token):]
     path, root = PureWindowsPath(value), PureWindowsPath(common)
     if (not path.is_absolute() or not re.fullmatch(r"[A-Za-z]:", path.drive)
             or any(ch in value for ch in ('"', '%', '\x00', '/'))
             or ".." in path.parts or ":" in value[2:]):
         fail("REGISTRATION_PATH")
+    if inbox:
+        expected = root / "Windows Defender" / "MpOav.dll"
+        if ntpath.normcase(value) != ntpath.normcase(str(expected)):
+            fail("REGISTRATION_LOCATION")
+        return Path(str(path))
     expected = root / "Microsoft" / "Windows Defender" / "Platform"
     if (path.parent.parent != expected or path.name.casefold() != "mpoav.dll"
             or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+-\d+", path.parent.name)):
@@ -65,11 +74,22 @@ def registered_path(value, common, *, expandable=False):
     return Path(str(path))
 
 
-def common_appdata():
+def _registered_location(value, *, expandable):
+    if not isinstance(value, str) or len(value) > 32767:
+        fail("REGISTRATION_PATH")
+    raw = value[1:-1] if value.startswith('"') and value.endswith('"') else value
+    inbox = raw.lower().endswith(r'\windows defender\mpoav.dll')
+    folder = _known_folder(FOLDERID_PROGRAM_FILES if inbox else FOLDERID_PROGRAM_DATA)
+    path = registered_path(value, folder, expandable=expandable, inbox=inbox)
+    return {"path": windows.path_key(path), "known_folder": folder,
+            "location_kind": "INBOX" if inbox else "PLATFORM"}
+
+
+def _known_folder(folder_id):
     from .management_system_images import system_directory
     shell = c.WinDLL(str(system_directory() / "shell32.dll"), use_last_error=True)
     ole = c.WinDLL(str(system_directory() / "ole32.dll"), use_last_error=True)
-    guid = (c.c_ubyte * 16).from_buffer_copy(uuid.UUID("62AB5D82-FDC1-4DC3-A9DD-070D1D495D97").bytes_le)
+    guid = (c.c_ubyte * 16).from_buffer_copy(uuid.UUID(folder_id).bytes_le)
     shell.SHGetKnownFolderPath.argtypes = [c.c_void_p, t.DWORD, t.HANDLE, c.POINTER(c.c_void_p)]
     shell.SHGetKnownFolderPath.restype = t.LONG
     ole.CoTaskMemFree.argtypes = [c.c_void_p]
@@ -151,10 +171,9 @@ def source_snapshot(stack):
     threading, threading_kind = winreg.QueryValueEx(keys[SERVER], "ThreadingModel")
     if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or threading_kind != winreg.REG_SZ or threading != "Both":
         fail("REGISTRATION_VALUE")
-    common = common_appdata()
-    path = registered_path(value, common, expandable=kind == winreg.REG_EXPAND_SZ)
+    location = _registered_location(value, expandable=kind == winreg.REG_EXPAND_SZ)
     return {"registry": rows, "value": value, "value_type": kind, "threading": threading,
-            "common_appdata": common, "path": windows.path_key(path)}
+            **location}
 
 
 class Origin:

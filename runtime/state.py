@@ -36,6 +36,13 @@ def entity_digest_of(entity):
     return jcs_sha256(preimage)
 
 
+def entity_digest_frame(entity_type, entity_id, raw_digest):
+    """Canonical H4 leaf from an entity's independently computed H1 digest."""
+    kind = entity_type.encode("utf-8")
+    key = entity_id.encode("utf-8")
+    return struct.pack(">I", len(kind)) + kind + struct.pack(">I", len(key)) + key + raw_digest
+
+
 def aggregate_digest_of(entities):
     """契约 21.3 H4 aggregate digest（模块级单一实现，供 CanonicalState 与
     SQLite Projection 共同调用，保证 state_digest 机械可核对）。
@@ -47,11 +54,7 @@ def aggregate_digest_of(entities):
     items = sorted(entities.items(), key=lambda kv: kv[0].encode("utf-8"))
     buf = bytearray()
     for entity_id, (entity_type, entity) in items:
-        t = entity_type.encode("utf-8")
-        eid = entity_id.encode("utf-8")
-        buf += struct.pack(">I", len(t)) + t
-        buf += struct.pack(">I", len(eid)) + eid
-        buf += entity_digest_of(entity)  # raw 32 bytes
+        buf += entity_digest_frame(entity_type, entity_id, entity_digest_of(entity))
     # H4：对 framing bytes 直接做 SHA-256（不经 JCS 序列化）
     return hashlib.sha256(bytes(buf)).hexdigest()
 
@@ -63,6 +66,24 @@ class CanonicalState:
         self._entities = {}  # entity_id -> (entity_type, entity)
         # G1: full canonical schema gate（默认自建；engine 传入共享实例避免重复加载）
         self._schema_gate = schema_gate if schema_gate is not None else SchemaGate()
+        # Engine-owned replay-only per-entity H4 framing cache: disabled by
+        # default and explicitly cleared before JournalEngine.open() returns.
+        self._replay_digests = None
+        # Verified per-entity canonical JSON cache for private bulk restoration:
+        # entity_id -> (entity_type, canonical_json_str, raw_digest_32, entity_ref).
+        # Invalidated for any entity touched by restore_entity/_apply_create/_apply_update.
+        self._canonical_json_by_id = {}
+
+    def enable_replay_digest_cache(self):
+        """Enable incremental per-entity digest tracking during local replay."""
+        cache = {}
+        for entity_id, (entity_type, entity) in self._entities.items():
+            cache[entity_id] = entity_digest_frame(entity_type, entity_id, entity_digest_of(entity))
+        self._replay_digests = cache
+
+    def disable_replay_digest_cache(self):
+        """Clear incremental digest cache so future aggregate_digest() recomputes."""
+        self._replay_digests = None
 
     # ---- 查询 ----
     def has(self, entity_id):
@@ -71,6 +92,14 @@ class CanonicalState:
     def get(self, entity_id):
         ent = self._entities.get(entity_id)
         return None if ent is None else copy.deepcopy(ent)
+
+    def room_entities(self):
+        """Return deep-copied ROOM entities without deep-copying non-ROOM state."""
+        return {
+            entity_id: copy.deepcopy(entity)
+            for entity_id, (entity_type, entity) in self._entities.items()
+            if entity_type == "ROOM"
+        }
 
     def entity_ids(self):
         return list(self._entities)
@@ -219,10 +248,32 @@ class CanonicalState:
         self._schema_gate.validate_entity(entity_type, entity)
 
     # ---- 持久化恢复（SQLite Projection 加载路径）----
-    def restore_entity(self, entity_id, entity_type, entity):
+    def restore_entity(self, entity_id, entity_type, entity, *, _already_cloned=False):
         """从已验证投影恢复实体到内存状态（不做校验；仅由 SQLite Projection
         open/rebuild 路径调用，数据已通过 schema gate 与 digest 验证）。"""
-        self._entities[entity_id] = (entity_type, copy.deepcopy(entity))
+        cloned = entity if _already_cloned else copy.deepcopy(entity)
+        self._entities[entity_id] = (entity_type, cloned)
+        self._canonical_json_by_id.pop(entity_id, None)
+        if self._replay_digests is not None:
+            self._replay_digests[entity_id] = entity_digest_frame(entity_type, entity_id, entity_digest_of(cloned))
+
+    def restore_bulk(self, items):
+        """Engine-private bulk restore from already-verified, already-detached items.
+
+        Each item is (entity_id, entity_type, detached_entity, canonical_json_str, raw_digest_32).
+        """
+        entities = self._entities
+        cjson_map = self._canonical_json_by_id
+        replay = self._replay_digests
+        for entity_id, entity_type, entity, cjson_str, raw_digest in items:
+            entities[entity_id] = (entity_type, entity)
+            if cjson_str is not None and raw_digest is not None:
+                cjson_map[entity_id] = (entity_type, cjson_str, raw_digest, entity)
+            else:
+                cjson_map.pop(entity_id, None)
+            if replay is not None:
+                rd = raw_digest if raw_digest is not None else entity_digest_of(entity)
+                replay[entity_id] = entity_digest_frame(entity_type, entity_id, rd)
 
     # ---- 应用（假定已 validate_payload；供重放/append 后调用）----
     def apply_event(self, event_type, payload):
@@ -237,9 +288,16 @@ class CanonicalState:
         entity_type = payload["entity_type"]
         entity_id = payload["entity_id"]
         entity = copy.deepcopy(payload["entity"])
+        raw_digest = None
         if entity.get(ENTITY_DIGEST_FIELD) is None:
-            entity[ENTITY_DIGEST_FIELD] = entity_digest_of(entity).hex()  # runtime 计算 integrity field
+            raw_digest = entity_digest_of(entity)
+            entity[ENTITY_DIGEST_FIELD] = raw_digest.hex()  # runtime 计算 integrity field
+        elif self._replay_digests is not None:
+            raw_digest = entity_digest_of(entity)
         self._entities[entity_id] = (entity_type, entity)
+        self._canonical_json_by_id.pop(entity_id, None)
+        if self._replay_digests is not None:
+            self._replay_digests[entity_id] = entity_digest_frame(entity_type, entity_id, raw_digest)
 
     def _apply_update(self, payload):
         entity_type = payload["entity_type"]
@@ -248,14 +306,23 @@ class CanonicalState:
         _, cur = self._entities[entity_id]
         entity = copy.deepcopy(cur)
         for field, new_value in changes.items():
-            entity[field] = new_value
+            entity[field] = copy.deepcopy(new_value)
         # C1: 移除旧 entity_digest → 确定性重算 → 持久化结果实体
         entity.pop(ENTITY_DIGEST_FIELD, None)
-        entity[ENTITY_DIGEST_FIELD] = entity_digest_of(entity).hex()
+        raw_digest = entity_digest_of(entity)
+        entity[ENTITY_DIGEST_FIELD] = raw_digest.hex()
         self._entities[entity_id] = (entity_type, entity)
+        self._canonical_json_by_id.pop(entity_id, None)
+        if self._replay_digests is not None:
+            self._replay_digests[entity_id] = entity_digest_frame(entity_type, entity_id, raw_digest)
 
     # ---- H4 aggregate digest ----
     def aggregate_digest(self):
         """契约 21.3：entity_id UTF-8 byte lexical 排序 + len4 framing + digest32 raw
         （模块级 aggregate_digest_of 单一实现，与 SQLite Projection 机械一致）。"""
+        cache = self._replay_digests
+        if cache is not None and len(cache) == len(self._entities) and cache.keys() == self._entities.keys():
+            # UTF-8 byte order matches Unicode scalar order for these validated IDs.
+            ordered = (cache[key] for key in sorted(cache))
+            return hashlib.sha256(b"".join(ordered)).hexdigest()
         return aggregate_digest_of(self._entities)

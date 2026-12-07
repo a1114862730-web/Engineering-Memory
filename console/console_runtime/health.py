@@ -10,11 +10,17 @@
 import json
 import os
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ingestion.pipeline import REJECTION_STATUSES, STATUS_AUDIT_PERSISTENCE_FAILED
 from ingestion.receipt import load_receipt
+
+_DEFAULT_LOAD_RECEIPT = load_receipt
+_INGESTION_AUDIT_CACHE = {}
+_INGESTION_AUDIT_CACHE_LOCK = threading.RLock()
+_INGESTION_AUDIT_CACHE_MAX = 8192
 from ingestion.registry import (
     STATUS_COMMITTED_UNCHECKPOINTED,
     STATUS_DUPLICATE_SOURCE,
@@ -78,10 +84,13 @@ def build_health(canonical_root_dir=None, run_dir_path=None,
     store = (store if store is not None
              else CandidateStore(run_path / "candidates.jsonl", read_only=True))
     report = build_projection_health(data_dir, rm_dir)
-    candidates = store.all()
-    if project_id is not None:
-        candidates = [candidate for candidate in candidates
-                      if candidate.get("project_id") == project_id]
+    if hasattr(store, "projection_candidates"):
+        candidates = store.projection_candidates(project_id)
+    else:
+        candidates = store.all()
+        if project_id is not None:
+            candidates = [candidate for candidate in candidates
+                          if candidate.get("project_id") == project_id]
     report["candidates"] = candidate_summary(candidates)
     report["candidate_health"] = candidate_health(candidates, now=now)
     report["candidate_queue"] = {
@@ -291,6 +300,7 @@ def ingestion_audit(data_dir, allowed_room_ids=None):
     # Live WriteLoop root: data_dir/ingestion/ingestion/receipts.
     # Aggregate both without migration/deletion; live entries win on duplicate id.
     rows = {}
+    use_cache = (load_receipt is _DEFAULT_LOAD_RECEIPT)
     for root in (Path(data_dir), Path(data_dir) / "ingestion"):
         receipts_dir = root / "ingestion" / "receipts"
         if not receipts_dir.is_dir():
@@ -298,22 +308,52 @@ def ingestion_audit(data_dir, allowed_room_ids=None):
         for name in sorted(os.listdir(receipts_dir)):
             if not name.endswith(".json"):
                 continue
-            receipt = load_receipt(str(root), name[:-5])
-            if receipt is not None:
-                rows[name[:-5]] = receipt
+            ingestion_id = name[:-5]
+            if use_cache:
+                full_path = os.path.join(str(receipts_dir), name)
+                try:
+                    st = os.stat(full_path)
+                    stat_key = (full_path, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                except OSError:
+                    continue
+                with _INGESTION_AUDIT_CACHE_LOCK:
+                    cached = _INGESTION_AUDIT_CACHE.get(stat_key)
+                if cached is not None:
+                    rows[ingestion_id] = cached
+                    continue
+                receipt = load_receipt(str(root), ingestion_id)
+                if receipt is not None:
+                    summary = (
+                        receipt_room_id(receipt),
+                        receipt.get("status"),
+                        (receipt.get("audit") or {}).get("attempted_at"),
+                        (receipt.get("errors") or [None])[0],
+                    )
+                    with _INGESTION_AUDIT_CACHE_LOCK:
+                        if len(_INGESTION_AUDIT_CACHE) >= _INGESTION_AUDIT_CACHE_MAX:
+                            _INGESTION_AUDIT_CACHE.pop(next(iter(_INGESTION_AUDIT_CACHE)))
+                        _INGESTION_AUDIT_CACHE[stat_key] = summary
+                    rows[ingestion_id] = summary
+            else:
+                receipt = load_receipt(str(root), ingestion_id)
+                if receipt is not None:
+                    rows[ingestion_id] = (
+                        receipt_room_id(receipt),
+                        receipt.get("status"),
+                        (receipt.get("audit") or {}).get("attempted_at"),
+                        (receipt.get("errors") or [None])[0],
+                    )
     for ingestion_id in sorted(rows):
-        receipt = rows[ingestion_id]
+        room_id, status, attempt, first_error = rows[ingestion_id]
         if (allowed_rooms is not None
-                and receipt_room_id(receipt) not in allowed_rooms):
+                and room_id not in allowed_rooms):
             continue
-        status = receipt.get("status")
         if status in REJECTION_STATUSES:
             counts[status] = counts.get(status, 0) + 1
         if status in FAILURE_STATUSES:
-            attempt = (receipt.get("audit") or {}).get("attempted_at")
             entry = {"ingestion_id": ingestion_id, "status": status,
                      "attempted_at": attempt,
-                     "error": (receipt.get("errors") or [None])[0]}
+                     "error": first_error}
             if latest is None or (attempt or "") > (latest.get("attempted_at") or ""):
                 latest = entry
     return counts, latest
