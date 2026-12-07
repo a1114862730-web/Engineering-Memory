@@ -1,24 +1,19 @@
 # Engineering Memory Hub (EMH)
 
-Engineering Memory Hub (EMH) is a local-first, verifiable engineering memory runtime and MCP gateway. It accepts structured engineering fact receipts (`ENGINEERING_FACT_RECEIPT_V1`), validates project/room scope, evidence, sensitivity, and idempotency through a shared Receipt Gateway, commits canonical state into an append-only Canonical Journal, and builds deterministic SQLite/FTS5 read models for authenticated recall.
+换一个 AI 或新开一个会话，还能查清「上次为什么这样改」吗？用 EMH 把项目决策、检查结果和依据保存在本机。下次让有权访问同一项目的 AI 通过 MCP 查回记录，并指出答案来自哪里。
 
-```text
-Engineering Task -> Executor / AI Client -> EMH_RECEIPT_PRODUCER_INPUT_V1
-    -> Receipt Gateway (project/room binding, sensitivity, idempotency)
-    -> Candidate Store -> Routine machine-contract promotion | Human confirmation boundary
-    -> Canonical Journal -> Deterministic SQLite / FTS5 Read Model -> Authenticated Recall / MCP
-```
+EMH gives AI tools a local project memory. Record a decision and its evidence once, then ask an authorized MCP client in a fresh session what the team decided and why.
 
-## Architecture
+[下载开发预发布版 · Download v0.40.0.dev0](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev0) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
 
-EMH processes engineering records through a three-stage post-hoc mainline: **Material Intake（取料）** -> **Memory Synthesis（炒菜）** -> **Memory Publishing（上菜）**.
+## First recall
 
-| Layer | Module | Responsibility |
-|---|---|---|
-| Receipt Intake | `console_runtime.receipt_gateway`, `console_runtime.receipt_producer` | Producer compilation, project/room binding, digest & idempotent replay, conflict guards |
-| Admission & Promotion | `console_runtime.write_loop`, `ingestion` | Sensitivity gate, normalization, Candidate Store, routine promotion & human confirmation boundary |
-| Canonical & Read Model | `runtime` | Append-only Canonical Journal, checkpoints, SQLite projection, FTS5 index, Publish Gate |
-| CLI & MCP Gateway | `emh`, `console_runtime.mcp_server`, `console_runtime.recall` | Loopback HTTP/MCP gateway, bearer authentication, live write-admission status, authorized write & recall |
+先按[安装步骤](#installation)和 [Quickstart](#quickstart) 建好本地 `project:demo`，连接有该项目写入权限的 MCP 客户端。选一个只用于本次验证的检索词，替换下例中的 `firstcheck73`。
+
+1. **当前会话** — 在刚安装 EMH 的环境里运行 `emh --help`，记下退出码并复制一行实际输出。把两者交给 AI：「先检查 EMH 写入权限，再把命令、退出码和这行输出记入 `project:demo`，检索词用 `firstcheck73`。请给我回执 ID 和提交状态。」等回执中的 `canonical_effect` 为 `CANONICAL_COMMITTED` 再继续；`NONE_PENDING_HUMAN_REVIEW` 表示记录还在等审核。
+2. **全新会话** — 用同一授权身份开一个空白会话，只问：「请用 EMH 搜索 `project:demo` 的 `firstcheck73`。上次运行了什么命令？退出码和那行输出是什么？请附记录来源。」把答案与第一步的实际结果核对；能查回相同内容并给出可核对的来源，这次验证就通过了。
+
+To try this in English, record the command, exit code and one actual output line from `emh --help` under a unique search term. Once the receipt shows `CANONICAL_COMMITTED`, open a fresh session with the same authorized identity. Give it only the project ID and search term, then compare its answer and source with the original check.
 
 ## Requirements
 
@@ -27,26 +22,28 @@ EMH processes engineering records through a three-stage post-hoc mainline: **Mat
 
 ## Installation
 
-Install into a fresh virtual environment:
+创建并激活一个 Python 3.11 或更高版本的虚拟环境。Create a fresh environment with Python 3.11 or later.
 
-```bash
+```powershell
+# Windows PowerShell
 python -m venv .venv
-# Linux / macOS: source .venv/bin/activate
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-pip install engineering-memory-hub
+.\.venv\Scripts\Activate.ps1
 ```
 
-Or install from a local wheel archive:
-
 ```bash
-pip install ./dist/engineering_memory_hub-*.whl
+# Linux / macOS
+python3 -m venv .venv
+source .venv/bin/activate
 ```
 
-Verify the CLI is installed:
+在已激活的环境中运行下列命令，直接安装 GitHub Release 提供的 Wheel 并检查 CLI。In the activated environment, install the release wheel and verify that the CLI prints its help.
 
-```bash
+```text
+python -m pip install "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev0/engineering_memory_hub-0.40.0.dev0-py3-none-any.whl#sha256=9738b7bec3e6a98c763bd969d9f95b26495b453f8b7f6fb2012e28d8192aa4d5"
 emh --help
 ```
+
+<a name="quickstart"></a>
 
 ## Quickstart: Private Local Workspace, Startup, Authorized Write & Recall, and Restart Recovery
 
@@ -118,6 +115,26 @@ Set-Content -Path "$ROOT\state\run\gateway-stop.request" -Value "{}" -Encoding U
 
 2. Confirm the gateway process exits cleanly (`exit code 0`), then start `emh mcp-serve` again against the exact same `--state-root`.
 3. Re-authenticate (including from a second authorized AI actor bound to `project:demo`) and call `emh_recall`: previously committed records and corrections remain durable and retrievable across restarts, while actors bound only to a different project cannot read `project:demo`.
+
+## Architecture
+
+Engineering Memory Hub (EMH) is a local-first, verifiable engineering memory runtime and MCP gateway. It accepts structured engineering fact receipts (`ENGINEERING_FACT_RECEIPT_V1`), validates project/room scope, evidence, sensitivity, and idempotency through a shared Receipt Gateway, commits canonical state into an append-only Canonical Journal, and builds deterministic SQLite/FTS5 read models for authenticated recall.
+
+```text
+Engineering Task -> Executor / AI Client -> EMH_RECEIPT_PRODUCER_INPUT_V1
+    -> Receipt Gateway (project/room binding, sensitivity, idempotency)
+    -> Candidate Store -> Routine machine-contract promotion | Human confirmation boundary
+    -> Canonical Journal -> Deterministic SQLite / FTS5 Read Model -> Authenticated Recall / MCP
+```
+
+EMH processes engineering records through a three-stage post-hoc mainline: **Material Intake（取料）** -> **Memory Synthesis（炒菜）** -> **Memory Publishing（上菜）**.
+
+| Layer | Module | Responsibility |
+|---|---|---|
+| Receipt Intake | `console_runtime.receipt_gateway`, `console_runtime.receipt_producer` | Producer compilation, project/room binding, digest & idempotent replay, conflict guards |
+| Admission & Promotion | `console_runtime.write_loop`, `ingestion` | Sensitivity gate, normalization, Candidate Store, routine promotion & human confirmation boundary |
+| Canonical & Read Model | `runtime` | Append-only Canonical Journal, checkpoints, SQLite projection, FTS5 index, Publish Gate |
+| CLI & MCP Gateway | `emh`, `console_runtime.mcp_server`, `console_runtime.recall` | Loopback HTTP/MCP gateway, bearer authentication, live write-admission status, authorized write & recall |
 
 ## Security and Authority Invariants
 
