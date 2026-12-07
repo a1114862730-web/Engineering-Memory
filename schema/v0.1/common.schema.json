@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "common.schema.json",
+  "title": "EMH Canonical Common Definitions (v0.1)",
+  "description": "共享类型定义：ID、时间、引用、可扩展性。所有 Canonical Entity Schema 均引用本文件。",
+  "$defs": {
+    "ulid": {
+      "type": "string",
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+      "description": "Crockford ULID：26 字符，首字符 0-7（毫秒时间戳前 48bit），可排序、可跨机器生成、无需中央自增。"
+    },
+    "entityId": {
+      "type": "string",
+      "pattern": "^(ROOM|MEM|DEC|INC|PROV|REL|SNAP|PROMO)-[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+      "description": "Canonical 实体 ID：可读前缀 + ULID。"
+    },
+    "legacyId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:/#-]+$",
+      "maxLength": 128,
+      "description": "历史兼容 ID（架构修正轮裁定：opaque、non-empty、bounded length ≤128、非 Canonical ID；如 MEM-GLOBAL-001、project:sandbox-alpha、user-ruling://2026-06-15/relax-approval）。只用于迁移兼容，禁止从 legacy 字符串推导语义，仅允许出现在 legacy_ids / legacy_refs 字段。"
+    },
+    "entityDigest": {
+      "oneOf": [
+        { "$ref": "#/$defs/sha256" },
+        { "type": "null" }
+      ],
+      "description": "实体内容摘要。digest_preimage(entity) = canonical entity 去除 entity_digest 自身后的全部 canonical persisted fields（含 extensions；不含 Read Model 派生字段）。entity_digest = SHA-256(RFC 8785 JCS canonicalized digest_preimage)。entity_digest 绝不进入自己的 preimage；null=未计算。不得与 source_content_hash（SHA-256 of exact source bytes）混同。见 CANONICAL_MEMORY_CONTRACT_V0_1.md Digest Contract 与 H1 Digest Preimage Contract。"
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+      "description": "ISO-8601 完整时间戳，必须带时区。机器事件时间使用本类型。"
+    },
+    "dateOnly": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "description": "ISO-8601 日期（无时间）。事实有效性区间（valid_from/valid_to）与观察日期允许只精确到日。"
+    },
+    "timeValue": {
+      "oneOf": [
+        { "$ref": "#/$defs/timestamp" },
+        { "$ref": "#/$defs/dateOnly" }
+      ],
+      "description": "时间字段统一格式：datetime 或 date-only，均需 ISO-8601。"
+    },
+    "nullableTimeValue": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/timeValue" }
+      ],
+      "description": "可为空的时间值：null 表示『不适用』或『尚未发生』，禁止用占位字符串。"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "SHA-256 十六进制摘要（小写）。"
+    },
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "entityRef": {
+      "type": "string",
+      "pattern": "^(ROOM|MEM|DEC|INC|PROV|REL|SNAP|PROMO)-[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+      "description": "对 Canonical 实体的强类型引用。"
+    },
+    "provenanceRef": {
+      "type": "string",
+      "pattern": "^PROV-[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+      "description": "对 Provenance 实体的引用。"
+    },
+    "extensions": {
+      "type": ["object", "null"],
+      "description": "显式扩展槽：additionalProperties 在 Canonical Core 上为 false，一切自定义字段必须进入 extensions。",
+      "additionalProperties": true
+    }
+  }
+}

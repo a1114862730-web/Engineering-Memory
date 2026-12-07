@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "memory.schema.json",
+  "title": "EMH Canonical Memory (v0.1)",
+  "description": "Memory 是历史/因果/解释性事实的载体。status（生命周期位置）与 freshness_status（事实当前性）双轴正交：STALE 是验证状态而非生命周期状态。",
+  "type": "object",
+  "required": [
+    "memory_id", "room_id", "memory_type", "claim", "status", "freshness_status",
+    "confidence", "authority_scope", "valid_from", "valid_to", "observed_at",
+    "created_at", "provenance_refs", "promotion_state", "sensitivity_class", "schema_version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "memory_id": { "$ref": "common.schema.json#/$defs/entityId", "description": "Canonical Memory ID（MEM-ULID）。" },
+    "room_id": { "$ref": "common.schema.json#/$defs/entityRef", "description": "所属 Room。" },
+    "memory_type": { "$ref": "enums.schema.json#/$defs/memoryType" },
+    "claim": { "$ref": "common.schema.json#/$defs/nonEmptyString", "description": "单条事实陈述。" },
+    "summary": { "type": ["string", "null"], "description": "用于 CLOSED Room / Catalog 的摘要；null=不提供摘要。" },
+    "topics": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
+    "status": { "$ref": "enums.schema.json#/$defs/memoryStatus" },
+    "freshness_status": { "$ref": "enums.schema.json#/$defs/memoryFreshness", "description": "FRESH/STALE/UNKNOWN/NEEDS_REVERIFY（架构修正轮：不得使用 CURRENT）。FRESH 只描述内容新鲜度，不单独决定 current-answer 资格。" },
+    "confidence": { "$ref": "enums.schema.json#/$defs/confidence" },
+    "authority_scope": { "$ref": "enums.schema.json#/$defs/authorityScope" },
+    "valid_from": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "事实有效性区间起点；null=未知。" },
+    "valid_to": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "事实有效性区间终点；null=当前仍有效。" },
+    "observed_at": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "事实被观察到的时间（事件真实发生时间），与 created_at 独立。" },
+    "created_at": { "$ref": "common.schema.json#/$defs/timestamp", "description": "记录创建时间（append-only，不可改）。" },
+    "last_verified_at": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "最近一次验证时间；长期未验证是 STALE 的信号。" },
+    "stale_since": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "freshness_status=STALE 时建议填写。" },
+    "derived_from": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" } },
+    "related_entities": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" } },
+    "provenance_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/provenanceRef" }, "minItems": 1, "description": "必须可解析到已注册 Provenance（语义不变量）。" },
+    "promotion_state": { "$ref": "enums.schema.json#/$defs/promotionState" },
+    "sensitivity_class": { "$ref": "enums.schema.json#/$defs/sensitivityClass" },
+    "schema_version": { "$ref": "enums.schema.json#/$defs/schemaVersion" },
+    "entity_digest": { "$ref": "common.schema.json#/$defs/entityDigest" },
+    "legacy_ids": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/legacyId" } },
+    "extensions": { "$ref": "common.schema.json#/$defs/extensions" }
+  }
+}

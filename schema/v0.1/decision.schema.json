@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "decision.schema.json",
+  "title": "EMH Canonical Decision (v0.1)",
+  "description": "Decision 是正式裁定/决定。decided_at（作出时间）与 effective_from（生效时间）分离；DEPRECATED 与 SUPERSEDED 语义不同：DEPRECATED=未被正式替代但不再推荐，SUPERSEDED=已被正式替代不再有效。",
+  "type": "object",
+  "required": [
+    "decision_id", "room_id", "title", "decision", "decision_status", "rationale",
+    "evidence_refs", "effective_from", "effective_to", "decided_at", "authority",
+    "provenance_refs", "schema_version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "decision_id": { "$ref": "common.schema.json#/$defs/entityId", "description": "Canonical Decision ID（DEC-ULID）。" },
+    "room_id": { "$ref": "common.schema.json#/$defs/entityRef" },
+    "title": { "$ref": "common.schema.json#/$defs/nonEmptyString" },
+    "decision": { "$ref": "common.schema.json#/$defs/nonEmptyString", "description": "裁定内容本身。" },
+    "decision_status": { "$ref": "enums.schema.json#/$defs/decisionStatus" },
+    "rationale": { "$ref": "common.schema.json#/$defs/nonEmptyString" },
+    "alternatives_considered": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "考虑过的替代方案；可为空数组。" },
+    "trigger_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" }, "description": "触发的 Incident（INC-*）等。" },
+    "evidence_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/provenanceRef" }, "minItems": 1 },
+    "effective_from": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "生效起点；null=尚未生效。" },
+    "effective_to": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "生效终点；null=仍然生效。ACTIVE 状态的 Decision 不得已过生效终点（语义不变量）。" },
+    "decided_at": { "$ref": "common.schema.json#/$defs/nullableTimeValue", "description": "作出决定的时间，可与 effective_from 不同（6 月决定 7 月生效）。" },
+    "reviewed_at": { "$ref": "common.schema.json#/$defs/nullableTimeValue" },
+    "authority": { "type": "string", "minLength": 1, "description": "裁定主体标识（如 USER:zhang、AGENT:emh-builder）。" },
+    "provenance_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/provenanceRef" }, "minItems": 1 },
+    "related_memories": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" } },
+    "related_incidents": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" } },
+    "schema_version": { "$ref": "enums.schema.json#/$defs/schemaVersion" },
+    "entity_digest": { "$ref": "common.schema.json#/$defs/entityDigest" },
+    "legacy_ids": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/legacyId" } },
+    "extensions": { "$ref": "common.schema.json#/$defs/extensions" }
+  }
+}

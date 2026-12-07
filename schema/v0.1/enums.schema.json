@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "enums.schema.json",
+  "title": "EMH Canonical Enums (v0.1)",
+  "description": "全部 Canonical 枚举集中管理。各实体 Schema 一律通过 $ref 引用，禁止在各实体内重复定义枚举值。",
+  "$defs": {
+    "roomType": {
+      "type": "string",
+      "enum": ["GLOBAL", "PROJECT", "TOPIC", "ARCHIVE", "SYSTEM"]
+    },
+    "roomStatus": {
+      "type": "string",
+      "enum": ["ALWAYS", "ACTIVE", "CLOSED", "ARCHIVED"],
+      "description": "ALWAYS=全局常驻；ACTIVE=当前工作空间；CLOSED=已关闭（可发现可读摘要，Detail 退出默认检索）；ARCHIVED=已归档（只可追溯）。CLOSED ≠ ARCHIVED。"
+    },
+    "memoryStatus": {
+      "type": "string",
+      "enum": ["ACTIVE", "SUPERSEDED", "DISPUTED", "ARCHIVED"],
+      "description": "生命周期位置，由结构化操作（supersession/归档/争议标记）决定。与 freshness_status 正交。"
+    },
+    "memoryFreshness": {
+      "type": "string",
+      "enum": ["FRESH", "STALE", "UNKNOWN", "NEEDS_REVERIFY"],
+      "description": "事实新鲜度，由时间流逝与验证活动决定（架构修正轮裁定：不得使用 CURRENT，避免与 current-answer 资格混淆）。FRESH=内容最近被验证且仍视为准确；STALE=可能曾正确，但未重新验证/已知过期；UNKNOWN=新鲜度未知；NEEDS_REVERIFY=需要重新验证。FRESH 只描述内容新鲜度，不单独决定 current-answer 资格（须与 status/room/interval/provenance 联合判断）。"
+    },
+    "memoryType": {
+      "type": "string",
+      "enum": ["FACT", "POLICY", "EVENT", "SUMMARY", "LESSON", "HYPOTHESIS"]
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["HIGH", "MEDIUM", "LOW", "UNKNOWN"]
+    },
+    "authorityScope": {
+      "type": "string",
+      "enum": ["GLOBAL", "ROOM"],
+      "description": "权威作用域：GLOBAL=跨项目可信；ROOM=仅所属 Room 内可信。"
+    },
+    "sensitivityClass": {
+      "type": "string",
+      "enum": ["PUBLIC", "INTERNAL", "CONFIDENTIAL", "RESTRICTED"]
+    },
+    "promotionState": {
+      "type": "string",
+      "enum": ["LOCAL", "CANDIDATE", "PROMOTED"],
+      "description": "Memory 的跨项目推广状态；项目经验不得自动进入 GLOBAL。"
+    },
+    "decisionStatus": {
+      "type": "string",
+      "enum": ["PROPOSED", "ACCEPTED", "ACTIVE", "DEPRECATED", "SUPERSEDED", "REJECTED", "REVOKED"],
+      "description": "DEPRECATED=官方不再推荐但未被正式替代（可仍有未来或开放的 effective_to）；SUPERSEDED=已被正式 decision 替代，不再有效。supersession 唯一正式事实源为 Relation SUPERSEDES（新→旧），实体不持久化 supersedes/superseded_by 字段（Final Hardening 轮 H2）。"
+    },
+    "incidentStatus": {
+      "type": "string",
+      "enum": ["OPEN", "MITIGATED", "RESOLVED", "CLOSED"]
+    },
+    "incidentSeverity": {
+      "type": "string",
+      "enum": ["CRITICAL", "MAJOR", "MINOR", "INFO"]
+    },
+    "provenanceSourceType": {
+      "type": "string",
+      "enum": ["GIT_COMMIT", "GIT_FILE", "TEST_RESULT", "RUNTIME_RECEIPT", "POWERSHELL_FACT", "USER_RULING", "AGENT_REPORT", "CHAT_RECORD", "DOCUMENT", "EXTERNAL_SOURCE", "SYNTHETIC_FIXTURE"]
+    },
+    "authorityLevel": {
+      "type": "string",
+      "enum": ["OPERATIONAL_PRIMARY", "OPERATIONAL_SECONDARY", "AUTHORITATIVE_RULING", "DOCUMENTED_MEMORY", "AGENT_INTERPRETATION", "EXTERNAL_REFERENCE", "SYNTHETIC"],
+      "description": "语义标签而非 1-5 分数。不是全局总序：authority_level + authority_scope + claim_domain + verification_status 共同构成 scoped partial order（见 CANONICAL_MEMORY_CONTRACT_V0_1.md 第七章）。SYNTHETIC 为绝对下限且永不升级。"
+    },
+    "claimDomain": {
+      "type": "string",
+      "enum": ["RUNTIME", "POLICY", "SOURCE", "INTERPRETATION"],
+      "description": "声明域（claim domain）：RUNTIME=运行时/操作事实（receipt、test、powershell）；POLICY=政策/意图/裁定；SOURCE=代码/仓库状态事实；INTERPRETATION=分析/解释/报告。authority 比较只在同一 claim domain 内构成 partial order。source_type 不得决定 claim_domain：同一种 source_type 可支撑不同 domain（如 USER_RULING 可支撑 POLICY 也可转述 RUNTIME fact；GIT_FILE 可为源码也可为政策文档）。"
+    },
+    "verificationStatus": {
+      "type": "string",
+      "enum": ["VERIFIED", "UNVERIFIED", "PARTIAL", "FAILED", "SYNTHETIC"]
+    },
+    "relationType": {
+      "type": "string",
+      "enum": ["SUPERSEDES", "DERIVED_FROM", "TRIGGERED_BY", "MOTIVATED_BY", "CONTRADICTS", "VALIDATES", "INVALIDATES", "RELATES_TO", "PROMOTED_FROM", "AFFECTS", "RESOLVES"],
+      "description": "Canonical 单边集合。方向性关系只存 from→to；CONTRADICTS/RELATES_TO 为对称语义，只存一条 canonical。反向读取派生，禁止重复写入。"
+    },
+    "relationStatus": {
+      "type": "string",
+      "enum": ["ACTIVE", "SUSPENDED", "INVALIDATED"]
+    },
+    "snapshotRoomStatus": {
+      "type": "string",
+      "enum": ["ALWAYS", "ACTIVE", "CLOSED", "ARCHIVED"]
+    },
+    "promotionStatus": {
+      "type": "string",
+      "enum": ["CANDIDATE", "UNDER_REVIEW", "APPROVED", "REJECTED", "PROMOTED", "REVOKED"]
+    },
+    "schemaVersion": {
+      "type": "string",
+      "const": "0.1"
+    }
+  }
+}

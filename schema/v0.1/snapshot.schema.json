@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "snapshot.schema.json",
+  "title": "EMH Canonical Snapshot (v0.1)",
+  "description": "Snapshot 回答『当时读的到底是哪一版工程记忆』。引用的实体必须属于同一 canonical_revision，或显式声明为外部引用（语义不变量）。",
+  "type": "object",
+  "required": [
+    "snapshot_id", "created_at", "schema_version", "canonical_revision",
+    "room_states", "source_revisions", "included_memory_ids", "included_decision_ids",
+    "builder_version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "snapshot_id": { "$ref": "common.schema.json#/$defs/entityId", "description": "Canonical Snapshot ID（SNAP-ULID）。" },
+    "created_at": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "schema_version": { "$ref": "enums.schema.json#/$defs/schemaVersion" },
+    "canonical_revision": { "type": "string", "pattern": "^(rev-[A-Za-z0-9._-]{4,}|[0-9a-f]{40}|git:[0-9a-f]{40}|journal:[A-Za-z0-9._-]{4,})$", "description": "Canonical Core 版本标识（架构修正轮裁定：MUST resolve to an auditable immutable revision source，如 canonical-core git commit SHA / append-only journal checkpoint digest / 等价不可变标识；禁止人工随便填写字符串）。允许格式：rev-<name>-<v>、40 位 hex git sha、git:<sha>、journal:<digest>。" },
+    "readmodel_revision": { "type": ["string", "null"], "description": "对应 Read Model 投影版本；null=未投影。" },
+    "room_states": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["room_id", "room_status", "current_memory_ids", "current_decision_ids"],
+        "properties": {
+          "room_id": { "$ref": "common.schema.json#/$defs/entityRef" },
+          "room_status": { "$ref": "enums.schema.json#/$defs/snapshotRoomStatus" },
+          "current_memory_ids": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" }, "description": "该 Room 在快照时刻的当前事实 Memory。" },
+          "current_decision_ids": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" }, "description": "该 Room 在快照时刻的当前 Decision。" }
+        }
+      },
+      "minItems": 1
+    },
+    "source_revisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_ref", "revision"],
+        "properties": {
+          "source_ref": { "type": "string", "minLength": 1 },
+          "revision": { "type": "string", "minLength": 1 }
+        }
+      },
+      "description": "Operational truth 来源的修订快照（git HEAD 等）。"
+    },
+    "included_memory_ids": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" } },
+    "included_decision_ids": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/entityRef" } },
+    "provenance_digest": { "oneOf": [{ "$ref": "common.schema.json#/$defs/sha256" }, { "type": "null" }], "description": "全部 provenance 的聚合 SHA-256：按 canonical entity_id 排序，逐个 JCS canonicalize 后以无歧义 framing 拼接再 hash（见 CANONICAL_MEMORY_CONTRACT_V0_1.md Digest Contract）；null=未计算。" },
+    "builder_version": { "type": "string", "minLength": 1 },
+    "notes": { "type": ["string", "null"] },
+    "entity_digest": { "$ref": "common.schema.json#/$defs/entityDigest" },
+    "extensions": { "$ref": "common.schema.json#/$defs/extensions" }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "schema_version": "0.1",
+  "draft": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EMH Canonical Schema v0.1 Index",
+  "created_at": "2026-08-10T00:00:00+08:00",
+  "files": {
+    "common": "common.schema.json",
+    "enums": "enums.schema.json",
+    "room": "room.schema.json",
+    "memory": "memory.schema.json",
+    "decision": "decision.schema.json",
+    "incident": "incident.schema.json",
+    "provenance": "provenance.schema.json",
+    "relation": "relation.schema.json",
+    "snapshot": "snapshot.schema.json",
+    "promotion": "promotion.schema.json"
+  },
+  "policy": {
+    "additionalProperties": "false for all entities; custom fields must go into extensions",
+    "enums": "centralized in enums.schema.json; entity schemas reference by $ref only",
+    "timestamps": "ISO-8601; datetime requires timezone; date-only allowed for valid_from/valid_to/observed_at; ULID timestamp is identifier generation time only, NOT a business time field",
+    "ids": "PREFIX-ULID (Crockford); no central auto-increment dependency; legacy IDs are opaque/bounded/non-canonical",
+    "freshness": "FRESH/STALE/UNKNOWN/NEEDS_REVERIFY; CURRENT removed by architecture correction round; FRESH does not alone decide current-answer eligibility",
+    "supersession": "Canonical Relation SUPERSEDES (new->old) is the ONLY canonical truth for supersession (final hardening H2); memory/decision schemas no longer persist supersedes/superseded_by fields (additionalProperties=false rejects any residue); reverse SUPERSEDED_BY is read-model derived only",
+    "digest": "entity_digest = SHA-256(RFC 8785 JCS of digest_preimage(entity)); digest_preimage = canonical persisted fields excluding entity_digest itself (H1); source_content_hash = SHA-256(exact source bytes); aggregate digests sort by entity_id UTF-8 byte lexical order with framing <len4 uint32 BE><type UTF-8><len4><id UTF-8><digest32 raw> (H4)",
+    "claim_domain": "explicit and required on provenance; source_type MAY be ingestion-time default hint but MUST NOT determine canonical claim_domain; evaluation-time resolution MUST NOT silently infer domain from source_type (H3)",
+    "revision": "canonical_revision syntax validation IMPLEMENTED (REV1 pattern); immutable source resolution NOT_IMPLEMENTED (GOAL-EMH-2 prerequisite); syntax acceptance != source verified (H5)"
+  }
+}

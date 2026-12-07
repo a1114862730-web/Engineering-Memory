@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-memory.local/schemas/EMH_PLATFORM_EVIDENCE_BUNDLE_V1.schema.json",
+  "title": "EMH Platform Evidence Bundle V1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "observation_id", "observed_at", "evidence_level",
+    "platform", "runtime", "environment", "capabilities", "git",
+    "filesystem", "service_manager", "limitations", "warnings"
+  ],
+  "$defs": {
+    "status": {
+      "enum": ["SATISFIED", "UNAVAILABLE", "NOT_APPLICABLE", "BROKEN", "UNKNOWN"]
+    },
+    "machineCode": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]*$"
+    },
+    "versionText": {
+      "type": "string",
+      "pattern": "^(?:REDACTED_METADATA|UNKNOWN|(?:(?:Windows|Linux|Darwin|git version) )?[0-9][A-Za-z0-9._+~-]*|#[0-9]+(?: +(?:[A-Z][A-Z0-9_]*|[A-Z][a-z]{2}|[0-9][0-9:+-]*))*)$"
+    },
+    "stringList": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/machineCode"},
+      "uniqueItems": true
+    },
+    "capability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "status", "provider", "observed_value", "evidence", "errors",
+        "reason_code", "errno_class"
+      ],
+      "properties": {
+        "id": {
+          "enum": [
+            "PLATFORM_IDENTITY", "ARCHITECTURE", "USER_HOME",
+            "USER_CONFIG_LOCATION", "TEMP_LOCATION", "PATH_SEMANTICS",
+            "FILESYSTEM_CASE_SENSITIVITY", "FILE_PERMISSION_MODEL",
+            "TEMP_READ_WRITE", "ATOMIC_REPLACE", "PROCESS_SPAWN",
+            "EXECUTABLE_DISCOVERY", "GIT_CAPABILITY", "SQLITE_CAPABILITY",
+            "SERVICE_MANAGER_CAPABILITY", "SYMLINK_CAPABILITY"
+          ]
+        },
+        "status": {"$ref": "#/$defs/status"},
+        "provider": {"$ref": "#/$defs/machineCode"},
+        "observed_value": {"type": ["string", "boolean", "number", "null"]},
+        "evidence": {"$ref": "#/$defs/stringList"},
+        "errors": {"$ref": "#/$defs/stringList"},
+        "reason_code": {
+          "anyOf": [{"$ref": "#/$defs/machineCode"}, {"type": "null"}]
+        },
+        "errno_class": {
+          "anyOf": [{"$ref": "#/$defs/machineCode"}, {"type": "null"}]
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": {"const": "EMH_PLATFORM_EVIDENCE_BUNDLE_V1"},
+    "observation_id": {"type": "string", "pattern": "^PLATFORM-[A-F0-9]{32}$"},
+    "observed_at": {"type": "string", "format": "date-time"},
+    "evidence_level": {
+      "enum": [
+        "L0_STATIC", "L1_REFERENCE_NATIVE", "L2_COMPATIBILITY_ENVIRONMENT",
+        "L3_NATIVE_HOSTED", "L4_CLEAN_MACHINE_REAL_USER"
+      ]
+    },
+    "platform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "version", "release", "architecture"],
+      "properties": {
+        "os": {"type": "string", "minLength": 1},
+        "version": {"$ref": "#/$defs/versionText"},
+        "release": {"$ref": "#/$defs/versionText"},
+        "architecture": {"type": "string", "minLength": 1}
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["python", "implementation"],
+      "properties": {
+        "python": {"$ref": "#/$defs/versionText"},
+        "implementation": {"type": "string", "minLength": 1}
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["home", "temp", "cwd", "path_separator"],
+      "properties": {
+        "home": {"type": "string", "pattern": "^<HOME>(?:/[^/]+)*$"},
+        "temp": {"type": "string", "pattern": "^<TEMP>(?:/[^/]+)*$"},
+        "cwd": {
+          "type": "string",
+          "pattern": "^<(?:HOME|TEMP|WORKSPACE|SYSTEM|EXTERNAL)>(?:/[^/]+)*$"
+        },
+        "path_separator": {"type": "string", "minLength": 1, "maxLength": 1}
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "minItems": 16,
+      "maxItems": 16,
+      "items": {"$ref": "#/$defs/capability"}
+    },
+    "git": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["executable", "version", "availability", "repository_state"],
+      "properties": {
+        "executable": {"type": ["string", "null"], "minLength": 1},
+        "version": {
+          "anyOf": [{"$ref": "#/$defs/versionText"}, {"type": "null"}]
+        },
+        "availability": {"$ref": "#/$defs/status"},
+        "repository_state": {
+          "enum": ["INSIDE_WORK_TREE", "BARE_REPOSITORY", "NOT_REPOSITORY", "UNKNOWN"]
+        }
+      }
+    },
+    "filesystem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case_sensitive", "symlink", "writable_temp", "cleanup"],
+      "properties": {
+        "case_sensitive": {"type": ["boolean", "null"]},
+        "symlink": {"$ref": "#/$defs/status"},
+        "writable_temp": {"type": "boolean"},
+        "cleanup": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "reason_code"],
+          "properties": {
+            "status": {"enum": ["SATISFIED", "FAILED"]},
+            "reason_code": {"type": ["string", "null"], "minLength": 1}
+          }
+        }
+      }
+    },
+    "service_manager": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observed"],
+      "properties": {"observed": {"type": "string", "minLength": 1}}
+    },
+    "limitations": {"$ref": "#/$defs/stringList"},
+    "warnings": {"$ref": "#/$defs/stringList"}
+  }
+}

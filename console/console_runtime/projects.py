@@ -1,0 +1,545 @@
+"""Project Resolution（第一版机械解析，禁止瞎猜项目）。
+
+解析顺序：
+1. 显式 project_id（调用方直接给定）——唯一权威路径；
+2. project registry（run/project-registry.json，用户/CLI 维护的机械映射表）。
+
+无法确定 -> PROJECT_CONTEXT_REQUIRED（显式错误，绝不猜测）。
+"""
+import json
+import os
+import subprocess
+import time
+from collections.abc import Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from runtime.writer_lock import WriterAlreadyActiveError, WriterLock
+
+from .contracts import PROJECT_CONTEXT_REQUIRED
+from .paths import run_dir
+
+# 兼容名称供现有调用方读取。产品源码不携带开发机路径；
+# working-directory 解析的唯一外部来源是 Project Registry。
+PROJECT_DIR_MAP = {}
+
+# Built-in aliases are limited to the schema's synthetic compatibility project.
+# Real product identities and their aliases come from the external Project
+# Registry or Canonical project titles; source code never owns those identities.
+_BUILTIN_PROJECT_QUERY_ALIASES = {
+    "project:sandbox-alpha": ("sandbox", "alpha"),
+}
+_EXTERNAL_PROJECT_QUERY_ALIASES = ContextVar(
+    "emh_external_project_query_aliases", default={})
+
+
+def _title_aliases(entry):
+    aliases = set()
+    if isinstance(entry, dict):
+        title = entry.get("title")
+        if isinstance(title, str) and title.strip():
+            normalized = " ".join(title.casefold().replace("-", " ").split())
+            aliases.update({normalized, normalized.replace(" ", "-")})
+            words = [word for word in normalized.split() if word]
+            if len(words) > 1:
+                aliases.add("".join(word[0] for word in words))
+            # Product-name vocabulary is compatibility metadata; the Registry
+            # still supplies the authoritative project identity.
+            if "engineering memory" in normalized:
+                aliases.update({"emh", "engineering memory hub", "本地记忆"})
+            if "quant" in words:
+                aliases.add("量化")
+        configured = entry.get("aliases")
+        if isinstance(configured, list):
+            aliases.update(
+                value.casefold() for value in configured
+                if isinstance(value, str) and value.strip())
+    return tuple(sorted(aliases))
+
+
+def _set_external_query_aliases(projects):
+    aliases = {}
+    if isinstance(projects, dict):
+        for project_id, entry in projects.items():
+            if isinstance(project_id, str) and project_id.startswith("project:"):
+                values = _title_aliases(entry)
+                if values:
+                    aliases[project_id] = values
+    _EXTERNAL_PROJECT_QUERY_ALIASES.set(aliases)
+
+
+class _ProjectQueryAliasView(Mapping):
+    def _snapshot(self):
+        return {
+            **_BUILTIN_PROJECT_QUERY_ALIASES,
+            **_EXTERNAL_PROJECT_QUERY_ALIASES.get(),
+        }
+
+    def __iter__(self):
+        return iter(self._snapshot())
+
+    def __getitem__(self, project_id):
+        return self._snapshot()[project_id]
+
+    def __len__(self):
+        return len(self._snapshot())
+
+    def get(self, project_id, default=None):
+        return self._snapshot().get(project_id, default)
+
+
+PROJECT_QUERY_ALIASES = _ProjectQueryAliasView()
+
+REGISTRY_FILENAME = "project-registry.json"
+PROJECT_REGISTRY_VERSION = "EMH_PROJECT_REGISTRY_V1"
+_LOCK_TIMEOUT_SECONDS = 10.0
+
+SUBMISSION_SCOPE_PROJECT = "PROJECT"
+SUBMISSION_SCOPE_GLOBAL_GOVERNANCE = "GLOBAL_GOVERNANCE"
+SUBMISSION_SCOPES = frozenset({
+    SUBMISSION_SCOPE_PROJECT,
+    SUBMISSION_SCOPE_GLOBAL_GOVERNANCE,
+})
+GLOBAL_GOVERNANCE_RESOLUTION_METHOD = "CANONICAL_GLOBAL_ROOM"
+
+
+class ProjectResolutionError(ValueError):
+    """项目无法机械解析 -> PROJECT_CONTEXT_REQUIRED。"""
+
+
+class ProjectRegistryError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class ProjectRegistry:
+    """Owner for the explicit Project Registry with atomic idempotent create."""
+
+    def __init__(self, config_root, *, lock_root):
+        self.root = Path(config_root)
+        self.path = self.root / REGISTRY_FILENAME
+        self._lock = WriterLock(str(Path(lock_root)))
+
+    def _load(self):
+        if not self.path.exists():
+            return {}
+        try:
+            body = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ProjectRegistryError(
+                "PROJECT_REGISTRY_UNAVAILABLE",
+                "project registry cannot be read") from exc
+        if (not isinstance(body, dict)
+                or body.get("registry_version") != PROJECT_REGISTRY_VERSION
+                or not isinstance(body.get("projects"), dict)):
+            raise ProjectRegistryError(
+                "PROJECT_REGISTRY_INVALID",
+                "project registry has an unsupported structure")
+        return body["projects"]
+
+    def _acquire_lock(self):
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                self._lock.acquire(
+                    writer_id="project-registry-%d" % os.getpid())
+                return
+            except WriterAlreadyActiveError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+    def _write_locked(self, projects):
+        self.root.mkdir(parents=True, exist_ok=True)
+        body = {
+            "registry_version": PROJECT_REGISTRY_VERSION,
+            "projects": {key: projects[key] for key in sorted(projects)},
+        }
+        temporary = None
+        try:
+            with NamedTemporaryFile(
+                    mode="w", encoding="utf-8", newline="", delete=False,
+                    dir=str(self.root), prefix=".project-registry-",
+                    suffix=".tmp") as handle:
+                temporary = Path(handle.name)
+                json.dump(body, handle, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"))
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.path)
+            if self._load() != projects:
+                raise ProjectRegistryError(
+                    "PROJECT_REGISTRY_POSTCONDITION_FAILED",
+                    "project registry persistence postcondition failed")
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
+
+    def _write_transaction(self, operation):
+        self._acquire_lock()
+        try:
+            projects = self._load()
+            result, changed = operation(projects)
+            if changed:
+                self._write_locked(projects)
+            return result
+        finally:
+            self._lock.release()
+
+    def register(self, project_id, *, title=None, directories=()):
+        if not isinstance(project_id, str) or not project_id.startswith("project:"):
+            raise ProjectRegistryError(
+                "INVALID_PROJECT_ID", "project_id must start with project:")
+        title = project_id if title is None else str(title).strip()
+        if not title:
+            raise ProjectRegistryError(
+                "INVALID_PROJECT_TITLE", "project title is required")
+        directories = list(directories)
+        if any(not isinstance(item, str) or not item for item in directories):
+            raise ProjectRegistryError(
+                "INVALID_PROJECT_DIRECTORY", "project directories are invalid")
+        expected = {
+            "project_id": project_id,
+            "title": title,
+            "directories": directories,
+        }
+        def operation(projects):
+            existing = projects.get(project_id)
+            if existing is not None:
+                if existing != expected:
+                    raise ProjectRegistryError(
+                        "PROJECT_IDENTITY_CONFLICT",
+                        "project registry identity conflicts with setup input")
+                return {"created": False, "project": dict(existing)}, False
+            if projects:
+                raise ProjectRegistryError(
+                    "PROJECT_IDENTITY_CONFLICT",
+                    "state genesis registry already owns another project")
+            projects[project_id] = expected
+            return {"created": True, "project": dict(expected)}, True
+
+        return self._write_transaction(operation)
+
+    def show(self, project_id):
+        value = self._load().get(project_id)
+        return None if value is None else dict(value)
+
+
+@dataclass(frozen=True)
+class ResolvedRoomBinding:
+    """System-resolved target Room capability; never accepts caller Room IDs."""
+
+    project_id: str
+    room_id: str
+    authority_scope: str
+    resolution_method: str
+
+
+def resolve_global_governance_binding(project_id, *, canonical,
+                                      run_dir_path=None):
+    """Bind a verified project Receipt to the one Canonical GLOBAL Room."""
+    project = resolve_project(
+        project_id, canonical=canonical, run_dir_path=run_dir_path)
+    if not project["verified"]:
+        raise ProjectResolutionError("PROJECT_CONTEXT_REQUIRED")
+    room = canonical.global_room()
+    if (room is None
+            or room.get("room_type") != "GLOBAL"
+            or room.get("status") != "ALWAYS"
+            or room.get("project_id") is not None
+            or room.get("authority_scope") != "GLOBAL"):
+        raise ProjectResolutionError("GLOBAL_ROOM_BINDING_FAILED")
+    binding = ResolvedRoomBinding(
+        project_id=project["project_id"],
+        room_id=room["room_id"],
+        authority_scope="GLOBAL",
+        resolution_method=GLOBAL_GOVERNANCE_RESOLUTION_METHOD,
+    )
+    return project, room, binding
+
+
+def load_registry(run_dir_path=None):
+    """Load PROJECT_REGISTRY_V1, accepting the pre-versioned map read-only."""
+    path = Path(run_dir_path or run_dir()) / REGISTRY_FILENAME
+    if not path.exists():
+        _set_external_query_aliases({})
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        _set_external_query_aliases({})
+        return {}
+    if not isinstance(data, dict):
+        _set_external_query_aliases({})
+        return {}
+    if data.get("registry_version") == PROJECT_REGISTRY_VERSION:
+        projects = data.get("projects")
+        projects = projects if isinstance(projects, dict) else {}
+        _set_external_query_aliases(projects)
+        return projects
+    _set_external_query_aliases(data)
+    return data
+
+
+def resolve_project(project_id=None, working_dir=None, canonical=None,
+                    run_dir_path=None):
+    """机械解析 project_id。
+
+    canonical: CanonicalSession（可选）——校验 project 存在且为 ACTIVE PROJECT
+    Room；不存在时仍返回解析结果但带 verified=False。
+    返回 {"project_id", "method", "verified"}；无法解析抛 ProjectResolutionError。
+    """
+    if project_id is not None:
+        if not isinstance(project_id, str) or not project_id.startswith("project:"):
+            raise ProjectResolutionError("project_id 必须形如 project:<name>: %r"
+                                         % (project_id,))
+        return _verified(project_id, "explicit_project_id", canonical)
+
+    if working_dir is not None:
+        if not isinstance(working_dir, str) or not working_dir.strip():
+            raise ProjectResolutionError("WORKING_DIRECTORY_INVALID")
+        matches = []
+        project_ids = {
+            *PROJECT_DIR_MAP.values(), *load_registry(run_dir_path).keys()}
+        for pid in sorted(project_ids):
+            try:
+                binding = validate_project_worktree(
+                    pid, working_dir=working_dir,
+                    run_dir_path=run_dir_path)
+            except ProjectResolutionError:
+                continue
+            matches.append((pid, binding["resolution_method"]))
+        if len(matches) == 1:
+            return _verified(matches[0][0], matches[0][1], canonical)
+        if len(matches) > 1:
+            raise ProjectResolutionError(
+                "%s: working directory matches multiple registered "
+                "repositories" % PROJECT_CONTEXT_REQUIRED)
+        # Preserve registered non-Git workspace discovery.  A registered Git
+        # root never falls back to path-prefix authority, so a nested foreign
+        # repository or invalid linked worktree still fails closed.
+        wd = _normalized_path(working_dir)
+        prefix_matches = []
+        registry = load_registry(run_dir_path)
+        for pid in sorted(project_ids):
+            for directory in project_directories(pid, run_dir_path):
+                root = Path(directory).resolve()
+                if (root / ".git").exists():
+                    continue
+                normalized_root = _normalized_path(root)
+                boundary = normalized_root.rstrip("\\/") + os.sep
+                if wd == normalized_root or wd.startswith(boundary):
+                    registry_dirs = registry.get(pid, {}).get("directories") or []
+                    method = ("project_registry" if directory in registry_dirs
+                              else "working_directory_map")
+                    prefix_matches.append(
+                        (len(normalized_root), pid, method))
+        if prefix_matches:
+            longest = max(item[0] for item in prefix_matches)
+            winners = {(pid, method) for length, pid, method in prefix_matches
+                       if length == longest}
+            if len({pid for pid, _method in winners}) == 1:
+                pid, method = sorted(winners)[0]
+                return _verified(pid, method, canonical)
+            raise ProjectResolutionError(
+                "%s: working directory matches multiple registered "
+                "directories" % PROJECT_CONTEXT_REQUIRED)
+
+    raise ProjectResolutionError(
+        "%s: 无法机械解析项目（显式 project_id 或已知目录映射均不可用）"
+        % PROJECT_CONTEXT_REQUIRED)
+
+
+def _verified(project_id, method, canonical):
+    verified = False
+    room_count = 0
+    if canonical is not None:
+        active = canonical.active_project_room(project_id)
+        room_count = 1 if active is not None else 0
+        verified = active is not None
+    return {"project_id": project_id, "method": method, "verified": verified,
+            "canonical_room_count": room_count}
+
+
+def project_directories(project_id, run_dir_path=None):
+    """Return explicit filesystem roots for one project; never infer new roots."""
+    roots = {prefix for prefix, pid in PROJECT_DIR_MAP.items()
+             if pid == project_id}
+    entry = load_registry(run_dir_path).get(project_id) or {}
+    for directory in entry.get("directories") or []:
+        if isinstance(directory, str) and directory:
+            roots.add(directory)
+    return sorted(roots, key=str.casefold)
+
+
+def _normalized_path(path):
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def _git(path, *args):
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), *args], check=False,
+            capture_output=True, text=True, shell=False, timeout=10,
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ProjectResolutionError("GIT_WORKTREE_PROBE_UNAVAILABLE") from exc
+    if result.returncode != 0:
+        raise ProjectResolutionError("GIT_WORKTREE_PROBE_FAILED")
+    return result.stdout.strip()
+
+
+def _registered_repository(project_id, run_dir_path=None):
+    roots_by_path = {}
+    for directory in project_directories(project_id, run_dir_path):
+        path = Path(directory).resolve()
+        if not path.is_dir() or not (path / ".git").exists():
+            continue
+        try:
+            top = Path(_git(path, "rev-parse", "--show-toplevel")).resolve()
+            common = Path(_git(
+                path, "rev-parse", "--path-format=absolute",
+                "--git-common-dir")).resolve()
+        except ProjectResolutionError:
+            continue
+        if _normalized_path(top) != _normalized_path(path):
+            continue
+        roots_by_path[_normalized_path(top)] = {
+            "root": top, "common_dir": common}
+    roots = list(roots_by_path.values())
+    if not roots:
+        raise ProjectResolutionError("PROJECT_GIT_ROOT_UNAVAILABLE")
+    common_dirs = {_normalized_path(item["common_dir"]) for item in roots}
+    if len(common_dirs) != 1:
+        raise ProjectResolutionError("PROJECT_REPOSITORY_IDENTITY_AMBIGUOUS")
+    return roots, roots[0]["common_dir"]
+
+
+def _worktree_entries(repository_root):
+    output = _git(repository_root, "-c", "core.quotePath=false",
+                  "worktree", "list", "--porcelain")
+    entries = []
+    entry = None
+    for line in output.splitlines() + [""]:
+        if not line:
+            if entry is not None:
+                entries.append(entry)
+                entry = None
+            continue
+        if line.startswith("worktree "):
+            if entry is not None:
+                entries.append(entry)
+            entry = {"path": line[len("worktree "):], "prunable": False}
+        elif entry is not None and (
+                line == "prunable" or line.startswith("prunable ")):
+            entry["prunable"] = True
+    return entries
+
+
+def validate_project_worktree(project_id, *, working_dir=None,
+                              run_dir_path=None):
+    """Resolve one concrete worktree through registered repository identity.
+
+    The caller path is only a locator.  Membership comes from the registered
+    Project root, equal Git common-dir identity, and the repository's live
+    ``git worktree list`` entry.  No worktree lifecycle state is persisted.
+    """
+    registered, registered_common = _registered_repository(
+        project_id, run_dir_path)
+    if working_dir is None:
+        if len(registered) != 1:
+            raise ProjectResolutionError("PROJECT_GIT_ROOT_NOT_UNIQUE")
+        candidate = registered[0]["root"]
+    else:
+        if not isinstance(working_dir, str) or not working_dir.strip():
+            raise ProjectResolutionError("WORKING_DIRECTORY_INVALID")
+        locator = Path(working_dir).resolve()
+        if not locator.is_dir():
+            raise ProjectResolutionError("WORKING_DIRECTORY_NOT_FOUND")
+        candidate = Path(_git(
+            locator, "rev-parse", "--show-toplevel")).resolve()
+        try:
+            locator.relative_to(candidate)
+        except ValueError as exc:
+            raise ProjectResolutionError(
+                "WORKING_DIRECTORY_OUTSIDE_WORKTREE") from exc
+
+    selected_common = Path(_git(
+        candidate, "rev-parse", "--path-format=absolute",
+        "--git-common-dir")).resolve()
+    if _normalized_path(selected_common) != _normalized_path(registered_common):
+        raise ProjectResolutionError("PROJECT_REPOSITORY_IDENTITY_MISMATCH")
+
+    entries = _worktree_entries(registered[0]["root"])
+    selected_key = _normalized_path(candidate)
+    matches = [entry for entry in entries
+               if _normalized_path(entry["path"]) == selected_key]
+    if len(matches) != 1:
+        raise ProjectResolutionError("GIT_WORKTREE_MEMBERSHIP_NOT_PROVEN")
+    if matches[0]["prunable"]:
+        raise ProjectResolutionError("GIT_WORKTREE_PRUNABLE")
+    if _git(candidate, "rev-parse", "--is-inside-work-tree").lower() != "true":
+        raise ProjectResolutionError("GIT_WORKTREE_INVALID")
+
+    registered_keys = {
+        _normalized_path(item["root"]) for item in registered}
+    if selected_key in registered_keys:
+        registry_entry = load_registry(run_dir_path).get(project_id) or {}
+        registry_keys = {
+            _normalized_path(path)
+            for path in registry_entry.get("directories") or []
+            if isinstance(path, str) and path
+        }
+        method = ("project_registry" if selected_key in registry_keys
+                  else "working_directory_map")
+    else:
+        method = "project_repository_identity"
+    return {
+        "project_id": project_id,
+        "root": candidate,
+        "common_dir": selected_common,
+        "registered_root": registered[0]["root"],
+        "resolution_method": method,
+    }
+
+
+def detect_project_from_query(query):
+    """query -> project_id 机械检测（别名子串匹配，全排序 deterministic）。
+
+    命中多个项目 -> ProjectResolutionError（多义，禁止猜测）；无命中 -> None
+    （调用方回退显式 project_id 或 PROJECT_CONTEXT_REQUIRED）。
+    """
+    if not isinstance(query, str) or not query.strip():
+        return None
+    q = query.strip().lower()
+    hits = []
+    for pid in sorted(PROJECT_QUERY_ALIASES):
+        if any(a.lower() in q for a in PROJECT_QUERY_ALIASES[pid]):
+            hits.append(pid)
+    if len(hits) > 1:
+        raise ProjectResolutionError(
+            "%s: query 命中多个项目（%s），请显式指定 project_id"
+            % (PROJECT_CONTEXT_REQUIRED, ", ".join(hits)))
+    return hits[0] if hits else None
+
+
+def known_projects(canonical=None, *, run_dir_path=None):
+    """全部已知 project（registry + canonical ACTIVE PROJECT Room 并集）。"""
+    projects = {}
+    for pid, entry in load_registry(run_dir_path).items():
+        projects[pid] = {"project_id": pid, "title": entry.get("title", pid),
+                         "directories": entry.get("directories", [])}
+    if canonical is not None:
+        for room in canonical.rooms():
+            pid = room.get("project_id")
+            if pid and room.get("room_type") == "PROJECT" and pid not in projects:
+                projects[pid] = {"project_id": pid,
+                                 "title": room.get("title") or pid,
+                                 "directories": []}
+    _set_external_query_aliases(projects)
+    return sorted(projects.values(), key=lambda p: p["project_id"])
