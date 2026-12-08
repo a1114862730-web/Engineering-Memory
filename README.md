@@ -4,7 +4,7 @@
 
 EMH gives AI tools a local project memory. Record a decision and its evidence once, then ask an authorized MCP client in a fresh session what the team decided and why.
 
-[下载开发预发布版 · Download v0.40.0.dev0](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev0) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
+[下载开发预发布版 · Download v0.40.0.dev1](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev1) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
 
 ## First recall
 
@@ -18,7 +18,7 @@ To try this in English, record the command, exit code and one actual output line
 ## Requirements
 
 - Python `>= 3.11`
-- The gateway uses the Python MCP SDK 1.x API. Install `mcp>=1.26,<2` when using the published dev0 wheel. SDK 2.x removed the FastMCP import used by that release.
+- The gateway uses the Python MCP SDK 1.x API. The dev1 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
 - 下列完整操作示例使用 Windows PowerShell。私有 Windows x64 嵌入式运行时另有平台清单。Linux/macOS 的虚拟环境安装命令只涵盖安装步骤；macOS 上的完整客户端旅程仍待验证。
 
 ## Installation
@@ -40,7 +40,7 @@ source .venv/bin/activate
 在已激活的环境中运行下列命令，直接安装 GitHub Release 提供的 Wheel 并检查 CLI。In the activated environment, install the release wheel and verify that the CLI prints its help.
 
 ```text
-python -m pip install "mcp>=1.26,<2" "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev0/engineering_memory_hub-0.40.0.dev0-py3-none-any.whl#sha256=9738b7bec3e6a98c763bd969d9f95b26495b453f8b7f6fb2012e28d8192aa4d5"
+python -m pip install "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev1/engineering_memory_hub-0.40.0.dev1-py3-none-any.whl#sha256=6687b15990806c8fbd4e4dd01d200f4b874f596714dbfbbf8129be811f6dc031"
 python -m pip check
 emh --help
 ```
