@@ -172,8 +172,9 @@ class ActorRegistry:
                 "actor credential must contain at least 16 characters")
 
     @classmethod
-    def _credential_record(cls, credential):
+    def _credential_record(cls, actors, actor_id, credential):
         cls._validate_credential(credential)
+        cls._require_available(actors, actor_id, credential)
         salt = secrets.token_bytes(16)
         verifier = hashlib.sha256(salt + credential.encode("utf-8")).hexdigest()
         return salt.hex(), verifier
@@ -181,16 +182,29 @@ class ActorRegistry:
     @classmethod
     def _credential_matches(cls, record, credential):
         cls._validate_credential(credential)
+        return cls._matches_verifier(record, credential.encode("utf-8"))
+
+    @staticmethod
+    def _matches_verifier(record, encoded):
+        if not isinstance(record, dict):
+            raise ActorRegistryError("ACTOR_REGISTRY_INVALID", "invalid actor record")
         salt = record.get("credential_salt")
         verifier = record.get("credential_verifier")
-        if not isinstance(salt, str) or not isinstance(verifier, str):
+        if not isinstance(salt, str) or not isinstance(verifier, str) or not verifier.isascii():
             return False
         try:
-            expected = hashlib.sha256(
-                bytes.fromhex(salt) + credential.encode("utf-8")).hexdigest()
+            expected = hashlib.sha256(bytes.fromhex(salt) + encoded).hexdigest()
         except ValueError:
             return False
         return hmac.compare_digest(expected, verifier)
+
+    @classmethod
+    def _require_available(cls, actors, actor_id, credential):
+        encoded = credential.encode("utf-8")
+        if any(other_id != actor_id and cls._matches_verifier(record, encoded)
+               for other_id, record in actors.items()):
+            raise ActorRegistryError(
+                "ACTOR_CREDENTIAL_CONFLICT", "credential is assigned to another actor")
 
     def provision_owner_credential(self, actor_id, credential):
         """Create or revalidate one owner-supplied credential without returning it."""
@@ -203,12 +217,13 @@ class ActorRegistry:
                     raise ActorRegistryError(
                         "ACTOR_CREDENTIAL_CONFLICT",
                         "owner credential does not match the existing verifier")
+                self._require_available(actors, actor_id, credential)
                 return {
                     "created": False,
                     "credential_verified": True,
                     "actor": _public(existing, registered=True),
                 }, False
-            salt, verifier = self._credential_record(credential)
+            salt, verifier = self._credential_record(actors, actor_id, credential)
             now = now_iso()
             record = {
                 "agent_id": actor_id,
@@ -239,7 +254,7 @@ class ActorRegistry:
                             "actor": _public(record, registered=True)}, False
                 issued = (credential if credential is not None
                           else secrets.token_urlsafe(32))
-                salt, verifier = self._credential_record(issued)
+                salt, verifier = self._credential_record(actors, actor_id, issued)
                 record["credential_salt"] = salt
                 record["credential_verifier"] = verifier
                 record["updated_at"] = now_iso()
@@ -249,7 +264,7 @@ class ActorRegistry:
                         "actor": _public(record, registered=True)}, True
             issued = (credential if credential is not None
                       else secrets.token_urlsafe(32))
-            salt, verifier = self._credential_record(issued)
+            salt, verifier = self._credential_record(actors, actor_id, issued)
             now = now_iso()
             record = {
                 "agent_id": actor_id,
@@ -275,7 +290,7 @@ class ActorRegistry:
                 raise ActorRegistryError(
                     "ACTOR_NOT_REGISTERED", "actor is not registered")
             issued = secrets.token_urlsafe(32)
-            salt, verifier = self._credential_record(issued)
+            salt, verifier = self._credential_record(actors, actor_id, issued)
             record["credential_salt"] = salt
             record["credential_verifier"] = verifier
             record["updated_at"] = now_iso()
@@ -330,22 +345,15 @@ class ActorRegistry:
             raise ActorRegistryError(
                 "ACTOR_CREDENTIAL_REQUIRED", "actor credential is required")
         encoded = credential.encode("utf-8")
-        for _actor_id, record in sorted(self._load().items()):
-            salt = record.get("credential_salt")
-            verifier = record.get("credential_verifier")
-            if not isinstance(salt, str) or not isinstance(verifier, str):
-                continue
-            try:
-                actual = hashlib.sha256(bytes.fromhex(salt) + encoded).hexdigest()
-            except ValueError:
-                continue
-            if hmac.compare_digest(actual, verifier):
-                if record.get("onboarding_status") != ENABLED:
-                    raise ActorRegistryError(
-                        "ACTOR_DISABLED", "authenticated actor is disabled")
-                return _public(record, registered=True)
-        raise ActorRegistryError(
-            "ACTOR_CREDENTIAL_INVALID", "actor credential is not recognized")
+        matches = [record for record in self._load().values()
+                   if self._matches_verifier(record, encoded)]
+        if len(matches) != 1:
+            raise ActorRegistryError(
+                "ACTOR_CREDENTIAL_INVALID", "actor credential does not identify one actor")
+        if matches[0].get("onboarding_status") != ENABLED:
+            raise ActorRegistryError(
+                "ACTOR_DISABLED", "authenticated actor is disabled")
+        return _public(matches[0], registered=True)
 
 
 def interpret_actor(actor_id, run_dir_path=None):

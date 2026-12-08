@@ -61,6 +61,15 @@ def _record_line(member: str, raw: bytes) -> str:
     return f"{member},sha256={digest},{len(raw)}"
 
 
+def _write_member(archive: zipfile.ZipFile, name: str, content: bytes) -> None:
+    # Wheel members are importable code and data. Normalize their ZIP headers
+    # to the DOS epoch and Unix regular-file mode on every build host.
+    info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    info.create_system = 3
+    info.external_attr = 0o100644 << 16
+    archive.writestr(info, content, compress_type=zipfile.ZIP_DEFLATED)
+
+
 def _collect_license_files(proj: dict) -> list[tuple[str, bytes]]:
     out = []
     for rel in proj.get("license-files") or ():
@@ -166,7 +175,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for _, target, raw in declared:
-            zf.writestr(target, raw)
+            _write_member(zf, target, raw)
             records.append(_record_line(target, raw))
 
         meta_files = [
@@ -179,11 +188,11 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         for rel, raw in _collect_license_files(proj):
             meta_files.append((f"{dist_info}/licenses/{rel}", raw))
         for member, raw in meta_files:
-            zf.writestr(member, raw)
+            _write_member(zf, member, raw)
             records.append(_record_line(member, raw))
 
         record_member = f"{dist_info}/RECORD"
         records.append(f"{record_member},,")
-        zf.writestr(record_member, ("\n".join(records) + "\n").encode("utf-8"))
+        _write_member(zf, record_member, ("\n".join(records) + "\n").encode("utf-8"))
 
     return whl_name

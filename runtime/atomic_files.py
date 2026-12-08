@@ -1,12 +1,29 @@
-"""Bounded Windows contention recovery for an already-fsynced metadata file.
+"""Publish an already-fsynced metadata file under the caller's writer lock.
 
 This helper never writes payloads, appends events, allocates identities or changes
 permissions. A caller still owns its writer lock and its original commit order.
 """
+import errno
 import hashlib
 import logging
 import os
 import time
+
+
+def sync_directory(directory):
+    """Sync directory entries on POSIX. Return False only for unsupported sync."""
+    if os.name != "posix":
+        return False
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+            return False
+        raise
+    finally:
+        os.close(fd)
+    return True
 
 
 def _identity(path):
@@ -27,6 +44,7 @@ def replace_synced_file(source, destination):
     """
     if os.name != "nt":
         os.replace(source, destination)
+        sync_directory(os.path.dirname(destination) or ".")
         return
     before_source = _identity(source)
     before_destination = _identity(destination)

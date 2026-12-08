@@ -10,11 +10,13 @@ from datetime import datetime
 from pathlib import Path
 from contextlib import ExitStack, contextmanager
 
-from ingestion.receipt import ReceiptError
+from ingestion.receipt import ReceiptError, load_receipt
+from ingestion.ids import ING_ID_RE
 from ingestion.projection_restore import measure_restore
 from ingestion.sensitivity import (SEMANTIC_SECRET_BLOCKED,
                                    classify_source_content)
 from runtime.jcs import canonical_json
+from runtime.ids import EVT_ID_RE
 
 from .canonical import CanonicalSession, ProjectRoomBindingError
 from .candidate_store_maintenance import store_observation_scope
@@ -60,6 +62,7 @@ _RFC3339_TIMESTAMP = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 _MAX_OBSERVATION_TARGET_CHARS = 1024
 _INCOMPLETE_INGESTION_STATUSES = frozenset({
+    "UNKNOWN_REQUIRES_RECONCILIATION",
     "PARTIALLY_COMMITTED",
     "COMMITTED_UNCHECKPOINTED",
     "DOWNSTREAM_PROJECTION_FAILED",
@@ -79,6 +82,33 @@ def _elapsed_ms(start):
 def _candidate_incomplete(candidate):
     report = (candidate or {}).get("commit_report") or {}
     return report.get("status") in _INCOMPLETE_INGESTION_STATUSES
+
+
+def uncertain_candidate_event(candidate, *, data_dir=None):
+    """Return a reconciliation hint only for this candidate's original ingestion."""
+    source = candidate.get("intake_source") or {}
+    fetch = source.get("fetch") or {}
+    ingestion = fetch.get("ingestion_id")
+    if not isinstance(ingestion, str) or not ING_ID_RE.fullmatch(ingestion):
+        return None
+    report = candidate.get("commit_report")
+    field = "journal_effects"
+    if report is None and data_dir is not None and candidate.get("status") in ("FAILED", "PREPARED"):
+        # A crash may separate publication of the ingestion receipt and Candidate.
+        report = load_receipt(str(Path(data_dir) / "ingestion"), ingestion)
+        summary = report.get("envelope") if isinstance(report, dict) else None
+        if (not isinstance(summary, dict) or summary.get("ingestion_id") != ingestion
+                or summary.get("requested_room_id") != candidate.get("room_id")
+                or not source.get("source_content_hash")
+                or summary.get("source_content_hash") != source["source_content_hash"]):
+            return None
+        field = "journal"
+    if (not isinstance(report, dict) or report.get("status") != "UNKNOWN_REQUIRES_RECONCILIATION"
+            or report.get("ingestion_id") != ingestion or report.get("unresolved_ingestion_id", ingestion) != ingestion):
+        return None
+    effects = report.get(field)
+    event = effects.get("uncertain_event_id") if isinstance(effects, dict) else None
+    return event if isinstance(event, str) and EVT_ID_RE.fullmatch(event) else None
 
 
 def _new_replay_counters():
@@ -870,7 +900,8 @@ class ReceiptGateway:
                 if telemetry is not None:
                     telemetry["data_amplification"]["commit_checkpoint_readback"] = 1
             else:
-                after = self._snapshot()
+                after = (self._safe_snapshot(before) if canonical_effect == "UNKNOWN_REQUIRES_RECONCILIATION"
+                         else self._snapshot())
                 _record_replay(_replay_counters, "replay_executed")
             if telemetry is not None:
                 telemetry["timing_ms"]["canonical_readback_ms"] = \
@@ -1674,6 +1705,10 @@ class ReceiptGateway:
             "idempotent_replay": bool(idempotent_replay),
             "warnings": [],
         }
+        if canonical_effect == "UNKNOWN_REQUIRES_RECONCILIATION":
+            event = uncertain_candidate_event(candidate)
+            if event:
+                body["uncertain_event_id"] = event
         if message:
             body["message"] = str(message)[:512]
         return body

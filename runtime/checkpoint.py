@@ -20,7 +20,7 @@ import os
 import stat
 import threading
 
-from .atomic_files import replace_synced_file
+from .atomic_files import replace_synced_file, sync_directory
 
 from .ids import CHK_ID_RE, new_checkpoint_id
 from .envelope import COUNTER_MIN, RUNTIME_COUNTER_MAX
@@ -170,6 +170,13 @@ def _atomic_write(path, data):
     replace_synced_file(tmp, path)
 
 
+def _is_checkpoint_temp(name):
+    record, separator, pid = name.partition(".json.tmp-")
+    return (bool(separator) and record.startswith("checkpoint-")
+            and CHK_ID_RE.fullmatch(record.removeprefix("checkpoint-")) is not None
+            and pid.isascii() and pid.isdecimal() and not pid.startswith("0"))
+
+
 class CheckpointStore:
     def __init__(self, data_dir):
         self.data_dir = data_dir
@@ -177,6 +184,7 @@ class CheckpointStore:
         self.head_path = os.path.join(data_dir, HEAD_FILENAME)
         self._all = {}       # checkpoint_digest -> record
         self._latest = None
+        self._record_write_uncertain = False
 
     @property
     def latest(self):
@@ -278,7 +286,7 @@ class CheckpointStore:
         try:
             for name in os.listdir(self.dir_path):
                 path = os.path.join(self.dir_path, name)
-                if ".tmp" in name:
+                if _is_checkpoint_temp(name):
                     saw_tmp = True
                     # partial checkpoint（*.tmp-<pid> 残留）：从未 rename 成功 -> 未提交，允许清理
                     if not read_only:
@@ -390,6 +398,12 @@ class CheckpointStore:
     # ---- create ----
     def create(self, state_digest, journal_head, now_iso, event_schema_version=EVENT_SCHEMA_VERSION):
         """创建 checkpoint：构造 record -> 计算 digest -> temp + fsync + rename -> 更新 head。"""
+        if self._record_write_uncertain:
+            # A previous rename may have succeeded before its directory sync
+            # failed. Resolve the physical chain before choosing another parent.
+            sync_directory(self.dir_path)
+            self.load(read_only=True)
+            self._record_write_uncertain = False
         record = {
             "checkpoint_id": new_checkpoint_id(),
             "created_at": now_iso,
@@ -407,8 +421,15 @@ class CheckpointStore:
         record["checkpoint_digest"] = jcs_sha256_hex(
             {k: v for k, v in record.items() if k != "checkpoint_digest"})
         os.makedirs(self.dir_path, exist_ok=True)
+        if self._latest is None:
+            # The first record must survive independently of checkpoint_head.
+            sync_directory(self.data_dir)
         target = os.path.join(self.dir_path, "checkpoint-%s.json" % record["checkpoint_id"])
-        _atomic_write(target, (canonical_json(record) + "\n").encode("utf-8"))
+        try:
+            _atomic_write(target, (canonical_json(record) + "\n").encode("utf-8"))
+        except OSError:
+            self._record_write_uncertain = True
+            raise
         self._all[record["checkpoint_digest"]] = record
         self._latest = record
         self._save_head({

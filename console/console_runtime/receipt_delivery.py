@@ -21,6 +21,10 @@ from .goal_ledger import GoalLedgerValidationError
 from .gateway_contracts import GatewayError
 from ingestion.receipt import ReceiptError
 from ingestion.envelope import EnvelopeError
+from runtime.engine import EngineError
+from runtime.jcs import canonical_json
+from runtime.journal import JournalError
+from .receipt_gateway import uncertain_candidate_event
 
 
 def pending(code, state="UNRESOLVED"):
@@ -137,7 +141,7 @@ class ReceiptDelivery:
             raise
         except (SubmissionIdentityError, ReceiptValidationError,
                 CandidateStoreCorruptError, GoalLedgerValidationError,
-                ReceiptError, EnvelopeError, OSError,
+                ReceiptError, EnvelopeError, EngineError, JournalError, OSError,
                 ValueError, TypeError, KeyError):
             result = pending("RECEIPT_RESULT_EVIDENCE_UNAVAILABLE")
             self.remember(source, actor, result)
@@ -162,6 +166,17 @@ class ReceiptDelivery:
             candidates = gateway.read_candidate_store().by_receipt_id(receipt["receipt_id"])
         if len(candidates)!=1 or candidates[0].get("project_id")!=key[1]:
             return pending("RECEIPT_RESULT_NOT_FOUND")
-        proven = _proof(gateway, receipt, candidates[0], result_query=True)
-        return proven or pending("RECEIPT_RESULT_NOT_YET_PROVEN")
+        candidate = candidates[0]
+        proven = _proof(gateway, receipt, candidate, result_query=True)
+        if proven:
+            return proven
+        result = pending("RECEIPT_RESULT_NOT_YET_PROVEN")
+        event = uncertain_candidate_event(candidate, data_dir=gateway.data_dir)
+        if event:
+            # A full-receipt ID alone is not an exact content binding.
+            actual = gateway.goal_ledger._resolve_receipt(candidate, require_goal=False)
+            if actual is not None and canonical_json(actual) == canonical_json(receipt):
+                result.update(receipt_id=receipt["receipt_id"], candidate_id=candidate["candidate_id"],
+                              canonical_effect="UNKNOWN_REQUIRES_RECONCILIATION", uncertain_event_id=event)
+        return result
 

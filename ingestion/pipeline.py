@@ -35,7 +35,7 @@ from .approval import (build_review_packet, candidate_digest,
                        review_packet_digest)
 from .projection_restore import open_canonical
 from .dedup import (ACTION_DUPLICATE_SOURCE, ACTION_IDEMPOTENT_REPLAY,
-                    ACTION_PROCEED, ACTION_REJECT, dedup_decision)
+                    ACTION_PROCEED, ACTION_RECONCILE, ACTION_REJECT, dedup_decision)
 from .envelope import now_iso, payload_to_bytes, validate_envelope
 from .evidence_store import EvidenceStore
 from .normalizer import Normalizer
@@ -43,7 +43,7 @@ from .receipt import (RECEIPT_SCHEMA_VERSION, ReceiptError, load_envelope,
                       load_receipt, save_envelope, write_receipt)
 from .registry import (STATUS_COMMITTED_CHECKPOINTED, STATUS_COMMITTED_UNCHECKPOINTED,
                        STATUS_DOWNSTREAM_PROJECTION_FAILED, STATUS_IDEMPOTENT_REPLAY,
-                       STATUS_DUPLICATE_SOURCE, STATUS_NOT_COMMITTED,
+                       STATUS_DUPLICATE_SOURCE, STATUS_EFFECT_UNKNOWN, STATUS_NOT_COMMITTED,
                        STATUS_PARTIALLY_COMMITTED, IngestionRegistry)
 from .router import DECISION_ADMITTED, admit
 from .sensitivity import (SECRET_BLOCKED, SensitivityClassifier,
@@ -109,7 +109,7 @@ REJECTION_STATUSES = frozenset({
 
 # 全部已知 terminal/中间状态（audit_completeness 机械检查用）
 KNOWN_RECEIPT_STATUSES = frozenset({
-    STATUS_NOT_COMMITTED, STATUS_PARTIALLY_COMMITTED, STATUS_COMMITTED_UNCHECKPOINTED,
+    STATUS_NOT_COMMITTED, STATUS_PARTIALLY_COMMITTED, STATUS_COMMITTED_UNCHECKPOINTED, STATUS_EFFECT_UNKNOWN,
     STATUS_COMMITTED_CHECKPOINTED, STATUS_DOWNSTREAM_PROJECTION_FAILED,
     STATUS_IDEMPOTENT_REPLAY, STATUS_DUPLICATE_SOURCE, "REJECTED",
     "ROOM_ADMISSION_DENIED", SECRET_BLOCKED, STATUS_APPROVAL_STALE,
@@ -310,6 +310,8 @@ class IngestionPipeline:
         dedup = prep.get("dedup")
         if dedup is not None:
             action = dedup["action"]
+            if action == ACTION_RECONCILE:
+                return self._unresolved_report(envelope, dedup["existing"])
             status = {ACTION_IDEMPOTENT_REPLAY: STATUS_IDEMPOTENT_REPLAY,
                       ACTION_DUPLICATE_SOURCE: STATUS_DUPLICATE_SOURCE}.get(action)
             if status is None:  # REJECT
@@ -320,7 +322,6 @@ class IngestionPipeline:
             # IDEMPOTENT_REPLAY / DUPLICATE_SOURCE：source_content_hash 已被
             # accepted registry 条目验证非 secret -> full envelope 存档安全
             # （跨进程 replay 依赖 envelopes 存档）
-            save_envelope(self.root, envelope)
             return self._rejection(envelope, prep, status=status)
         if prep.get("encoding_error"):
             # §16：unsupported binary/encoding -> REJECTED（零 append；source
@@ -343,7 +344,14 @@ class IngestionPipeline:
                 envelope, prep, status="SECRET_BLOCKED"
                 if "SECRET_BLOCKED" in prep["attachment_error"] else "REJECTED",
                 errors=[prep["attachment_error"]])
-        # 通过 sensitivity gate：full envelope 存档（审计 + 跨进程 replay 依赖）
+        with self.registry.publication():
+            blocked = self._blocked_publication(envelope, check_known=True)
+            if blocked is not None:
+                return blocked
+            return self._publish_dry_run(envelope, prep)
+
+    def _publish_dry_run(self, envelope, prep):
+        # All metadata below belongs to the same admitted attempt.
         save_envelope(self.root, envelope)
         for attached in prep.get("additional_envelopes") or []:
             save_envelope(self.root, attached)
@@ -391,6 +399,8 @@ class IngestionPipeline:
         admission_revalidation_ms = _elapsed_ms(revalidation_started)
         dedup = prep.get("dedup")
         if dedup is not None:
+            if dedup["action"] == ACTION_RECONCILE:
+                return self._unresolved_report(envelope, dedup["existing"])
             status = {ACTION_IDEMPOTENT_REPLAY: STATUS_IDEMPOTENT_REPLAY,
                       ACTION_DUPLICATE_SOURCE: STATUS_DUPLICATE_SOURCE}.get(dedup["action"])
             if status is None:
@@ -400,7 +410,6 @@ class IngestionPipeline:
                                        errors=[dedup["reason"]])
             # IDEMPOTENT_REPLAY / DUPLICATE_SOURCE：source_content_hash 已被
             # accepted registry 条目验证非 secret -> full envelope 存档安全
-            save_envelope(self.root, envelope)
             return self._rejection(envelope, prep, status=status)
         if prep.get("encoding_error"):
             # §16：unsupported binary/encoding -> REJECTED（零 append；同
@@ -422,9 +431,13 @@ class IngestionPipeline:
                 if "SECRET_BLOCKED" in prep["attachment_error"] else "REJECTED",
                 errors=[prep["attachment_error"]])
         # 通过 sensitivity gate：full envelope 存档（审计 + 跨进程 replay 依赖）
-        save_envelope(self.root, envelope)
-        for attached in prep.get("additional_envelopes") or []:
-            save_envelope(self.root, attached)
+        with self.registry.publication():
+            blocked = self._blocked_publication(envelope, check_known=True)
+            if blocked is not None:
+                return blocked
+            save_envelope(self.root, envelope)
+            for attached in prep.get("additional_envelopes") or []:
+                save_envelope(self.root, attached)
         approval, stale = self._approval_gate(
             prep, approved_by=approved_by, approval_digest=approval_digest,
             approval_note=approval_note)
@@ -461,6 +474,9 @@ class IngestionPipeline:
             raise PipelineError("envelope 存档缺失: %s" % ingestion_id)
         receipt = load_receipt(self.root, ingestion_id)
         status = entry["status"]
+        action, _, unresolved = dedup_decision(self.registry, envelope)
+        if action == ACTION_RECONCILE:
+            return self._unresolved_report(envelope, unresolved)
         if status == STATUS_COMMITTED_CHECKPOINTED:
             return self._rejection(envelope, {}, status=STATUS_IDEMPOTENT_REPLAY)
         # 部分失败可能留下 journal 领先于 checkpoint 的不可打开状态（engine.open
@@ -534,13 +550,24 @@ class IngestionPipeline:
             return None  # 空 journal：无 checkpoint 可对齐
         if latest is not None and latest["last_event_digest"] == head["last_event_digest"]:
             return None  # 已对齐（最新 checkpoint 覆盖 head）
-        state = CanonicalState(schema_gate=SchemaGate())
-        for ev in events:
-            state.validate_payload(ev["event_type"], ev["payload"])
-            state.apply_event(ev["event_type"], ev["payload"])
         lock = WriterLock(self.data_dir)
         lock.acquire(writer_id="ingestion:heal")
         try:
+            # Another writer could have published a checkpoint or recorded an
+            # uncertain append since the optimistic read above.
+            latest = store.load(read_only=True)
+            events, head, _stats = JournalStore(self.data_dir).load(read_only=True)
+            if not events or (latest and latest["last_event_digest"] == head["last_event_digest"]):
+                return None
+            unresolved = {event_id for row in self.registry.all() if row["status"] == STATUS_EFFECT_UNKNOWN
+                          for event_id in row.get("pending_event_ids", [row["uncertain_event_id"]])}
+            first = latest["last_event_sequence"] if latest else 0
+            if unresolved and any(ev["event_id"] in unresolved for ev in events[first:]):
+                raise PipelineError("Cannot checkpoint an unresolved journal append")
+            state = CanonicalState(schema_gate=SchemaGate())
+            for ev in events:
+                state.validate_payload(ev["event_type"], ev["payload"])
+                state.apply_event(ev["event_type"], ev["payload"])
             return store.create(state_digest=state.aggregate_digest(),
                                 journal_head=head, now_iso=now_iso())
         finally:
@@ -699,19 +726,49 @@ class IngestionPipeline:
         downstream = None
         phase = "append"
         errors = []
+        attempted_id = None
+        attempted_sequence = None
+        start = skip_events or 0
+        pending_ids = []
+        try:
+            with self.registry.publication():
+                blocked = self._blocked_publication(env, check_known=not (journal_complete or skip_events))
+                if blocked is not None:
+                    eng.close()
+                    return blocked
+                if not journal_complete:
+                    pending_ids = [new_event_id() for _ in result.candidates[start:]]
+                if pending_ids:
+                    # Persist exact IDs before any append. A crash at any later
+                    # instruction leaves this reservation until explicitly resolved.
+                    self.registry.record(
+                        ingestion_id, env["source_content_hash"], env["source_type"],
+                        env["source_ref"], env["source_revision"], env["requested_room_id"],
+                        STATUS_EFFECT_UNKNOWN, uncertain_event_id=pending_ids[0],
+                        pending_event_ids=pending_ids, note="Journal append intent")
+                    provisional = self._receipt_payload(
+                        env, prep, status=STATUS_EFFECT_UNKNOWN, approval_note=approval_note,
+                        approval=approval, evidence=evidence)
+                    provisional["journal"].update(events_appended=None, uncertain_event_id=pending_ids[0],
+                                                  pending_event_ids=pending_ids)
+                    self._persist_attempt_receipt(env, provisional)
+        except BaseException:
+            eng.close()
+            raise
         try:
             if not journal_complete:
                 stage_started = time.perf_counter()
-                start = 0 if skip_events is None else skip_events
-                for entity_type, entity in result.candidates[start:]:
+                for attempted_id, (entity_type, entity) in zip(pending_ids, result.candidates[start:]):
+                    attempted_sequence = eng.head["last_event_sequence"] + 1
                     ev = eng.append_event(
-                        event_id=new_event_id(), event_type="ENTITY_CREATED",
+                        event_id=attempted_id, event_type="ENTITY_CREATED",
                         payload={"entity_type": entity_type,
                                  "entity_id": entity[_ID_FIELD[entity_type]],
                                  "entity": entity},
                         producer=PRODUCER, actor=ACTOR_PREFIX + ingestion_id,
                         occurred_at=env["received_at"])
                     new_events.append(ev)
+                    attempted_id = None
                 if telemetry is not None:
                     telemetry["timing_ms"]["canonical_append_ms"] = \
                         _elapsed_ms(stage_started)
@@ -751,16 +808,34 @@ class IngestionPipeline:
                     downstream_telemetry.get("data_amplification") or {})
         except BaseException as exc:
             errors.append("%s 阶段失败: %r" % (phase, exc))
+            uncertain_id = None
             if phase == "append":
-                status = (STATUS_PARTIALLY_COMMITTED if new_events
-                          else STATUS_NOT_COMMITTED)
+                # This is the failed writer's own mirror, advanced only after
+                # its segment fsync. Another writer cannot contribute an ID.
+                last = eng.last_event
+                if (attempted_id and last and last["event_id"] == attempted_id
+                        and last["sequence_number"] == attempted_sequence
+                        and (not new_events or new_events[-1]["event_id"] != attempted_id)):
+                    new_events.append(last)
+                if attempted_id and getattr(exc, "uncertain_journal_event_id", None) == attempted_id:
+                    uncertain_id = attempted_id
+                    status = STATUS_EFFECT_UNKNOWN
+                else:
+                    total_appended = (skip_events or 0) + len(new_events)
+                    if total_appended == len(result.candidates):
+                        status = STATUS_COMMITTED_UNCHECKPOINTED
+                    elif total_appended:
+                        status = STATUS_PARTIALLY_COMMITTED
+                    else:
+                        status = STATUS_NOT_COMMITTED
             elif phase == "checkpoint":
                 status = STATUS_COMMITTED_UNCHECKPOINTED
             else:
                 status = STATUS_DOWNSTREAM_PROJECTION_FAILED
             return self._finalize(prep, eng, new_events, checkpoint, status,
                                   errors, approval_note=approval_note,
-                                  approval=approval, evidence=evidence)
+                                  approval=approval, evidence=evidence, uncertain_id=uncertain_id,
+                                  pending_ids=pending_ids)
         finally:
             eng.close()
             if telemetry is not None:
@@ -770,7 +845,7 @@ class IngestionPipeline:
         report = self._finalize(
             prep, eng, new_events, checkpoint, STATUS_COMMITTED_CHECKPOINTED,
             errors, downstream=downstream, approval_note=approval_note,
-            approval=approval, evidence=evidence)
+            approval=approval, evidence=evidence, pending_ids=pending_ids)
         if telemetry is not None:
             telemetry["timing_ms"]["pipeline_finalize_ms"] = \
                 _elapsed_ms(finalize_started)
@@ -960,26 +1035,49 @@ class IngestionPipeline:
 
     def _finalize(self, prep, eng, new_events, checkpoint, status, errors,
                   downstream=None, approval_note=None, approval=None,
-                  evidence=None):
+                  evidence=None, uncertain_id=None, pending_ids=None):
         """registry + receipt 收尾（如实记录部分失败）。"""
         env = prep["envelope"]
         ingestion_id = env["ingestion_id"]
-        result = prep["normalize"]
-        if eng is not None:
+        if eng is not None and uncertain_id is None:
             eng.close()
+        with self.registry.publication():
+            if pending_ids:
+                entry = self.registry.get(ingestion_id)
+                if (not entry or entry["status"] != STATUS_EFFECT_UNKNOWN
+                        or entry.get("pending_event_ids") != pending_ids
+                        or entry["source_content_hash"] != env["source_content_hash"]):
+                    raise PipelineError("Journal append intent changed before finalization")
+            else:
+                blocked = self._blocked_publication(env)
+                if blocked is not None:
+                    return blocked
+            return self._publish_result(prep, new_events, checkpoint, status, errors, downstream,
+                                        approval_note, approval, evidence, uncertain_id, pending_ids)
+
+    def _publish_result(self, prep, new_events, checkpoint, status, errors, downstream,
+                        approval_note, approval, evidence, uncertain_id, pending_ids):
+        env = prep["envelope"]
+        ingestion_id = env["ingestion_id"]
+        result = prep["normalize"]
         event_ids = [ev["event_id"] for ev in new_events]
         receipt = self._receipt_payload(
             env, prep, status=status, event_ids=event_ids,
             checkpoint=checkpoint, downstream=downstream, errors=errors,
             approval_note=approval_note, approval=approval, evidence=evidence)
-        receipt_path = self._persist_attempt_receipt(env, receipt)
+        if uncertain_id is not None:
+            receipt["journal"].update(events_appended=None, uncertain_event_id=uncertain_id)
+        receipt_path = self._persist_attempt_receipt(env, receipt, pending_ids=pending_ids)
+        previous = self.registry.get(ingestion_id) or {}
+        committed_ids = list(dict.fromkeys([*previous.get("committed_event_ids", ()), *event_ids]))
         self.registry.record(
             ingestion_id, env["source_content_hash"], env["source_type"],
             env["source_ref"], env["source_revision"], env["requested_room_id"],
             status,
             candidate_ids=[entity[_ID_FIELD[etype]]
                            for etype, entity in result.candidates],
-            committed_event_ids=event_ids,
+            committed_event_ids=committed_ids, uncertain_event_id=uncertain_id,
+            resolves_pending_ids=pending_ids,
             checkpoint_id=None if checkpoint is None else checkpoint["checkpoint_id"],
             receipt_path=receipt_path,
             note=(errors[0] if errors else None))
@@ -987,14 +1085,43 @@ class IngestionPipeline:
                             event_ids=event_ids, checkpoint=checkpoint,
                             downstream=downstream, errors=errors,
                             approval=approval, evidence=evidence,
-                            audit=receipt["audit"])
+                            audit=receipt["audit"], uncertain_id=uncertain_id)
+
+    def _unresolved_report(self, envelope, entry):
+        report = self._report(
+            envelope, {}, status=STATUS_EFFECT_UNKNOWN, receipt_path=entry["receipt_path"],
+            event_ids=entry["committed_event_ids"], uncertain_id=entry["uncertain_event_id"],
+            errors=["Journal append requires reconciliation using the original event ID."])
+        report["unresolved_ingestion_id"] = entry["ingestion_id"]
+        if entry.get("pending_event_ids"):
+            report["journal_effects"]["pending_event_ids"] = list(entry["pending_event_ids"])
+        return report
+
+    def _blocked_publication(self, envelope, *, check_known=False):
+        entry = self.registry.get(envelope["ingestion_id"])
+        if entry and entry["status"] == STATUS_EFFECT_UNKNOWN and (
+                entry["source_content_hash"] != envelope["source_content_hash"]):
+            return self._report(envelope, {}, status="REJECTED",
+                                errors=["ingestion_id conflicts with a pending append"])
+        action, reason, entry = dedup_decision(self.registry, envelope)
+        if action == ACTION_RECONCILE:
+            return self._unresolved_report(envelope, entry)
+        if check_known and entry is not None:
+            if action in (ACTION_IDEMPOTENT_REPLAY, ACTION_DUPLICATE_SOURCE):
+                return self._report(envelope, {"dedup": {"action": action, "reason": reason}},
+                                    status=action, receipt_path=entry["receipt_path"])
+            if entry["status"] == STATUS_PARTIALLY_COMMITTED:
+                return self._report(envelope, {}, status=STATUS_PARTIALLY_COMMITTED,
+                                    receipt_path=entry["receipt_path"],
+                                    errors=["Continue the original partially committed ingestion using retry."])
+        return None
 
     # ======================================================================
     # 报告 / receipt 构造
     # ======================================================================
     def _report(self, envelope, prep, *, status, dedup_only=False, receipt_path=None,
                 event_ids=None, checkpoint=None, downstream=None, errors=None,
-                approval=None, evidence=None, stale_approval=None, audit=None):
+                approval=None, evidence=None, stale_approval=None, audit=None, uncertain_id=None):
         """统一报告结构（DryRunReport / CommitReport 共用骨架）。"""
         report = {
             "report_type": ("DEDUP" if status in (STATUS_IDEMPOTENT_REPLAY,
@@ -1043,6 +1170,9 @@ class IngestionPipeline:
             "sequence_delta": len(event_ids) if event_ids else 0,
             "checkpoint_created": checkpoint is not None,
         }
+        if uncertain_id is not None:
+            report["journal_effects"].update(events_appended=None, sequence_delta=None,
+                                             uncertain_event_id=uncertain_id)
         if checkpoint is not None:
             report["checkpoint"] = {
                 "checkpoint_id": checkpoint["checkpoint_id"],
@@ -1100,7 +1230,7 @@ class IngestionPipeline:
             "evidence_retained": evidence_retained,
         }
 
-    def _persist_attempt_receipt(self, envelope, payload):
+    def _persist_attempt_receipt(self, envelope, payload, *, pending_ids=None):
         """写 attempt receipt（覆盖写最新状态）。
 
         旧 receipt 的成功审计字段（approval / evidence / checkpoint / journal /
@@ -1108,6 +1238,9 @@ class IngestionPipeline:
         normalize_params）在新 payload 缺失时继承——幂等重放 / 拒绝覆盖不丢失
         G3 approval trace 与既有审计轨迹。"""
         old = load_receipt(self.root, envelope["ingestion_id"]) or {}
+        if pending_ids and old.get("journal", {}).get("pending_event_ids") == pending_ids:
+            # The intent and its outcome are one attempt and share the audit sequence.
+            payload["audit"] = {**old["audit"], "attempt_status": payload["status"]}
         for key in ("approval", "evidence", "checkpoint", "journal", "downstream",
                     "review_packet_digest", "candidate_digest", "candidates",
                     "normalize_params", "authority_decided",
@@ -1123,10 +1256,16 @@ class IngestionPipeline:
 
         receipt 持久化自身失败 -> AUDIT_PERSISTENCE_FAILED（显式失败态，保留错误
         证据；不伪装成正常拒绝完成；不因此保存 secret bytes）。"""
-        receipt = self._receipt_payload(envelope, prep, status=status, errors=errors,
-                                        stale_approval=stale_approval, sanitize=True)
         try:
-            path = self._persist_attempt_receipt(envelope, receipt)
+            with self.registry.publication():
+                blocked = self._blocked_publication(envelope)
+                if blocked is not None:
+                    return blocked
+                if status in (STATUS_IDEMPOTENT_REPLAY, STATUS_DUPLICATE_SOURCE):
+                    save_envelope(self.root, envelope)
+                receipt = self._receipt_payload(envelope, prep, status=status, errors=errors,
+                                                stale_approval=stale_approval, sanitize=True)
+                path = self._persist_attempt_receipt(envelope, receipt)
         except (OSError, ReceiptError) as exc:
             return self._report(
                 envelope, prep, status=STATUS_AUDIT_PERSISTENCE_FAILED,

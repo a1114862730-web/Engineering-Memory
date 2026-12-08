@@ -1266,12 +1266,13 @@ def build_discovery_locator(*, host="127.0.0.1", port=DEFAULT_MCP_PORT,
         entry = install_root() / "console" / "emh.py"
     else:
         entry = Path(cli_entry)
+    url_host = "[::1]" if host == "::1" else host
     return {
         "contract_version": DISCOVERY_LOCATOR_VERSION,
         "installed": True,
         "instance_id": "EMH_LOCAL_USER_DEFAULT",
         "protocol": DISCOVERY_PROTOCOL,
-        "gateway": "http://%s:%d/mcp" % (host, int(port)),
+        "gateway": "http://%s:%d/mcp" % (url_host, int(port)),
         "onboarding": "AVAILABLE",
         "cli_entry": str(entry.resolve()),
         "project_discovery": "emh_project_discover",
@@ -1765,7 +1766,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
         allowed_hosts=["127.0.0.1:%d" % port, "localhost:%d" % port,
                        "[::1]:%d" % port],
         allowed_origins=["http://127.0.0.1:%d" % port,
-                         "http://localhost:%d" % port])
+                         "http://localhost:%d" % port,
+                         "http://[::1]:%d" % port])
     auth_settings = None
     token_verifier = None
     transport_bindings = None
@@ -2399,7 +2401,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                     evidence = ReceiptDelivery().query(read_gateway, receipt, actor)
                     if evidence.get("reason_code") != "RECEIPT_RESULT_NOT_FOUND":
                         result = evidence
-                unresolved = result.get("result_state") in ("UNKNOWN", "UNRESOLVED", "PROCESSING", "CONFIRMING")
+                unresolved = (result.get("result_state") in ("UNKNOWN", "UNRESOLVED", "PROCESSING", "CONFIRMING")
+                              or result.get("canonical_effect") in ("UNKNOWN", "UNKNOWN_REQUIRES_RECONCILIATION"))
                 payload = {
                     "receipt_result_query_version": "EMH_RECEIPT_RESULT_QUERY_V1",
                     "query_status": "PENDING" if unresolved else "RESOLVED",
@@ -2867,7 +2870,7 @@ def _run_uvicorn(app, *, host, port, stop_file=None, stop_identity=None,
 
 
 def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
-         installation_control_root=None, standalone_local_writes=False):
+         installation_control_root=None, standalone_local_writes=False, cli_entry=None):
     if os.environ.get("EMH_EXPLICIT_PRODUCER_ROOTS") == "1":
         from .paths import validate_producer_environment
         validate_producer_environment()
@@ -2949,10 +2952,8 @@ def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
         root_routes=root_routes, installation_control_root=installation_control_root,
         diagnostic_control_root=verified_diagnostic_root,
         standalone_local_writes=effective_standalone)
-    if locator_path is None:
-        publish_discovery_locator(host=args.host, port=args.port)
-    else:
-        publish_discovery_locator(host=args.host, port=args.port, locator_path=locator_path)
+    publish_discovery_locator(host=args.host, port=args.port,
+                              locator_path=locator_path, cli_entry=cli_entry)
     pid_file = run_path / "mcp-gateway.pid"
     pid_file.write_text(str(os.getpid()), encoding="ascii")
     logging.getLogger("emh.mcp").info(

@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 
+from runtime.atomic_files import sync_directory
 from runtime.jcs import canonical_json
 
 RECEIPT_SCHEMA_VERSION = "0.1"
@@ -69,6 +70,7 @@ def _atomic_write_json(path, payload):
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(temporary, path)
+        sync_directory(parent)
     except BaseException:
         try:
             os.unlink(temporary)

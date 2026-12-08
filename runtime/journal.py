@@ -19,7 +19,7 @@ _JOURNAL_PREFIX_CACHE_LOCK = threading.RLock()
 _JOURNAL_PREFIX_CACHE_MAX = 8
 _JOURNAL_PREFIX_CACHE_MIN_BYTES = 64 * 1024
 
-from .atomic_files import replace_synced_file
+from .atomic_files import replace_synced_file, sync_directory
 
 from .envelope import (
     EVENT_TYPES, EVENT_SCHEMA_VERSION, PRODUCERS, REQUIRED_ENVELOPE_FIELDS,
@@ -370,10 +370,20 @@ class JournalStore:
     def append(self, env_with_digest):
         """追加完整事件行：写 + flush + fsync -> DURABLE -> 原子更新 journal_head。"""
         line = (canonical_json(env_with_digest) + "\n").encode("utf-8")
-        with open(self.events_path, "ab") as f:
-            f.write(line)
-            f.flush()
-            os.fsync(f.fileno())
+        write_started = False
+        try:
+            with open(self.events_path, "ab") as f:
+                if f.tell() == 0:
+                    # Publish the empty segment's directory entry before its first event.
+                    sync_directory(self.data_dir)
+                write_started = True
+                f.write(line)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as exc:
+            if write_started:
+                exc.uncertain_journal_event_id = env_with_digest["event_id"]
+            raise
         self._events.append(env_with_digest)
         self._by_id[env_with_digest["event_id"]] = env_with_digest
         self._head = self._rebuild_head_from_chain(self._events, os.path.getsize(self.events_path))

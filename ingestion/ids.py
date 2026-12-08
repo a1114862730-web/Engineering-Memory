@@ -13,26 +13,13 @@
 与既有实体 ID 碰撞。
 """
 import hashlib
-import os
 import re
-import time
 
-from runtime.ids import ULID_RE  # 复用 runtime ULID 校验（Crockford，首字符 0-7）
+from runtime.ids import ULID_RE, ulid
 
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 ING_ID_RE = re.compile(r"^ING-[0-7][0-9A-HJKMNP-TV-Z]{25}$")
-
-
-def ulid():
-    """生成 Crockford ULID（26 字符，首字符 0-7）。"""
-    ts = int(time.time() * 1000) & 0xFFFFFFFFFFFF
-    value = (ts << 80) | int.from_bytes(os.urandom(10), "big")
-    chars = []
-    for _ in range(26):
-        chars.append(_CROCKFORD[value & 0x1F])
-        value >>= 5
-    return "".join(reversed(chars))
 
 
 def new_ingestion_id():

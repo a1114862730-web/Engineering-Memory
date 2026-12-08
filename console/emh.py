@@ -34,7 +34,7 @@ from console_runtime.material_mainline import MaterialMainline
 from console_runtime.paths import ResolvedEmhRoots, canonical_root, run_dir
 from console_runtime.setup import (
     SetupProductError, StateGenesisError, classify_setup_state,
-    initialize_setup_state, orchestrate_setup_product,
+    initialize_setup_state, orchestrate_setup_product, require_private_posix_workspace,
 )
 from console_runtime.distribution import (
     DistributionMode, DistributionRoots, resolve_carrier,
@@ -451,6 +451,13 @@ def cmd_mcp_serve(args):
         config_root=args.config_root,
         run_root=args.run_root,
     )
+    if os.name == "posix" and args.standalone_local_writes:
+        try:
+            require_private_posix_workspace(routes)
+        except StateGenesisError as exc:
+            print(json.dumps({"status": "BLOCKED", "reason_code": exc.code,
+                              "evidence": exc.evidence}))
+            return 2
     routes.run_root.mkdir(parents=True, exist_ok=True)
     stop_file = (Path(args.stop_file).resolve(strict=False)
                  if args.stop_file else (routes.run_root / "gateway-stop.request"))
@@ -464,10 +471,13 @@ def cmd_mcp_serve(args):
     ]
     if args.standalone_local_writes:
         argv.append("--standalone-local-writes")
+    if getattr(args, "projection_restore", False):
+        argv.append("--projection-restore")
     mcp_server.main(
         argv,
         root_routes=routes,
         locator_path=str(locator_path),
+        cli_entry=Path(__file__).resolve(),
         standalone_local_writes=bool(args.standalone_local_writes),
     )
     return 0
@@ -524,7 +534,9 @@ def cmd_rooms(_args):
 
 
 def cmd_search(args):
-    with CanonicalSession(canonical_root()) as canon:
+    from ingestion.projection_restore import restore_enabled, restore_mode
+    with restore_mode(getattr(args, "projection_restore", False) or restore_enabled()), \
+            CanonicalSession(canonical_root()) as canon:
         result = canon.fts.search(args.query, limit=args.limit)
         for c in result.get("candidates", []):
             print("%s %s  %s" % (c["entity_type"], c["entity_id"],
@@ -535,11 +547,13 @@ def cmd_search(args):
 
 
 def cmd_context(args):
+    from ingestion.projection_restore import restore_enabled, restore_mode
     req = {"query": args.query, "intent": args.intent, "budget": args.budget,
            "include_history": args.history, "include_provenance": args.provenance}
     if args.project:
         req["project_id"] = args.project
-    pack = RecallEngine(canonical_root()).recall(req)
+    with restore_mode(getattr(args, "projection_restore", False) or restore_enabled()):
+        pack = RecallEngine(canonical_root()).recall(req)
     print("EMH_CONTEXT_PACK_V1")
     print("  project      : %s (%s)" % (pack["project"]["project_id"],
                                         pack["project"]["method"]))
@@ -562,10 +576,13 @@ def cmd_context(args):
     return 0
 
 
-def cmd_discover(_args):
-    """Return the closed, non-secret machine-level EMH locator contract."""
+def cmd_discover(args):
+    """Read the selected locator without contacting or starting the gateway."""
     from console_runtime.mcp_server import read_discovery_locator
-    result = read_discovery_locator()
+    locator = args.locator_path
+    if args.state_root is not None:
+        locator = args.state_root / "run" / "discovery.json"
+    result = read_discovery_locator(locator_path=locator)
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return 0 if result.get("installed") is True else 2
 
@@ -1193,6 +1210,11 @@ def build_parser():
     p.set_defaults(fn=cmd_preflight)
     p = sub.add_parser(
         "discover", help="机器级 EMH 定位（不要求 repo 或 Project）")
+    location = p.add_mutually_exclusive_group()
+    location.add_argument("--state-root", type=Path,
+                          help="Read this standalone workspace's default run/discovery.json")
+    location.add_argument("--locator-path", type=Path,
+                          help="Read the exact locator configured for mcp-serve")
     p.add_argument("--json", action="store_true",
                    help="输出机器可读 discovery contract")
     p.set_defaults(fn=cmd_discover)
@@ -1205,7 +1227,8 @@ def build_parser():
     p.add_argument("--config-root", default=None)
     p.add_argument("--run-root", default=None)
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=18790)
+    p.add_argument("--port", type=int, default=18790,
+                   help="Standalone gateway port (default: 18790)")
     p.add_argument(
         "--delegation-mode",
         choices=("MANUAL", "DELEGATED", "CONFIRM_ON_HIGH_IMPACT"),
@@ -1213,6 +1236,8 @@ def build_parser():
     p.add_argument(
         "--standalone-local-writes", action="store_true",
         help="启用已由 Owner 显式授权的独立本机工作区回执写入")
+    p.add_argument("--projection-restore", action="store_true",
+                   help="Use verified projection restore for gateway requests when a journal proof exists")
     p.add_argument("--stop-file", default=None)
     p.add_argument("--locator-path", default=None)
     p.set_defaults(fn=cmd_mcp_serve)
@@ -1229,7 +1254,8 @@ def build_parser():
         lifecycle.add_argument("--config-root", default=None)
         lifecycle.add_argument("--run-root", default=None)
         lifecycle.add_argument("--interpreter", default=None)
-        lifecycle.add_argument("--port", type=int, default=8790)
+        lifecycle.add_argument("--port", type=int, default=8790,
+                               help="Managed gateway port (default: 8790)")
         lifecycle.add_argument(
             "--delegation-mode",
             choices=("MANUAL", "DELEGATED", "CONFIRM_ON_HIGH_IMPACT"),
@@ -1371,6 +1397,8 @@ def build_parser():
     p = sub.add_parser("search", help="FTS 搜索")
     p.add_argument("query")
     p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--projection-restore", action="store_true",
+                   help="Use verified projection restore when a journal proof exists")
     p.set_defaults(fn=cmd_search)
 
     p = sub.add_parser("context", help="Recall Context Pack")
@@ -1383,6 +1411,8 @@ def build_parser():
     p.add_argument("--history", action="store_true")
     p.add_argument("--provenance", action="store_true")
     p.add_argument("--detail", type=int, default=10)
+    p.add_argument("--projection-restore", action="store_true",
+                   help="Use verified projection restore when a journal proof exists")
     p.set_defaults(fn=cmd_context)
 
     p = sub.add_parser("remember", help="Explicit Remember（投递 Candidate）")

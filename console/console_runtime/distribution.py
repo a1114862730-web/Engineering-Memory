@@ -65,6 +65,11 @@ def inspect_discovery_locator(locator_path):
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return ("UNREADABLE", None, "EMH_LOCATOR_NOT_AVAILABLE")
+    return validate_discovery_locator(value)
+
+
+def validate_discovery_locator(value):
+    """Validate the closed V1 record after the caller has read its own file."""
     expected = DISCOVERY_LOCATOR_FIELDS
     gateway = value.get("gateway") if isinstance(value, dict) else None
     gateway_match = (SAFE_DISCOVERY_GATEWAY.fullmatch(gateway)

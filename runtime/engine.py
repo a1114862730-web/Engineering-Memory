@@ -20,6 +20,7 @@ hash collision anomaly（一律 STOP 抛错）。
 import os
 from datetime import datetime, timezone
 
+from .atomic_files import sync_directory
 from .checkpoint import CheckpointStore
 from .envelope import build_envelope, compute_event_digest, validate_payload as validate_envelope_payload
 from .journal import JournalStore, RejectedError
@@ -66,6 +67,8 @@ class JournalEngine:
         可与活动 writer 并存。read_only=False（默认）：先机械获取
         single-writer 所有权（WRITER_MODEL: SINGLE_WRITER / MECHANICAL）。
         """
+        if self._write_mode and not self._opened:
+            raise EngineError("Close the failed writer before reopening the journal")
         if read_only:
             if not os.path.isdir(self.data_dir):
                 raise EngineError("read-only 打开失败：journal root 不存在: %s" % self.data_dir)
@@ -172,13 +175,24 @@ class JournalEngine:
         )
         env["event_digest"] = compute_event_digest(env)
         # 7-11. serialize -> append -> flush -> fsync -> durable -> 原子更新 head
-        self.journal.append(env)
+        self._append_to_journal(env)
         # 12. 内存状态推进
         self._state.apply_event(event_type, payload)
         return dict(env)
 
     def _head_next_sequence(self):
         return self.journal.head["last_event_sequence"] + 1
+
+    def _append_to_journal(self, event):
+        try:
+            self.journal.append(event)
+        except OSError:
+            # The event may already be on disk while _state still precedes it.
+            # Preserve lock ownership until the caller has recorded the failure
+            # and closed, then require a fresh verified open.
+            self._opened = False
+            self._state = None
+            raise
 
     # ---- checkpoint ----
     def create_checkpoint(self):
@@ -263,7 +277,7 @@ class JournalEngine:
         event["event_digest"] = compute_event_digest(event)
         # Replace a possibly stale in-memory Journal mirror with the fresh scan.
         self.journal = fresh
-        self.journal.append(event)
+        self._append_to_journal(event)
         self._commitment_base = snapshot(verified, len(events) + 1, _trusted_canonical_json=True)
         return dict(event)
 
@@ -278,12 +292,9 @@ class JournalEngine:
             "power_loss_durability": "BEST_EFFORT_NOT_PROVEN",
         }
         try:
-            fd = os.open(self.data_dir, os.O_RDONLY)
-            try:
-                os.fsync(fd)
+            if sync_directory(self.data_dir):
                 report["directory_fsync"] = "AVAILABLE"
-            finally:
-                os.close(fd)
-        except OSError:
-            report["directory_fsync"] = "NOT_AVAILABLE_ON_THIS_PLATFORM"
+        except OSError as exc:
+            report["directory_fsync"] = "CHECK_FAILED"
+            report["directory_fsync_errno"] = exc.errno
         return report

@@ -414,6 +414,34 @@ def _unknown_entries(root, allowed):
             {"error_type": type(exc).__name__}) from exc
 
 
+def _recognized_run_discovery(path):
+    from .distribution import validate_discovery_locator
+    from .installation import InstallationError
+
+    # This record is local Gateway output. Its CLI path is descriptive and
+    # never selects a managed control root or grants standalone authority.
+    try:
+        limit = 32 * 1024
+        named = _assert_regular_non_alias(path, max_bytes=limit, code="RUN_DISCOVERY_INVALID")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(named, opened) or opened.st_nlink != 1:
+                return False
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            return False
+        state, record, _reason = validate_discovery_locator(json.loads(raw.decode("utf-8")))
+        if state != "VALID":
+            return False
+        entry = Path(record["cli_entry"])
+        return (entry.is_absolute() and not entry.as_posix().startswith("//")
+                and ".." not in entry.parts and "\x00" not in record["cli_entry"])
+    except (InstallationError, OSError, ValueError, RecursionError):
+        # A malformed or unreadable object keeps its UNKNOWN_STATE_CONTENT classification.
+        return False
+
+
 def _decision(roots, state_class, reason_codes, evidence):
     allowed = state_class in ("ABSENT", "EMPTY")
     resume = state_class == "RECOGNIZED_PARTIAL_EMH"
@@ -800,6 +828,9 @@ def classify_setup_state(roots, *, console_lifecycle_context=None):
         unknown_data = _unknown_entries(roots.data_root, _DATA_ENTRIES)
         unknown_config = _unknown_entries(roots.config_root, _CONFIG_ENTRIES)
         unknown_run = _unknown_entries(roots.run_root, allowed_run)
+        if ("discovery.json" in unknown_run
+                and _recognized_run_discovery(roots.run_root / "discovery.json")):
+            unknown_run.remove("discovery.json")
         unknown = unknown_top + unknown_data + unknown_config + unknown_run
         if unknown:
             raise _ClassificationIssue(
@@ -1362,6 +1393,8 @@ def _preflight_standalone_write_eligibility(roots, *, actor_role=None, runtime_r
             "managed runtime installation forbids standalone write authority",
         )
     _assert_disjoint_from_managed_installation(roots)
+    if os.name == "posix":
+        require_private_posix_workspace(roots)
 
 
 def _bound_directory_identity(path):
@@ -1395,7 +1428,44 @@ def _standalone_bound_root_map(roots):
     }
 
 
+def require_private_posix_workspace(roots):
+    """Check the resolved standalone routes using POSIX ownership and mode bits."""
+    uid = os.getuid()
+    for name, path in _standalone_bound_root_map(roots).items():
+        if not path.is_absolute():
+            raise StateGenesisError("STANDALONE_POSIX_WORKSPACE_UNVERIFIABLE",
+                                    "workspace route must be absolute", evidence={"root": name})
+        private = False
+        for directory in (*reversed(path.parents), path):
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                # New descendants can be created beneath an existing private directory.
+                break
+            except OSError as exc:
+                raise StateGenesisError("STANDALONE_POSIX_WORKSPACE_UNVERIFIABLE",
+                                        "cannot inspect workspace permissions",
+                                        evidence={"root": name}) from exc
+            mode = info.st_mode
+            # A sticky ancestor such as /tmp protects the existing child name.
+            shared_writable = (mode & 0o022) and not (mode & stat.S_ISVTX)
+            if (not stat.S_ISDIR(mode) or info.st_uid not in (0, uid)
+                    or (not private and shared_writable)):
+                raise StateGenesisError("STANDALONE_POSIX_PRIVATE_WORKSPACE_REQUIRED",
+                                        "workspace directory ancestry is not protected",
+                                        evidence={"root": name})
+            if info.st_uid == uid and (mode & 0o777) == 0o700:
+                private = True
+        if not private:
+            raise StateGenesisError("STANDALONE_POSIX_PRIVATE_WORKSPACE_REQUIRED",
+                                    "create a new owner-only workspace directory with mode 0700",
+                                    evidence={"root": name, "required_directory_mode": "0700"})
+
+
 def _enter_standalone_path_guards(stack, roots):
+    if os.name == "posix":
+        require_private_posix_workspace(roots)
+        return
     if os.name != "nt":
         return
     from . import windows_installation as windows
@@ -1477,6 +1547,8 @@ def verify_standalone_write_authority(roots, *, tool_name=None, runtime_root=Non
             f"tool {tool_name} is outside standalone v1 write scope",
         )
     _assert_disjoint_from_managed_installation(roots)
+    if os.name == "posix":
+        require_private_posix_workspace(roots)
 
     auth_file = roots.config_root / STANDALONE_WRITE_AUTHORITY_FILE
     if not auth_file.is_file() or auth_file.is_symlink():

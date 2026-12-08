@@ -18,12 +18,13 @@ DUPLICATE_SOURCE（不自动制造第二条 Memory，不自动 append）——�
 Provenance / canonical mutation 由 Review 决定，不得静默丢失 source revision。
 Journal duplicate semantics 不变。
 """
-from .registry import COMMITTED_STATUSES
+from .registry import COMMITTED_STATUSES, STATUS_EFFECT_UNKNOWN
 
 ACTION_PROCEED = "PROCEED"
 ACTION_IDEMPOTENT_REPLAY = "IDEMPOTENT_REPLAY"
 ACTION_DUPLICATE_SOURCE = "DUPLICATE_SOURCE"
 ACTION_REJECT = "REJECT"
+ACTION_RECONCILE = "RECONCILE"
 
 
 class DedupError(ValueError):
@@ -34,10 +35,14 @@ def dedup_decision(registry, envelope):
     """dedup 判定 -> (action, reason, existing_entry_or_None)。"""
     ingestion_id = envelope["ingestion_id"]
     existing = registry.get(ingestion_id)
+    same_hash = registry.by_source_hash(envelope["source_content_hash"])
+    if existing is not None and existing["source_content_hash"] != envelope["source_content_hash"]:
+        return (ACTION_REJECT,
+                "ingestion_id 复用冲突：同 id 但 source_content_hash 不同", existing)
+    for entry in same_hash:
+        if entry["status"] == STATUS_EFFECT_UNKNOWN:
+            return ACTION_RECONCILE, "Unresolved journal append for this source", entry
     if existing is not None:
-        if existing["source_content_hash"] != envelope["source_content_hash"]:
-            return (ACTION_REJECT,
-                    "ingestion_id 复用冲突：同 id 但 source_content_hash 不同", existing)
         if existing["status"] in COMMITTED_STATUSES:
             return (ACTION_IDEMPOTENT_REPLAY,
                     "同一 ingestion 已提交（%s），重放零新事件" % existing["status"],
@@ -46,8 +51,6 @@ def dedup_decision(registry, envelope):
                 "同一 ingestion 未提交（%s），重试继续推进" % existing["status"],
                 existing)
     # 不同 ingestion_id：按字节 identity 查重
-    same_hash = [e for e in registry.by_source_hash(envelope["source_content_hash"])
-                 if e["ingestion_id"] != ingestion_id]
     if same_hash:
         other = same_hash[0]
         # §18：same content + different source revision 必须显式可见——

@@ -35,7 +35,7 @@ from .recall import (
     DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS,
     GENERAL_RECALL_MAX_SERIALIZED_CHARS,
 )
-from .receipt_gateway import MACHINE_CONTRACT_APPROVER, ReceiptGateway
+from .receipt_gateway import MACHINE_CONTRACT_APPROVER, ReceiptGateway, uncertain_candidate_event
 from .relation_work import (RelationApprovalStale, RelationWork,
                             RelationWorkError, _room_scope)
 from .write_loop import ApprovalBindingError, WriteLoop, WriteLoopError
@@ -1012,6 +1012,9 @@ class OrchestratorGateway:
                     "checkpoint_id": refs.get("checkpoint_id"),
                     "canonical_revision": refs.get("canonical_revision"),
                 }
+                event = uncertain_candidate_event(item, data_dir=self.data_dir)
+                if event:
+                    result["uncertain_event_id"] = event
             elif kind == "relation_operations":
                 if identifier:
                     item = self.relations.get(identifier)
