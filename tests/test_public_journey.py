@@ -142,7 +142,7 @@ class PublicJourney(unittest.TestCase):
                     try:
                         with socket.create_connection(("127.0.0.1", port), timeout=1):
                             break
-                    except ConnectionRefusedError:
+                    except (ConnectionRefusedError, TimeoutError):
                         pass
                 time.sleep(0.1)
             else:
