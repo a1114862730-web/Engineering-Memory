@@ -47,6 +47,30 @@ class SchemaGateError(ValueError):
     """Full canonical schema validation 失败（写入前 REJECT）。"""
 
 
+def _bind_leaf_properties(doc, registry):
+    """Resolve simple field references once per immutable schema snapshot.
+
+    Only replace a pure reference to a self-contained scalar definition.
+    Relative references, nested scopes and sibling assertions must keep the
+    original Draft 2020-12 resolver context. Never modify a registry resource.
+    """
+    if not isinstance(doc, dict) or not isinstance(doc.get("properties"), dict):
+        return doc
+    properties = dict(doc["properties"])
+    resolver = registry.resolver(base_uri=doc.get("$id", ""))
+    for name, spec in properties.items():
+        if not isinstance(spec, dict) or set(spec) - {"$ref", "description", "title"}:
+            continue
+        ref = spec.get("$ref", "")
+        if not ref.startswith(("common.schema.json#/$defs/", "enums.schema.json#/$defs/")):
+            continue
+        leaf = resolver.lookup(ref).contents
+        if isinstance(leaf, dict) and leaf.keys() <= {
+                "type", "enum", "const", "minLength", "maxLength", "pattern", "description", "title"}:
+            properties[name] = leaf
+    return {**doc, "properties": properties}
+
+
 class SchemaGate:
     """加载冻结 schema/v0.1 并为每类实体构建 Draft 2020-12 validator。
 
@@ -82,7 +106,8 @@ class SchemaGate:
                 raise SchemaGateError(
                     "schema gate 缺冻结实体 schema 文件: %s（%s）" % (path, entity_type))
             doc = resources[path.name].contents
-            self._validators[entity_type] = Draft202012Validator(doc, registry=self._registry)
+            self._validators[entity_type] = Draft202012Validator(
+                _bind_leaf_properties(doc, self._registry), registry=self._registry)
 
     def validate_entity(self, entity_type, entity):
         """对实体做 FULL JSON Schema validation；失败抛 SchemaGateError。

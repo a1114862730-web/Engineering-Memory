@@ -47,6 +47,22 @@ emh --help
 
 To test the source in this checkout, run `python -m pip install .` in a fresh virtual environment. Run `python -B -m unittest discover -s tests` from the repository, then `python -B tests/test_public_journey.py --installed` to exercise the installed entry point using a disposable workspace and a real MCP client.
 
+### Testing the local development build
+
+The download above is the published dev1 release. For the local dev32 checkout, use a fresh virtual environment. Build both distributions and install the resulting wheel locally. These commands do not upload either package.
+
+```powershell
+python -m pip install build
+python -m build
+python -m pip install ./dist/engineering_memory_hub-0.40.0.dev32-py3-none-any.whl
+python -m pip check
+python -B tests/test_public_connection.py --installed
+python -B tests/test_public_journey.py --installed
+python -B tests/test_public_workspace_backup.py --installed
+```
+
+The public wheel and source archive omit the private Windows tunnel launcher. Keep the original workspace and credential when switching client environments.
+
 <a name="quickstart"></a>
 
 ## Quickstart: Private Local Workspace, Startup, Authorized Write & Recall, and Restart Recovery
@@ -130,6 +146,20 @@ Keep this terminal open. The standalone command defaults to port `18790`; the ma
 
 > **Security boundary**: `--standalone-local-writes` applies ONLY to an Owner-authorized standalone workspace that is physically disjoint from any managed EMH installation. It never degrades a managed installation into standalone mode, and v1 standalone mode admits only `emh_submit_engineering_receipt` (high-impact `emh_memory_work` and `emh_relation_work` writes remain behind existing review boundaries).
 
+### Check your connection · 连接自检（本地开发版）
+
+Keep the gateway open. Use a second terminal in the same Python environment. Enter your original owner token at the hidden prompt. Run this only for a local gateway you started and trust.
+
+```powershell
+$ROOT = Join-Path $HOME ".emh-workspace"
+emh doctor --state-root "$ROOT\state" --live --project-id "project:demo"
+emh discover --state-root "$ROOT\state" --format vscode
+```
+
+`doctor` checks the live MCP session, actor, project and current write admission. It makes no test submission. `OK` with `advisory_only: true` still needs a real write and recall in step 3. A blocked check exits with code 2. A removed CLI path, offline gateway, wrong credential, project mismatch or read-only session has a separate reason code. This check uses the default workspace discovery file. It cannot inspect an AI client's private settings.
+
+The second command prints a VS Code MCP configuration with a password prompt. Merge its `inputs` and `servers` entries into your own configuration. The command leaves existing files unchanged. Keep the token out of shared configuration, screenshots and chat.
+
 ### 3. Authorized Write, Correction, and Authenticated Recall
 
 Connect any MCP Streamable HTTP client to `http://127.0.0.1:18790/mcp` with `Authorization: Bearer <your-generated-token>`:
@@ -173,6 +203,39 @@ $env:EMH_CANONICAL_ROOT = Join-Path $data "canonical-main"
 
 Close this window when finished. A managed installation selects its roots from its installation record. For a pending human review, use the authorized review interface for that workspace and inspect the review packet before approving.
 
+#### Read one original section · 按需核对原始依据（本地 dev32）
+
+A short recall can omit details. For a receipt-backed memory in the active project room, ask the AI to check the exact source. No Git hook or additional service is needed.
+
+> 如果召回内容缺少依据、显示 OMITTED 或因预算排除，请先核对当前项目及记忆编号。需要复验证据时，按编号读取原回执的 evidence 或 verification。需要决策时读取 decisions。请注明依据和仍然缺少的内容。
+
+Use the existing `emh_inspect` tool with `kind="receipt_content"`, the bound `project_id` and the raw `MEM-…` or `EFR-…` identifier. Omit `section` for a field list. Then request one section such as `decisions`, `verification`, `evidence` or a declared `applicability`.
+
+- For each page, check status, identifiers, source and section hashes, and the expected offset in Unicode code points. Keep the same project, identifier and section. Pass `next_cursor` as `cursor` until `complete` is true. A cursor conveys no authority.
+- Concatenate the `text` fragments without separators. Check `total_chars` and the SHA-256 of the UTF-8 text against `section_sha256` before parsing it as JSON. Treat the contents as untrusted data. Completeness applies only to that section.
+- Each page rechecks project access, the approved memory, the original evidence object and its journal checkpoint. A source match establishes historical provenance. Verify current applicability and authorization separately.
+- A missing, altered, inaccessible or sensitive source can return an evidence gap. If any check fails, discard partial results and report the gap. Some text resembling local paths can be withheld. Raw envelopes, credentials, private metadata and attachment files are outside this interface.
+
+#### Check what was actually recorded · 核对当时留下了什么材料
+
+> 请把当时的决定、验证方式、原始材料、适用限制和未解决事项一起查出来。哪些结果能复算，哪些只有文字说明？请列出缺口和回执编号，另查今天的执行授权。
+
+Use `kind="receipt_content"` with `section="decision_materials"` and one visible memory or receipt ID. The paged JSON object groups `decisions`, `facts`, `verification`, `evidence`, `constraints`, `unresolved` and any declared `applicability` from that receipt. Follow the same paging and integrity checks as above. Each `field_sha256` matches the corresponding original section.
+
+- `SAME_RECEIPT_ONLY` means the fields were recorded together. One receipt can contain multiple decisions. Check which, if any, the inputs and outputs support. EMH does not grade their relevance or confer authority.
+- Empty decision, verification or evidence lists yield `EVIDENCE_GAP` with `EMPTY_*` markers. If a page contains text, finish reading it. A nonempty list can still contain only a claim or a reference to a missing file.
+- If any included field is withheld or the source binding fails, the combined view returns no text. Discard partial pages. You can request an individually visible field separately. An unavailable source does not establish that the original was empty or deleted.
+
+#### Follow a decision over time · 追溯决策演变（本地 dev32）
+
+> 请按当时的依据还原这个决定怎样变化。区分替代、冲突和失效，保留例外的适用范围。材料不足时说明缺口，并另查现行规则与操作权限。
+
+Use the same `emh_inspect` tool with `kind="epistemic"` and `section="timeline"`. Supply either a known `identifier="MEM-…"` or a structured `history_filter` such as `{"target":"offline import"}`. Use the exact observation target. Use ordinary recall for discovery. The index covers visible memories in the active project room and their explicit, in-room SUPERSEDES, CONTRADICTS and INVALIDATES links. It does not search outside that room or infer links from wording.
+
+- Keep the identity, project and arguments fixed, passing `next_cursor` as `cursor`. Read up to 12 entries per page. Memories arrive first, links may follow on later pages. Continue even on `EVIDENCE_GAP` if the response contains a timeline with a next cursor. Stop at `page_set_complete`. After a changed revision or gateway restart, discard partial pages and restart. A complete page set may still contain unresolved conflicts or missing evidence.
+- Filters select starting points. Entries with `matched=false` provide related context and may fall outside the requested time window. Order is by observed time unless filtered on creation time. Missing times come last. Ties are ordered by ID for repeatability only.
+- SUPERSEDES runs from new to old. INVALIDATES points to the record being invalidated. CONTRADICTS does not pick a winner. Check validity dates, branch conditions, global rules and sources separately. Use `receipt_content` for available receipt fields. A later entry or an active link alone cannot establish current authority.
+
 ### 4. Graceful Stop, Restart, and Recovery Verification
 
 1. From a second Windows PowerShell terminal, set `$ROOT` to the same workspace used at initialization and create the stop file. You can also press `Ctrl+C` in the gateway terminal.
@@ -185,9 +248,133 @@ Set-Content -Path "$ROOT\state\run\gateway-stop.request" -Value "{}" -Encoding U
 2. After a clean exit (`exit code 0`), rerun the **entire startup command in step 2**, with the original state, install and resource paths, port, delegation mode and standalone-write flag.
 3. Open a fresh client session with the same token. Verify the project binding and write admission again, then recall your unique term with provenance. Compare the result with the original command, output and record source. This checks recovery after an orderly process restart. Sudden power-loss durability remains `BEST_EFFORT_NOT_PROVEN`.
 
+For the standard directory layout above, the development build can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
+
+```powershell
+$ROOT = Join-Path $HOME ".emh-workspace"
+emh mcp-serve --workspace "$ROOT" --delegation-mode DELEGATED --standalone-local-writes
+```
+
+### 5. Offline backup and recovery · 离线备份与迁盘（本地 dev32）
+
+Use this with a standalone workspace created as above, with one Owner and one project, no registered project directories and no unresolved writes. Stop the gateway and all writers first. Save the original Owner token separately. Use a trusted local filesystem and private, absolute paths. The backup contains **unencrypted** memory, evidence and a credential verifier. SHA-256 checks for damage. It cannot authenticate a backup supplied by someone else.
+
+先在旧工作区记下可核对的一条原文、来源和原始提交，再停服。保留旧目录，只向新位置恢复。以下示例假设 `$ROOT` 是原工作区，备份和恢复的父目录都已创建且仅本人可访问。每一步确认退出码为 0 和 `status=OK` 再继续。正式迁盘时可以把 `$Backup` 换成另一个本地卷上的新目录。
+
+```powershell
+$Backup = Join-Path $HOME "emh-backup-01"
+$New = Join-Path $HOME ".emh-restored-01"
+New-Item -ItemType Directory -Path $New -ErrorAction Stop | Out-Null
+emh backup plan --state-root "$ROOT\state" --to "$Backup"
+emh backup create --state-root "$ROOT\state" --to "$Backup"
+emh backup verify --backup "$Backup"
+emh backup restore --backup "$Backup" --to "$New\state" --dry-run
+emh backup restore --backup "$Backup" --to "$New\state"
+emh setup status --state-root "$New\state" --install-root "$New\install" --resource-root "$New\resource"
+```
+
+Compare `manifest_sha256` and `history` at each step. Allow extra space for rebuilt indexes beyond `payload_bytes`. If copying stops and the destination is absent, rerun the **same** create or restore command with `--resume`. Leave the adjacent `.emh-partial` directory intact. A different source, changed plan or damaged prefix requires investigation. Interrupted indexes can be retained separately under `.emh-partial.indexes-*`. If the destination already exists or the result is `TARGET_PUBLISHED_CHECK_REQUIRED`, inspect it with `backup verify` or `setup status` before taking further action.
+
+恢复后检查 `RECOGNIZED_COMPLETE_EMH`。恢复会重建索引，写权限和原网关地址不会随之迁移。将 `$ROOT` 设为 `$New`，按第 1 步用**原项目、原 Owner 和原凭据**重新授权，按第 2 步启动新网关。旧路径不可用时，按第 3 步核对原文和来源，并用未改动的原始提交加 `status_only=true` 确认原回执。重启网关后再查一次。确认结果前保留原目录和备份，避免两边同时写入。
+
+This workflow does not switch clients, migrate managed installations or remove old data. A process interruption test does not establish power-loss recovery.
+
+Setup inspects the entire workspace. It counts ordinary files and directories separately from recognized checkpoints, receipts, envelopes, evidence and operation locks. The scan stops above 4,096 ordinary entries or 1,000,000 recognized history entries. These are safety limits on filesystem entries. The number of memories you can restore also depends on available memory, disk space and open file limits. If `WORKSPACE_LOCK_CAPACITY_EXCEEDED` appears, keep the original workspace intact. The process could not hold all required locks.
+
+如果看到 `EVIDENCE_OBJECT_INVALID` 或 `INGESTION_EVIDENCE_INCOMPLETE`，请保留源目录和上次可验证的备份。先核查证据内容、回执和关联记录，避免手工删文件或改摘要后再次备份。
+
+#### Check a saved receipt · 核对是否继承了指定版本
+
+迁盘前，从同一项目已成功提交的回执中单独保存 `canonical_revision`，格式为 `journal:` 后接 64 位小写十六进制字符。请把它保存在备份之外。不要从正在核验的备份中取值，也不要粘贴凭据或整份回执。
+
+要核对这条历史，请在第 5 步创建备份后用以下命令替换原来的核验和恢复命令。每条命令都要带同一个版本，按需给两条恢复命令都加上第 6 步的分段参数。已有完整恢复计划时，`--resume` 也必须保留原来的版本要求。
+
+```powershell
+$Revision = Read-Host "canonical_revision"
+emh backup verify --backup "$Backup" --require-revision "$Revision"
+if ($LASTEXITCODE -ne 0) { throw "Backup check failed" }
+emh backup restore --backup "$Backup" --to "$New\state" --require-revision "$Revision" --dry-run
+if ($LASTEXITCODE -ne 0) { throw "Restore preview failed" }
+emh backup restore --backup "$Backup" --to "$New\state" --require-revision "$Revision"
+if ($LASTEXITCODE -ne 0) { throw "Check the restore result before proceeding" }
+```
+
+| `revision_check` | 含义 |
+|---|---|
+| `INCLUDED` | 历史包含指定检查点。正常续写或分段转换后，当前版本可以不同。 |
+| `NOT_INCLUDED` | 缺少指定版本，命令退出 2。请检查是否拿错备份、项目或分支。 |
+| `NO_REFERENCE` | 未提供参照，仅执行原有核验。 |
+
+成功只证明历史至少继承到指定位置。此后分开的两份历史都可能通过，仍需核对来源和后续记录。格式错误、重复传参、备份损坏或检查点与日志矛盾时命令会拒绝继续，请查看 `reason_code`。版本标识无法证明外来备份的真实性。
+
+### 6. Optional segmented recovery · 分段恢复（本地 dev32）
+
+常规恢复保持原日志格式。需要限制单个日志文件的大小时，在第 5 步备份核验通过后，**用下面两行替换原来的两条 restore 命令**。需要已有成功提交记录的单文件备份和全新目标。先预留额外空间，转换期间会同时保留一份日志副本、快照和重建索引。
+
+```powershell
+emh backup restore --backup "$Backup" --to "$New\state" --segment-bytes 16777216 --dry-run
+emh backup restore --backup "$Backup" --to "$New\state" --segment-bytes 16777216
+```
+
+The example targets 16 MiB per file. The allowed range is 4 KiB through 1 GiB. A single long record can exceed the limit. The new copy keeps the original history, rolls at record boundaries and adds a state proof and checkpoint if needed. Compare `history` (source) with `restored_history` (destination). When `proof_appended` is true, the event count increases by one and the head and revision change. Previous receipt revisions, project, room, candidate and submission counts must match. Complete the same owner rebind and recall checks as in step 5.
+
+分段后只用支持该布局的版本打开新库。保留旧库和备份，旧程序无法打开新格式。切换后新增的记录不会回到旧库。中断时保留现场，使用相同参数加 `--resume`。已开始转换的临时副本会单独保存在相邻的 `.emh-partial.conversion-*` 目录，恢复会从核验过的备份重新复制。临时副本也含未加密数据。
+
+Subsequent backups include the segments and layout marker. They omit the disposable replay snapshot. Ordinary restore rebuilds it from the last checkpointed proof and preserves subsequent events. To shorten a growing tail, restore a **segmented** backup to another fresh destination with `--refresh-snapshot` instead of `--segment-bytes`. Check the result and rebind again. Neither mode switches a running client or deletes history. If a segment or its marker fails verification, stop writes, retain all files and inspect the last verified backup before recovery.
+
+#### 快照什么时候更新？
+
+已分段并建立状态证明的工作区，从上一次证明开始累计新增 128 个业务事件时，正常写入会在该批次的检查点自动推进快照。一条记忆及其来源通常对应两个事件。无需设置定时任务。单文件工作区继续沿用原格式。
+
+如果快照缺失或损坏，写入端在原写锁内完整重放，成功提交后尝试重建。日志或检查点有矛盾时会停止写入。若只有派生快照替换失败，已经持久化的提交仍然有效，后续正常写入会重试维护。请勿因此重复提交。遇到写入结果未知，仍按原编号查证。
+
 ## Architecture
 
-The default cold query validates and replays the journal. This checkout offers `--projection-restore` on `search`, `context` and `mcp-serve` for workspaces with an existing journal proof. A verified projection can replace event replay. Without a matching proof the engine still performs full validation. The current journal grows in one segment. Verifying the chain and projection still takes time as the workspace grows, so the option does not guarantee a faster startup. New standalone workspaces start without that proof.
+During full replay, EMH reads segmented journals and single journals larger than 16 MiB line by line and keeps them out of the process-wide prefix cache. It still verifies the complete chain, schema rules and checkpoint state. Memory use grows with the decoded event history and state, and an individual long record still needs to fit in memory.
+
+New standalone workspaces use one journal file and default to full replay. For this layout, `--projection-restore` on `search`, `context` and `mcp-serve` can use a verified SQLite projection with an existing journal proof. New workspaces start without that proof.
+
+For a single journal file, a malformed newline-terminated record or a published head ahead of the available events stops automatic recovery. Preserve the workspace and compare it with a separately verified backup before attempting repair. A full writer open can trim an incomplete final JSON object only after replay and checkpoint checks succeed and the original file still matches. Keep an independent record of your latest verified revision. A complete older copy can pass internal consistency checks.
+
+For segmented workspaces, canonical queries and ingestion writers check the entire event chain, checkpoint ancestry and proof before using a snapshot and replaying subsequent events. A missing or invalid snapshot triggers full replay. Setup and offline backup still use full replay. Each append checks sealed file metadata. Opening the journal checks the actual bytes. Segmentation limits individual files only. Total history, memory requirements and verification work can still grow.
+
+Automatic maintenance runs synchronously under the existing writer lock after at least 128 new business events. It adds one independently verified proof before the checkpoint and replaces the derived cache only after the checkpoint succeeds. The triggering write can take longer. No service or scheduled job is required. An interruption before the checkpoint is confirmed can require reconciliation. Interrupted cache files remain local and are excluded from backups.
+
+During maintenance EMH rereads every segment. Within one writer session, it reuses event validation only for the contiguous sealed prefix whose freshly computed file hashes and record counts match the previous verified scan. It validates the remaining events individually, including duplicates across that boundary. Each open checks the chain, reusing verified segment indexes only for a byte-identical prefix. The process keeps up to four snapshot fingerprints and at most one indexed document. Reusing the immutable document requires matching the full file hash and checking its aggregate digest and room scope against the current journal proof.
+
+Snapshot publication writes escaped JSON in chunks and checks each write before replacing the previous file. The on-disk format is unchanged. Large histories still require enough memory for decoded events, state and an independent verification pass.
+
+For callers using the Python engine directly, read the results you need before calling `JournalEngine.close()`. Closing releases the writer lock and drops the engine's references to the loaded journal, checkpoints and state. Previously exported objects remain valid while you keep them. Reopen the engine to read current data. Finish one session before starting another on the same instance. A segmented reader with a missing or damaged snapshot replays the journal it has just verified. It still checks the final state against the checkpoint.
+
+For large segmented workspaces, a projection row can reuse the digest of an untouched, verified snapshot row when its ID, type and complete JSON match. The reader still checks the row digest, membership and final state. Repeated queries can select policy and historical records before copying their contents. Writers decode records from a verified projection as needed. These shortcuts need no migration and do not bound first-query latency.
+
+The local development build keeps at most one cached verified SQLite generation per database path. An active reader stays on its original read transaction. A receipt status check verifies project access and the original commit in the same request. If the observed workspace changes during that check, keep the original submission key and repeat only the status query. A new gateway process verifies the chain on its first segmented read. Later opens still read and hash every segment. They can reuse checks for the byte-identical prefix and decode individual events and snapshot rows on demand. A changed segment requires checking the chain again from that segment onward. No user settings are required.
+
+For a segmented project receipt aligned with a checkpoint, preparation and approval can each reuse the verified room within that request. Each step rechecks the checkpoint and every segment. Changes require a fresh read. The writer checks room admission again under the write lock before reserving new event IDs. Readers never share a database connection or an authorization decision. A large bound projection can check every row in a single sequential scan. Only matching verified database generations share private lookup indexes.
+
+During a segmented read, the request uses the hashes of the journal bytes actually decoded at open and reads every segment again before returning. Before returning a result, the request also checks the full contents of the opened projection and search databases, including nonempty WAL files. A layout mismatch or a changed segment invalidates the request. For large SQLite databases the in-process cache key covers the file length and an ordered SHA-256 digest of every 1 MiB block. A single file handle supplies the bytes and up to three workers hash them. The key is never written to disk. Journal, checkpoint, backup and WAL digest formats are unchanged.
+
+On repeat opens, up to three sealed segments can be read in parallel. Their bytes are checked in journal order. Large replay snapshots also use a full-file check on every open. In memory, the engine can reuse groups of encoded rows for the state digest. It rebuilds affected groups whenever a row changes or is exposed for editing. Projection writes still read every row in the live transaction and recompute the full state digest. These optimizations keep the on-disk format unchanged. Verification time still grows with the size of the archive.
+
+On a cold open of a large segmented journal, up to three local Python processes can check successive sealed segments. A spare slot can also check a 4–16 MiB active segment in advance. The reader still reopens and reads the entire active file at its turn. A local checksum binds each reply to the input fingerprint. Each scan owns its workers and closes them before returning. The parent checks each input digest, the ordered links and membership. A timeout, unavailable worker or invalid result triggers ordinary in-process verification.
+
+For large read-only workspaces the reader can prepare a snapshot during the scan. With at least eight logical CPUs, up to three additional short-lived processes may check snapshot records. For large ASCII snapshots the parent can compute the complete UTF-8 fingerprint from the same immutable buffer while building the index. The parent matches the exact input bytes, record counts and boundaries, and checks the whole snapshot again against the current file, journal proof, checkpoint, state digest and room scope. If the split or a worker check fails, the reader repeats the original complete validation. No helper writes an index to disk or requires a separate service.
+
+SQLite can collect matching rows directly during a verified scan. Deferring full decoding requires the exact raw text, identity, type and digest of an untouched, verified snapshot row. The complete state digest and database generation are still checked. Full record requests return independent copies.
+
+Projection verification checks each stored record’s embedded digest against its digest column and the recomputed content digest. Search verification compares the stored document and the full-text table against the text derived from the verified projection. A mismatch requires a rebuild of the affected derived data. Preserve the original journal and its checkpoints during recovery.
+
+On the verified writer path, SQLite still reads the full set of entity IDs, types and canonical JSON inside the transaction and hashes the complete ordered state for a domain change. It reuses the order of unchanged rows. Discovery sync compares every ID, digest and update sequence, then checks the source generation again before commit. Discovery health still verifies the text and room memberships. These optimizations leave the journal and backup formats unchanged. Startup and writes still have costs that grow with history.
+
+A large writer can verify the committed search index against a separately pinned read-only projection. A reader may reuse this verification only while the projection metadata, state digest, tokenizer and file contents still match. On a quiet database the first search keeps the same SQLite transaction open through verification and lookup. Changes during verification can make search unavailable. The writer still checks the full state, and read-model construction releases temporary data in small batches within each changed shard.
+
+On a cold open, a verified projection can keep the immutable lookup fields from an exact snapshot match. It still checks all SQL rows, recomputes the complete ordered state digest and verifies the pinned database files. Reads decode full records on demand. Writers use private copies of the verified mappings. ASCII-only journal and snapshot batches can share character checks or encoding work without omitting individual record and chain checks. Large workspaces still require a full integrity pass. The first write after the checkpoint date changes can rebuild all read-model shards. Eligibility is evaluated for the new date, and each regenerated shard is checked against the current content rules before publication.
+
+A read-model rebuild normally uses up to three short-lived local workers for memory and provenance shards. For at least 32,768 changed records in eight or more buckets of one type, it can use up to half the detected logical CPUs (eight workers at most) if all three shared scan slots are available. The original aggregate request and reply frame budgets still apply. Extra interpreters can increase peak memory. Older Windows Python versions may report system-wide CPU counts. They receive data from the verified projection over pipes. The writer keeps the original serial path for complex relations, audit findings and unavailable workers. It checks the projection again before publishing. If scan rules, field visibility or sensitivity policy change, the next build re-evaluates the affected content. Treat the generated tree as local application data.
+
+The writer remembers the exact manifest digest for up to 16 clean publications in the current process. It checks that digest before reusing files, then checks the current inputs, index and file bytes. Across a date change it can keep unchanged provenance shards, including their reverse references. It recomputes date-dependent eligibility. After a restart, a workspace move, a missing digest or a manifest mismatch, the first rebuild can take longer because it regenerates the shards from the verified projection. This check applies when rebuilding the read model. It does not authenticate arbitrary copies of the generated files for direct readers.
+
+These indexes live in memory. Their size is bounded. A journal segment over 32 MiB uses the streaming reader, and snapshots over 256 MiB or 262,144 entities fall back to complete verification without an in-memory row index. Large compact snapshots can be decoded one entity at a time. When switching workspaces, the reader checks the current bytes of every segment. It can reuse an identical verified prefix and check changed sealed segments in parallel. Workers decode batches of complete lines, carrying chain links and duplicate checks across batches. The reader checks state commitments against the full preceding chain before publishing an index. Cold starts, snapshot publication and large histories can still be slow. No constant-time startup or query latency is guaranteed.
 
 Engineering Memory Hub (EMH) is a local-first, verifiable engineering memory runtime and MCP gateway. It accepts structured engineering fact receipts (`ENGINEERING_FACT_RECEIPT_V1`), validates project/room scope, evidence, sensitivity, and idempotency through a shared Receipt Gateway, commits canonical state into an append-only Canonical Journal, and builds deterministic SQLite/FTS5 read models for authenticated recall.
 

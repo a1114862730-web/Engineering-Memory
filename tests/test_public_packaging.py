@@ -1,4 +1,5 @@
 """Build the source checkout with the standard-library PEP 517 backend."""
+import ast
 import base64
 import csv
 from email.parser import BytesParser
@@ -6,7 +7,9 @@ import hashlib
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import unittest
@@ -20,6 +23,68 @@ import _emh_build_backend as backend
 
 
 class PublicPackagingTests(unittest.TestCase):
+    def test_cli_imports_available_in_public_wheel(self):
+        # Check source dependencies independently of the manifest. A missing
+        # entry would otherwise be absent from both sides of the comparison.
+        tree = ast.parse((ROOT / "console/emh.py").read_bytes())
+        modules = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                   and node.module and node.module.startswith("console_runtime.")}
+        self.assertIn("console_runtime.standalone_connection", modules)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / backend.build_wheel(directory)
+            with zipfile.ZipFile(path) as wheel:
+                self.assertNotIn("legacy_tunnel_launcher.py", wheel.namelist())
+                for module in modules:
+                    self.assertIn(module.replace(".", "/") + ".py", wheel.namelist())
+
+    def test_sdist_is_reproducible_and_rebuilds_same_wheel_without_git(self):
+        config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        project = config["project"]
+        prefix = project["name"].replace("-", "_") + "-" + project["version"]
+        manifest_name = config["tool"]["emh"]["packaging"]["manifest"]
+        manifest = json.loads((ROOT / manifest_name).read_bytes())
+        sources = {"pyproject.toml", "_emh_build_backend.py", manifest_name,
+                   *project["license-files"]}
+        sources.update(entry["path"] for entry in manifest["application_files"] + manifest["schemas"])
+        sources.discard("console/legacy_tunnel_launcher.py")
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            sdist = work / backend.build_sdist(work)
+            self.assertEqual(sdist.name, prefix + ".tar.gz")
+            direct = work / backend.build_wheel(work)
+            with tarfile.open(sdist, "r:gz") as archive, zipfile.ZipFile(direct) as wheel:
+                expected = {f"{prefix}/{name}" for name in sources | {"PKG-INFO"}}
+                self.assertCountEqual(archive.getnames(), expected)
+                for member in archive:
+                    self.assertTrue(member.isfile())
+                    self.assertEqual(member.mtime, 0)
+                    rel = member.name.removeprefix(prefix + "/")
+                    data = archive.extractfile(member).read()
+                    if rel == "PKG-INFO":
+                        self.assertEqual(data, wheel.read(f"{prefix}.dist-info/METADATA"))
+                    else:
+                        self.assertEqual(data, (ROOT / rel).read_bytes())
+                    target = work / member.name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+
+            checkout = work / prefix
+            # Leave unlisted local material next to the build inputs.
+            (checkout / "actor-registry.json").write_text("private", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, "-E", "-B", "-c",
+                 "import _emh_build_backend as b\nb.build_sdist('.')\nb.build_wheel('.')"],
+                cwd=checkout, check=True, timeout=60)
+            for first in (sdist, direct):
+                rebuilt = checkout / first.name
+                self.assertEqual(hashlib.sha256(first.read_bytes()).hexdigest(),
+                                 hashlib.sha256(rebuilt.read_bytes()).hexdigest(), first.name)
+
+    def test_distribution_rejects_paths_outside_the_source_tree(self):
+        for path in ("../other.py", "/other.py", "D:/other.py", "console\\..\\other.py"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                backend._collect_declared_files({"application_files": [{"path": path}]})
+
     def test_rebuild_is_independent_of_wall_clock(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = []
@@ -55,6 +120,8 @@ class PublicPackagingTests(unittest.TestCase):
                 expected = set()
                 for entry in manifest["application_files"] + manifest["schemas"]:
                     rel = entry["path"]
+                    if rel == "console/legacy_tunnel_launcher.py":
+                        continue
                     member = rel.removeprefix("console/")
                     self.assertEqual(wheel.read(member), (ROOT / rel).read_bytes(), member)
                     expected.add(member)
@@ -74,6 +141,18 @@ class PublicPackagingTests(unittest.TestCase):
                 self.assertEqual(metadata["Name"], project["name"])
                 self.assertEqual(metadata["Version"], project["version"])
                 self.assertEqual(metadata.get_all("License-File"), project["license-files"])
+                self.assertEqual(metadata["License-Expression"], "Apache-2.0")
+                self.assertEqual(metadata["Author"], project["authors"][0]["name"])
+                self.assertEqual(metadata["Keywords"].split(","), project["keywords"])
+                self.assertEqual(metadata.get_all("Classifier"), project["classifiers"])
+                self.assertEqual(metadata.get_all("Project-URL"),
+                                 [f"{name}, {url}" for name, url in project["urls"].items()])
+                self.assertEqual(metadata["Description-Content-Type"], "text/markdown")
+                description = metadata.get_payload(decode=True).decode("utf-8")
+                self.assertEqual(description.strip(), project["readme"]["text"].strip())
+                self.assertIn(project["urls"]["Documentation"], description)
+                self.assertNotIn("/releases/download/", description)
+                self.assertNotIn("/releases/tag/", description)
 
                 record = f"{dist_info}/RECORD"
                 self.assertEqual(set(names), expected | {record})

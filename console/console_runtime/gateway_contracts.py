@@ -146,6 +146,12 @@ def public_evidence(provenance):
     return sanitize_remote(public)
 
 
+_RECEIPT_TASK_HEADER = re.compile(
+    r"\AENGINEERING_FACT_RECEIPT_V1\ngoal_id=[^\r\n]*\ntask_id=TASK-"
+    r"(?=[A-Z0-9][A-Z0-9_-]*\nreceipt_type=[A-Z_]+\n)"
+)
+
+
 def sanitize_remote(value, key=""):
     """Recursive egress allow/scrub layer for machine-readable tool results."""
     lowered = key.casefold()
@@ -159,7 +165,12 @@ def sanitize_remote(value, key=""):
     if isinstance(value, list):
         return [sanitize_remote(item, key) for item in value[:MAX_TOOL_LIST_ITEMS]]
     if isinstance(value, str):
-        if _SECRET_VALUE.search(value):
+        # A structural TASK- prefix ends in SK-. Ignore only that delimiter in
+        # a receipt claim. Still scan the full suffix, other fields and body.
+        scan = value
+        if lowered == "claim" and (header := _RECEIPT_TASK_HEADER.match(value)):
+            scan = value[:header.end() - 3] + " " + value[header.end():]
+        if _SECRET_VALUE.search(scan):
             return "[REDACTED]"
         if ("path" in lowered or "root" in lowered or lowered == "source_ref"):
             return opaque_local_reference(value)

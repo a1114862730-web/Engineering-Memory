@@ -165,19 +165,18 @@ def _parse_claim_headers(claim):
     return observation, applicability
 
 
-def _relation_rooms(canon, relation):
-    rooms = set()
-    for endpoint_key in ("from_entity_id", "to_entity_id"):
-        target = canon.get_entity(relation.get(endpoint_key))
-        if isinstance(target, dict):
-            room_id = target.get("room_id") or target.get("room_scope")
-            if room_id:
-                rooms.add(room_id)
-    for prov_id in relation.get("provenance_refs") or ():
-        prov = canon.get_entity(prov_id)
-        if isinstance(prov, dict) and prov.get("room_scope"):
-            rooms.add(prov["room_scope"])
-    return rooms
+def relation_visible(canon, relation, allowed_rooms):
+    """An invisible endpoint or source must not change another room's answer."""
+    if not relation.get("provenance_refs"):
+        return False
+    for key in ("from_entity_id", "to_entity_id"):
+        entity = canon.get_entity(relation.get(key)) or {}
+        if (entity.get("room_id") or entity.get("room_scope")) not in allowed_rooms:
+            return False
+        if entity.get("memory_id") and entity.get("sensitivity_class") not in ("PUBLIC", "INTERNAL"):
+            return False
+    return all((canon.get_entity(pid) or {}).get("room_scope") in allowed_rooms
+               for pid in relation.get("provenance_refs") or ())
 
 
 def _relation_provenance_verified(canon, relation, allowed_rooms=None):
@@ -210,6 +209,7 @@ class EpistemicIndex:
         self.invalidated_by_entity = defaultdict(list)
         self.validated_by_entity = defaultdict(list)
         self.active_contradiction_relations = []
+        self.visible_relation_ids = set()
         self._build()
 
     @classmethod
@@ -224,12 +224,11 @@ class EpistemicIndex:
         for rel in relations:
             if rel.get("status") != "ACTIVE":
                 continue
-            if self._allowed_rooms is not None:
-                rooms = _relation_rooms(self._canon, rel)
-                if rooms and not rooms.issubset(self._allowed_rooms):
-                    continue
+            if self._allowed_rooms is not None and not relation_visible(self._canon, rel, self._allowed_rooms):
+                continue
             rtype = rel.get("relation_type")
             rel_id = rel.get("relation_id")
+            self.visible_relation_ids.add(rel_id)
             from_id = rel.get("from_entity_id")
             from_type = rel.get("from_entity_type")
             to_id = rel.get("to_entity_id")

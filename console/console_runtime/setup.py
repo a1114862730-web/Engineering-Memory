@@ -11,10 +11,13 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
+from ingestion.ids import ING_ID_RE
 from runtime.checkpoint import CheckpointStore
 from runtime.engine import JournalEngine
-from runtime.ids import new_event_id, ulid
+from runtime.ids import CHK_ID_RE, new_event_id, ulid
 from runtime.journal import JournalStore
+from runtime.replay_snapshot import snapshot_temporary
+from runtime.segments import journal_files
 from runtime.fts5_discovery import Fts5DiscoveryIndex
 from runtime.readmodel_v2_sharded import ReadModelBuilderV2
 from runtime.sqlite_projection import SQLiteProjection
@@ -46,6 +49,8 @@ STATE_CLASSES = (
     "CONFLICTING_CANONICAL_IDENTITY",
 )
 _MAX_SCAN_ENTRIES = 4096
+_MAX_HISTORY_SCAN_ENTRIES = 1_000_000
+_HISTORY_HASH = re.compile(r"[0-9a-f]{64}")
 _DATA_ENTRIES = frozenset({
     "canonical-main", "readmodel", "candidates", "goal-ledger", "audit",
     "relation-work", "handoff",
@@ -103,6 +108,7 @@ _PRIVATE_CREDENTIAL_DISALLOWED_RIGHTS = (
 )
 _CANONICAL_ENTRIES = frozenset({
     "events.jsonl", "journal_head.json", "checkpoints",
+    "journal-layout.json", "replay-snapshot.json",
     "checkpoint_head.json", "canonical_projection.sqlite3",
     "fts5_discovery.sqlite3", "ingestion", "evidence", "writer.lock",
 })
@@ -198,19 +204,68 @@ def _validate_roots(roots):
                 {"root": product_name, "relation": "PRODUCT_STATE_OVERLAP"})
 
 
-def _bounded_tree(root):
-    count = 0
+def _history_scan_entry(parts, directory):
+    """Recognize only the high-cardinality storage paths relative to data_root.
+
+    The budget is about names and types, not content integrity. Checkpoint,
+    journal and receipt verification remain with their respective readers.
+    """
+    if parts[:2] == ("canonical-main", "events.jsonl"):
+        return (not directory and len(parts) == 3
+                and re.fullmatch(r"[0-9]{16}\.jsonl", parts[2]) is not None)
+    if parts[:2] == ("candidates", "producer-operation-locks"):
+        return (len(parts) == (3 if directory else 4)
+                and (directory or parts[3] == "writer.lock")
+                and _HISTORY_HASH.fullmatch(parts[2]) is not None)
+    if parts[:3] == ("canonical-main", "ingestion", "evidence"):
+        return (len(parts) == (4 if directory else 5)
+                and (directory or parts[4] in ("source.bin", "meta.json"))
+                and _HISTORY_HASH.fullmatch(parts[3]) is not None)
+    if directory or not parts[-1].endswith(".json"):
+        return False
+    stem = parts[-1][:-5]
+    if parts[:-1] == ("canonical-main", "checkpoints"):
+        return (stem.startswith("checkpoint-")
+                and CHK_ID_RE.fullmatch(stem.removeprefix("checkpoint-")) is not None)
+    return (len(parts) == 5 and parts[:3] == ("canonical-main", "ingestion", "ingestion")
+            and parts[3] in ("receipts", "envelopes")
+            and ING_ID_RE.fullmatch(stem) is not None)
+
+
+def _bounded_tree(roots):
+    """Inspect every entry, including history. Never follow links or skip unreadable trees."""
+    ordinary = history = 0
+    pending = [roots.state_root]
     try:
-        for current, directories, files in os.walk(root, followlinks=False):
-            directories.sort(key=str.casefold)
-            files.sort(key=str.casefold)
-            for name in (*directories, *files):
-                count += 1
-                if count > _MAX_SCAN_ENTRIES:
-                    raise _ClassificationIssue(
-                        "UNKNOWN_CONTENT", "STATE_SCAN_BOUND_EXCEEDED",
-                        {"max_entries": _MAX_SCAN_ENTRIES})
-                yield Path(current) / name
+        while pending:
+            folder = pending.pop()
+            try:
+                parts = folder.relative_to(roots.data_root).parts
+            except ValueError:
+                parts = None
+            with os.scandir(folder) as entries:
+                for item in entries:
+                    info = item.stat(follow_symlinks=False)
+                    directory = stat.S_ISDIR(info.st_mode)
+                    if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                            or not (directory or stat.S_ISREG(info.st_mode))):
+                        raise _ClassificationIssue("UNKNOWN_CONTENT", "UNSAFE_STATE_ENTRY")
+                    # Check runtime fingerprints before assigning a scan budget.
+                    yield folder, item.name
+                    if parts is not None and _history_scan_entry((*parts, item.name), directory):
+                        history += 1
+                        if history > _MAX_HISTORY_SCAN_ENTRIES:
+                            raise _ClassificationIssue(
+                                "UNKNOWN_CONTENT", "STATE_HISTORY_SCAN_BOUND_EXCEEDED",
+                                {"max_entries": _MAX_HISTORY_SCAN_ENTRIES})
+                    else:
+                        ordinary += 1
+                        if ordinary > _MAX_SCAN_ENTRIES:
+                            raise _ClassificationIssue(
+                                "UNKNOWN_CONTENT", "STATE_SCAN_BOUND_EXCEEDED",
+                                {"max_entries": _MAX_SCAN_ENTRIES})
+                    if directory:
+                        pending.append(folder / item.name)
     except OSError as exc:
         raise _ClassificationIssue(
             "UNKNOWN_CONTENT", "STATE_ROOT_UNREADABLE",
@@ -220,11 +275,12 @@ def _bounded_tree(root):
 def _runtime_material_in_state(roots):
     if not roots.state_root.is_dir():
         return None
-    for path in _bounded_tree(roots.state_root):
-        relative = path.relative_to(roots.state_root).as_posix()
-        if (path.name.casefold() in _RUNTIME_FINGERPRINTS
-                or relative.casefold() == "console/emh.py"):
-            return relative
+    for folder, name in _bounded_tree(roots):
+        folded = name.casefold()
+        if (folded in _RUNTIME_FINGERPRINTS
+                or (folded == "emh.py" and folder.parent == roots.state_root
+                    and folder.name.casefold() == "console")):
+            return (folder / name).relative_to(roots.state_root).as_posix()
     return None
 
 
@@ -361,7 +417,7 @@ def _validate_registries(config_root):
     return True
 
 
-def _canonical_complete(canonical_root):
+def _canonical_complete(canonical_root, *, history=None):
     root = Path(canonical_root)
     if not root.exists():
         return False
@@ -370,7 +426,7 @@ def _canonical_complete(canonical_root):
             "UNKNOWN_CONTENT", "CANONICAL_ROOT_NOT_DIRECTORY")
     try:
         unknown = sorted(path.name for path in root.iterdir()
-                         if path.name not in _CANONICAL_ENTRIES)
+                         if path.name not in _CANONICAL_ENTRIES and not snapshot_temporary(path))
     except OSError as exc:
         raise _ClassificationIssue(
             "UNKNOWN_CONTENT", "CANONICAL_ROOT_UNREADABLE",
@@ -380,10 +436,16 @@ def _canonical_complete(canonical_root):
             "UNKNOWN_CONTENT", "UNKNOWN_CANONICAL_CONTENT",
             {"entries": unknown[:32]})
     try:
-        checkpoint = CheckpointStore(str(root)).load(read_only=True)
-        committed = None if checkpoint is None else checkpoint.get("event_count")
-        events, _head, _stats = JournalStore(str(root)).load(
-            committed_event_count=committed, read_only=True)
+        if history is None:
+            checkpoint = CheckpointStore(str(root)).load(read_only=True)
+            committed = None if checkpoint is None else checkpoint.get("event_count")
+            events, _head, _stats = JournalStore(str(root)).load(
+                committed_event_count=committed, read_only=True)
+        else:
+            # Backup also needs full replay and the corresponding verified
+            # checkpoints. Use this same read for the layout consistency check.
+            history.update(_replay_identity(root, include_index=True))
+            checkpoint, events = history["checkpoint"], history["events"]
     except Exception as exc:
         raise _ClassificationIssue(
             "CONFLICTING_CANONICAL_IDENTITY", "CANONICAL_AUTHORITY_INVALID",
@@ -775,6 +837,10 @@ def _validate_lifecycle_content(roots, *, console_lifecycle_context=None):
 
 def classify_setup_state(roots, *, console_lifecycle_context=None):
     """Classify one explicit Setup layout without creating or repairing it."""
+    return _classify_setup_state(roots, console_lifecycle_context=console_lifecycle_context)
+
+
+def _classify_setup_state(roots, *, console_lifecycle_context=None, history=None):
     if not isinstance(roots, ResolvedEmhRoots):
         raise TypeError("roots must be ResolvedEmhRoots")
     try:
@@ -840,7 +906,7 @@ def classify_setup_state(roots, *, console_lifecycle_context=None):
         _validate_lifecycle_content(
             roots, console_lifecycle_context=verified_console)
         registries_complete = _validate_registries(roots.config_root)
-        canonical_complete = _canonical_complete(roots.canonical_root)
+        canonical_complete = _canonical_complete(roots.canonical_root, history=history)
         if canonical_complete and registries_complete:
             return _decision(
                 roots, "RECOGNIZED_COMPLETE_EMH",
@@ -860,15 +926,28 @@ def observe_setup_write_state(roots, *, project_id, require_genesis=False,
     Installation holds Candidate + Canonical writer locks when minting authority.
     Ordinary admission rechecks a stable read; it never repairs partial stores.
     """
+    return _observe_setup_write_state(roots, project_id=project_id, require_genesis=require_genesis,
+                                      console_lifecycle_context=console_lifecycle_context)
+
+
+def _observe_setup_write_state(roots, *, project_id, require_genesis=False,
+                               console_lifecycle_context=None, history=None):
     from .candidate_store import CandidateStore
-    state = classify_setup_state(
-        roots, console_lifecycle_context=console_lifecycle_context)
+    # Bracket the complete backup observation, including the single journal
+    # scan, with the head check. Keep raw history out of every public report.
+    head_path = roots.canonical_root / "journal_head.json"
+    head = head_path.read_bytes() if history is not None else None
+    state = _classify_setup_state(
+        roots, console_lifecycle_context=console_lifecycle_context, history=history)
     if state["state_class"] != "RECOGNIZED_COMPLETE_EMH":
-        raise StateGenesisError("SETUP_WRITE_STATE_NOT_COMPLETE", "state is not complete")
-    head = (roots.canonical_root / "journal_head.json").read_bytes()
-    if (roots.canonical_root / "events.jsonl").stat().st_size != json.loads(head).get("byte_offset"):
+        raise StateGenesisError("SETUP_WRITE_STATE_NOT_COMPLETE", "state is not complete",
+                                evidence={"reason_codes": state["reason_codes"]})
+    if head is None:
+        head = head_path.read_bytes()
+    journal_size = sum(path.stat().st_size for path in journal_files(roots.canonical_root))
+    if journal_size != json.loads(head).get("byte_offset"):
         raise StateGenesisError("SETUP_WRITE_JOURNAL_TAIL", "uncommitted journal bytes are preserved")
-    identity = _load_canonical_identity(roots)
+    identity = history if history is not None else _load_canonical_identity(roots)
     events = identity["events"]
     active = [r for r in identity["rooms"] if r.get("project_id") == project_id
               and r.get("status") == "ACTIVE" and r.get("default_detail_search") is True]
@@ -899,8 +978,10 @@ def observe_setup_write_state(roots, *, project_id, require_genesis=False,
                     and e.get("payload", {}).get("entity_type") == "MEMORY"}
         if not memories.issubset(prepared):
             raise StateGenesisError("SETUP_WRITE_CANDIDATE_HISTORY_GAP", "memory lacks candidate binding")
-    if head != (roots.canonical_root / "journal_head.json").read_bytes():
+    if head != head_path.read_bytes():
         raise StateGenesisError("SETUP_WRITE_STATE_CHANGED", "canonical changed during observation")
+    if history is not None:
+        history["candidates"] = snapshot[0]
     return {"project_id": project_id, "room_id": active[0]["room_id"],
             "canonical_revision": identity["revision"],
             "event_count": len(events), "candidate_present": exists,
@@ -937,10 +1018,14 @@ def _project_room(project_id, room_id):
 
 
 def _load_canonical_identity(roots):
-    engine = JournalEngine(str(roots.canonical_root))
+    return _replay_identity(roots.canonical_root)
+
+
+def _replay_identity(canonical_root, *, include_index=False):
+    engine = JournalEngine(str(canonical_root))
     try:
         engine.open(read_only=True)
-        events = list(engine.journal.events)
+        events = engine.journal.events
         rooms = []
         for event in events:
             payload = event.get("payload") or {}
@@ -948,12 +1033,15 @@ def _load_canonical_identity(roots):
             if (event.get("event_type") == "ENTITY_CREATED"
                     and payload.get("entity_type") == "ROOM"):
                 rooms.append(entity)
-        return {
+        identity = {
             "events": events,
             "rooms": rooms,
             "revision": engine.canonical_revision(),
             "checkpoint": engine.checkpoints.latest,
         }
+        if include_index:
+            identity.update(checkpoints=engine.checkpoints, partial_tail=engine.partial_tail_detected)
+        return identity
     finally:
         engine.close()
 

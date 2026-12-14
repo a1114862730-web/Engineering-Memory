@@ -14,6 +14,7 @@ from ingestion.envelope import build_envelope
 from ingestion.pipeline import IngestionPipeline, PipelineError
 from ingestion.receipt import load_receipt
 from runtime import atomic_files, checkpoint as checkpoint_module
+from runtime import journal as journal_module
 from runtime.checkpoint import CorruptionError
 from runtime.engine import EngineError, JournalEngine, StateMismatchError
 from runtime.journal import JournalStore
@@ -51,6 +52,186 @@ class PublicStorageTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+
+    def test_stream_decoder_preserves_legacy_lines_and_offsets(self):
+        normal = '{"text":"记忆"}\n'.encode("utf-8")
+        with patch.object(journal_module.json, "loads", side_effect=AssertionError("generic parser")):
+            self.assertEqual(JournalStore._scan_bytes(normal), ([{"text": "记忆"}], len(normal), None))
+        # Bytes accepted by the existing byte decoder include a leading BOM,
+        # unusual outer whitespace and an unterminated final object.
+        lines = [normal, b'\xef\xbb\xbf{"bom":true}\n', b' \t\r\n',
+                 b'{"v":1}\v\f\n', b'{"v":2}\r\n', b'{"v":3}']
+        raw = b"".join(lines)
+        expected = [json.loads(line.strip()) for line in lines if line.strip()]
+        self.assertEqual(JournalStore._scan_bytes(raw, 17), (expected, 17 + len(raw), None))
+        tail = b'{"incomplete":}\n'
+        end = 17 + len(raw) + 1
+        self.assertEqual(JournalStore._scan_bytes(raw + b"\n" + tail + normal, 17),
+                         (expected, end, (end, tail)))
+
+    def test_scan_reuses_field_names_without_sharing_mutable_values(self):
+        line = '{"record":{"原文😀":[1],"record":null,"record":2}}\n'.encode()
+        rows, end, partial = JournalStore._scan_bytes(line * 2)
+        self.assertEqual((rows, end, partial), ([json.loads(line)] * 2, 2 * len(line), None))
+        self.assertIs(next(iter(rows[0])), next(iter(rows[1])))
+        self.assertIs(next(iter(rows[0]["record"])), next(iter(rows[1]["record"])))
+        rows[0]["record"]["原文😀"].append(3)
+        self.assertEqual(rows[1], json.loads(line))
+
+    def test_scan_key_pool_is_bounded_and_local(self):
+        keys = ["long_" * 256] + ["extension_%04d" % i for i in range(300)]
+        block = b"".join(('{"%s":true}\n' % k).encode() for k in keys)
+        rows, end, partial = JournalStore._scan_bytes(block * 2)
+        names = [next(iter(row)) for row in rows]
+        self.assertEqual((names, end, partial), (keys * 2, 2 * len(block), None))
+        shared = sum(a is b for a, b in zip(names, names[len(keys):]))
+        self.assertGreater(shared, 0)
+        self.assertLessEqual(shared, 256)
+        self.assertIsNot(names[0], names[len(keys)])
+        again, _, _ = JournalStore._scan_bytes(block)
+        self.assertIsNot(names[1], next(iter(again[1])))
+
+    def test_duplicate_sequence_and_gap_after_verified_prefix(self):
+        head = self.root / "journal_head.json"
+        with closing(JournalEngine(self.root)) as writer:
+            writer.open()
+            first, second = [append_room(writer, n) for n in (1, 2)]
+            prefix_head = head.read_bytes()
+            third = append_room(writer, 3)
+        path = self.root / "events.jsonl"
+        prefix = b"".join(path.read_bytes().splitlines(keepends=True)[:2])
+        path.write_bytes(prefix)
+        with self.assertRaises(journal_module.CorruptionError):
+            JournalStore(self.root).load(read_only=True)
+        self.assertEqual(path.read_bytes(), prefix)
+        head.write_bytes(prefix_head)
+        with patch.object(journal_module, "_JOURNAL_PREFIX_CACHE_MIN_BYTES", 1):
+            self.assertEqual(JournalStore(self.root).load(read_only=True)[0], [first, second])
+            for number, error in ((1, journal_module.RejectedError), (2, journal_module.RejectedError),
+                                  (4, journal_module.CorruptionError)):
+                event = dict(third, sequence_number=number)
+                del event["event_digest"]
+                event["event_digest"] = journal_module.jcs_sha256_hex(event)
+                with self.subTest(sequence=number):
+                    with self.assertRaises(error):
+                        JournalStore.validate_chain([first, second, event])
+                    raw = prefix + json.dumps(event).encode() + b"\n"
+                    path.write_bytes(raw)
+                    with self.assertRaises(error):
+                        JournalStore(self.root).load(read_only=True)
+                    self.assertEqual(path.read_bytes(), raw)
+            self.assertNotIn("seen_seqs", journal_module._JOURNAL_PREFIX_CACHE[os.path.abspath(path)])
+
+    def test_streamed_segment_crosses_cache_limit_and_verifies_all_records(self):
+        path = self.root / "events.jsonl"
+        key = os.path.abspath(path)
+        with closing(JournalEngine(self.root)) as writer:
+            writer.open()
+            first = append_room(writer)
+            bound = path.stat().st_size
+            with patch.object(journal_module, "_JOURNAL_PREFIX_CACHE_MIN_BYTES", 1), \
+                    patch.object(journal_module, "_JOURNAL_PREFIX_CACHE_MAX_BYTES", bound):
+                self.assertEqual(JournalStore(self.root).load(read_only=True)[0], [first])
+                cached = journal_module._JOURNAL_PREFIX_CACHE[key]
+                second = append_room(writer, 2)
+                checkpoint = writer.create_checkpoint()
+                with patch.object(JournalStore, "_scan_bytes", side_effect=AssertionError("whole file")), \
+                        patch.object(journal_module, "_copy_decoded_json", side_effect=AssertionError("copy")):
+                    with closing(JournalEngine(self.root)) as reader:
+                        reader.open(read_only=True)
+                        self.assertEqual(reader.journal.events, [first, second])
+                        self.assertEqual(reader.state.aggregate_digest(), checkpoint["state_digest"])
+                self.assertNotIn(key, journal_module._JOURNAL_PREFIX_CACHE)
+                # A slow cache publisher that saw the old length cannot repopulate it.
+                journal_module._publish_verified_prefix(key, None, cached)
+                self.assertNotIn(key, journal_module._JOURNAL_PREFIX_CACHE)
+        raw = path.read_bytes()
+        damaged = raw.replace(b"Storage test", b"storage test", 1)
+        self.assertNotEqual(raw, damaged)
+        path.write_bytes(damaged)
+        with patch.object(journal_module, "_JOURNAL_PREFIX_CACHE_MAX_BYTES", 1), \
+                self.assertRaises(journal_module.CorruptionError):
+            JournalStore(self.root).load(read_only=True)
+
+    def test_streamed_segment_preserves_offsets_and_tail_policy(self):
+        path = self.root / "events.jsonl"
+        with closing(JournalEngine(self.root)) as writer:
+            writer.open()
+            first = append_room(writer)
+            second = append_room(writer, 2)
+        (self.root / "journal_head.json").unlink()
+        one, two = path.read_bytes().splitlines()
+        complete = b" \n" + one + b"\r\n\t \r\n" + two
+        tail = complete + b"\n \n"
+        with patch.object(journal_module, "_JOURNAL_PREFIX_CACHE_MAX_BYTES", 1):
+            for raw in (complete, tail, tail + b'{"missing":'):
+                with self.subTest(last_bytes=raw[-8:]):
+                    path.write_bytes(raw)
+                    streamed = JournalStore(self.root).load(2, read_only=True)
+                    with patch.object(journal_module, "_JOURNAL_PREFIX_CACHE_MAX_BYTES", len(raw)):
+                        self.assertEqual(streamed, JournalStore(self.root).load(2, read_only=True))
+                    self.assertEqual(streamed[0], [first, second])
+                    self.assertEqual(streamed[1]["byte_offset"], min(len(raw), len(tail)))
+                    self.assertEqual(bool(streamed[2].get("partial_detected")), len(raw) > len(tail))
+                    self.assertEqual(path.read_bytes(), raw)
+            with self.assertRaises(journal_module.CorruptionError):
+                JournalStore(self.root).load(3)
+            self.assertEqual(path.read_bytes(), tail + b'{"missing":')
+            self.assertFalse((self.root / "journal_head.json").exists())
+            self.assertTrue(JournalStore(self.root).load(2)[2]["partial_recovered"])
+            self.assertEqual(path.read_bytes(), tail)
+
+    def test_append_after_complete_unterminated_event_survives_reopen(self):
+        for limit in (1, 65536):
+            for checkpoint in (False, True):
+                root = self.root / f"append-{limit}-{checkpoint}"
+                with self.subTest(limit=limit, checkpoint=checkpoint), \
+                        patch.object(journal_module, "_JOURNAL_PREFIX_CACHE_MAX_BYTES", limit):
+                    with closing(JournalEngine(root)) as writer:
+                        writer.open()
+                        first = append_room(writer)
+                        if checkpoint:
+                            writer.create_checkpoint()
+                    path = root / "events.jsonl"
+                    original = path.read_bytes()
+                    self.assertTrue(original.endswith(b"\n"))
+                    path.write_bytes(original[:-1])
+                    with closing(JournalEngine(root)) as writer:
+                        writer.open()
+                        self.assertEqual(path.read_bytes(), original[:-1])
+                        second = append_room(writer, 2)
+                        if checkpoint:
+                            writer.create_checkpoint()
+                    with closing(JournalEngine(root)) as reader:
+                        reader.open()
+                        self.assertEqual(reader.journal.events, [first, second])
+                        self.assertEqual(reader.head["byte_offset"], path.stat().st_size)
+                    self.assertTrue(path.read_bytes().startswith(original))
+
+    def test_segment_read_uses_open_handle_size_and_rejects_early_eof(self):
+        from types import SimpleNamespace
+        path = self.root / "events.jsonl"
+        with closing(JournalEngine(self.root)) as writer:
+            writer.open()
+            first = append_room(writer)
+            size = path.stat().st_size
+            append_room(writer, 2)
+        raw = path.read_bytes()
+        (self.root / "journal_head.json").unlink()
+        for limit in (1, 2 * len(raw)):
+            with self.subTest(limit=limit), \
+                    patch.object(journal_module, "_JOURNAL_PREFIX_CACHE_MAX_BYTES", limit):
+                with patch.object(journal_module.os, "fstat", return_value=SimpleNamespace(st_size=size)):
+                    self.assertEqual(JournalStore(self.root).load(read_only=True)[0], [first])
+                for truncated in (raw, raw[:-8], raw + b'{"missing":' + b"\n"):
+                    path.write_bytes(truncated)
+                    with patch.object(journal_module.os, "fstat",
+                                      return_value=SimpleNamespace(st_size=len(truncated) + 1)):
+                        with self.assertRaises(journal_module.CorruptionError):
+                            JournalStore(self.root).load()
+                    self.assertEqual(path.read_bytes(), truncated)
+                    self.assertFalse((self.root / "journal_head.json").exists())
+                path.write_bytes(raw)
 
     def test_writer_only_removes_its_checkpoint_temporaries(self):
         with closing(JournalEngine(self.root)) as writer:
@@ -258,6 +439,8 @@ class PublicStorageTests(unittest.TestCase):
         self.assertEqual(resumed["journal_effects"]["events_appended"], 1)
         final_ids = IngestionPipeline(self.root).registry.get(envelope["ingestion_id"])["committed_event_ids"]
         self.assertEqual(final_ids, [first, *resumed["journal_effects"]["new_event_ids"]])
+        self.assertEqual(load_receipt(self.root, envelope["ingestion_id"])["journal"]["event_ids"],
+                         final_ids)
 
     def test_final_durable_event_on_head_failure_resumes_without_new_events(self):
         pipeline, envelope = self.ingestion_fixture()
@@ -277,6 +460,64 @@ class PublicStorageTests(unittest.TestCase):
         self.assertEqual(resumed["status"], "COMMITTED_CHECKPOINTED")
         self.assertEqual(resumed["journal_effects"]["events_appended"], 0)
         self.assertEqual((self.root / "events.jsonl").read_bytes(), original)
+        self.assertEqual(load_receipt(self.root, envelope["ingestion_id"])["journal"]["event_ids"],
+                         report["journal_effects"]["new_event_ids"])
+
+    def test_retry_and_replay_keep_original_commit_evidence(self):
+        pipe, env = self.ingestion_fixture()
+        key = env["ingestion_id"]
+        self.assertEqual(pipe.approve(env, claim_text="storage test")["status"], "COMMITTED_CHECKPOINTED")
+        original = load_receipt(self.root, key)
+        events = (self.root / "events.jsonl").read_bytes()
+        seq = original["audit"]["attempt_seq"]
+        for replay in (lambda: pipe.retry(key), lambda: pipe.approve(env, claim_text="storage test")):
+            self.assertEqual(replay()["status"], "IDEMPOTENT_REPLAY")
+            seq += 1
+            receipt = load_receipt(self.root, key)
+            self.assertEqual(receipt["status"], "COMMITTED_CHECKPOINTED")
+            for field in ("checkpoint", "journal", "envelope", "evidence", "approval"):
+                self.assertEqual(receipt[field], original[field])
+            self.assertEqual(receipt["audit"]["attempt_status"], "IDEMPOTENT_REPLAY")
+            self.assertEqual(receipt["audit"]["attempt_seq"], seq)
+            self.assertEqual((self.root / "events.jsonl").read_bytes(), events)
+        self.assertEqual(receipt["audit"]["attempt_history"][-1]["status"], "IDEMPOTENT_REPLAY")
+
+    def test_segmented_retry_after_automatic_proof_preserves_business_ids(self):
+        from runtime.replay_snapshot import write_snapshot
+        from runtime.segments import create_layout, journal_files
+
+        pipeline, envelope = self.ingestion_fixture()
+        raw = (self.root / "events.jsonl").rename(self.root / "legacy")
+        create_layout(self.root, raw, 4096)
+        with closing(JournalEngine(self.root)) as writer:
+            writer.open()
+            writer.publish_state_commitment()
+            writer.create_checkpoint()
+        with closing(JournalEngine(self.root)) as reader:
+            reader.open(read_only=True)
+            write_snapshot(reader)
+        with patch("runtime.engine.SNAPSHOT_INTERVAL", 2), patch.object(
+                checkpoint_module.CheckpointStore, "create", side_effect=OSError("checkpoint failed")):
+            report = pipeline.approve(envelope, claim_text="segmented storage")
+        self.assertEqual(report["status"], "COMMITTED_UNCHECKPOINTED")
+        events = JournalStore(self.root).load(read_only=True)[0]
+        self.assertEqual(events[-1]["event_type"], "STATE_COMMITMENT")
+        ids = [event["event_id"] for event in events[2:-1]]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids, report["journal_effects"]["new_event_ids"])
+        before = [p.read_bytes() for p in journal_files(self.root)]
+        retry = IngestionPipeline(self.root)
+        resumed = retry.retry(envelope["ingestion_id"])
+        self.assertEqual(resumed["status"], "COMMITTED_CHECKPOINTED")
+        self.assertEqual(resumed["journal_effects"]["events_appended"], 0)
+        self.assertEqual([p.read_bytes() for p in journal_files(self.root)], before)
+        receipt = load_receipt(self.root, envelope["ingestion_id"])
+        self.assertEqual(receipt["journal"]["event_ids"], ids)
+        self.assertEqual(retry.registry.get(envelope["ingestion_id"])["committed_event_ids"], ids)
+        with closing(JournalEngine(self.root)) as reader:
+            reader.open(read_only=True)
+            self.assertEqual(reader.checkpoints.latest["event_schema_version"], "0.2")
+            self.assertEqual(reader.canonical_revision(), resumed["checkpoint"]["canonical_revision"])
 
     def test_failure_before_segment_write_remains_not_committed(self):
         pipeline, envelope = self.ingestion_fixture()

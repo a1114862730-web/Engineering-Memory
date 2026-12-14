@@ -1,6 +1,7 @@
 """Exercise public query options against a disposable journal and its real projection."""
 from contextlib import closing, redirect_stdout
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -21,7 +22,48 @@ from console_runtime.paths import ResolvedEmhRoots
 from ingestion.projection_restore import measure_restore, restore_enabled
 from runtime.engine import JournalEngine
 from runtime.journal import JournalError
+from runtime.schema_gate import ENTITY_SCHEMA_FILES, SchemaGate, _bind_leaf_properties
 from runtime.sqlite_projection import DEFAULT_DB_FILENAME
+
+
+class PublicSchemaReplay(unittest.TestCase):
+    def test_prebound_fields_agree_with_original_draft_validators(self):
+        from jsonschema import Draft202012Validator
+
+        gate = SchemaGate()
+        count = 0
+        for kind, filename in ENTITY_SCHEMA_FILES.items():
+            doc = json.loads((gate.schema_dir / filename).read_bytes())
+            actual = gate._validators[kind].schema
+            self.assertEqual(doc.keys(), actual.keys())
+            for key in doc.keys() - {"properties"}:
+                self.assertEqual(doc[key], actual[key])
+            self.assertEqual(doc["properties"].keys(), actual["properties"].keys())
+            for field, before in doc["properties"].items():
+                after = actual["properties"][field]
+                if before == after:
+                    continue
+                count += 1
+                self.assertIn("$ref", before)
+                validators = [Draft202012Validator(
+                    {"$id": doc["$id"], "properties": {field: rule}}, registry=gate._registry)
+                    for rule in (before, after)]
+                for value in (None, True, 0, [], {}, "", "x", "ROOM-" + "0" * 26,
+                              "2026-01-01T00:00:00Z", "测试", *after.get("enum", [])):
+                    with self.subTest(kind=kind, field=field, value=value):
+                        outcomes = [[(tuple(e.path), e.message) for e in v.iter_errors({field: value})]
+                                    for v in validators]
+                        self.assertEqual(*outcomes)
+        self.assertGreater(count, 0)
+
+    def test_refs_with_sibling_constraints_and_nested_scope_keep_the_resolver(self):
+        gate = SchemaGate()
+        doc = {"$id": "sample.schema.json", "properties": {
+            "short": {"$ref": "common.schema.json#/$defs/nonEmptyString", "maxLength": 3},
+            "date": {"$ref": "common.schema.json#/$defs/nullableTimeValue"},
+            "digest": {"$ref": "common.schema.json#/$defs/entityDigest"},
+        }}
+        self.assertEqual(_bind_leaf_properties(doc, gate._registry), doc)
 
 
 class PublicRestore(unittest.TestCase):

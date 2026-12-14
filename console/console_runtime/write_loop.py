@@ -230,6 +230,9 @@ class _ControlledGlobalIngestionPipeline(
         super().__init__(*args, **kwargs)
         self._resolved_binding = resolved_binding
 
+    def _admission_state(self, engine):
+        return _ControlledGlobalAdmissionState(engine.state, self._resolved_binding)
+
     def _readonly_engine(self):
         engine = super()._readonly_engine()
         return _ControlledGlobalAdmissionEngine(

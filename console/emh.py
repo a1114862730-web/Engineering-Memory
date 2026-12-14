@@ -440,6 +440,21 @@ def cmd_mcp_serve(args):
     """Run the loopback MCP Gateway directly against an explicit local workspace."""
     from console_runtime import mcp_server
 
+    if getattr(args, "workspace", None) is not None:
+        if any((args.install_root, args.resource_root, args.data_root, args.config_root,
+                args.run_root, args.locator_path, args.stop_file)):
+            print(json.dumps({"status": "BLOCKED", "reason_code": "WORKSPACE_ROOT_CONFLICT"}))
+            return 2
+        workspace = Path(args.workspace).absolute()
+        if (not all((workspace / name).is_dir() for name in
+                    ("install", "resource", "state/config", "state/data/canonical-main"))
+                or not (workspace / "state/config/project-registry.json").is_file()):
+            print(json.dumps({"status": "BLOCKED", "reason_code": "WORKSPACE_NOT_INITIALIZED",
+                              "next_step": "Check the workspace path and run emh setup status."}))
+            return 2
+        args.state_root = workspace / "state"
+        args.install_root = workspace / "install"
+        args.resource_root = workspace / "resource"
     state_root = Path(args.state_root).resolve(strict=False)
     install_root = Path(args.install_root).resolve(strict=False) if args.install_root else (state_root / "install")
     resource_root = Path(args.resource_root).resolve(strict=False) if args.resource_root else (state_root / "resource")
@@ -578,6 +593,11 @@ def cmd_context(args):
 
 def cmd_discover(args):
     """Read the selected locator without contacting or starting the gateway."""
+    if args.format == "vscode":
+        from console_runtime.standalone_connection import vscode_config
+        result = vscode_config(args.state_root)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if "servers" in result else 2
     from console_runtime.mcp_server import read_discovery_locator
     locator = args.locator_path
     if args.state_root is not None:
@@ -1074,6 +1094,14 @@ def cmd_material_batch(args):
 
 
 def cmd_doctor(args):
+    if args.live or args.state_root is not None or args.project_id is not None or args.credential_stdin:
+        from console_runtime.standalone_connection import live_report
+        if not args.live or args.state_root is None or args.control_root is not None or args.skip_canonical:
+            report = {"status": "BLOCKED", "reason_code": "STANDALONE_DOCTOR_ARGUMENTS_INVALID"}
+        else:
+            report = live_report(args.state_root, args.project_id, lambda: _setup_credential(args))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["status"] == "OK" else 2
     from console_runtime.installation import InstallationError, doctor_report
     try:
         report = doctor_report(
@@ -1140,6 +1168,8 @@ def cmd_submit_receipt(args):
 def build_parser():
     parser = argparse.ArgumentParser(prog="emh", description="EMH CLI")
     sub = parser.add_subparsers(dest="command", required=True)
+    from console_runtime.workspace_backup import register as register_backup
+    register_backup(sub)
     sub.add_parser("installation", help="受信制品选择、恢复与当前用户安装控制（无需 resident）")
 
     sub.add_parser("status", help="系统健康").set_defaults(fn=cmd_status)
@@ -1215,12 +1245,18 @@ def build_parser():
                           help="Read this standalone workspace's default run/discovery.json")
     location.add_argument("--locator-path", type=Path,
                           help="Read the exact locator configured for mcp-serve")
-    p.add_argument("--json", action="store_true",
-                   help="输出机器可读 discovery contract")
+    output = p.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true",
+                        help="输出机器可读 discovery contract")
+    output.add_argument("--format", choices=("json", "vscode"), default="json",
+                        help="Use vscode with --state-root for a token-free mcp.json template")
     p.set_defaults(fn=cmd_discover)
     p = sub.add_parser(
         "mcp-serve", help="针对显式本机工作区启动回环 MCP Gateway（支持优雅 stop-file 停服）")
-    p.add_argument("--state-root", required=True)
+    location = p.add_mutually_exclusive_group(required=True)
+    location.add_argument("--state-root")
+    location.add_argument("--workspace", type=Path,
+                          help="Reuse an initialized workspace containing state, install and resource")
     p.add_argument("--install-root", default=None)
     p.add_argument("--resource-root", default=None)
     p.add_argument("--data-root", default=None)
@@ -1496,6 +1532,12 @@ def build_parser():
         help="只读统一运维诊断：汇聚控制态、载体收敛、自动重启策略、Canonical 状态与下一步建议")
     p.add_argument("--control-root", default=None, help="控制目录路径（默认读取 EMH_CONTROL_ROOT 或默认控制目录）")
     p.add_argument("--skip-canonical", action="store_true", help="跳过 Canonical 只读校验（更快）")
+    p.add_argument("--state-root", type=Path, help="Standalone workspace for --live")
+    p.add_argument("--live", action="store_true",
+                   help="Check the local MCP identity, project and advisory write contract without writing")
+    p.add_argument("--project-id", help="Expected project for --live (optional with one binding)")
+    p.add_argument("--credential-stdin", action="store_true",
+                   help="Read the --live credential from stdin instead of a hidden prompt")
     p.set_defaults(fn=cmd_doctor)
     p = sub.add_parser(
         "epistemic",
@@ -1535,6 +1577,9 @@ def main(argv=None):
         return installation_main(values[1:])
     parser = build_parser()
     args = parser.parse_args(values)
+    if args.command == "backup":
+        from console_runtime.workspace_backup import main as run_backup
+        return run_backup(args)
     previous = _SELECTED_ROOT_ROUTES
     previous_gateway = _CLI_BUSINESS_GATEWAY.set(None)
     route_environment = {key: os.environ.get(key) for key in (

@@ -1,18 +1,21 @@
-"""Opt-in, request-local verified restore over the existing JournalEngine.
+"""Verified restoration over the existing JournalEngine.
 
 No new writer, database or authority. The trial adds a versioned Journal proof;
-default callers retain full replay. CLI Bootstrap and configured MCP requests
-opt in through the existing restore_mode context.
+single-file callers retain opt-in projection restore. Segmented opens prefer
+a proven replay snapshot, with full replay as their only fallback.
 The original engine still owns append, checkpoint, writer lock and close.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+import os
 from pathlib import Path
 import sqlite3
 import time
 
 from runtime.engine import CheckpointMismatchError, EngineError, StateMismatchError
 from runtime.jcs import canonical_json
+from runtime.replay_snapshot import SnapshotRejected, prepare_while_scanning, restore_snapshot
+from runtime.segments import LAYOUT_FILENAME
 from runtime.sqlite_projection import (SQLiteProjection, ProjectionError,
                                        DEFAULT_DB_FILENAME, _open_read_only_snapshot,
                                        _pre_snapshot_marker, _copy_decoded_json)
@@ -56,6 +59,22 @@ class RestoreRejected(Exception):
 
 class RestoreUnsafe(EngineError):
     """Observed authority/generation boundary requires fail closed."""
+
+
+def _restore_file(engine, events, pending=None):
+    try:
+        state, cp = restore_snapshot(engine, events, _covers_checkpoint, pending=pending)
+    except SnapshotRejected as exc:
+        raise RestoreRejected(str(exc)) from exc
+    rooms = state.room_entities()
+    sequence = cp["last_event_sequence"]
+    return state, sequence, {"checkpoint_id": cp["checkpoint_id"],
+        "source_checkpoint_digest": cp["checkpoint_digest"],
+        "source_canonical_revision": "journal:" + cp["checkpoint_digest"],
+        "journal_sequence": sequence, "state_digest": cp["state_digest"],
+        "project_ids": sorted({room["project_id"] for room in rooms.values()
+                               if room.get("project_id")}),
+        "room_ids": sorted(rooms), "schema_version": "0.1"}
 
 
 def _restore(engine, events):
@@ -180,6 +199,11 @@ def open_canonical(engine, read_only=False, *, enabled=None):
     stable corruption and abandoned uncheckpointed writes still fail closed.
     No lock acquisition, recovery write, or receipt resubmission occurs here.
     """
+    with engine._opening():
+        return _open_with_refresh(engine, read_only, enabled)
+
+
+def _open_with_refresh(engine, read_only, enabled):
     deadline = None
     witness = None
     while True:
@@ -206,6 +230,8 @@ def open_canonical(engine, read_only=False, *, enabled=None):
                     if time.monotonic() >= deadline:
                         raise
                     witness = (fresh, len(events), events[-1]["event_digest"])
+                    del events
+                    engine._discard_scan()
                     break
                 latest = fresh
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
@@ -213,9 +239,6 @@ def open_canonical(engine, read_only=False, *, enabled=None):
                 raise
         else:
             if witness and not _preserves_read(engine, witness):
-                engine.close()
-                engine._opened = False
-                engine._state = None
                 raise StateMismatchError("CHECKPOINT_READ_CONTINUITY_LOST")
             return stats
 
@@ -225,6 +248,44 @@ def _preserves_read(engine, witness):
     events = engine.journal.events
     return (_covers_checkpoint(engine.checkpoints, engine.checkpoints.latest, checkpoint)
             and len(events) >= count and events[count - 1]["event_digest"] == digest)
+
+
+def _check_writer_history(engine, events, latest):
+    # A proof-only tail can have the same state digest as the last checkpoint.
+    # Never adopt such an unconfirmed append as part of the next submission.
+    if latest is None or latest["last_event_sequence"] != len(events):
+        raise CheckpointMismatchError("SEGMENTED_WRITER_REQUIRES_ALIGNED_CHECKPOINT")
+    limit = len(events)
+    cp = latest
+    while cp:
+        seq = cp["last_event_sequence"]
+        if (seq > limit or seq != cp["event_count"]
+                or (seq and (cp["last_event_id"] != events[seq - 1]["event_id"]
+                             or cp["last_event_digest"] != events[seq - 1]["event_digest"]))):
+            raise CheckpointMismatchError("CHECKPOINT_JOURNAL_MISMATCH")
+        if seq and events[seq - 1]["event_type"] == COMMITMENT_EVENT:
+            proof = events[seq - 1]
+            verify_prefix(proof, events)
+            if cp["state_digest"] != proof["payload"]["state_digest"]:
+                raise CheckpointMismatchError("CHECKPOINT_STATE_NOT_JOURNAL_BOUND")
+        limit = seq
+        cp = engine.checkpoints.get_by_digest(cp.get("previous_checkpoint_digest"))
+
+
+def _replay_verified(engine, events, latest, metrics):
+    # A cache miss does not invalidate the already verified journal scan.
+    # Writers keep the original lock. Readers replay the same observed tip.
+    started = time.perf_counter()
+    try:
+        state = engine._replay_state(events, latest)
+    finally:
+        metrics["full_replay_ms"] = (time.perf_counter() - started) * 1000
+    metrics["replay_executed"] = len(events)
+    engine._state = state
+    engine.partial_tail_detected = False
+    engine._opened = True
+    engine._open_stats = {"events": len(events), "checkpointed_events": latest["event_count"] if latest else 0}
+    return engine._open_stats
 
 
 def _open_canonical_once(engine, read_only=False, *, enabled=None):
@@ -243,16 +304,31 @@ parallel Canonical state service. Full replay remains the fallback authority.
                "tail_events": 0, "restored_entities": 0, "fallback_reason": None,
                "checkpoint_id": None, "canonical_revision": None,
                "read_only": read_only, "replay_counter_unit": "EVENTS"}
-    active = _ENABLED.get() if enabled is None else enabled
+    segmented = os.path.lexists(Path(engine.data_dir) / LAYOUT_FILENAME)
+    segmented_writer = segmented and not read_only
+    if segmented:
+        # A failed reopen must not expose state from a previous generation.
+        engine._opened = False
+        engine._state = None
+        engine._open_stats = {}
+        active = enabled is not False
+        if active:
+            metrics["restore_source"] = "REPLAY_SNAPSHOT"
+    else:
+        active = _ENABLED.get() if enabled is None else enabled
     # Enabling a generation must never be the format-activation operation.
     # A writer may keep an already-v0.2 store current, but the first commitment
     # is reserved for the explicit rollout operation.
     engine._state_commitment_on_checkpoint = False
+    engine._maintain_snapshot = False
+    engine._snapshot_sequence = None
+    engine._commitment_base = None
+    engine.snapshot_maintenance = "NOT_DUE"
     try:
-        if not active:
+        if not active and not segmented_writer:
             replay_start = time.perf_counter()
             try:
-                stats = engine.open(read_only=read_only)
+                stats = engine._open_full(read_only)
             finally:
                 metrics["full_replay_ms"] = (time.perf_counter() - replay_start) * 1000
             latest = engine.checkpoints.latest
@@ -262,28 +338,47 @@ parallel Canonical state service. Full replay remains the fallback authority.
             metrics["replay_executed"] = stats["events"]
             return stats
         if not Path(engine.data_dir).is_dir():
+            if segmented_writer:
+                raise RestoreUnsafe("CANONICAL_ROOT_MISSING")
             metrics["fallback_reason"] = "CANONICAL_ROOT_MISSING"
         else:
-            if not read_only:
-                engine._writer_lock.acquire()
-                engine._write_mode = True
+            opened = False
+            acquired = False
             try:
+                if not read_only:
+                    engine._writer_lock.acquire()
+                    acquired = True
+                    engine._write_mode = True
+                if segmented_writer and not os.path.lexists(Path(engine.data_dir) / LAYOUT_FILENAME):
+                    raise RestoreUnsafe("SEGMENTED_LAYOUT_MISSING")
                 scan_start = time.perf_counter()
                 try:
-                    latest = engine.checkpoints.load(read_only=True)
+                    latest = engine.checkpoints.load(read_only=not segmented_writer)
                     if latest is not None:
                         metrics["checkpoint_id"] = latest["checkpoint_id"]
                         metrics["canonical_revision"] = (
                             "journal:" + latest["checkpoint_digest"])
                     committed = latest["event_count"] if latest else None
-                    events, _head, jstats = engine.journal.load(
-                        committed_event_count=committed, read_only=True)
+                    prepare = (prepare_while_scanning(engine.data_dir, committed)
+                               if read_only and segmented and active else nullcontext())
+                    with prepare as pending:
+                        events, _head, jstats = engine.journal.load(
+                            committed_event_count=committed, read_only=not segmented_writer,
+                            _indexed=segmented and active)
                 finally:
                     metrics["chain_scan_ms"] = (time.perf_counter() - scan_start) * 1000
                 if jstats.get("partial_detected"):
                     raise RestoreUnsafe("PARTIAL_JOURNAL_TAIL")
-                if latest is not None:
+                if segmented_writer:
+                    _check_writer_history(engine, events, latest)
+                    if not active:
+                        stats = _replay_verified(engine, events, latest, metrics)
+                        opened = True
+                        return stats
+                elif latest is not None:
                     seq = latest["last_event_sequence"]
+                    if segmented and latest["event_count"] != seq:
+                        raise CheckpointMismatchError("CHECKPOINT_JOURNAL_MISMATCH")
                     if seq > len(events):
                         raise CheckpointMismatchError("CHECKPOINT_AHEAD_OF_JOURNAL")
                     if seq and (latest["last_event_id"] != events[seq - 1]["event_id"]
@@ -292,13 +387,20 @@ parallel Canonical state service. Full replay remains the fallback authority.
                 restore_start = time.perf_counter()
                 try:
                     try:
-                        state, sequence, identity = _restore(engine, events)
+                        state, sequence, identity = (_restore_file(engine, events, pending)
+                                                     if segmented else _restore(engine, events))
                     finally:
                         metrics["restore_ms"] = (time.perf_counter() - restore_start) * 1000
                 except RestoreRejected as exc:
                     metrics["fallback_reason"] = str(exc)
+                    if segmented:
+                        metrics["full_replay_fallbacks"] = 1
+                        stats = _replay_verified(engine, events, latest, metrics)
+                        engine._maintain_snapshot = segmented_writer
+                        opened = True
+                        return {**stats, "projection_restore": dict(metrics)}
                 else:
-                    if not read_only:
+                    if not read_only and not segmented:
                         from runtime.state_commitment import snapshot
                         engine._commitment_base = snapshot(state, sequence, _trusted_canonical_json=True)
                     metrics["restored_entities"] = state.entity_count()
@@ -310,7 +412,8 @@ parallel Canonical state service. Full replay remains the fallback authority.
                     try:
                         try:
                             if sequence < len(events):
-                                state.enable_replay_digest_cache()
+                                if state._replay_digests is None:
+                                    state.enable_replay_digest_cache()
                                 try:
                                     for event in events[sequence:]:
                                         state.validate_payload(event["event_type"], event["payload"])
@@ -344,21 +447,27 @@ parallel Canonical state service. Full replay remains the fallback authority.
                     metrics["replay_executed"] = len(events) - sequence
                     metrics["path"] = "RESTORE_PLUS_TAIL" if sequence < len(events) else "DIRECT_RESTORE"
                     engine._state = state
+                    engine.partial_tail_detected = False
                     engine._opened = True
                     engine._write_mode = not read_only
                     engine._state_commitment_on_checkpoint = bool(
-                        active and not read_only)
+                        active and not read_only and not segmented)
+                    engine._maintain_snapshot = segmented_writer
                     engine._open_stats = {"events": len(events), "checkpointed_events": committed or 0,
                                           "projection_restore": dict(metrics)}
+                    opened = True
                     return engine._open_stats
             finally:
-                if engine._write_mode and metrics["path"] == "FULL_REPLAY":
+                if not opened and segmented_writer:
+                    engine._commitment_base = None
+                    engine._snapshot_sequence = None
+                if not opened and (acquired or (segmented_writer and engine._writer_lock.held)):
                     engine._writer_lock.release()
                     engine._write_mode = False
         metrics["full_replay_fallbacks"] = 1
         replay_start = time.perf_counter()
         try:
-            stats = engine.open(read_only=read_only)
+            stats = engine._open_full(read_only)
         finally:
             metrics["full_replay_ms"] = (time.perf_counter() - replay_start) * 1000
         latest = engine.checkpoints.latest

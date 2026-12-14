@@ -16,6 +16,7 @@ Read 原则：
 - 禁止 vector DB / embedding；禁止自动 current-truth 推断（DISPUTED 无自动
   winner；SUPERSEDED 以 canonical Relation SUPERSEDES 与实体 status 为准）。
 """
+import heapq
 import json
 import re
 from datetime import datetime, timezone
@@ -348,12 +349,28 @@ def _history_header(entity):
     return fields
 
 
+def _memory_candidates(canon, **filters):
+    # In-memory graph adapters expose only the original typed read API.
+    select = getattr(canon, "memory_candidates", None)
+    return select(**filters) if callable(select) else canon.entities_by_type("MEMORY")
+
+
+def _fields(canon, kind, keys):
+    select = getattr(canon, "iter_fields", None)
+    return select(kind, keys) if callable(select) else canon.entities_by_type(kind)
+
+
+def _history_rows(canon):
+    return _fields(canon, "MEMORY", (
+        "memory_id", "room_id", "sensitivity_class", "claim", "created_at"))
+
+
 def _history_ids(canon, scope_rooms, filters):
     """Qualify canonical headers before ranking. Never infer time from ingestion."""
     after = _observation_instant(filters.get("after"))
     before = _observation_instant(filters.get("before"))
     ids = set()
-    for entity in canon.entities_by_type("MEMORY"):
+    for entity in _history_rows(canon):
         if (entity.get("room_id") not in scope_rooms
                 or entity.get("sensitivity_class") not in ("PUBLIC", "INTERNAL")):
             continue
@@ -483,9 +500,9 @@ class RecallEngine:
                 "scope": self._scope_block(canon, scope_rooms, req,
                                           project["project_id"]),
             }
-            superseded_ids = self._superseded_ids(canon)
             epistemic_index = EpistemicIndex.from_canonical(
                 canon, allowed_rooms=scope_rooms)
+            superseded_ids = set(epistemic_index.superseded_by_entity)
             if "history_filter" in req:
                 req["eligible_ids"] = _history_ids(canon, scope_rooms, req["history_filter"])
                 pack["scope"]["history_filter_applied"] = True
@@ -496,7 +513,7 @@ class RecallEngine:
             else:
                 l1 = self._l1_bootstrap(
                     canon, project["project_id"], scope_rooms, superseded_ids)
-            l2 = self._l2_relevant(canon, req, scope_rooms)
+            l2 = self._l2_relevant(canon, req, scope_rooms, epistemic_index)
             if req["intent"] == "INCIDENT" and _upgrade_timeout_query(req["query"]):
                 pack["suggested_intent"] = "HISTORY"
             index_state = l2.get("index_state")
@@ -506,7 +523,8 @@ class RecallEngine:
                 if req["intent"] == "INCIDENT" or "history_filter" in req:
                     pack.update(status="EVIDENCE_GAP", reason_code="RECALL_DISCOVERY_" + health)
             l3 = self._l3_history(
-                canon, scope_rooms, l1, l2, superseded_ids) if deep else None
+                canon, scope_rooms, l1, l2, superseded_ids,
+                visible_relations=epistemic_index.visible_relation_ids) if deep else None
             why_reserved = self._why_reserved_chars(req)
             content_budget = req["budget"] - why_reserved
             pack.update(self._assemble(
@@ -791,7 +809,9 @@ class RecallEngine:
         constraints = []
         hard_invariants = []
         for entity_type in ("DECISION", "MEMORY"):
-            for entity in canon.entities_by_type(entity_type):
+            rows = (_memory_candidates(canon, policy=True) if entity_type == "MEMORY"
+                    else canon.entities_by_type(entity_type))
+            for entity in rows:
                 if entity.get("room_id") not in scope_rooms:
                     continue
                 if self._entity_id_of(entity) in superseded_ids:
@@ -816,7 +836,7 @@ class RecallEngine:
     # ======================================================================
     # L2 Relevant（FTS discovery -> 独立资格裁决）
     # ======================================================================
-    def _l2_relevant(self, canon, req, scope_rooms):
+    def _l2_relevant(self, canon, req, scope_rooms, epistemic_index=None):
         """Discover by literal phrases in one snapshot; qualify from Canonical."""
         query = req["query"]
         terms = [(query, "user_query")]
@@ -918,15 +938,13 @@ class RecallEngine:
 
         # Follow explicit Canonical SUPERSEDES relations forward from any non-alias
         # superseded hit so the active replacement is surfaced even if it omits old wording.
-        superseded_targets = {}
-        entities_by_type = getattr(canon, "entities_by_type", None)
-        if callable(entities_by_type):
-            for rel in entities_by_type("RELATION"):
-                if rel.get("status") == "ACTIVE" and rel.get("relation_type") == "SUPERSEDES":
-                    src = rel.get("from_entity_id")
-                    dst = rel.get("to_entity_id")
-                    if src and dst:
-                        superseded_targets.setdefault(dst, []).append(src)
+        from collections import deque
+        if epistemic_index is None:
+            epistemic_index = EpistemicIndex.from_canonical(canon, allowed_rooms=scope_rooms)
+        superseded_targets = {
+            old: [link["successor_entity_id"] for link in links]
+            for old, links in epistemic_index.superseded_by_entity.items()
+        }
         if superseded_targets:
             all_superseded = set(superseded_targets)
             seed_matches = [
@@ -934,13 +952,12 @@ class RecallEngine:
                 if m["candidate"].get("query_source") in ("user_query", "query_fragment", "experience_hint")
                 and eid in superseded_targets
             ]
+            visited = set()
+            seed_matches.sort(key=lambda pair: (pair[1]["candidate"]["rank"], pair[0]))
             for seed_eid, seed_match in seed_matches:
-                frontier = list(superseded_targets.get(seed_eid, ()))
-                visited = {seed_eid}
-                hops = 0
-                while frontier and hops < 16:
-                    hops += 1
-                    succ_id = frontier.pop(0)
+                frontier = deque(superseded_targets.get(seed_eid, ()))
+                while frontier:
+                    succ_id = frontier.popleft()
                     if succ_id in visited:
                         continue
                     visited.add(succ_id)
@@ -1009,7 +1026,7 @@ class RecallEngine:
     # ======================================================================
     # L3 Deep History（仅 deep intent / include_history）
     # ======================================================================
-    def _l3_history(self, canon, scope_rooms, l1, l2, superseded_ids):
+    def _l3_history(self, canon, scope_rooms, l1, l2, superseded_ids, *, visible_relations=None):
         """STALE/SUPERSEDED 实体 + Relations + Incident chain + Provenance。"""
         eligible = l2.get("eligible_ids")
         related_ids = set()
@@ -1021,7 +1038,10 @@ class RecallEngine:
         superseded = []
         stale = []
         for entity_type in ("MEMORY", "DECISION", "INCIDENT"):
-            if eligible is None:
+            if eligible is None and entity_type == "MEMORY":
+                rows = _memory_candidates(canon, statuses=_MEMORY_SUPERSEDED_STATUSES,
+                                          superseded_ids=superseded_ids)
+            elif eligible is None:
                 rows = canon.entities_by_type(entity_type)
             elif entity_type == "MEMORY":
                 rows = (m["entity"] for m in l2["candidates"].values())
@@ -1047,9 +1067,11 @@ class RecallEngine:
                     if entity.get("decision_status") in _DECISION_NON_CURRENT_STATUSES:
                         superseded.append(entity)
         relations = []
-        relation_ids = set()
+        history_ids = {self._entity_id_of(e) for e in superseded + stale}
         for rel in canon.entities_by_type("RELATION"):
             if rel.get("status") != "ACTIVE":
+                continue
+            if visible_relations is not None and rel.get("relation_id") not in visible_relations:
                 continue
             endpoints = {rel.get("from_entity_id"), rel.get("to_entity_id")}
             if eligible is not None:
@@ -1081,12 +1103,9 @@ class RecallEngine:
                 endpoint_rooms.update(rooms)
             if endpoint_missing or not endpoint_rooms.issubset(set(scope_rooms)):
                 continue
-            if endpoints & related_ids or any(
-                    self._entity_id_of(e) in endpoints for e in superseded + stale):
+            if endpoints & related_ids or endpoints & history_ids:
                 relations.append(rel)
-                relation_ids.add(rel["relation_id"])
         incidents = []
-        incident_ids = set()
         relation_endpoints = {
             endpoint for rel in relations
             for endpoint in (rel.get("from_entity_id"), rel.get("to_entity_id"))
@@ -1097,17 +1116,12 @@ class RecallEngine:
             iid = incident.get("incident_id")
             if iid in related_ids or iid in relation_endpoints:
                 incidents.append(incident)
-                incident_ids.add(iid)
-        provenance_ids = []
+        provenance_ids = set()
         for entity in superseded + stale + incidents:
-            for ref in (entity.get("provenance_refs") or []) \
-                    + (entity.get("evidence_refs") or []):
-                if ref not in provenance_ids:
-                    provenance_ids.append(ref)
+            provenance_ids.update(entity.get("provenance_refs") or ())
+            provenance_ids.update(entity.get("evidence_refs") or ())
         for rel in relations:
-            for ref in rel.get("provenance_refs") or []:
-                if ref not in provenance_ids:
-                    provenance_ids.append(ref)
+            provenance_ids.update(rel.get("provenance_refs") or ())
         return {
             "stale": sorted(stale, key=self._entity_id_of),
             "superseded": sorted(superseded, key=self._entity_id_of),
@@ -1801,25 +1815,29 @@ class RecallEngine:
             referenced.update(entity.get("provenance_refs") or [])
             referenced.update(entity.get("evidence_refs") or [])
         query = req["query"].casefold()
-        candidates = []
-        for prov in canon.entities_by_type("PROVENANCE"):
-            if prov.get("room_scope") not in scope_rooms:
-                continue
-            haystack = " ".join(str(prov.get(key) or "") for key in (
-                "provenance_id", "source_type", "source_ref", "source_revision",
-                "authority_level", "claim_domain", "verification_status",
-                "content_hash", "notes")).casefold()
-            item = self._render_provenance_item(prov)
-            item["why_recalled"] = (
-                "referenced_by_result" if prov["provenance_id"] in referenced
-                else ("query_match" if query in haystack else "scope_catalog"))
-            candidates.append(item)
-        candidates.sort(key=lambda item: (
-            0 if item["why_recalled"] == "referenced_by_result" else
-            (1 if item["why_recalled"] == "query_match" else 2),
-            item["provenance_id"]))
+        search_fields = (
+            "provenance_id", "source_type", "source_ref", "source_revision",
+            "authority_level", "claim_domain", "verification_status", "content_hash", "notes")
+
+        def candidates():
+            keys = search_fields + ("room_scope", "captured_at")
+            for prov in _fields(canon, "PROVENANCE", keys):
+                if prov.get("room_scope") not in scope_rooms:
+                    continue
+                priority = 0
+                if prov["provenance_id"] not in referenced:
+                    haystack = " ".join(str(prov.get(k) or "") for k in search_fields)
+                    priority = 1 if query in haystack.casefold() else 2
+                yield priority, prov["provenance_id"], prov
+
+        # Even the fixed output key names take more than 32 characters.
+        # Keep enough rows for the entire budget plus the first non-fitting row.
+        limit = req["budget"] // 32 + 1
+        reasons = ("referenced_by_result", "query_match", "scope_catalog")
         out, used = [], 0
-        for item in candidates:
+        for priority, _, prov in heapq.nsmallest(limit, candidates(), key=lambda row: row[:2]):
+            item = self._render_provenance_item(prov)
+            item["why_recalled"] = reasons[priority]
             size = len(str(item))
             if used + size > req["budget"]:
                 break
@@ -1920,6 +1938,8 @@ class RecallEngine:
         all_relations = []
         for relation in canon.entities_by_type("RELATION"):
             if relation.get("status") != "ACTIVE":
+                continue
+            if epistemic_index is not None and relation.get("relation_id") not in epistemic_index.visible_relation_ids:
                 continue
             if eligible_ids is not None and not {
                     relation.get("from_entity_id"), relation.get("to_entity_id")

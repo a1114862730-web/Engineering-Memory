@@ -65,22 +65,33 @@ class WriterLock:
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
         try:
             self._ensure_nonempty(fd)
-            self._platform_lock(fd)
-        except OSError:
-            os.close(fd)
-            holder = self._read_holder()
-            raise WriterAlreadyActiveError(
-                "WRITER_ALREADY_ACTIVE: journal root %s 已被其他 writer 持有: %r"
-                % (self.data_dir, holder)) from None
-        self._fd = fd
-        self._writer_id = writer_id or ("pid-%d" % os.getpid())
-        self._write_meta({
-            "writer_id": self._writer_id,
-            "pid": os.getpid(),
-            "acquired_at": _now_iso(),
-            "platform": sys.platform,
-        })
-        return self._writer_id
+            try:
+                self._platform_lock(fd)
+            except OSError:
+                holder = self._read_holder()
+                raise WriterAlreadyActiveError(
+                    "WRITER_ALREADY_ACTIVE: journal root %s 已被其他 writer 持有: %r"
+                    % (self.data_dir, holder)) from None
+            self._fd = fd
+            self._writer_id = writer_id or ("pid-%d" % os.getpid())
+            self._write_meta({
+                "writer_id": self._writer_id,
+                "pid": os.getpid(),
+                "acquired_at": _now_iso(),
+                "platform": sys.platform,
+            })
+            return self._writer_id
+        except BaseException as error:
+            # The caller has not received ownership yet. Clean up even if
+            # acquisition was interrupted after the OS granted the lock.
+            try:
+                if self._fd != fd:
+                    os.close(fd)
+                else:
+                    self.release()
+            except BaseException as cleanup_error:
+                raise error from cleanup_error
+            raise
 
     def release(self):
         """释放写所有权（幂等）。不删除锁文件（常驻，避免 TOCTOU 竞态）。"""
@@ -89,9 +100,12 @@ class WriterLock:
         try:
             self._platform_unlock(self._fd)
         finally:
-            os.close(self._fd)
-            self._fd = None
-            self._writer_id = None
+            try:
+                os.close(self._fd)
+            finally:
+                # A failed close may already have freed the descriptor.
+                self._fd = None
+                self._writer_id = None
 
     # ---- 平台锁 ----
     @staticmethod
@@ -118,8 +132,8 @@ class WriterLock:
     # ---- 内部 ----
     def _ensure_nonempty(self, fd):
         """锁定前确保文件至少 1 字节（msvcrt.locking 要求锁定范围不超出 EOF）。"""
-        if os.fstat(fd).st_size == 0:
-            os.write(fd, b"\n")
+        if os.fstat(fd).st_size == 0 and os.write(fd, b"\n") != 1:
+            raise OSError("Incomplete writer lock initialization")
 
     def _write_meta(self, meta):
         """从偏移 1 覆盖写持有者元数据。
@@ -131,6 +145,8 @@ class WriterLock:
         data = (canonical_json(meta) + "\n").encode("utf-8")
         os.lseek(self._fd, 1, os.SEEK_SET)
         n = os.write(self._fd, data)
+        if n != len(data):
+            raise OSError("Incomplete writer lock metadata")
         os.ftruncate(self._fd, 1 + n)
         try:
             os.fsync(self._fd)

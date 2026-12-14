@@ -47,12 +47,12 @@ def _is_fast_jcs_safe(v):
         for k, val in v.items():
             if type(k) is not str or not k.isascii():
                 return False
-            if not _is_fast_jcs_safe(val):
+            if val is not None and type(val) is not str and not _is_fast_jcs_safe(val):
                 return False
         return True
     if t is list or t is tuple:
         for x in v:
-            if not _is_fast_jcs_safe(x):
+            if x is not None and type(x) is not str and not _is_fast_jcs_safe(x):
                 return False
         return True
     return False

@@ -68,7 +68,7 @@ _METADATA_FIELDS = frozenset({
 INSPECT_KINDS = (
     "candidates", "receipt_candidate", "relation_operations", "relations",
     "audit", "authority", "goal_current", "goal_history", "goal_evidence",
-    "failures", "projection", "policy", "handoff_snapshots", "exact_lookup",
+    "failures", "projection", "policy", "handoff_snapshots", "exact_lookup", "receipt_content",
 )
 EXACT_LOOKUP_VERSION = "EMH_EXACT_LOOKUP_V1"
 EXACT_LOOKUP_MAX_SERIALIZED_CHARS = 32768
@@ -76,6 +76,15 @@ _EXACT_LOOKUP_RELATED_LIMIT = 64
 _EXACT_LOOKUP_DEEP_HISTORY_GUIDANCE = (
     "Use goal_evidence or recall HISTORY with the exact goal_id for deep "
     "history.")
+
+
+def _visible_history_refs(canon, allowed_rooms, text):
+    for mid in set(re.findall(r"MEM-[A-Z0-9]{26}", text)):
+        item = canon.get_entity(mid) or {}
+        if (item.get("memory_id") != mid or item.get("room_id") not in allowed_rooms
+                or item.get("sensitivity_class") not in ("PUBLIC", "INTERNAL")):
+            return False
+    return True
 
 
 class _ProjectionInputSnapshot:
@@ -555,48 +564,39 @@ class OrchestratorGateway:
         except Exception as exc:
             return self._error(exc, project_id=project_id)
 
-    def _source_conditions(self, canon, assessment, project_id, *, approval=None):
-        """Verify one approved source, never the truth or currency of its claims."""
+    def _bound_report(self, canon, mid, room, project_id, *, conditions_blocked=False, approval=None):
+        """Bind one current memory to its unique candidate and exact normalized receipt."""
+        from .receipt_readback import load_source_json, verify_source_commit
         from ingestion.envelope import payload_to_bytes, validate_envelope
         from ingestion.ids import ING_ID_RE
         from ingestion.normalizer import memory_candidate_id, provenance_candidate_id
         from ingestion.provenance_check import check_provenance_entity
         from ingestion.receipt import _envelope_dir
         from ingestion.sensitivity import (
-            INTERNAL, PUBLIC_SAFE, SEMANTIC_SAFE, UNKNOWN_REVIEW_REQUIRED,
-            classify_structured_source,
+            INTERNAL, PUBLIC_SAFE, UNKNOWN_REVIEW_REQUIRED,
         )
         from runtime.jcs import canonical_json
         from .receipt_schema import normalize_receipt
 
-        gap = {"status": "NOT_VERIFIED"}
-        app = assessment["applicability"]
-        conflicts = assessment["conflicts"]
-        conditions_blocked = (not app["has_declared_applicability"] or app["room_type"] != "PROJECT"
-                or app["room_status"] != "ACTIVE" or conflicts["conflict_status"] != "NONE"
-                or conflicts["superseded_by"] or conflicts["invalidated_by"])
-        if conditions_blocked and approval is None:
-            return gap
-        mid, room = assessment["entity_id"], app["room_id"]
         mem = canon.get_entity(mid)
-        if (mem["room_id"] != room or mem["sensitivity_class"] not in ("PUBLIC", "INTERNAL")
+        if (not mem or mem["room_id"] != room or mem["sensitivity_class"] not in ("PUBLIC", "INTERNAL")
                 or len(mem["provenance_refs"]) != 1):
-            return gap
+            return None
         conditions_blocked = conditions_blocked or mem["authority_scope"] != "ROOM" or mem["status"] != "ACTIVE"
         if conditions_blocked and approval is None:
-            return gap
+            return None
         pid, = mem["provenance_refs"]
         prov = canon.get_entity(pid)
         if (not prov or prov.get("source_type") != "AGENT_REPORT"
                 or prov.get("room_scope") != room or not prov.get("source_revision")):
-            return gap
+            return None
         rid = prov["source_revision"]
         # Avoid simultaneous cold decodes. Each reader still checks all bytes
         # against the store's snapshot and makes its own authorization decision.
         with self._source_lookup_lock:
             rows = self.read_candidate_store().by_receipt_id(rid)
         if len(rows) != 1:
-            return gap
+            return None
         candidate = rows[0]
         refs = candidate.get("canonical_refs") or {}
         report = candidate.get("commit_report") or {}
@@ -615,56 +615,66 @@ class OrchestratorGateway:
                 or admitted.get("canonical") != mem["sensitivity_class"]
                 or admitted.get("class") not in (PUBLIC_SAFE, INTERNAL, UNKNOWN_REVIEW_REQUIRED)
                 or not isinstance(ingestion_id, str) or not ING_ID_RE.fullmatch(ingestion_id)):
-            return gap
+            return None
 
         if approval is not None:
             approval.update(status="APPROVED", candidate_id=candidate["candidate_id"],
                             receipt_id=rid, scope="CANDIDATE_STORE_BINDING_ONLY")
         if conditions_blocked:
-            return gap
+            return None
 
         # Bound the read and check actual bytes even when file metadata is unchanged.
         path = Path(_envelope_dir(Path(self.data_dir).resolve() / "ingestion")) / (ingestion_id + ".json")
         bound = 4 * 1024 * 1024
         try:
             if path.resolve(strict=True) != path or not path.is_file():
-                return gap
+                return None
             with path.open("rb") as stream:
                 data = stream.read(bound + 1)
             if len(data) > bound:
-                return gap
-            env = json.loads(data)
+                return None
+            env = load_source_json(data)
             validate_envelope(env)
             check_provenance_entity(prov, env, room)
             if (env["ingestion_id"] != ingestion_id or env["requested_room_id"] != room
                     or memory_candidate_id(env) != mid or provenance_candidate_id(env) != pid):
-                return gap
+                return None
             payload = payload_to_bytes(env["payload"])
-            receipt, _ = normalize_receipt(json.loads(payload))
+            receipt, digest = normalize_receipt(json.loads(payload))
             if (canonical_json(receipt).encode("utf-8") != payload
                     or receipt["project_id"] != project_id or receipt["receipt_id"] != rid
                     or env["source_ref"] != "agent-report://%s/%s" % (receipt["actor"], rid)):
-                return gap
+                return None
+            verify_source_commit(Path(self.data_dir).resolve() / "ingestion", canon, candidate, prov, receipt)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            return None
+        return receipt, digest, candidate, prov
+
+    def _source_conditions(self, canon, assessment, project_id, *, approval=None):
+        """Verify one approved source, never the truth or currency of its claims."""
+        from .receipt_readback import _checked_text
+
+        gap = {"status": "NOT_VERIFIED"}
+        app = assessment["applicability"]
+        conflicts = assessment["conflicts"]
+        conditions_blocked = (not app["has_declared_applicability"] or app["room_type"] != "PROJECT"
+                or app["room_status"] != "ACTIVE" or conflicts["conflict_status"] != "NONE"
+                or conflicts["superseded_by"] or conflicts["invalidated_by"])
+        if conditions_blocked and approval is None:
+            return gap
+        mid, room = assessment["entity_id"], app["room_id"]
+        bound = self._bound_report(canon, mid, room, project_id,
+                                   conditions_blocked=conditions_blocked, approval=approval)
+        if not bound:
+            return gap
+        receipt, _, candidate, prov = bound
+        rid, pid = receipt["receipt_id"], prov["provenance_id"]
+        admitted = candidate["sensitivity"]
+        try:
             conditions = receipt["extensions"].get("applicability")
-            if (not conditions or sanitize_remote(conditions) != conditions
-                    or any(conditions.get(k) != v for k, v in app["declared_applicability"].items())):
+            if not conditions or any(conditions.get(k) != v for k, v in app["declared_applicability"].items()):
                 return gap
-            # Withhold the whole declaration if scrubbing or truncation would
-            # change its meaning. Also catch absolute paths inside prose.
-            for field in conditions.values():
-                for value in (field if isinstance(field, list) else [field]):
-                    if isinstance(value, str) and re.search(
-                            r"\\|[a-zA-Z]:/|(?<![a-zA-Z0-9_.-])/\S", value):
-                        return gap
-            safety = classify_structured_source(conditions)
-            # Unmarked prose defaults to review. Honor only an existing
-            # approval of this exact source at the same internal classification.
-            reviewed = (safety.get("classification") == UNKNOWN_REVIEW_REQUIRED
-                        and admitted["class"] == UNKNOWN_REVIEW_REQUIRED
-                        and admitted["canonical"] == INTERNAL)
-            if (safety["decision"] != SEMANTIC_SAFE
-                    or (not reviewed and safety.get("classification") not in (PUBLIC_SAFE, INTERNAL))):
-                return gap
+            _checked_text(canon, room, conditions, admitted)
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return gap
         return {"status": "VERIFIED", "verification_scope": "SOURCE_BINDING_ONLY",
@@ -674,7 +684,7 @@ class OrchestratorGateway:
     def _history_catalog(self, canon, allowed_rooms):
         """List authorized project targets and known receipt types from headers only."""
         from .contracts import LEGACY_RECEIPT_SEMANTIC_OVERRIDES, RECEIPT_SEMANTIC_PROFILES
-        from .recall import _history_header, _observation_instant
+        from .recall import _history_header, _history_rows, _observation_instant
 
         targets = set()
         receipt_types = set()
@@ -682,7 +692,7 @@ class OrchestratorGateway:
         has_undated_observed = False
         has_untargeted_notes = False
         memory_count = 0
-        for mem in canon.entities_by_type("MEMORY"):
+        for mem in _history_rows(canon):
             if (mem.get("room_id") not in allowed_rooms
                     or mem.get("sensitivity_class") not in ("PUBLIC", "INTERNAL")):
                 continue
@@ -701,7 +711,8 @@ class OrchestratorGateway:
                 has_unknown_type = True
             receipt_types.add(kind)
             target = fields.get("observation_target")
-            if isinstance(target, str) and target.strip() and target == target.strip() and len(target) <= 1024:
+            if (isinstance(target, str) and target.strip() and target == target.strip()
+                    and len(target) <= 1024 and _visible_history_refs(canon, allowed_rooms, target)):
                 targets.add(target)
             else:
                 has_untargeted_notes = True
@@ -842,11 +853,13 @@ class OrchestratorGateway:
             for rel in links.get(mid, ()):
                 new, old = rel["from_entity_id"], rel["to_entity_id"]
                 other = old if mid == new else new
-                if (not visible(other)
-                        or not rel.get("provenance_refs")
-                        or any((canon.get_entity(p) or {}).get("room_scope") not in allowed_rooms
-                               for p in rel["provenance_refs"])):
+                if not visible(other):
+                    continue
+                if not rel.get("provenance_refs"):
                     gaps.add("LINK_NOT_VERIFIED")
+                    continue
+                if any((canon.get_entity(p) or {}).get("room_scope") not in allowed_rooms
+                       for p in rel["provenance_refs"]):
                     continue
                 if other not in ids:
                     if len(ids) >= 6:
@@ -896,6 +909,9 @@ class OrchestratorGateway:
             if kind not in RECEIPT_SEMANTIC_PROFILES:
                 kind = "UNKNOWN"
             obs_target = header.get("observation_target") or None
+            if obs_target and not safe_refs(obs_target):
+                obs_target = None
+                gaps.add("INCOMPLETE_TEXT")
             notes.append(dict(entity_id=mid, scope=mem["authority_scope"], stored_status=mem["status"],
                               receipt_type=kind, observation_target=obs_target,
                               observed_at=observed if _observation_instant(observed) else None,
@@ -916,12 +932,19 @@ class OrchestratorGateway:
 
     def inspect(self, *, kind, project_id=None, limit=50, identifier=None,
                 transport_actor=None, history_query=None, history_filter=None,
-                history_clues=None):
+                history_clues=None, section=None, cursor=None):
         has_history_args = (history_query is not None or history_filter is not None
                             or history_clues is not None)
+        paged = kind == "epistemic" and section == "timeline"
+        if paged and (history_query is not None or history_clues is not None):
+            return self._error(GatewayError("INVALID_TIMELINE", "use an exact filter or memory ID"), project_id)
         if has_history_args and (kind != "epistemic" or identifier is not None or not transport_actor):
             return self._error(GatewayError("INVALID_HISTORY_QUERY", "invalid history request"), project_id)
-        if kind == "epistemic" and transport_actor:
+        if not paged and kind != "receipt_content" and (section is not None or cursor is not None):
+            return self._error(GatewayError("INVALID_PAGE", "unexpected receipt page"), project_id)
+        if (paged or kind == "receipt_content") and (not transport_actor or not project_id):
+            return self._error(GatewayError("PROJECT_ACCESS_DENIED", "authenticated project required"), project_id)
+        if kind in ("epistemic", "receipt_content") and transport_actor:
             try:
                 # Reuse the authenticated request snapshot. Actor registries
                 # can change independently of the canonical revision.
@@ -940,7 +963,25 @@ class OrchestratorGateway:
                 with self.bootstrap_read_scope(project_id):
                     before = access_stamp()
                     self.require_project_access(transport_actor, project_id)
-                    if not has_history_args:
+                    if paged or kind == "receipt_content":
+                        project, scope, snapshot, _ = self._context(project_id, authority_scope=True)
+                        with CanonicalSession(self.data_dir) as canon:
+                            canon.require_current_projection()
+                            if canon.canonical_revision() != snapshot["revision"]:
+                                raise GatewayError("RECEIPT_VIEW_CHANGED", "read snapshot changed")
+                            if paged:
+                                from .history_timeline import timeline
+                                result = timeline(canon, project["project_id"], scope["active_project_room_id"],
+                                                  transport_actor, identifier=identifier, filters=history_filter,
+                                                  cursor=cursor, limit=limit)
+                            else:
+                                from .receipt_readback import read_section
+                                result = read_section(self, canon, project_id, scope["active_project_room_id"],
+                                                      identifier, section, cursor)
+                        body = response(status="EVIDENCE_GAP" if result.get("gaps") else "OK",
+                                        project=project, scope=scope,
+                                        canonical_revision=snapshot["revision"], result=result)
+                    elif not has_history_args:
                         body = self._inspect(kind, project_id, limit, identifier, transport_actor)
                     else:
                         project, scope, snapshot, _ = self._context(project_id)
@@ -1028,15 +1069,13 @@ class OrchestratorGateway:
                               if item.get("project_id") == project["project_id"]][-limit:]
                 result = sanitize_remote(result)
             elif kind == "relations":
+                from .epistemic import relation_visible
                 allowed = set(scope["room_ids"])
                 with CanonicalSession(self.data_dir) as canon:
                     canon.require_current_projection()
                     rows = []
                     for relation in canon.entities_by_type("RELATION"):
-                        left = canon.get_entity(relation.get("from_entity_id"))
-                        right = canon.get_entity(relation.get("to_entity_id"))
-                        rooms = _room_scope(left or {}) | _room_scope(right or {})
-                        if rooms and rooms.issubset(allowed):
+                        if relation_visible(canon, relation, allowed):
                             rows.append(relation)
                     result = sorted(rows, key=lambda row: row["relation_id"])[-limit:]
             elif kind == "epistemic":

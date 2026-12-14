@@ -304,9 +304,9 @@ def _proof(gateway, receipt, candidate, *, result_query=False):
                       and "journal:" + cp["checkpoint_digest"] == checkpoint.get("canonical_revision")), None)
         if bound is None:
             return None
-        events = [ev for ev in canon.engine.journal.events[:bound["last_event_sequence"]]
-                  if ev.get("actor") == "ingestion:" + ingestion_id
-                  and ev["event_type"] == "ENTITY_CREATED"]
+        events = [ev for ev in canon.engine.journal.events_for_actor(
+            "ingestion:" + ingestion_id, bound["last_event_sequence"])
+            if ev["event_type"] == "ENTITY_CREATED"]
         if {ev["payload"]["entity_id"] for ev in events} != expected:
             return None
     _normalized, digest = normalize_receipt(receipt)

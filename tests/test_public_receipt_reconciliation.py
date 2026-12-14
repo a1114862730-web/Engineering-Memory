@@ -20,6 +20,7 @@ from console_runtime.mcp_server import build_mcp_application
 from console_runtime.actor_project_bindings import ActorProjectBindings
 from console_runtime.candidate_store import CandidateStore
 from console_runtime.paths import ResolvedEmhRoots
+from console_runtime.orchestrator import OrchestratorGateway
 from console_runtime.receipt_delivery import ReceiptDelivery
 from console_runtime.receipt_gateway import uncertain_candidate_event
 from runtime.journal import JournalStore
@@ -71,6 +72,67 @@ class ReceiptReconciliationTests(unittest.TestCase):
 
     def test_original_event_survives_new_gateway_and_identity_is_checked(self):
         asyncio.run(self.check_original_event())
+
+    def test_status_after_restart_uses_one_checked_view_and_rechecks_cached_access(self):
+        async def exercise():
+            async with client_for(self.app(), self.token) as client:
+                write = await journey.call(client, journey.SUBMIT, receipt=self.receipt)
+                self.assertEqual(write["canonical_effect"], "CANONICAL_COMMITTED")
+            async with client_for(self.app(), self.token) as client:
+                load = JournalStore.load
+                with patch.object(JournalStore, "load", autospec=True, side_effect=load) as scans:
+                    reply = await journey.call(client, journey.SUBMIT, receipt=self.receipt, status_only=True)
+                self.assertEqual(reply["result"]["canonical_effect"], "EXISTING_CANONICAL")
+                self.assertEqual(reply["result"]["receipt_id"], write["receipt_id"])
+                self.assertEqual(scans.call_count, 1)
+                ActorProjectBindings(config_root=self.roots.config_root,
+                                     lock_root=self.roots.lock_path("actor-project-bindings")).unbind(
+                                         journey.ACTOR, journey.PROJECT)
+                denial = await journey.call(client, journey.SUBMIT, receipt=self.receipt, status_only=True)
+                self.assertEqual(denial["status"], "ACTOR_NOT_BOUND")
+                self.assertNotIn("receipt_id", denial["result"])
+        asyncio.run(exercise())
+
+    def test_changed_generation_cannot_publish_a_successful_recovery(self):
+        recover = ReceiptDelivery._recover
+
+        def race(delivery, *args):
+            result = recover(delivery, *args)
+            self.assertEqual(result["canonical_effect"], "EXISTING_CANONICAL")
+            path = self.roots.candidate_store_path
+            st = path.stat()
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+            return result
+
+        async def exercise():
+            async with client_for(self.app(), self.token) as client:
+                await journey.call(client, journey.SUBMIT, receipt=self.receipt)
+            async with client_for(self.app(), self.token) as client:
+                with patch.object(ReceiptDelivery, "_recover", race):
+                    reply = await journey.call(client, journey.SUBMIT, receipt=self.receipt, status_only=True)
+                self.assertEqual(reply["query_status"], "PENDING")
+                self.assertFalse(reply["effect_classification"]["safe_to_blindly_retry"])
+                self.assertNotIn("canonical_revision", reply["result"])
+                with patch.object(ReceiptDelivery, "_recover", autospec=True, side_effect=recover) as verify:
+                    retry = await journey.call(client, journey.SUBMIT, receipt=self.receipt, status_only=True)
+                self.assertEqual(verify.call_count, 1)
+                self.assertEqual(retry["result"]["canonical_effect"], "EXISTING_CANONICAL")
+        asyncio.run(exercise())
+
+    def test_earlier_query_cannot_override_an_inflight_call(self):
+        delivery = ReceiptDelivery()
+        gateway = OrchestratorGateway(root_routes=self.roots, read_only=True)
+
+        def interleave(*args):
+            current = delivery.query(gateway, self.receipt, journey.ACTOR)
+            self.assertEqual(current["result_state"], "CONFIRMING")
+            delivery.begin(self.receipt, journey.ACTOR)
+            return {"canonical_effect": "EXISTING_CANONICAL"}
+
+        with patch.object(delivery, "_recover", interleave):
+            delivery.query(gateway, self.receipt, journey.ACTOR)
+        result = delivery.query(gateway, self.receipt, journey.ACTOR)
+        self.assertEqual(result["result_state"], "PROCESSING")
 
     def test_status_reads_original_ingestion_receipt_when_candidate_finalization_fails(self):
         update = CandidateStore.update

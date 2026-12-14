@@ -26,12 +26,16 @@
 
 SQLite WAL 只是 SQLite 自身的事务实现细节，与 Canonical Event Journal 完全无关。
 """
+from bisect import bisect_left
+from collections.abc import Mapping
 import hashlib
 import json
 import os
 import sqlite3
 import struct
 import threading
+
+from dataclasses import dataclass
 from functools import lru_cache
 import time
 from datetime import datetime, timezone
@@ -45,11 +49,13 @@ from .envelope import (
     REQUIRED_ENVELOPE_FIELDS,
     RUNTIME_COUNTER_MAX,
 )
+from .content_witness import block_digest
 from .ids import SHA256_RE
 from .jcs import canonical_json, jcs_sha256_hex
 from .journal import JournalStore
 from .schema_gate import SchemaGate
-from .state import CanonicalState, aggregate_digest_of, entity_digest_of
+from .state import CanonicalState, _SnapshotEntities, aggregate_digest_of, entity_digest_of
+from .state import _SnapshotRow, entity_digest_frame
 from .envelope import event_version
 from .state_commitment import COMMITMENT_EVENT
 
@@ -131,11 +137,27 @@ def _now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _block_sha256(view):
+    return hashlib.sha256(view).digest()
+
+
+def _db_fingerprint(stream, size):
+    """Volatile equality key only. Never persisted as a file or asset digest.
+
+    One handle, one ordered pass. The domain, exact length and every fixed
+    1 MiB block are committed. Do not recycle a buffer before its hash finishes.
+    Disk formats, WAL digests and all canonical proof algorithms are unchanged.
+    """
+    if size < 16 << 20:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+    return "blocks-v1:" + block_digest(stream, size, b"EMH-DB-BLOCKS-v1\0", _block_sha256).hex()
+
+
 def _file_generation(path):
     """Exact main-file generation around one complete content read."""
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
-        digest_hex = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest_hex = _db_fingerprint(stream, before.st_size)
         after = os.fstat(stream.fileno())
 
     def identity(st):
@@ -145,12 +167,150 @@ def _file_generation(path):
     return identity(before), identity(after), digest_hex
 
 
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _DeferredEntity:
+    """Internal only. The snapshot already parsed and authenticated this exact text."""
+
+    raw: str
+    key: str
+    digest: str
+    source: _SnapshotRow
+
+    def __getitem__(self, key):
+        if key == "entity_digest":
+            return self.digest
+        fields = self.source.summary
+        if self.source.kind == "MEMORY":
+            if key == "memory_id":
+                return self.key
+            if key == "room_id":
+                return fields[0]
+            if key == "memory_type":
+                return fields[1]
+            if key == "status":
+                return fields[2]
+            if key == "freshness_status":
+                return fields[3]
+        else:
+            if key == "provenance_id":
+                return self.key
+            if key == "room_scope":
+                return fields[0]
+        if key in ("provenance_refs", "evidence_refs"):
+            refs = fields[4 if key == "provenance_refs" else 5]
+            if refs is None:
+                raise KeyError(key)
+            return list(refs)
+        return json.loads(self.raw)[key]
+
+    def get(self, key, default=None):
+        if key in ("provenance_refs", "evidence_refs"):
+            refs = self.source.summary[4 if key == "provenance_refs" else 5]
+            return default if refs is None else list(refs)
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+class _VerifiedRows:
+    """Sorted SQL rows plus immutable snapshot sources or ordinary parsed tuples.
+
+    Cold reads need every ID and frame, but usually only a few decoded objects.
+    Keep sources from the *verified scan*, never a link to mutable replay state.
+    """
+    __slots__ = ("rows", "values", "kinds")
+
+    def __init__(self, rows, values):
+        self.rows = rows
+        self.values = values
+        # Negative lookups depend exclusively on this verified generation.
+        # No caller-supplied names enter the shared index.
+        self.kinds = frozenset(row["entity_type"] for row in rows)
+
+    @staticmethod
+    def parsed(row, value):
+        if type(value) is not _SnapshotRow:
+            return value
+        key = row["entity_id"]
+        raw, column = row["canonical_json"], row["entity_digest"]
+        return (key, row["entity_type"], _DeferredEntity(raw, key, column, value),
+                column, value.frame[-32:], raw)
+
+    def __iter__(self):
+        for row in self.rows:
+            yield self.parsed(row, self.values[row["entity_id"]])
+
+    def filtered_memories(self, policy, statuses, superseded_ids):
+        for row in self.rows:
+            if row["entity_type"] != "MEMORY":
+                continue
+            key = row["entity_id"]
+            value = self.values[key]
+            if type(value) is _SnapshotRow:
+                _, category, status, freshness, _, _ = value.summary
+                memory_id = key
+            else:
+                entity = value[2]
+                category, status = entity.get("memory_type"), entity.get("status")
+                freshness, memory_id = entity.get("freshness_status"), entity.get("memory_id")
+            matches = (category == "POLICY" if policy else
+                       status in statuses or freshness == "STALE" or memory_id in superseded_ids)
+            if matches:
+                if type(value) is _SnapshotRow:
+                    yield _DeferredEntity(row["canonical_json"], key, row["entity_digest"], value)
+                else:
+                    yield entity
+
+    def entities_of_type(self, kind):
+        for row in self.rows:
+            if row["entity_type"] == kind:
+                key = row["entity_id"]
+                value = self.values[key]
+                if type(value) is _SnapshotRow:
+                    yield _DeferredEntity(row["canonical_json"], key, row["entity_digest"], value)
+                else:
+                    yield value[2]
+
+
+class _WriterRows(Mapping):
+    """Private, replace-on-upsert view. Never update the reader's cache in place."""
+    def __init__(self, rows_by_id, verified):
+        self.rows = rows_by_id
+        self.sources = verified.values.copy()
+        # The SQL scan can be unordered. The writer already maintains H4
+        # order as it inserts keys, so reuse that private list for iteration.
+        self.ordered_ids = [r["entity_id"] for r in verified.rows]
+
+    def __iter__(self):
+        return iter(self.ordered_ids)
+
+    def __len__(self):
+        return len(self.sources)
+
+    def __getitem__(self, key):
+        return _VerifiedRows.parsed(self.rows[key], self.sources[key])
+
+    def __setitem__(self, key, value):
+        self.sources[key] = value
+
+    def summary_or_entity(self, key):
+        value = self.sources[key]
+        return value if type(value) is _SnapshotRow else value[2]
+
+
 def _copy_decoded_json(value):
     """Detach mutable containers from decoded JSON trees; leaves are immutable."""
     if type(value) is dict:
-        return {k: _copy_decoded_json(v) for k, v in value.items()}
+        copied = value.copy()
+        for key, item in value.items():
+            if type(item) is list or type(item) is dict:
+                copied[key] = _copy_decoded_json(item)
+        return copied
     if type(value) is list:
         return [_copy_decoded_json(v) for v in value]
+    if type(value) is _DeferredEntity:
+        return json.loads(value.raw)
     return value
 
 
@@ -187,7 +347,7 @@ def _pre_snapshot_marker(db_path):
 
 
 def _full_db_wal_signature(db_path):
-    """Full cryptographic SHA-256 over EVERY byte of main DB and WAL sidecar.
+    """SHA-256 fingerprints covering EVERY byte of main DB and WAL sidecar.
 
     Zero head/tail sampling and zero metadata-only trust: any 1-byte tamper
     anywhere in canonical_projection.sqlite3 or its -wal produces a new key.
@@ -198,7 +358,7 @@ def _full_db_wal_signature(db_path):
             return None
         with open(db_path, "rb") as df:
             db_before = _stat_id(os.fstat(df.fileno()))
-            db_sha = hashlib.file_digest(df, "sha256").hexdigest()
+            db_sha = _db_fingerprint(df, db_before[2])
             db_after = _stat_id(os.fstat(df.fileno()))
             if db_before != db_after:
                 return None
@@ -228,11 +388,20 @@ _proj_cache_lock = threading.Lock()
 _proj_verified_cache = {}  # (norm_db_path, db_sha, wal_sha) -> verified snapshot entry
 _proj_cache_max = 4
 _proj_cache_min_entities = 50
+_PREVERIFY_MIN_BYTES = 8 << 20
 
 
 def _proj_cache_put(norm_db_path, db_sha, wal_sha, entry):
     key = (norm_db_path, db_sha, wal_sha)
     with _proj_cache_lock:
+        # Pinned readers own their entries. Keep only one generation per path.
+        for previous in tuple(_proj_verified_cache):
+            if previous[0] == norm_db_path and previous != key:
+                del _proj_verified_cache[previous]
+        # A new generation retires the old one even if it is not cacheable.
+        if entry.get("embedded_digests_ok") is not True:
+            _proj_verified_cache.pop(key, None)
+            return
         if len(_proj_verified_cache) >= _proj_cache_max and key not in _proj_verified_cache:
             _proj_verified_cache.pop(next(iter(_proj_verified_cache)))
         _proj_verified_cache[key] = entry
@@ -240,7 +409,16 @@ def _proj_cache_put(norm_db_path, db_sha, wal_sha, entry):
 
 def _proj_cache_get(norm_db_path, db_sha, wal_sha):
     with _proj_cache_lock:
-        return _proj_verified_cache.get((norm_db_path, db_sha, wal_sha))
+        entry = _proj_verified_cache.get((norm_db_path, db_sha, wal_sha))
+        return entry if entry and entry.get("embedded_digests_ok") is True else None
+
+
+def _previous_projection(db_path):
+    """Candidates for exact JSON comparisons only, never a snapshot identity."""
+    norm = os.path.normcase(os.path.abspath(db_path))
+    with _proj_cache_lock:
+        return next((entry for key, entry in _proj_verified_cache.items()
+                     if key[0] == norm and entry.get("embedded_digests_ok") is True), None)
 
 
 def _proj_cache_evict_path(db_path):
@@ -323,7 +501,8 @@ def _sidecar_mode(database, error_type, label):
     return "live" if shm.exists() else "quiet"
 
 
-def _open_read_only_snapshot(database, error_type, label):
+def _open_read_only_snapshot(database, error_type, label, *, initial_signature=None,
+                             quiet_proof=None, check_search_pin=None):
     """Open and pin a snapshot whose quiet classification is generation-bound.
 
     The returned connection owns an active read transaction.  Its first SELECT
@@ -369,9 +548,17 @@ def _open_read_only_snapshot(database, error_type, label):
             # No waiting can make this set readable.
             _raise_read_snapshot(error_type, label, reason)
         mode = _sidecar_mode(database, error_type, label)
-        before = _file_generation(database) if mode == "quiet" else None
+        before = None
         if mode == "quiet":
             quiet_attempts += 1
+            # A caller may already have read the entire main DB immediately
+            # before opening it. Reuse that witness only on the first attempt.
+            if (attempts == 1 and initial_signature is not None
+                    and initial_signature[0] == os.path.normcase(os.path.abspath(database))
+                    and initial_signature[4] is None):
+                before = (initial_signature[3], initial_signature[3], initial_signature[1])
+            else:
+                before = _file_generation(database)
         query = "?mode=ro" if mode == "live" else "?mode=ro&immutable=1"
         try:
             conn = sqlite3.connect(database.resolve().as_uri() + query, uri=True)
@@ -398,8 +585,13 @@ def _open_read_only_snapshot(database, error_type, label):
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
             if mode == "quiet":
                 try:
-                    settled = (_sidecar_mode(database, error_type, label) == "quiet"
-                               and _file_generation(database) == before)
+                    quiet = _sidecar_mode(database, error_type, label) == "quiet"
+                    deferred = (
+                        quiet and attempts == 1 and check_search_pin is not None
+                        and initial_signature is not None and initial_signature[4] is None
+                        and before == (initial_signature[3], initial_signature[3],
+                                       initial_signature[1]))
+                    settled = quiet and (deferred or _file_generation(database) == before)
                 except error_type:
                     # The set moved to the WAL-aware shape while the quiet
                     # snapshot was pinned.  That snapshot cannot be shown to
@@ -419,6 +611,18 @@ def _open_read_only_snapshot(database, error_type, label):
                             "READ_SNAPSHOT_UNAVAILABLE: %s changed before the"
                             " read snapshot" % label)
                     continue
+                if deferred:
+                    # Check the full file and WAL after projection health. A
+                    # failed search pin is terminal, never a sidecar retry.
+                    if not check_search_pin(conn):
+                        raise error_type("search bytes changed during pin")
+                    return conn
+                if (quiet_proof is not None and before[0] == before[1]
+                        and _pre_snapshot_marker(str(database)) == (before[0], None, None)):
+                    # The same SHA-256 brackets the SELECT that pinned the
+                    # transaction. A WAL or transition uses the ordinary path.
+                    quiet_proof.append((os.path.normcase(os.path.abspath(database)),
+                                        before[2], None, before[0], None))
             return conn
         except BaseException:
             try:
@@ -448,8 +652,12 @@ class SQLiteProjection:
         self._ro_entities_rows = None
         self._ro_entities_by_id = None
         self._ro_parsed_entities = None
+        self._ro_by_type = None
+        self._ro_rooms = None
+        self._replay_state = None
         self._ro_verified_entry = None
         self._ro_pre_marker = None
+        self._ro_pin_signature = None
         self._ro_metadata = None
         self._ro_metadata_loaded = False
         self._ro_witness_cache = None
@@ -469,7 +677,7 @@ class SQLiteProjection:
         self._rw_state_token = None
         self._rw_cached_snap = None
 
-    def _try_attach_verified_ro_cache(self, pre_marker):
+    def _try_attach_verified_ro_cache(self, pre_marker, pin_signature=None):
         """Attach a full-file-SHA-256 verified snapshot to this pinned RO transaction."""
         self._ro_pre_marker = pre_marker
         if pre_marker is None or self._conn is None or not self._read_only:
@@ -478,12 +686,13 @@ class SQLiteProjection:
             meta = self._load_metadata(self._conn)
         except Exception:
             return None
-        sig = _full_db_wal_signature(self.db_path)
+        sig = pin_signature or _full_db_wal_signature(self.db_path)
         if sig is None:
             return None
         norm, db_sha, wal_sha, db_id, wal_id = sig
         if (db_id, wal_id, wal_sha) != pre_marker:
             return None
+        self._ro_pin_signature = sig
         entry = _proj_cache_get(norm, db_sha, wal_sha)
         if entry is None or entry["meta"] != meta:
             return None
@@ -501,6 +710,9 @@ class SQLiteProjection:
         """Fast-path state restore for RW open using full-file SHA-256 verification."""
         if self._conn is None or self._read_only:
             return False
+        # Bracket signature lookup and detachment on this same live connection.
+        # Never stamp a copy from before an external commit with its new token.
+        tok = self._rw_mutation_token()
         pre_marker = _pre_snapshot_marker(self.db_path)
         if pre_marker is None:
             return False
@@ -518,13 +730,20 @@ class SQLiteProjection:
         if entry is None or entry["meta"] != meta:
             return False
         state = CanonicalState(schema_gate=self._schema_gate)
-        detached_items = [
-            (eid, etype, _copy_decoded_json(ent), cjson, raw_dig)
-            for eid, etype, ent, _edig, raw_dig, cjson in entry["parsed_entities"]
-        ]
-        state.restore_bulk(detached_items)
+        detached_meta = _copy_decoded_json(entry["meta"])
+        parsed = entry["parsed_entities"]
+        rows_by_id = dict(entry["rows_by_id"])
+        if isinstance(parsed, _VerifiedRows):
+            state._restore_verified_projection(parsed.rows, frames=entry["frames"])
+            parsed_by_id = _WriterRows(rows_by_id, parsed)
+            ordered_ids = parsed_by_id.ordered_ids
+        else:
+            state._restore_verified_projection(parsed)
+            parsed_by_id = {item[0]: item for item in parsed}
+            ordered_ids = list(parsed_by_id)
+        if tok != self._rw_mutation_token():
+            return False
         self._state = state
-        tok = self._rw_mutation_token()
         self._rw_state_token = tok
         self._rw_verified_dv = tok
         self._rw_verified_result = (True, ())
@@ -532,9 +751,14 @@ class SQLiteProjection:
         self._rw_state_digest = entry["state_digest"]
         self._rw_cached_snap = {
             "token": tok,
-            "meta": entry["meta"].copy(),
-            "rows_by_id": dict(entry["rows_by_id"]),
-            "parsed_by_id": {item[0]: item for item in entry["parsed_entities"]},
+            "meta": detached_meta,
+            "rows_by_id": rows_by_id,
+            "parsed_by_id": parsed_by_id,
+            "frames": entry["frames"].copy(),
+            # Private lists in verified H4 order. Only the current upsert can
+            # change a position; a rollback discards the entire private copy.
+            "ordered_ids": ordered_ids,
+            "ordered_frames": list(map(entry["frames"].__getitem__, ordered_ids)),
             "state_digest": entry["state_digest"],
             "embedded_digests_ok": entry["embedded_digests_ok"],
         }
@@ -601,27 +825,38 @@ class SQLiteProjection:
         """
         database = Path(self.db_path)
         pre_marker = _pre_snapshot_marker(self.db_path)
+        proof = []
         conn = _open_read_only_snapshot(
-            database, ProjectionReadOnlyError, "SQLite projection")
+            database, ProjectionReadOnlyError, "SQLite projection", quiet_proof=proof)
         try:
             self._conn = conn
-            attached = self._try_attach_verified_ro_cache(pre_marker)
-            if not _skip_state_restore:
-                if attached is not None:
-                    state = CanonicalState(schema_gate=self._schema_gate)
-                    state.restore_bulk([
-                        (eid, etype, _copy_decoded_json(ent), cjson, raw_dig)
-                        for eid, etype, ent, _edig, raw_dig, cjson in attached["parsed_entities"]
-                    ])
-                    self._state = state
-                else:
-                    self._restore_state()
+            attached = self._try_attach_verified_ro_cache(pre_marker, proof[0] if proof else None)
+            if not _skip_state_restore and attached is None:
+                # Large bound sessions will attest the entire projection. Do
+                # that in one sequential read, including the JSON gate. Keep
+                # the original diagnostics and open behavior on failure.
+                if (self._replay_state is not None and self._ro_pin_signature is not None
+                        and self._ro_pin_signature[3][2] >= _PREVERIFY_MIN_BYTES):
+                    try:
+                        valid, _ = self._verify_snapshot(None, sequential=True)
+                    except sqlite3.OperationalError:
+                        valid = False
+                    if valid:
+                        return
+                self._restore_state()
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             conn.close()
             self._conn = None
             raise
+
+    def _verified_snapshot_h1(self, eid, kind, raw):
+        if self._read_only and kind in ID_FIELD_BY_TYPE:
+            entities = getattr(self._replay_state, "_entities", None)
+            if isinstance(entities, _SnapshotEntities):
+                return entities.matching_digest(eid, kind, raw)
+        return None
 
     def _restore_state(self, conn=None):
         """从 canonical_entities 表恢复 in-memory 域状态（行已通过 gate/digest 验证）。
@@ -633,7 +868,7 @@ class SQLiteProjection:
         state = CanonicalState(schema_gate=self._schema_gate)
         try:
             rows = conn.execute(
-                "SELECT entity_id, entity_type, canonical_json FROM canonical_entities").fetchall()
+                "SELECT entity_id, entity_type, canonical_json FROM canonical_entities")
         except sqlite3.OperationalError as exc:
             if "no such table" not in str(exc):
                 raise
@@ -641,14 +876,30 @@ class SQLiteProjection:
                 raise ProjectionReadOnlyError(
                     "DERIVED_STORE_UNAVAILABLE: projection schema does not exist") from exc
             rows = []  # 表尚未创建（全新文件）
+        previous = _previous_projection(self.db_path) if self._read_only else None
+        known = previous["rows_by_id"] if previous else {}
+        rooms = []
         for row in rows:
+            if self._read_only and row["entity_type"] == "ROOM":
+                rooms.append((row["entity_id"], row["canonical_json"]))
+            # A previously parsed identical string still parses. Do not skip
+            # changed JSON, even if the changed row is outside the requested type.
+            old = known.get(row["entity_id"])
+            if old is not None and old["canonical_json"] == row["canonical_json"]:
+                continue
+            if self._verified_snapshot_h1(row["entity_id"], row["entity_type"],
+                                          row["canonical_json"]) is not None:
+                continue
             try:
                 entity = json.loads(row["canonical_json"])
             except json.JSONDecodeError as exc:
                 raise ProjectionError(
                     "投影行 %s canonical_json 损坏 -> REBUILD_REQUIRED" % row["entity_id"]) from exc
-            state.restore_entity(row["entity_id"], row["entity_type"], entity, _already_cloned=True)
+            if not self._read_only:
+                state.restore_entity(row["entity_id"], row["entity_type"], entity, _already_cloned=True)
         self._state = state
+        if self._read_only:
+            self._ro_rooms = sorted(rooms)
 
     def create(self):
         """初始化投影：连接 -> create tables -> projection metadata = EMPTY。
@@ -699,22 +950,18 @@ class SQLiteProjection:
         ROLLBACK，使"验证的快照"与"消费的内容"在同一段事务内结束。ROLLBACK
         只是结束读事务，不写 canonical、不改投影字节。
         """
-        post_close_snap = None
-        if (not self._read_only and self._conn is not None
-                and self._rw_cached_snap is not None
-                and self._rw_cached_snap.get("bound_checkpoint")
-                and len(self._rw_cached_snap["rows_by_id"]) >= _proj_cache_min_entities):
-            try:
-                if (not self._conn.in_transaction
-                        and self._rw_cached_snap["token"] == self._rw_mutation_token()):
-                    post_close_snap = self._rw_cached_snap
-            except sqlite3.Error:
-                post_close_snap = None
+        # Closing the last WAL connection can change the file signature.
+        # After close there is no live token to bind new bytes to this view.
+        # A reader seeing different bytes must verify them itself.
         self._ro_entities_rows = None
         self._ro_entities_by_id = None
         self._ro_parsed_entities = None
+        self._ro_by_type = None
+        self._ro_rooms = None
+        self._replay_state = None
         self._ro_verified_entry = None
         self._ro_pre_marker = None
+        self._ro_pin_signature = None
         self._ro_metadata = None
         self._ro_metadata_loaded = False
         self._ro_witness_cache = None
@@ -730,27 +977,6 @@ class SQLiteProjection:
                 except sqlite3.Error:
                     pass  # 结束读事务失败不影响句柄释放；连接随后的 close 会兜底
             conn.close()
-        if post_close_snap is not None:
-            # Closing the last WAL connection checkpoints -wal into the main DB
-            # file; publish the settled on-disk (db_sha, wal_sha) so subsequent
-            # read-only consumers hit immediately.
-            pre_m = _pre_snapshot_marker(self.db_path)
-            if pre_m is not None and pre_m != post_close_snap.get("published_marker"):
-                sig = _full_db_wal_signature(self.db_path)
-                if sig is not None:
-                    norm, db_sha, wal_sha, db_id, wal_id = sig
-                    if (db_id, wal_id, wal_sha) == pre_m:
-                        ordered_ids = sorted(post_close_snap["rows_by_id"])
-                        rows_dicts = tuple(post_close_snap["rows_by_id"][eid] for eid in ordered_ids)
-                        parsed_entities = tuple(post_close_snap["parsed_by_id"][eid] for eid in ordered_ids)
-                        _proj_cache_put(norm, db_sha, wal_sha, {
-                            "meta": post_close_snap["meta"].copy(),
-                            "rows_dicts": rows_dicts,
-                            "rows_by_id": dict(post_close_snap["rows_by_id"]),
-                            "parsed_entities": parsed_entities,
-                            "state_digest": post_close_snap["state_digest"],
-                            "embedded_digests_ok": post_close_snap["embedded_digests_ok"],
-                        })
 
     def discard(self):
         """丢弃投影：关闭连接并删除 SQLite 文件（含 WAL/SHM/journal 残留）。
@@ -832,6 +1058,83 @@ class SQLiteProjection:
             return [r.copy() for r in self._ro_entities_rows]
         return materialized
 
+    def entities_by_type(self, entity_type):
+        """Return detached values in entity ID order."""
+        return [_copy_decoded_json(e) for e in self._typed_values(entity_type)]
+
+    def memory_candidates(self, *, policy=False, statuses=(), superseded_ids=()):
+        """Filter inside the pinned view. Never lend a cached record to callers."""
+        self.open()
+        # Two fixed posting lists per verified DB generation. Request-specific
+        # supersession and access decisions never enter this shared index.
+        entry = self._ro_verified_entry
+        common = statuses == ("SUPERSEDED", "ARCHIVED") and not superseded_ids
+        key = "policy_rows" if policy else "historical_rows"
+        if entry is not None and (policy or common) and key in entry:
+            matches = entry[key]
+        else:
+            if isinstance(self._ro_parsed_entities, _VerifiedRows):
+                matches = tuple(self._ro_parsed_entities.filtered_memories(
+                    policy, statuses, superseded_ids))
+            elif policy:
+                matches = tuple(e for e in self._typed_values("MEMORY") if e.get("memory_type") == "POLICY")
+            else:
+                matches = tuple(e for e in self._typed_values("MEMORY")
+                                if e.get("status") in statuses or e.get("freshness_status") == "STALE"
+                                or e.get("memory_id") in superseded_ids)
+            if entry is not None and (policy or common):
+                entry.setdefault(key, matches)
+        return [_copy_decoded_json(e) for e in matches]
+
+    def iter_fields(self, entity_type, fields):
+        keys = tuple(fields)
+        for entity in self._typed_values(entity_type):
+            if type(entity) is _DeferredEntity:
+                # A field scan can request arbitrary values, including nested
+                # JSON. Decode once, and never retain what the caller receives.
+                record = json.loads(entity.raw)
+                yield {k: record[k] for k in keys if k in record}
+                continue
+            yield {k: _copy_decoded_json(entity[k]) for k in keys if k in entity}
+
+    def _typed_values(self, entity_type):
+        """Internal borrowed records. Callers must detach any exported fields."""
+        self.open()
+        if not isinstance(entity_type, str):
+            return []
+        if self._read_only and self._ro_parsed_entities is not None:
+            if isinstance(self._ro_parsed_entities, _VerifiedRows):
+                if entity_type not in self._ro_parsed_entities.kinds:
+                    return ()
+                groups = self._ro_verified_entry.setdefault("by_type", {})
+                if entity_type not in groups:
+                    values = tuple(self._ro_parsed_entities.entities_of_type(entity_type))
+                    if not values:
+                        return ()
+                    groups.setdefault(entity_type, values)
+                return groups[entity_type]
+            if self._ro_by_type is None:
+                entry = self._ro_verified_entry
+                groups = entry.get("by_type") if entry is not None else None
+                if groups is None:
+                    buckets = {}
+                    for _, kind, entity, _, _, _ in self._ro_parsed_entities:
+                        buckets.setdefault(kind, []).append(entity)
+                    groups = {kind: tuple(items) for kind, items in buckets.items()}
+                    if entry is not None:
+                        groups = entry.setdefault("by_type", groups)
+                self._ro_by_type = groups
+            return self._ro_by_type.get(entity_type, ())
+        if self._read_only and self._ro_entities_rows is not None:
+            return (json.loads(row["canonical_json"]) for row in self._ro_entities_rows
+                    if row["entity_type"] == entity_type)
+        if self._read_only and entity_type == "ROOM" and self._ro_rooms is not None:
+            return (json.loads(raw) for _, raw in self._ro_rooms)
+        rows = self._conn.execute(
+            "SELECT canonical_json FROM canonical_entities WHERE entity_type = ? ORDER BY entity_id",
+            (entity_type,))
+        return (json.loads(row["canonical_json"]) for row in rows)
+
     def get_entity(self, entity_id):
         if self._read_only and self._ro_entities_by_id is not None:
             found = self._ro_entities_by_id.get(entity_id)
@@ -848,7 +1151,7 @@ class SQLiteProjection:
             if self._ro_state_digest is not None:
                 return self._ro_state_digest
             rows = self._conn.execute(
-                "SELECT entity_id, entity_type, canonical_json FROM canonical_entities").fetchall()
+                "SELECT entity_id, entity_type, canonical_json FROM canonical_entities")
             digest = self._h4_from_rows(rows)
             self._ro_state_digest = digest
             return digest
@@ -857,7 +1160,7 @@ class SQLiteProjection:
         if token is not None and self._rw_state_digest is not None and token == self._rw_state_digest_dv:
             return self._rw_state_digest
         rows = self._conn.execute(
-            "SELECT entity_id, entity_type, canonical_json FROM canonical_entities").fetchall()
+            "SELECT entity_id, entity_type, canonical_json FROM canonical_entities")
         digest = self._h4_from_rows(rows)
         if token is not None:
             self._rw_state_digest_dv = token
@@ -997,10 +1300,14 @@ class SQLiteProjection:
             upserted_entity = None
             # 6. upsert（同一实体行演进）
             if event["event_type"] != COMMITMENT_EVENT:
-                _, entity = self._state.get(payload["entity_id"])
+                kind, entity = self._state.get(payload["entity_id"])
+                id_field = ID_FIELD_BY_TYPE.get(kind)
+                if (kind != payload["entity_type"] or id_field is None
+                        or entity.get(id_field) != payload["entity_id"]):
+                    raise ProjectionEventRejectedError("projection entity_id or type mismatch")
                 upserted_entity = entity
                 upserted_cjson = canonical_json(entity)
-                conn.execute(
+                upsert = conn.execute(
                     "INSERT INTO canonical_entities (entity_id, entity_type, schema_version,"
                     " canonical_json, entity_digest, created_sequence, updated_sequence)"
                     " VALUES (?, ?, ?, ?, ?, ?, ?)"
@@ -1011,22 +1318,39 @@ class SQLiteProjection:
                     " updated_sequence=excluded.updated_sequence",
                     (payload["entity_id"], payload["entity_type"], CANONICAL_SCHEMA_VERSION,
                      upserted_cjson, entity["entity_digest"], seq, seq))
+                # total_changes alone cannot distinguish an ignored statement
+                # from a compensating write inside a BEFORE trigger.
+                if upsert.rowcount != 1:
+                    raise ProjectionError("projection upsert did not affect exactly one row")
             # 7. §10：state_digest 从 SQLite 实体集读回计算（不以内存状态为准）
             if event["event_type"] == COMMITMENT_EVENT and meta.get("state_digest"):
                 state_digest = meta["state_digest"]
             else:
                 rows = conn.execute(
-                    "SELECT entity_id, entity_type, canonical_json FROM canonical_entities").fetchall()
-                state_digest = self._h4_from_rows(rows)
+                    "SELECT entity_id, entity_type, canonical_json FROM canonical_entities")
+                if snap is not None and upserted_entity is not None:
+                    eid, etype = payload["entity_id"], payload["entity_type"]
+                    raw_dig = _entity_digest_from_canonical_json(upserted_cjson)
+                    frame = entity_digest_frame(etype, eid, raw_dig)
+                    state_digest = self._upsert_h4(rows, snap, eid, etype, upserted_cjson, frame)
+                else:
+                    state_digest = self._transaction_h4(rows, snap)
             # 8. metadata 推进 + binding 清除（G1：状态已突变，旧 revision 失效）
             now_ts = _now_iso()
-            conn.execute(
+            advance = conn.execute(
                 "UPDATE projection_metadata SET last_applied_sequence=?, last_event_id=?,"
                 " last_event_digest=?, state_digest=?,"
                 " source_checkpoint_digest=NULL, source_canonical_revision=NULL, updated_at=?"
                 " WHERE id=1",
                 (seq, event["event_id"], event["event_digest"], state_digest, now_ts))
+            if advance.rowcount != 1:
+                raise ProjectionError("projection metadata did not advance exactly one row")
             token = self._rw_mutation_token()
+            # Exactly one metadata update and, for a domain event, one upsert.
+            # A trigger can otherwise silently change a non-H4 column and let
+            # a later binding publish stale rows under a fresh DB signature.
+            if token[1] != cur_tok[1] + 1 + int(upserted_entity is not None):
+                raise ProjectionError("unexpected SQLite change count during apply")
             conn.execute("COMMIT")
             self._rw_state_token = token
             if snap is not None:
@@ -1044,7 +1368,6 @@ class SQLiteProjection:
                     eid = payload["entity_id"]
                     etype = payload["entity_type"]
                     edig = upserted_entity["entity_digest"]
-                    raw_dig = _entity_digest_from_canonical_json(upserted_cjson)
                     prev_row = snap["rows_by_id"].get(eid)
                     created_seq = prev_row["created_sequence"] if prev_row is not None else seq
                     new_row = {
@@ -1058,8 +1381,9 @@ class SQLiteProjection:
                     }
                     snap["rows_by_id"][eid] = new_row
                     snap["parsed_by_id"][eid] = (
-                        eid, etype, _copy_decoded_json(upserted_entity), edig, raw_dig, upserted_cjson
+                        eid, etype, json.loads(upserted_cjson), edig, raw_dig, upserted_cjson
                     )
+                    snap["frames"][eid] = frame
                     if raw_dig.hex() != edig:
                         snap["embedded_digests_ok"] = False
                 snap["token"] = token
@@ -1081,12 +1405,70 @@ class SQLiteProjection:
             raise
 
     @staticmethod
-    def _h4_from_rows(rows):
+    def _upsert_h4(rows, snap, eid, kind, raw, frame):
+        """Prove the complete post-upsert table, then rehash every sorted frame.
+
+        Pop each expected identity exactly once. SQL order may differ from H4
+        order; missing, duplicate or unrelated changed rows abort the write.
+        """
+        remaining = snap["rows_by_id"].copy()
+        remaining[eid] = {"entity_type": kind, "canonical_json": raw}
+        rows.row_factory = None
+        for key, live_kind, live_raw in rows:
+            expected = remaining.pop(key, None)
+            if (expected is None or expected["entity_type"] != live_kind
+                    or expected["canonical_json"] != live_raw):
+                raise ProjectionError("unexpected projection row during upsert")
+        if remaining:
+            raise ProjectionError("missing projection row during upsert")
+        ids, frames = snap["ordered_ids"], snap["ordered_frames"]
+        index = bisect_left(ids, eid)
+        if index < len(ids) and ids[index] == eid:
+            frames[index] = frame
+        else:
+            ids.insert(index, eid)
+            frames.insert(index, frame)
+        hasher = hashlib.sha256()
+        for current in frames:
+            hasher.update(current)
+        return hasher.hexdigest()
+
+    @staticmethod
+    def _transaction_h4(rows, snap):
+        """Rehash the entire live membership, reusing only exact immutable H4 frames."""
+        if snap is None:
+            return SQLiteProjection._h4_from_rows(rows)
+        known = snap["rows_by_id"]
+        frames = snap["frames"]
+        current = {}
+        rows.row_factory = None
+        for eid, kind, raw in rows:
+            old = known.get(eid)
+            if eid in current:
+                raise ProjectionError("duplicate entity_id %s" % eid)
+            if old is not None and old["entity_type"] == kind and old["canonical_json"] == raw:
+                current[eid] = frames[eid]
+            else:
+                digest = _entity_digest_from_canonical_json(raw)
+                current[eid] = entity_digest_frame(kind, eid, digest)
+        # SQL TEXT decodes to Unicode. Code point order matches UTF-8 byte order.
+        hasher = hashlib.sha256()
+        for eid in sorted(current):
+            hasher.update(current[eid])
+        return hasher.hexdigest()
+
+    @staticmethod
+    def _h4_from_rows(rows, parsed_by_id=None):
+        # Recompute membership, ID and type from the live SQL cursor. Only H1
+        # is reusable, and its complete input must be byte-for-byte identical.
         entries = []
         for row in rows:
             eid = row["entity_id"]
             etype = row["entity_type"]
-            raw_digest = _entity_digest_from_canonical_json(row["canonical_json"])
+            raw = row["canonical_json"]
+            old = parsed_by_id.get(eid) if parsed_by_id is not None else None
+            raw_digest = (old[4] if old is not None and old[5] == raw
+                          else _entity_digest_from_canonical_json(raw))
             entries.append((eid.encode("utf-8"), etype.encode("utf-8"), raw_digest))
         entries.sort(key=lambda item: item[0])
         hasher = hashlib.sha256()
@@ -1180,6 +1562,7 @@ class SQLiteProjection:
         """
         self._assert_writable("bind_checkpoint")
         snap = self._rw_cached_snap
+        state_token = getattr(self, "_rw_state_token", None)
         self._invalidate_write_caches()
         self.open()
         conn = self._conn
@@ -1203,11 +1586,15 @@ class SQLiteProjection:
                     % (meta["state_digest"], checkpoint["state_digest"]))
             revision = "journal:" + checkpoint["checkpoint_digest"]
             now_ts = _now_iso()
-            conn.execute(
+            binding = conn.execute(
                 "UPDATE projection_metadata SET source_checkpoint_digest=?, "
                 "source_canonical_revision=?, updated_at=? WHERE id=1",
                 (checkpoint["checkpoint_digest"], revision, now_ts))
+            if binding.rowcount != 1:
+                raise ProjectionError("checkpoint binding did not affect exactly one row")
             new_tok = self._rw_mutation_token()
+            if new_tok[1] != cur_tok[1] + 1:
+                raise ProjectionError("unexpected SQLite change count during checkpoint binding")
             conn.execute("COMMIT")
         except BaseException:
             try:
@@ -1215,31 +1602,39 @@ class SQLiteProjection:
             except sqlite3.Error:
                 pass  # BEGIN 未成功时无活动事务
             raise
-        if snap is not None and len(snap["rows_by_id"]) >= _proj_cache_min_entities:
+        if (snap is not None and snap["embedded_digests_ok"]
+                and len(snap["rows_by_id"]) >= _proj_cache_min_entities):
             snap["meta"].update({
                 "source_checkpoint_digest": checkpoint["checkpoint_digest"],
                 "source_canonical_revision": revision,
                 "updated_at": now_ts,
             })
             snap["token"] = new_tok
-            snap["bound_checkpoint"] = True
             self._rw_cached_snap = snap
+            # Binding only advanced metadata. The next BEGIN IMMEDIATE still
+            # compares against the live connection token before using state.
+            if state_token == cur_tok:
+                self._rw_state_token = new_tok
             self._rw_verified_dv = new_tok
             self._rw_verified_result = (True, ())
             self._rw_state_digest_dv = new_tok
             self._rw_state_digest = snap["state_digest"]
             sig = _full_db_wal_signature(self.db_path)
-            if sig is not None:
-                norm, db_sha, wal_sha, db_id, wal_id = sig
-                snap["published_marker"] = (db_id, wal_id, wal_sha)
-                ordered_ids = sorted(snap["rows_by_id"])
-                rows_dicts = tuple(snap["rows_by_id"][eid] for eid in ordered_ids)
-                parsed_entities = tuple(snap["parsed_by_id"][eid] for eid in ordered_ids)
+            if sig is not None and new_tok == self._rw_mutation_token():
+                norm, db_sha, wal_sha, _, _ = sig
+                ordered_ids = snap["ordered_ids"]
+                rows_dicts = tuple(map(snap["rows_by_id"].__getitem__, ordered_ids))
+                parsed = snap["parsed_by_id"]
+                if isinstance(parsed, _WriterRows):
+                    parsed_entities = _VerifiedRows(rows_dicts, parsed.sources.copy())
+                else:
+                    parsed_entities = tuple(map(parsed.__getitem__, ordered_ids))
                 entry = {
                     "meta": snap["meta"].copy(),
                     "rows_dicts": rows_dicts,
                     "rows_by_id": dict(snap["rows_by_id"]),
                     "parsed_entities": parsed_entities,
+                    "frames": snap["frames"].copy(),
                     "state_digest": snap["state_digest"],
                     "embedded_digests_ok": snap["embedded_digests_ok"],
                 }
@@ -1271,7 +1666,7 @@ class SQLiteProjection:
             return False, ["REBUILD_REQUIRED: %s" % exc]
         rows = self._conn.execute(
             "SELECT entity_id, entity_type, canonical_json, entity_digest,"
-            " updated_sequence FROM canonical_entities").fetchall()
+            " updated_sequence FROM canonical_entities")
         for row in rows:
             raw_json = row["canonical_json"]
             try:
@@ -1282,8 +1677,10 @@ class SQLiteProjection:
             if not isinstance(entity, dict):
                 errors.append("行 %s canonical_json 不是对象" % row["entity_id"])
                 continue
-            if _entity_digest_from_canonical_json(raw_json).hex() != row["entity_digest"]:
+            if entity_digest_of(entity).hex() != row["entity_digest"]:
                 errors.append("行 %s entity_digest 与 canonical_json 内容不一致" % row["entity_id"])
+            if entity.get("entity_digest") != row["entity_digest"]:
+                errors.append("EMBEDDED_ENTITY_DIGEST_MISMATCH: %s" % row["entity_id"])
             id_field = ID_FIELD_BY_TYPE.get(row["entity_type"])
             if id_field is None or entity.get(id_field) != row["entity_id"]:
                 errors.append("行 %s entity_id 与实体内部 id 字段不一致" % row["entity_id"])
@@ -1309,7 +1706,115 @@ class SQLiteProjection:
         finally:
             self._conn.execute("ROLLBACK")
 
-    def _verify_snapshot(self, checkpoint, *, visit_row=None, cache_committed=False):
+    def _snapshot_rows(self, rows, known, *, collect=None):
+        """Bounded JSON batches only for exact, independently parsed snapshot objects.
+
+        Adjacent arbitrary SQL strings could mask each other's parse errors.
+        A matching snapshot H1 also proves the row is a complete JSON object.
+        Preserve row order and decode every unmatched string independently.
+        """
+        batch = []
+        size = 0
+        max_chars = 128 * 1024
+        entities = getattr(self._replay_state, "_entities", None)
+        match = entities.matching_row if self._read_only and isinstance(entities, _SnapshotEntities) else None
+
+        def flush():
+            payload = "[" + ",".join(r[3] for r, _ in batch) + "]"
+            try:
+                decoded = json.loads(payload)
+            except RecursionError:
+                # A single legal object can sit exactly at the decoder depth limit.
+                # Retry the same strings individually in the caller's original frame.
+                for row, _ in batch:
+                    yield row, None, None, None
+                return
+            for (row, digest), entity in zip(batch, decoded, strict=True):
+                yield row, None, digest, entity
+
+        if collect is not None:
+            cache_rows, parsed, frames, last_sequence = collect
+            rows.row_factory = None
+        for row in rows:
+            key, kind, schema, raw, column, created, updated = row
+            old = known.get(key) if known else None
+            source = (match(key, kind, raw)
+                      if match is not None and old is None and kind in ID_FIELD_BY_TYPE else None)
+            digest = source.frame[-32:] if source is not None else None
+            # Only untouched byte-identical rows may lend their verified
+            # internal ID, digest, immutable scalar fields and H4 frame.
+            defer = (digest is not None and source.summary is not None
+                     and kind in ("MEMORY", "PROVENANCE") and source.kind == kind
+                     and column == digest.hex())
+            if batch and (defer or digest is None or len(batch) >= 128 or size + len(raw) > max_chars):
+                yield from flush()
+                batch.clear()
+                size = 0
+            if defer:
+                # Summary creation checked the embedded identity and H1 against
+                # the frame. matching_digest proved exact current SQL text, and
+                # the SQL digest column matched above. Reading the same fields
+                # back from _DeferredEntity only repeats those comparisons.
+                if collect is not None and updated <= last_sequence and key not in cache_rows:
+                    # Keep the matched immutable kind and the one shared schema
+                    # literal. Never intern arbitrary values from a database.
+                    if schema == CANONICAL_SCHEMA_VERSION:
+                        schema = CANONICAL_SCHEMA_VERSION
+                    if type(created) is int and type(updated) is int and created == updated:
+                        updated = created
+                    frames[key] = source.frame
+                    cache_rows[key] = {"entity_id": key, "entity_type": source.kind,
+                                       "schema_version": schema,
+                                       "canonical_json": raw, "entity_digest": column,
+                                       "created_sequence": created, "updated_sequence": updated}
+                    parsed[key] = source
+                    continue
+                yield row, None, digest, _DeferredEntity(raw, key, column, source)
+            elif digest is None or len(raw) > max_chars:
+                yield row, old, None, None
+            else:
+                batch.append((row, digest))
+                size += len(raw)
+        if batch:
+            yield from flush()
+
+    @staticmethod
+    def _same_live_table(rows, previous, last_sequence):
+        """Prove every row and membership from the current pinned transaction."""
+        remaining = previous["rows_by_id"].copy()
+        rows.row_factory = None
+        for eid, kind, schema, raw, digest, created, updated in rows:
+            old = remaining.pop(eid, None)
+            if (old is None or old["entity_type"] != kind or old["schema_version"] != schema
+                    or old["canonical_json"] != raw or old["entity_digest"] != digest
+                    or old["created_sequence"] != created or old["updated_sequence"] != updated
+                    or updated > last_sequence):
+                return False
+        if remaining:
+            return False
+        # The writer can also publish a cache. Check its parsed identities
+        # and H1 results again before using the order for this new generation.
+        parsed = previous["parsed_entities"]
+        if isinstance(parsed, _VerifiedRows):
+            for row in parsed.rows:
+                key = row["entity_id"]
+                value = parsed.values[key]
+                if type(value) is _SnapshotRow:
+                    # Verified exact snapshot bytes already established the
+                    # internal ID. Recheck frame binding and H1 against SQL.
+                    h1 = value.frame[-32:]
+                    if (value.frame != entity_digest_frame(row["entity_type"], key, h1)
+                            or h1.hex() != row["entity_digest"]):
+                        return False
+                elif (value[2].get(ID_FIELD_BY_TYPE[value[1]]) != key
+                      or value[4].hex() != row["entity_digest"]):
+                    return False
+            return True
+        return all(entity.get(ID_FIELD_BY_TYPE[kind]) == eid and h1.hex() == digest
+                   for eid, kind, entity, digest, h1, _ in parsed)
+
+    def _verify_snapshot(self, checkpoint, *, visit_row=None, cache_committed=False,
+                         sequential=False):
         """Visit decoded rows from this transaction while checking their identities and H4."""
         errors = []
         try:
@@ -1335,64 +1840,132 @@ class SQLiteProjection:
                 if meta["state_digest"] != checkpoint["state_digest"]:
                     errors.append("checkpoint 绑定：state_digest 不一致")
             return (not errors), errors
-        rows = self._conn.execute(
+        query = (
             "SELECT entity_id, entity_type, schema_version, canonical_json, entity_digest,"
-            " created_sequence, updated_sequence FROM canonical_entities ORDER BY entity_id")
+            " created_sequence, updated_sequence FROM canonical_entities"
+            + (" NOT INDEXED" if sequential else " ORDER BY entity_id"))
+        rows = self._conn.execute(query)
         h4_entries = []
         compute_h4 = meta["last_applied_sequence"] > 0
         collect_cache = (
             self._read_only and self._conn is not None
             and self._ro_verified_entry is None and self._ro_pre_marker is not None
         )
-        cache_rows = [] if collect_cache else None
+        cache_rows = {} if collect_cache else None
         cache_parsed = [] if collect_cache else None
+        frames = {} if collect_cache else None
         embedded_digests_ok = True
-        for row in rows:
-            raw_json = row["canonical_json"]
-            try:
-                entity = json.loads(raw_json)
-            except json.JSONDecodeError:
-                errors.append("行 %s canonical_json 不是合法 JSON" % row["entity_id"])
+        # WAL checkpointing often changes file bytes without touching a row.
+        # Reuse the order only after an exact table comparison, and always
+        # recompute H4. On a mismatch restart in this same pinned transaction.
+        previous = _previous_projection(self.db_path) if collect_cache else None
+        compact = (sequential and collect_cache and visit_row is None and not previous
+                   and isinstance(getattr(self._replay_state, "_entities", None), _SnapshotEntities))
+        if compact:
+            compact_values = {}
+        same_table = False
+        if (sequential and visit_row is None and previous and compute_h4
+                and previous["state_digest"] == meta["state_digest"]):
+            same_table = self._same_live_table(rows, previous, meta["last_applied_sequence"])
+            if not same_table:
+                rows = self._conn.execute(query)
+        if same_table:
+            cache_rows = previous["rows_by_id"]
+            cache_parsed = previous["parsed_entities"]
+            frames = previous["frames"]
+            embedded_digests_ok = previous["embedded_digests_ok"]
+            scan = ()
+        else:
+            known = {p[0]: p for p in previous["parsed_entities"]} if previous else {}
+            # Only a callback-free sequential scan may collect verified rows
+            # directly. Every collected frame participates in the same H4 and
+            # the cache remains private until the pinned DB/WAL recheck.
+            collect = None
+            if compact:
+                collect = cache_rows, compact_values, frames, meta["last_applied_sequence"]
+            scan = (self._snapshot_rows(rows, known, collect=collect) if sequential else
+                    ((r, known.get(r[0]), None, None) for r in rows))
+        for row, old, raw_digest, entity in scan:
+            eid, kind, schema, raw_json, digest, created, updated = row
+            if old is not None and old[1] == kind and old[5] == raw_json:
+                entity, raw_digest, raw_json = old[2], old[4], old[5]
+            elif raw_digest is None:
+                try:
+                    entity = json.loads(raw_json)
+                except json.JSONDecodeError:
+                    errors.append("行 %s canonical_json 不是合法 JSON" % eid)
+                    continue
+            if not isinstance(entity, (dict, _DeferredEntity)):
+                errors.append("行 %s canonical_json 不是对象" % eid)
                 continue
-            if not isinstance(entity, dict):
-                errors.append("行 %s canonical_json 不是对象" % row["entity_id"])
-                continue
-            raw_digest = _entity_digest_from_canonical_json(raw_json)
-            if raw_digest.hex() != row["entity_digest"]:
-                errors.append("行 %s entity_digest 与 canonical_json 内容不一致" % row["entity_id"])
-            id_field = ID_FIELD_BY_TYPE.get(row["entity_type"])
-            if id_field is None or entity.get(id_field) != row["entity_id"]:
-                errors.append("行 %s entity_id 与实体内部 id 字段不一致" % row["entity_id"])
-            if row["updated_sequence"] > meta["last_applied_sequence"]:
-                errors.append("行 %s updated_sequence 超出投影 head" % row["entity_id"])
+            if raw_digest is None:
+                raw_digest = self._verified_snapshot_h1(eid, kind, raw_json) or entity_digest_of(entity)
+            if raw_digest.hex() != digest:
+                errors.append("行 %s entity_digest 与 canonical_json 内容不一致" % eid)
+            # The journal may omit an input digest. Its materialized state
+            # always carries one, and H1 deliberately excludes this field.
+            if entity.get("entity_digest") != digest:
+                errors.append("EMBEDDED_ENTITY_DIGEST_MISMATCH: %s" % eid)
+                embedded_digests_ok = False
+            id_field = ID_FIELD_BY_TYPE.get(kind)
+            if id_field is None or entity.get(id_field) != eid:
+                errors.append("行 %s entity_id 与实体内部 id 字段不一致" % eid)
+            if updated > meta["last_applied_sequence"]:
+                errors.append("行 %s updated_sequence 超出投影 head" % eid)
             if collect_cache:
-                if entity.get("entity_digest") != row["entity_digest"]:
-                    embedded_digests_ok = False
-                row_dict = dict(row)
-                cache_rows.append(row_dict)
-                cache_parsed.append((
-                    row["entity_id"], row["entity_type"],
-                    _copy_decoded_json(entity) if visit_row is not None else entity,
-                    row["entity_digest"], raw_digest, raw_json,
-                ))
+                if eid in cache_rows:
+                    errors.append("duplicate entity_id %s" % eid)
+                if old is not None and old[1] == kind and old[5] == raw_json:
+                    frames[eid] = previous["frames"][eid]
+                elif type(entity) is _DeferredEntity:
+                    frames[eid] = entity.source.frame
+                else:
+                    frames[eid] = entity_digest_frame(kind, eid, raw_digest)
+                row_dict = {"entity_id": eid, "entity_type": kind, "schema_version": schema,
+                            "canonical_json": raw_json, "entity_digest": digest,
+                            "created_sequence": created, "updated_sequence": updated}
+                # Retaining an unchanged row also avoids constructing a second
+                # generation of long-lived objects while an old reader is pinned.
+                if old is not None and previous["rows_by_id"][eid] == row_dict:
+                    cache_rows[eid] = previous["rows_by_id"][eid]
+                    cache_parsed.append(old)
+                else:
+                    cache_rows[eid] = row_dict
+                    parsed_row = (eid, kind, entity, digest, raw_digest, raw_json)
+                    if compact:
+                        compact_values[eid] = parsed_row
+                    else:
+                        cache_parsed.append(parsed_row)
             if visit_row is not None:
-                visit_row(row, entity, raw_digest)
-            if compute_h4:
-                h4_entries.append((
-                    row["entity_id"].encode("utf-8"),
-                    row["entity_type"].encode("utf-8"),
-                    raw_digest,
-                ))
+                detached = collect_cache or type(entity) is _DeferredEntity
+                visit_row(row, _copy_decoded_json(entity) if detached else entity, raw_digest)
+            if compute_h4 and not collect_cache:
+                h4_entries.append((eid.encode("utf-8"), kind.encode("utf-8"), raw_digest))
         computed_state_digest = None
         if compute_h4 and not errors:
-            h4_entries.sort(key=lambda item: item[0])
             hasher = hashlib.sha256()
-            for eid_b, etype_b, raw_digest in h4_entries:
-                hasher.update(struct.pack(">I", len(etype_b)))
-                hasher.update(etype_b)
-                hasher.update(struct.pack(">I", len(eid_b)))
-                hasher.update(eid_b)
-                hasher.update(raw_digest)
+            if collect_cache:
+                # One sorted view serves H4, parsed rows and raw row publication.
+                # SQLite TEXT is decoded Unicode, whose order matches UTF-8 bytes.
+                if same_table:
+                    for row in previous["rows_dicts"]:
+                        hasher.update(frames[row["entity_id"]])
+                elif compact:
+                    ordered = sorted(cache_rows)
+                    for key in ordered:
+                        hasher.update(frames[key])
+                else:
+                    cache_parsed.sort(key=lambda item: item[0])
+                    for item in cache_parsed:
+                        hasher.update(frames[item[0]])
+            else:
+                h4_entries.sort(key=lambda item: item[0])
+                for eid_b, etype_b, raw_digest in h4_entries:
+                    hasher.update(struct.pack(">I", len(etype_b)))
+                    hasher.update(etype_b)
+                    hasher.update(struct.pack(">I", len(eid_b)))
+                    hasher.update(eid_b)
+                    hasher.update(raw_digest)
             computed_state_digest = hasher.hexdigest()
             if computed_state_digest != meta["state_digest"]:
                 errors.append(
@@ -1407,17 +1980,33 @@ class SQLiteProjection:
                     sig = _full_db_wal_signature(self.db_path)
                     if sig is not None:
                         norm, db_sha, wal_sha, db_id, wal_id = sig
-                        if (db_id, wal_id, wal_sha) == self._ro_pre_marker:
-                            rows_tuple = tuple(cache_rows)
-                            rows_by_id = {r["entity_id"]: r for r in rows_tuple}
+                        # Never certify new, same-stat bytes using old pinned rows.
+                        if sig == self._ro_pin_signature:
+                            rows_by_id = cache_rows
+                            if compact:
+                                rows_tuple = tuple(map(rows_by_id.__getitem__, ordered))
+                                parsed_rows = _VerifiedRows(rows_tuple, compact_values)
+                            elif same_table:
+                                rows_tuple = previous["rows_dicts"]
+                                parsed_rows = cache_parsed
+                            else:
+                                rows_tuple = tuple(rows_by_id[item[0]] for item in cache_parsed)
+                                parsed_rows = tuple(cache_parsed)
                             entry = {
                                 "meta": meta.copy(),
                                 "rows_dicts": rows_tuple,
                                 "rows_by_id": rows_by_id,
-                                "parsed_entities": tuple(cache_parsed),
+                                "parsed_entities": parsed_rows,
+                                "frames": frames,
                                 "state_digest": computed_state_digest,
                                 "embedded_digests_ok": embedded_digests_ok,
                             }
+                            # WAL checkpointing can change physical pages without
+                            # changing the data. Carry only the index witness,
+                            # after the entire pinned table, H4 and metadata
+                            # match. Readers still fingerprint the index anew.
+                            if same_table and previous["meta"] == meta:
+                                entry["fts_health"] = previous.get("fts_health", {}).copy()
                             _proj_cache_put(norm, db_sha, wal_sha, entry)
                             self._ro_verified_entry = entry
                             self._ro_entities_rows = rows_tuple
@@ -1549,7 +2138,7 @@ class SQLiteProjection:
                         batch,
                     )
                     rows = conn.execute(
-                        "SELECT entity_id, entity_type, canonical_json FROM canonical_entities").fetchall()
+                        "SELECT entity_id, entity_type, canonical_json FROM canonical_entities")
                     state_digest = self._h4_from_rows(rows)
                     last_ev = subset[-1]
                     now_ts = _now_iso()

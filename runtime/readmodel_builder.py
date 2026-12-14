@@ -53,7 +53,14 @@ from functools import wraps
 
 from .checkpoint import CheckpointStore
 from .jcs import canonical_json, jcs_sha256_hex
-from .sqlite_projection import HEALTH_CURRENT_AT_CHECKPOINT
+
+
+def __getattr__(name):
+    if name == "HEALTH_CURRENT_AT_CHECKPOINT":
+        from .sqlite_projection import HEALTH_CURRENT_AT_CHECKPOINT
+        return HEALTH_CURRENT_AT_CHECKPOINT
+    raise AttributeError(name)
+
 
 READMODEL_SCHEMA_VERSION = "0.1"
 BUILDER_VERSION = "0.1.0"
@@ -370,19 +377,24 @@ def _parse_date(value):
 
 
 _PERSISTENT_SCAN_CACHE = {}
+# A clean scan is the common case. Keep one immutable result pair, not two
+# empty frozensets and a pair per distinct string in each rendered shard.
+_EMPTY_SCAN = ((), ())
 _PERSISTENT_SCAN_RULES = None
 _PERSISTENT_SCAN_CACHE_MAX = 262144
 _DEFAULT_SCAN_RULES = (tuple(HIGH_RISK_SECRET_PATTERNS), tuple(KEYWORD_ONLY_PATTERNS))
 # Exact necessary-condition prefilter for the default 19 HIGH_RISK_SECRET_PATTERNS.
-# Every default pattern requires at least one of these literal/character triggers;
-# if none is present, running the 19 individual regexes is mathematically guaranteed
-# to yield zero hits. Bypassed automatically if rule lists are modified at runtime.
+# Paths contain a backslash, URI credentials an @, and PEM its literal opener.
+# The other rules start at a word boundary, including credential assignments
+# preceded by start-of-string, whitespace or a non-word delimiter. Match their
+# prefixes rather than ':' or '=' (ubiquitous in lineage and evidence text).
+# Modified rule sets still take the exhaustive path in _scan_text.
 _HIGH_RISK_PREFILTER = re.compile(
-    r"[:=\\]"
-    r"|(?i:(?:sk|pk|ghp|gho|ghu|github_pat|xox[baprs]|glpat)-)"
-    r"|(?:github_pat|ghp|sk_live|npm)_"
-    r"|AKIA|AIza|eyJ|-----BEGIN "
-    r"|(?i:(?:bearer|authorization)\s)"
+    r"[@\\]|-----BEGIN "
+    r"|\b(?:AKIA|AIza|eyJ|(?:github_pat|ghp|sk_live|npm)_"
+    r"|(?i:(?:sk|pk|ghp|gho|ghu|github_pat|xox[baprs]|glpat)-"
+    r"|(?:bearer|authorization)\s"
+    r"|api|access|secret|token|password|passwd|client|aws))"
 )
 _KEYWORD_PREFILTER = re.compile(
     "|".join(f"(?:{p.pattern[4:] if p.pattern.startswith('(?i)') else p.pattern})" for p in KEYWORD_ONLY_PATTERNS),
@@ -394,30 +406,39 @@ _ENTITY_ENTRY_CACHE = {}
 _ENTITY_ENTRY_CACHE_MAX = 16384
 
 
+def _reference_owners(prov_index, eid):
+    """Expose the same sequence for compact V2 edges and the V1 list index."""
+    owners = prov_index.get(eid, ())
+    return (owners,) if type(owners) is str else owners
+
+
 def _entry_cache_key(snapshot, entity_type, eid, entity, as_of_date, rel_index, prov_index):
     digest = entity.get("entity_digest")
     if not isinstance(digest, str) or len(digest) != 64:
         return None
     sup_out = tuple(sorted(r["to_entity_id"] for r in rel_index["supersedes_out"].get(eid, ())))
     sup_in = tuple(sorted(r["from_entity_id"] for r in rel_index["supersedes_in"].get(eid, ())))
+    # Independent histories can reuse a relation ID. Eligibility exposes
+    # the opposite endpoint, so bind both directions in this shared cache.
     contradicts = tuple(sorted(
-        r["relation_id"] for r in rel_index.get("contradicts", {}).get(eid, ())
-    )) if "contradicts" in rel_index else ()
+        (r["relation_id"], r["from_entity_id"], r["to_entity_id"])
+        for r in rel_index.get("contradicts", {}).get(eid, ())
+    ))
     refs = sorted(set((entity.get("provenance_refs") or []) + (entity.get("evidence_refs") or [])))
     prov_sig = tuple(
         (ref, (snapshot["entities"].get(ref) or {}).get("entity_digest"))
         for ref in refs
     )
-    ref_by_sig = tuple(prov_index.get(eid, ())) if entity_type == "PROVENANCE" and prov_index is not None else None
+    ref_by_sig = (tuple(_reference_owners(prov_index, eid))
+                  if entity_type == "PROVENANCE" and prov_index is not None else None)
     room_id = entity.get("room_id") or entity.get("source_room_id") or entity.get("room_scope")
-    room_status = None
-    if room_id in snapshot["rooms"]:
-        room_status = snapshot["rooms"][room_id].get("status")
+    room = snapshot["rooms"].get(room_id, {})
+    room_scope = (room.get("status"), bool(room.get("default_detail_search")))
     rules = (tuple(HIGH_RISK_SECRET_PATTERNS), tuple(KEYWORD_ONLY_PATTERNS))
     return (
         entity_type, eid, digest, entity.get("sensitivity_class"),
         as_of_date, sup_out, sup_in, contradicts, prov_sig, ref_by_sig,
-        room_status, rules,
+        room_scope, rules, snapshot.get("_render_policy"),
     )
 
 
@@ -442,11 +463,15 @@ def _scan_text(text):
         if len(text) < 4:
             high, kw = [], []
         else:
-            if _HIGH_RISK_PREFILTER.search(text) is None:
+            # In one ASCII alphanumeric word there is no interior word
+            # boundary or path, PEM or URI delimiter. Both default filters
+            # can only start at offset zero. Always run full rules on a hit.
+            word = is_plain_str and text.isascii() and text.isalnum()
+            if (_HIGH_RISK_PREFILTER.match(text) if word else _HIGH_RISK_PREFILTER.search(text)) is None:
                 high = []
             else:
                 high = [p.pattern for p in HIGH_RISK_SECRET_PATTERNS if p.search(text)]
-            if _KEYWORD_PREFILTER.search(text) is None:
+            if (_KEYWORD_PREFILTER.match(text) if word else _KEYWORD_PREFILTER.search(text)) is None:
                 kw = []
             else:
                 kw = [p.pattern for p in KEYWORD_ONLY_PATTERNS if p.search(text)]
@@ -459,7 +484,7 @@ def _scan_text(text):
             drop_n = _PERSISTENT_SCAN_CACHE_MAX // 2
             for old_key in list(_PERSISTENT_SCAN_CACHE.keys())[:drop_n]:
                 _PERSISTENT_SCAN_CACHE.pop(old_key, None)
-        _PERSISTENT_SCAN_CACHE[text] = (tuple(high), tuple(kw))
+        _PERSISTENT_SCAN_CACHE[text] = (tuple(high), tuple(kw)) if high or kw else _EMPTY_SCAN
     return high, kw
 
 
@@ -471,6 +496,8 @@ def _scan_engineering_receipt_claim(text, high, kw):
     escape representation 被 UNC pattern 误判；任何无法解析的片段仍按原始文本
     fail-closed 扫描。
     """
+    if type(text) is str and not text.startswith(ENGINEERING_RECEIPT_MARKER):
+        return False
     lines = text.splitlines()
     if not lines or lines[0] != ENGINEERING_RECEIPT_MARKER:
         return False
@@ -494,6 +521,7 @@ def _scan_engineering_receipt_claim(text, high, kw):
     return True
 
 
+_OUTPUT_BATCH_MAX_CHARS = 4 * 1024 * 1024
 _BUILD_SCAN_MAX_ENTRIES = 262144
 _BUILD_SCAN_MAX_CHARACTERS = 64_000_000
 _BUILD_SCAN_CACHE = ContextVar('readmodel_build_scan_cache', default=None)
@@ -532,7 +560,9 @@ def _build_digest_position_index(content):
             digest = content[val_start:val_end]
             bucket = positions.get(digest)
             if bucket is None:
-                positions[digest] = [pos]
+                positions[digest] = pos
+            elif type(bucket) is int:
+                positions[digest] = [bucket, pos]
             else:
                 bucket.append(pos)
         pos = content.find(_ENTITY_DIGEST_MARKER, pos + _ENTITY_DIGEST_MARKER_LEN)
@@ -554,8 +584,10 @@ def _canonical_dump_present(content, dump, starts, *, entity_digest=None):
                 index = _build_digest_position_index(content)
                 starts["_digest_index"] = index
             hits = index.get(entity_digest)
-            if not hits:
+            if hits is None:
                 return False
+            if type(hits) is int:
+                hits = (hits,)
             dump_len = len(dump)
             content_len = len(content)
             for pos in hits:
@@ -572,46 +604,115 @@ def _scan_content(value, high=None, kw=None):
     完整 canonical 内容，而不是已白名单化后的子集）。"""
     high = set() if high is None else high
     kw = set() if kw is None else kw
+    _scan_value(value, high, kw, _document_scan_cache())
+    return high, kw
+
+
+def _document_scan_cache():
+    # Rules are fixed for one decoded document. Check again at the next
+    # document boundary, including when scanning decoded receipt fragments.
+    cache = _BUILD_SCAN_CACHE.get()
+    if cache is not None:
+        rules = (tuple(HIGH_RISK_SECRET_PATTERNS), tuple(KEYWORD_ONLY_PATTERNS))
+        if cache['rules'] != rules:
+            cache['values'].clear()
+            cache['characters'] = 0
+            cache['rules'] = rules
+    return cache
+
+
+def _scan_value(value, high, kw, cache):
     if isinstance(value, str):
-        cache = _BUILD_SCAN_CACHE.get() if type(value) is str else None
+        if type(value) is not str:
+            cache = None
         if cache is not None:
-            rules = (tuple(HIGH_RISK_SECRET_PATTERNS), tuple(KEYWORD_ONLY_PATTERNS))
-            if cache['rules'] != rules:
-                cache['values'].clear()
-                cache['characters'] = 0
-                cache['rules'] = rules
             previous = cache['values'].get(value)
             if previous is not None:
-                high.update(previous[0])
-                kw.update(previous[1])
-                return high, kw
-        hits, keywords = set(), set()
-        if not _scan_engineering_receipt_claim(value, hits, keywords):
-            h, k = _scan_text(value)
-            hits.update(h)
-            keywords.update(k)
+                if previous is not _EMPTY_SCAN:
+                    high.update(previous[0])
+                    kw.update(previous[1])
+                return
+        if type(value) is not str or value.startswith(ENGINEERING_RECEIPT_MARKER):
+            hits, keywords = set(), set()
+            if not _scan_engineering_receipt_claim(value, hits, keywords):
+                hits, keywords = _scan_text(value)
+        else:
+            hits, keywords = _scan_text(value)
         # Bound only reuse storage, never the amount of text inspected. Beyond
         # the bound, the unchanged scanner still runs for every occurrence.
         if (cache is not None and len(cache['values']) < _BUILD_SCAN_MAX_ENTRIES
                 and cache['characters'] + len(value) <= _BUILD_SCAN_MAX_CHARACTERS):
-            cache['values'][value] = (frozenset(hits), frozenset(keywords))
+            cache['values'][value] = ((frozenset(hits), frozenset(keywords))
+                                      if hits or keywords else _EMPTY_SCAN)
             cache['characters'] += len(value)
-        high.update(hits)
-        kw.update(keywords)
+        if hits:
+            high.update(hits)
+        if keywords:
+            kw.update(keywords)
     elif isinstance(value, list):
+        known = cache['values'] if cache is not None else None
         for item in value:
-            _scan_content(item, high, kw)
+            if item is None or (type(item) is str and known is not None
+                                and known.get(item) is _EMPTY_SCAN):
+                continue
+            _scan_value(item, high, kw, cache)
     elif isinstance(value, dict):
+        # Only exact negative results under this document's rules are complete.
+        # Hits must still reach this caller's sets, including hits on keys.
+        known = cache['values'] if cache is not None else None
         for key, item in value.items():
-            _scan_content(key, high, kw)
-            _scan_content(item, high, kw)
-    return high, kw
+            if type(key) is not str or known is None or known.get(key) is not _EMPTY_SCAN:
+                _scan_value(key, high, kw, cache)
+            if item is None or (type(item) is str and known is not None
+                                and known.get(item) is _EMPTY_SCAN):
+                continue
+            _scan_value(item, high, kw, cache)
 
 
 def _scan_output_content(path, content):
     """扫描 Read Model 输出的逻辑内容，而不是 JSON escape representation。"""
     if path.endswith(".json"):
         try:
+            if len(content) >= 256 * 1024 and os.path.basename(path).startswith("shard-"):
+                # V2 writes unique keys in canonical JSON. Visit every object
+                # bottom-up as the decoder completes it. A parent needs no
+                # second copy of already scanned child dictionaries.
+                high, kw = set(), set()
+                cache = _document_scan_cache()
+
+                # The decoder emits plain JSON strings. Keys and direct
+                # string values contribute to the same two sets for this
+                # document, so inspect distinct strings in bounded batches.
+                # Child objects have already been consumed, arrays may
+                # still contain strings or further arrays.
+                pending = set()
+                batch = len(content) <= _OUTPUT_BATCH_MAX_CHARS
+                known = cache["values"] if cache is not None else None
+
+                def flush():
+                    for text in pending:
+                        if known is None or known.get(text) is not _EMPTY_SCAN:
+                            _scan_value(text, high, kw, cache)
+                    pending.clear()
+
+                def consume(obj):
+                    if not batch or len(obj) > 256:
+                        _scan_value(obj, high, kw, cache)
+                        return None
+                    pending.update(obj)
+                    for item in obj.values():
+                        if type(item) is str:
+                            pending.add(item)
+                        elif type(item) is list:
+                            _scan_value(item, high, kw, cache)
+                    if len(pending) >= 4096:
+                        flush()
+                    return None
+
+                root = json.loads(content, object_hook=consume)
+                flush()
+                _scan_value(root, high, kw, cache)  # scalar or array root
+                return high, kw
             return _scan_content(json.loads(content))
         except json.JSONDecodeError as exc:
             raise BuildInvalidError(
@@ -659,6 +760,7 @@ class ReadModelBuilder:
     # 准入（§2）：health == CURRENT_AT_CHECKPOINT，否则 BUILD_NOT_PUBLISHABLE
     # ======================================================================
     def _assert_publishable(self):
+        from .sqlite_projection import HEALTH_CURRENT_AT_CHECKPOINT
         try:
             health = self._projection.health()
         except Exception as exc:
@@ -954,7 +1056,11 @@ class ReadModelBuilder:
             if prov_index is None:
                 prov_index = self._build_provenance_used_by_index(snapshot)
                 snapshot["_provenance_used_by"] = prov_index
-        cache_key = _entry_cache_key(snapshot, entity_type, eid, entity, as_of_date, rel_index, prov_index)
+        # A sharded build larger than this cache already skips unchanged
+        # buckets. Avoid retaining a second tree of dirty entries after render.
+        cache_key = None
+        if "_digests" not in snapshot or len(snapshot["entities"]) <= _ENTITY_ENTRY_CACHE_MAX:
+            cache_key = _entry_cache_key(snapshot, entity_type, eid, entity, as_of_date, rel_index, prov_index)
         if cache_key is not None:
             cached = _ENTITY_ENTRY_CACHE.get(cache_key)
             if cached is not None:
@@ -988,7 +1094,7 @@ class ReadModelBuilder:
             "superseded_by": superseded_by,
         }
         if entity_type == "PROVENANCE":
-            derived["referenced_by"] = list(prov_index.get(eid, ()))
+            derived["referenced_by"] = list(_reference_owners(prov_index, eid))
         provenance = self._provenance_summary(snapshot, entity)
         eligibility = self.evaluate(snapshot, entity_type, entity, as_of_date, rel_index)
         entry = {
@@ -1219,8 +1325,9 @@ class ReadModelBuilder:
                     in ("DISPUTED", "CURRENT_RULING_NOT_COMPUTED")]
         blocked_ids = [e["entity_id"] for e in entries
                        if e.get("publish_status") != "EMITTED"]
+        classified = set(eligible).union(disputed)
         historical = [e["entity_id"] for e in entries
-                      if e["entity_id"] not in eligible and e["entity_id"] not in disputed
+                      if e["entity_id"] not in classified
                       and e.get("publish_status") == "EMITTED"]
         if etype == "MEMORY":
             stale = [e["entity_id"] for e in entries
@@ -1257,10 +1364,13 @@ class ReadModelBuilder:
                     "blocked": blocked_ids}
         return {"all": [e["entity_id"] for e in entries], "blocked": blocked_ids}
 
-    def _decision_lineage(self, snapshot, rel_index, room_id):
-        dec_ids = {eid for eid, rec in snapshot["entities"].items()
-                   if rec["entity_type"] == "DECISION"
-                   and self._room_of(snapshot, "DECISION", rec["entity"]) == room_id}
+    def _decision_lineage(self, snapshot, rel_index, room_id, *, room_decisions=None):
+        if room_decisions is None:
+            dec_ids = {eid for eid, rec in snapshot["entities"].items()
+                       if rec["entity_type"] == "DECISION"
+                       and self._room_of(snapshot, "DECISION", rec["entity"]) == room_id}
+        else:
+            dec_ids = set(room_decisions)
         heads = [eid for eid in sorted(dec_ids)
                  if not any(r["from_entity_id"] in dec_ids
                             for r in rel_index["supersedes_in"].get(eid, []))]
@@ -1422,6 +1532,11 @@ class ReadModelBuilder:
                 lines.append("### %s supersession chains" % etype)
                 supersedes_in = rel_index["supersedes_in"]
                 supersedes_out = rel_index["supersedes_out"]
+                if not supersedes_in and not supersedes_out:
+                    lines.extend("- " + eid for eid in sorted(ids))
+                    lines.append("")
+                    continue
+                id_set = set(ids)
                 heads = [eid for eid in sorted(ids)
                          if not supersedes_in.get(eid)]
                 for head in heads:
@@ -1429,7 +1544,7 @@ class ReadModelBuilder:
                     seen = {head}
                     while True:
                         nxt = sorted(r["to_entity_id"] for r in supersedes_out.get(chain[-1], [])
-                                     if r["to_entity_id"] in ids and r["to_entity_id"] not in seen)
+                                     if r["to_entity_id"] in id_set and r["to_entity_id"] not in seen)
                         if not nxt:
                             break
                         seen.add(nxt[0])

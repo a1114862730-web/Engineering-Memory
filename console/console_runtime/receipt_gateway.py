@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from contextlib import ExitStack, contextmanager
 
+from ingestion.pipeline import _bind_admission, _receipt_admission
 from ingestion.receipt import ReceiptError, load_receipt
 from ingestion.ids import ING_ID_RE
 from ingestion.projection_restore import measure_restore
@@ -370,6 +371,7 @@ class ReceiptGateway:
 
     @gateway_request_boundary
     @store_observation_scope()
+    @_receipt_admission()
     def submit(self, raw_receipt, *, transport="MCP",
                submission_scope=SUBMISSION_SCOPE_PROJECT,
                transport_actor=None, working_dir=None):
@@ -806,6 +808,9 @@ class ReceiptGateway:
                               if request_context is not None
                               else "NO_REUSE_CONTEXT"),
                 }
+            # Only intake may borrow the complete state. Prepare and approve
+            # independently recheck authority before using the isolated room.
+            del request_context
             if (candidate.get("project_id") != receipt["project_id"]
                     or candidate.get("room_id") != room["room_id"]):
                 raise ProjectRoomBindingError("RECEIPT_PROJECT_ROOM_BINDING_FAILED")
@@ -1091,6 +1096,8 @@ class ReceiptGateway:
             snapshot = {"revision": canon.canonical_revision(),
                         "sequence": canon.sequence(),
                         "state_digest": canon.state_digest()}
+            if submission_scope == SUBMISSION_SCOPE_PROJECT:
+                _bind_admission(canon.engine, room["room_id"])
             request_context = {
                 "project": dict(project),
                 "room": dict(room),

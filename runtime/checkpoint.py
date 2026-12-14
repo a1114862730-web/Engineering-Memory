@@ -149,11 +149,17 @@ def _cp_dir_identity(dir_path):
     return (info.st_dev, info.st_ino)
 
 
-def release_checkpoint_watchers():
-    """Close all open Windows NTFS checkpoint directory change-notification handles."""
+def release_checkpoint_watchers(canonical_root=None):
+    """Close Windows change notifications for one canonical root, or all on exit."""
     with _cp_watcher_lock:
-        entries = list(_cp_watcher_cache.values())
-        _cp_watcher_cache.clear()
+        if canonical_root is None:
+            entries = list(_cp_watcher_cache.values())
+            _cp_watcher_cache.clear()
+        else:
+            directory = os.path.join(canonical_root, CHECKPOINT_DIR)
+            key = os.path.normcase(os.path.abspath(directory))
+            entry = _cp_watcher_cache.pop(key, None)
+            entries = [entry] if entry is not None else []
     for entry in entries:
         _cp_close_handle(entry.get("handle"))
 
@@ -185,6 +191,12 @@ class CheckpointStore:
         self._all = {}       # checkpoint_digest -> record
         self._latest = None
         self._record_write_uncertain = False
+
+    def empty_for_reopen(self):
+        """Drop loaded records without losing a pending directory-sync check."""
+        store = CheckpointStore(self.data_dir)
+        store._record_write_uncertain = self._record_write_uncertain
+        return store
 
     @property
     def latest(self):
@@ -222,6 +234,8 @@ class CheckpointStore:
                     or not (COUNTER_MIN <= v <= RUNTIME_COUNTER_MAX)):
                 raise CorruptionError(
                     "checkpoint %s 非法（超出 runtime counter 域）: %r" % (field, v))
+        if record["event_count"] != record["last_event_sequence"]:
+            raise CorruptionError("Checkpoint count differs from last sequence")
         preimage = {k: v for k, v in record.items() if k != "checkpoint_digest"}
         if _compact_fields(preimage) and sum(
                 len(k) + (len(v) if type(v) is str else 1) for k, v in preimage.items()

@@ -1,5 +1,6 @@
 THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
 Engineering Memory Hub (EMH)
+Copyright (c) 2026 Engineering Memory Hub Contributors
 
 This package is licensed under the Apache License, Version 2.0 (see LICENSE).
 The pure-Python wheel distribution of Engineering Memory Hub does NOT bundle

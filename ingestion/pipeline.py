@@ -18,15 +18,21 @@ sensitivity（SECRET_BLOCKED -> zero canonical append）-> normalize（CANDIDATE
   FTS5 / Read Model Builder 全部冻结）；
 - SECRET_BLOCKED / admission denied 一律 zero canonical append。
 """
+import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
+import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
+from runtime.checkpoint import CheckpointError, CheckpointStore
 from runtime.engine import JournalEngine
+from runtime.segments import SegmentError, SegmentedJournal, _inspect
 from runtime.fts5_discovery import Fts5DiscoveryIndex
 from runtime.ids import new_event_id
-from runtime.jcs import canonical_json
 from runtime.readmodel_builder import ReadModelBuilder
 from runtime.sqlite_projection import SQLiteProjection
 from runtime.writer_lock import WriterAlreadyActiveError
@@ -53,6 +59,89 @@ PRODUCER = "INGESTOR"  # journal event producer（ingestion 管道是 journal �
 ACTOR_PREFIX = "ingestion:"
 
 _TELEMETRY_ENV = "EMH_PIPELINE_TELEMETRY"
+
+
+_ADMISSION = ContextVar("emh_receipt_admission", default=None)
+
+
+def _owner():
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    return os.getpid(), threading.get_ident(), task
+
+
+@contextmanager
+def _receipt_admission():
+    """One synchronous receipt. Revocation also reaches copied contexts."""
+    scope = {"owner": _owner()}
+    token = _ADMISSION.set(scope)
+    try:
+        yield
+    finally:
+        scope.clear()
+        _ADMISSION.reset(token)
+
+
+def _bind_admission(engine, room_id):
+    """Capture only a project room from the verified, checkpoint-aligned read."""
+    scope = _ADMISSION.get()
+    if not scope or scope["owner"] != _owner() or "room" in scope:
+        return
+    layout = engine.journal._segments
+    cp = engine.checkpoints.latest
+    # Opening the engine checked the head against the continuous event chain.
+    # JournalStore.events would decode every historical event just to count it.
+    head = engine.head
+    if (layout is None or not cp or cp["last_event_sequence"] != head["last_event_sequence"]
+            or cp["last_event_digest"] != head["last_event_digest"]
+            or cp["event_count"] != cp["last_event_sequence"]):
+        return
+    entry = engine.state.get(room_id)
+    if entry and entry[0] == "ROOM" and entry[1].get("room_type") == "PROJECT":
+        # The marker comes from hashing the exact streams consumed by the
+        # validated reader, never from a later read of journal-layout.json.
+        scope["room"] = (Path(engine.data_dir).resolve(), room_id, json.dumps(entry),
+                         layout._marker(), cp["checkpoint_digest"])
+
+
+def _hash_segment(reader, size, offset):
+    # SegmentedJournal owns the file handles, checks every file identity and
+    # hashes the bytes. Equal authenticated layouts imply equal ordered bytes.
+    remaining = size
+    while remaining:
+        chunk = reader.read(min(remaining, 1024 * 1024))
+        if not chunk:
+            raise SegmentError("Short admission journal read")
+        remaining -= len(chunk)
+    return 0, offset + size, None
+
+
+def _current_room(data_dir, room_id):
+    """Recheck the complete authority on each admission. Misses open normally."""
+    scope = _ADMISSION.get()
+    if not scope or scope["owner"] != _owner() or "room" not in scope:
+        return None
+    root, key, raw, marker, checkpoint = scope["room"]
+    if key != room_id or root != Path(data_dir).resolve():
+        return None
+    try:
+        checkpoints = CheckpointStore(root)
+        cp = checkpoints.load(read_only=True)
+        if not cp or cp["checkpoint_digest"] != checkpoint:
+            return None
+        current = SegmentedJournal.load(root, None, [], consume=_hash_segment)
+        if current is None or current._marker() != marker:
+            return None
+        cp = checkpoints.load(read_only=True)
+        if (not cp or cp["checkpoint_digest"] != checkpoint
+                or _inspect(root) != (current.files, current.limit, marker)):
+            return None
+    except (OSError, CheckpointError, SegmentError):
+        return None
+    # admit() only reads the requested room. Never recycle its mutable result.
+    return {room_id: tuple(json.loads(raw))}
 
 
 def _telemetry_enabled():
@@ -173,6 +262,8 @@ class IngestionPipeline:
             if action != ACTION_PROCEED:
                 return {"dedup": {"action": action, "reason": reason,
                                   "existing": existing}}
+        if verified_canonical_state is None:
+            verified_canonical_state = _current_room(self.data_dir, envelope["requested_room_id"])
         if verified_canonical_state is None:
             eng = self._readonly_engine()
             if replay_counters is not None:
@@ -448,7 +539,7 @@ class IngestionPipeline:
             envelope, prep.get("additional_envelopes") or ())
         report = self._commit(
             prep, approval_note=approval_note, approval=approval,
-            evidence=evidence)
+            evidence=evidence, _fresh_approval=True)
         if report.get("telemetry") is not None:
             report["telemetry"].setdefault("timing_ms", {})[
                 "admission_revalidation_ms"] = admission_revalidation_ms
@@ -568,8 +659,9 @@ class IngestionPipeline:
             for ev in events:
                 state.validate_payload(ev["event_type"], ev["payload"])
                 state.apply_event(ev["event_type"], ev["payload"])
-            return store.create(state_digest=state.aggregate_digest(),
-                                journal_head=head, now_iso=now_iso())
+            version = "0.2" if any(e["event_type"] == "STATE_COMMITMENT" for e in events) else "0.1"
+            return store.create(state_digest=state.aggregate_digest(), journal_head=head,
+                                now_iso=now_iso(), event_schema_version=version)
         finally:
             lock.release()
 
@@ -685,9 +777,12 @@ class IngestionPipeline:
     # ======================================================================
     # 内部：commit 执行
     # ======================================================================
+    def _admission_state(self, engine):
+        return engine.state
+
     def _commit(self, prep, approval_note=None, skip_events=None,
                 journal_complete=False, checkpoint_exists=False,
-                approval=None, evidence=None):
+                approval=None, evidence=None, _fresh_approval=False):
         """journal append（跳过已提交）-> checkpoint -> 下游 -> 状态机推进。
 
         skip_events: PARTIALLY_COMMITTED 重试时跳过已提交 candidate 数；
@@ -713,10 +808,8 @@ class IngestionPipeline:
                         "new_canonical_events": 0,
                     },
                     "canonical": {
-                        "historical_events_read": len(eng.journal.events),
-                        "historical_bytes_read": (
-                            os.path.getsize(eng.journal.events_path)
-                            if os.path.exists(eng.journal.events_path) else 0),
+                        "historical_events_read": eng.head["last_event_sequence"],
+                        "historical_bytes_read": eng.journal.head["byte_offset"],
                         "bytes_appended": 0,
                     },
                 },
@@ -731,6 +824,20 @@ class IngestionPipeline:
         start = skip_events or 0
         pending_ids = []
         try:
+            # A concurrent writer can close the project after review. Check
+            # the authoritative room again under WriterLock before reserving
+            # event IDs. Retry only needs this if it will append more events.
+            if not journal_complete and start < len(result.candidates):
+                decision, reason, current = admit(
+                    self._admission_state(eng), env["requested_room_id"])
+                if decision != DECISION_ADMITTED or current != prep["room"]:
+                    if not _fresh_approval:
+                        # Preserve the existing receipt, approval and committed IDs.
+                        raise PipelineError("ROOM_ADMISSION_DENIED: room changed before retry")
+                    eng.close()
+                    return self._rejection(
+                        env, prep, status="ROOM_ADMISSION_DENIED",
+                        errors=["Room changed after review: %s" % reason])
             with self.registry.publication():
                 blocked = self._blocked_publication(env, check_known=not (journal_complete or skip_events))
                 if blocked is not None:
@@ -774,10 +881,6 @@ class IngestionPipeline:
                         _elapsed_ms(stage_started)
                     telemetry["data_amplification"]["input"][
                         "new_canonical_events"] = len(new_events)
-                    telemetry["data_amplification"]["canonical"][
-                        "bytes_appended"] = sum(
-                            len((canonical_json(ev) + "\n").encode("utf-8"))
-                            for ev in new_events)
             phase = "checkpoint"
             stage_started = time.perf_counter()
             if checkpoint_exists:
@@ -789,6 +892,13 @@ class IngestionPipeline:
             if telemetry is not None:
                 telemetry["timing_ms"]["checkpoint_ms"] = \
                     _elapsed_ms(stage_started)
+                # Include any automatic proof in physical byte counts. Only
+                # the actual business events belong to the original receipt.
+                journal_metrics = telemetry["data_amplification"]["canonical"]
+                journal_metrics["bytes_appended"] = (
+                    eng.head["byte_offset"] - journal_metrics["historical_bytes_read"])
+                journal_metrics["snapshot_maintenance"] = (
+                    "NOT_DUE" if checkpoint_exists else eng.snapshot_maintenance)
                 telemetry["data_amplification"]["checkpoint"] = {
                     "entities_read": eng.state.entity_count(),
                     "entities_written": 0,
@@ -799,7 +909,7 @@ class IngestionPipeline:
             phase = "downstream"
             downstream = self._run_downstream(
                 new_events, checkpoint,
-                validated_journal_events=eng.journal.events)
+                validated_journal_events=eng.journal)
             if telemetry is not None:
                 downstream_telemetry = downstream.pop("telemetry", None) or {}
                 telemetry["timing_ms"].update(
@@ -928,7 +1038,7 @@ class IngestionPipeline:
             fts = Fts5DiscoveryIndex(self.data_dir, projection=proj)
             stage_started = time.perf_counter()
             fts_report = fts.sync()
-            fts_health = fts.health()
+            fts_health = fts.health_after_sync()
             if telemetry is not None:
                 telemetry["timing_ms"]["fts_ms"] = _elapsed_ms(stage_started)
                 telemetry["data_amplification"]["fts"] = {
@@ -1016,8 +1126,18 @@ class IngestionPipeline:
         if validated_journal_events is None:
             store = JournalStore(self.data_dir)
             events, _head, _stats = store.load(read_only=True)
-            bytes_read = (os.path.getsize(store.events_path)
-                          if os.path.exists(store.events_path) else 0)
+            bytes_read = _head["byte_offset"]
+        elif isinstance(validated_journal_events, JournalStore):
+            # The writer has verified the complete contiguous chain. Decode
+            # only the missing suffix, even if it spans a recovery checkpoint.
+            count = validated_journal_events.head["last_event_sequence"]
+            if target > count or last_applied < 0:
+                raise PipelineError("projection target exceeds validated journal events")
+            missing = validated_journal_events.event_window(last_applied, target)
+            if len(missing) != target - last_applied or any(
+                    e["sequence_number"] != n for n, e in enumerate(missing, last_applied + 1)):
+                raise PipelineError("projection window is not contiguous")
+            return missing, {"events_read": count, "bytes_read": 0}
         else:
             events = list(validated_journal_events)
             bytes_read = 0
@@ -1061,15 +1181,17 @@ class IngestionPipeline:
         ingestion_id = env["ingestion_id"]
         result = prep["normalize"]
         event_ids = [ev["event_id"] for ev in new_events]
+        # The durable receipt and registry describe the entire ingestion.
+        # The operation report below counts only events added on this attempt.
+        previous = self.registry.get(ingestion_id) or {}
+        committed_ids = list(dict.fromkeys([*previous.get("committed_event_ids", ()), *event_ids]))
         receipt = self._receipt_payload(
-            env, prep, status=status, event_ids=event_ids,
+            env, prep, status=status, event_ids=committed_ids,
             checkpoint=checkpoint, downstream=downstream, errors=errors,
             approval_note=approval_note, approval=approval, evidence=evidence)
         if uncertain_id is not None:
             receipt["journal"].update(events_appended=None, uncertain_event_id=uncertain_id)
         receipt_path = self._persist_attempt_receipt(env, receipt, pending_ids=pending_ids)
-        previous = self.registry.get(ingestion_id) or {}
-        committed_ids = list(dict.fromkeys([*previous.get("committed_event_ids", ()), *event_ids]))
         self.registry.record(
             ingestion_id, env["source_content_hash"], env["source_type"],
             env["source_ref"], env["source_revision"], env["requested_room_id"],
@@ -1216,7 +1338,7 @@ class IngestionPipeline:
         history = list(old_audit.get("attempt_history") or [])
         if old:
             history.append({"attempt_seq": prev_seq,
-                            "status": old.get("status"),
+                            "status": old_audit.get("attempt_status", old.get("status")),
                             "attempted_at": old_audit.get("attempted_at")})
         return {
             "audit_schema_version": "0.1",
@@ -1261,11 +1383,21 @@ class IngestionPipeline:
                 blocked = self._blocked_publication(envelope)
                 if blocked is not None:
                     return blocked
-                if status in (STATUS_IDEMPOTENT_REPLAY, STATUS_DUPLICATE_SOURCE):
-                    save_envelope(self.root, envelope)
-                receipt = self._receipt_payload(envelope, prep, status=status, errors=errors,
-                                                stale_approval=stale_approval, sanitize=True)
-                path = self._persist_attempt_receipt(envelope, receipt)
+                key = envelope["ingestion_id"]
+                original = load_receipt(self.root, key) or {}
+                if original.get("status") == STATUS_COMMITTED_CHECKPOINTED:
+                    # A later attempt may update the audit, never the original
+                    # successful binding used by reconciliation and backup.
+                    audit = self._audit_payload(key, status, sanitize=True,
+                                                evidence_retained=bool(original.get("evidence")))
+                    receipt = {**original, "audit": audit}
+                    path = write_receipt(self.root, key, receipt)
+                else:
+                    if status in (STATUS_IDEMPOTENT_REPLAY, STATUS_DUPLICATE_SOURCE):
+                        save_envelope(self.root, envelope)
+                    receipt = self._receipt_payload(envelope, prep, status=status, errors=errors,
+                                                    stale_approval=stale_approval, sanitize=True)
+                    path = self._persist_attempt_receipt(envelope, receipt)
         except (OSError, ReceiptError) as exc:
             return self._report(
                 envelope, prep, status=STATUS_AUDIT_PERSISTENCE_FAILED,

@@ -18,6 +18,8 @@ open 流程：checkpoints.load（分支检测）-> journal.load（链校验 + he
 hash collision anomaly（一律 STOP 抛错）。
 """
 import os
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from .atomic_files import sync_directory
@@ -26,7 +28,17 @@ from .envelope import build_envelope, compute_event_digest, validate_payload as 
 from .journal import JournalStore, RejectedError
 from .schema_gate import SchemaGate
 from .state import CanonicalState
+from .state_commitment import COMMITMENT_EVENT
 from .writer_lock import WriterLock
+
+
+# Count actual business events since the last proof across writer restarts.
+# Never publish a maintenance proof in the middle of a submission.
+SNAPSHOT_INTERVAL = 128
+
+# Protect only the per-engine flag. A Windows lock per retained engine would
+# keep one kernel handle alive even after close. Never hold this during I/O.
+_SESSION_GUARD = threading.Lock()
 
 
 def now_iso():
@@ -52,11 +64,51 @@ class JournalEngine:
         self.journal = JournalStore(data_dir)
         self.checkpoints = CheckpointStore(data_dir)
         self._writer_lock = WriterLock(data_dir)
+        self._session_changing = False
         self._schema_gate = SchemaGate()
+        self._schema_dir = self._schema_gate.schema_dir.absolute()
+        self._reset_flags()
+
+    def _reset_flags(self):
         self._write_mode = False
         self._state = None
         self._opened = False
         self._open_stats = {}
+        self._commitment_base = None
+        self._state_commitment_on_checkpoint = False
+        self._maintain_snapshot = False
+        self._snapshot_sequence = None
+        self.snapshot_maintenance = "NOT_DUE"
+        self.partial_tail_detected = False
+
+    @contextmanager
+    def _changing_session(self):
+        # An overlapping call must not run cleanup for the winning opener.
+        with _SESSION_GUARD:
+            if self._session_changing:
+                raise EngineError("Journal open or close already in progress")
+            self._session_changing = True
+        try:
+            yield
+        finally:
+            with _SESSION_GUARD:
+                self._session_changing = False
+
+    @contextmanager
+    def _opening(self):
+        with self._changing_session():
+            if self._write_mode or self._writer_lock.held:
+                raise EngineError("Close the current writer before reopening the journal")
+            if self._opened:
+                self._retire()
+            if self._schema_gate is None:
+                self._schema_gate = SchemaGate(self._schema_dir)
+            try:
+                yield
+            except BaseException:
+                # The adapter needs the failed scan until its last retry decision.
+                self._retire()
+                raise
 
     # ---- open ----
     def open(self, read_only=False):
@@ -67,8 +119,11 @@ class JournalEngine:
         可与活动 writer 并存。read_only=False（默认）：先机械获取
         single-writer 所有权（WRITER_MODEL: SINGLE_WRITER / MECHANICAL）。
         """
-        if self._write_mode and not self._opened:
-            raise EngineError("Close the failed writer before reopening the journal")
+        with self._opening():
+            return self._open_full(read_only)
+
+    def _open_full(self, read_only):
+        """Full replay inside the lifetime shared with open_canonical."""
         if read_only:
             if not os.path.isdir(self.data_dir):
                 raise EngineError("read-only 打开失败：journal root 不存在: %s" % self.data_dir)
@@ -79,8 +134,10 @@ class JournalEngine:
         try:
             latest = self.checkpoints.load(read_only=read_only)
             committed_count = None if latest is None else latest["event_count"]
+            repairs = []
             events, head, jstats = self.journal.load(
-                committed_event_count=committed_count, read_only=read_only)
+                committed_event_count=committed_count, read_only=read_only,
+                _defer_repairs=repairs)
 
             if latest is not None:
                 seq = latest["last_event_sequence"]
@@ -95,24 +152,11 @@ class JournalEngine:
                     if latest["last_event_digest"] != ev["event_digest"]:
                         raise CheckpointMismatchError("checkpoint last_event_digest 与 journal 不一致")
 
-            # 全量重放（deterministic rebuild）：Empty State + events（sequence 升序已由链校验保证）
-            state = CanonicalState(schema_gate=self._schema_gate)
-            state.enable_replay_digest_cache()
-            try:
-                for ev in events:
-                    state.validate_payload(ev["event_type"], ev["payload"])
-                    state.apply_event(ev["event_type"], ev["payload"])
-            finally:
-                # Always clear replay cache before final checkpoint digest check
-                # and before exposing state outside open().
-                state.disable_replay_digest_cache()
-
-            if latest is not None:
-                rebuilt = state.aggregate_digest()
-                if rebuilt != latest["state_digest"]:
-                    raise StateMismatchError(
-                        "checkpoint state_digest 与重建状态不一致：checkpoint=%s rebuilt=%s"
-                        % (latest["state_digest"], rebuilt))
+            state = self._replay_state(events, latest)
+            # Do not discard even an incomplete suffix or publish a new head
+            # until this writer has established checkpoint and state agreement.
+            for repair in repairs:
+                repair()
         except BaseException:
             if self._write_mode:
                 self._writer_lock.release()
@@ -120,16 +164,55 @@ class JournalEngine:
             raise
 
         self._state = state
+        self.partial_tail_detected = bool(jstats.get("partial_detected"))
         self._opened = True
         self._write_mode = not read_only
         self._open_stats = {"events": len(events), "checkpointed_events": committed_count or 0}
         return self._open_stats
 
+    def _replay_state(self, events, latest):
+        # 全量重放（deterministic rebuild）：Empty State + events（sequence 升序已由链校验保证）
+        state = CanonicalState(schema_gate=self._schema_gate)
+        # Only an intermediate commitment reads these frames. The final
+        # checkpoint always recomputes the digest from the resulting state.
+        if any(event["event_type"] == COMMITMENT_EVENT for event in events):
+            state.enable_replay_digest_cache()
+        try:
+            for ev in events:
+                state.validate_payload(ev["event_type"], ev["payload"])
+                state.apply_event(ev["event_type"], ev["payload"])
+        finally:
+            # Always clear replay cache before final checkpoint digest check
+            # and before exposing state outside open().
+            state.disable_replay_digest_cache()
+
+        if latest is not None:
+            rebuilt = state.aggregate_digest()
+            if rebuilt != latest["state_digest"]:
+                raise StateMismatchError(
+                    "checkpoint state_digest 与重建状态不一致：checkpoint=%s rebuilt=%s"
+                    % (latest["state_digest"], rebuilt))
+        return state
+
     def close(self):
-        """释放 writer 所有权（幂等；read-only 打开则无操作）。"""
-        if self._write_mode:
-            self._writer_lock.release()
-            self._write_mode = False
+        """Release ownership and retire this generation. Safe to call twice."""
+        with self._changing_session():
+            self._retire()
+
+    def _retire(self):
+        try:
+            if self._writer_lock.held:
+                self._writer_lock.release()
+        finally:
+            if self._schema_gate is not None:
+                self._reset_flags()
+                self._schema_gate = None
+                self._discard_scan()
+
+    def _discard_scan(self):
+        # Replace, never clear, objects already handed to callers.
+        self.journal = JournalStore(self.data_dir)
+        self.checkpoints = self.checkpoints.empty_for_reopen()
 
     # ---- 查询 ----
     @property
@@ -201,18 +284,40 @@ class JournalEngine:
             raise EngineError("engine 未 open")
         if not self._write_mode:
             raise EngineError("engine 以 read-only 打开，禁止创建 checkpoint")
+        self.journal.verify_sealed_segments()
+        self.snapshot_maintenance = "NOT_DUE"
+        advance = repair = False
+        if self._maintain_snapshot:
+            previous = self.checkpoints.latest
+            tip = self.head["last_event_sequence"]
+            if previous and tip > previous["event_count"]:
+                proof = self.journal.latest_sequence(COMMITMENT_EVENT)
+                if proof is not None:
+                    advance = tip - proof >= SNAPSHOT_INTERVAL
+                    repair = self._snapshot_sequence != proof
         proven_digest = None
-        if getattr(self, "_state_commitment_on_checkpoint", False):
+        if advance or getattr(self, "_state_commitment_on_checkpoint", False):
             commitment = self.publish_state_commitment()
             if isinstance(commitment, dict):
                 proven_digest = (commitment.get("payload") or {}).get("state_digest")
-        return self.checkpoints.create(
+        checkpoint = self.checkpoints.create(
             state_digest=(proven_digest if proven_digest is not None else self._state.aggregate_digest()),
             journal_head=self.journal.head,
             now_iso=now_iso(),
-            event_schema_version=("0.2" if any(event["event_type"] == "STATE_COMMITMENT"
-                                              for event in self.journal.events) else "0.1"),
+            event_schema_version=("0.2" if self.journal.latest_sequence(COMMITMENT_EVENT) else "0.1"),
         )
+        if advance or repair:
+            # Proof and checkpoint failures above are authoritative. A failed
+            # cache replacement below must never turn a durable receipt into
+            # a retry of the business write. The next writer can rebuild it.
+            from .replay_snapshot import maintain_snapshot
+            try:
+                maintain_snapshot(self, checkpoint)
+            except (OSError, ValueError, RecursionError):
+                self.snapshot_maintenance = "DEFERRED"
+            else:
+                self.snapshot_maintenance = "ADVANCED" if advance else "REBUILT"
+        return checkpoint
 
     def publish_state_commitment(self):
         """Prove fresh Journal bytes under the existing lock; never trust _state.
@@ -229,13 +334,15 @@ class JournalEngine:
                                        restore_proven_snapshot)
         if not self._opened or not self._write_mode or not self._writer_lock.held:
             raise EngineError("COMMITMENT_WRITER_LOCK_REQUIRED")
-        fresh = JournalStore(self.data_dir)
-        events, head, stats = fresh.load(read_only=True)
+        fresh, events, head, stats = self.journal.rescan_for_commitment()
         if stats.get("partial_detected"):
             raise EngineError("COMMITMENT_PARTIAL_JOURNAL")
         if (head["last_event_digest"] != self.head["last_event_digest"]
                 or len(events) != self.head["last_event_sequence"]):
             raise EngineError("COMMITMENT_WRITER_GENERATION_DRIFT")
+        # The head agrees. Release the old event tree before rebuilding
+        # independent state, including when the proof is already at the tip.
+        self.journal = fresh
         verified, sequence = CanonicalState(schema_gate=self._schema_gate), 0
         base = getattr(self, "_commitment_base", None)
         if base is not None:
@@ -275,10 +382,9 @@ class JournalEngine:
             payload, "SYSTEM", head["last_event_digest"], now_iso(),
             event_schema_version=COMMITMENT_EVENT_VERSION)
         event["event_digest"] = compute_event_digest(event)
-        # Replace a possibly stale in-memory Journal mirror with the fresh scan.
-        self.journal = fresh
         self._append_to_journal(event)
-        self._commitment_base = snapshot(verified, len(events) + 1, _trusted_canonical_json=True)
+        # JournalStore.append has already extended the loaded events list.
+        self._commitment_base = snapshot(verified, event["sequence_number"], _trusted_canonical_json=True)
         return dict(event)
 
     # ---- 平台耐久性事实（如实报告，不冒充 power-loss durable）----

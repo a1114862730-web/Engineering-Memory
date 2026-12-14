@@ -12,14 +12,18 @@ import json
 import hashlib
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
 from runtime.checkpoint import CheckpointStore
+from runtime.segments import journal_files
 from runtime.engine import JournalEngine, EngineError
 from runtime.fts5_discovery import Fts5DiscoveryIndex, DEFAULT_FTS_FILENAME
-from runtime.sqlite_projection import SQLiteProjection, DEFAULT_DB_FILENAME, _unsafe_sidecar_state
+from runtime.sqlite_projection import (
+    SQLiteProjection, DEFAULT_DB_FILENAME, _unsafe_sidecar_state, _full_db_wal_signature,
+)
 from ingestion.projection_restore import open_canonical, restore_enabled, _METRICS as _RESTORE_METRICS
 
 
@@ -60,10 +64,6 @@ READ_GATE_STALE = "STALE_PROJECTION"
 READ_GATE_ABSENT = "NO_PROJECTION"
 READ_GATE_INTEGRITY = "PROJECTION_INTEGRITY_FAILED"
 
-#: 内容级证明的缓存：键为投影文件身份 + journal 序，值为 verify() 结论。
-#: 仅在文件身份未变时复用；任何字节变化都会换键，因此不会掩盖篡改。
-_PROJECTION_ATTESTATION_CACHE = {}
-_PROJECTION_ATTESTATION_CACHE_MAX = 8
 
 #: 全文件字节级 SHA-256 见证的只读快照缓存（仅对 >= 256 KB 生产级库生效）。
 #: 每次命中前对 events.jsonl / journal_head.json / checkpoint_head.json /
@@ -86,6 +86,9 @@ def _file_sha256_or_none(path):
 def _readonly_byte_witness(data_dir):
     root = Path(data_dir).resolve()
     events_path = root / "events.jsonl"
+    # The process-wide witness only covers a single physical journal.
+    if os.path.lexists(root / "journal-layout.json") or events_path.is_dir():
+        return None
     db_path = root / DEFAULT_DB_FILENAME
     try:
         if events_path.stat().st_size < _READONLY_CACHE_MIN_BYTES:
@@ -135,18 +138,29 @@ class _RequestRead:
         self.generation = None
         self.state_digest = None
 
-    def _generation(self):
+    def _generation(self, *, opening=False):
         # These are invalidation witnesses, NEVER proof of authority. The first
         # open still performs all existing Journal/checkpoint/restore checks.
-        paths = [self.data_dir / name for name in (
-            "events.jsonl", "journal_head.json", "checkpoint_head.json")]
+        parts = journal_files(self.data_dir)
+        if opening and parts[0].parent == self.data_dir / "events.jsonl":
+            # The verified segmented open supplies the hashes from the exact
+            # bytes it decoded. Bind these slots before lending the view.
+            content = [(str(p), None) for p in parts]
+        elif len(parts) >= 4:
+            # Re-read every byte independently on exit. Limit both outstanding
+            # futures and open handles, even with many small historical files.
+            content = []
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for offset in range(0, len(parts), 12):
+                    batch = parts[offset:offset + 12]
+                    content.extend(zip(map(str, batch), pool.map(_file_sha256_or_none, batch)))
+        else:
+            content = [(str(p), _file_sha256_or_none(p)) for p in parts]
+        paths = []
+        paths.extend(self.data_dir / name for name in (
+            "journal-layout.json", "journal_head.json", "checkpoint_head.json"))
         paths.extend(self.extra_paths)
-        content = []
-        for path in paths:
-            try:
-                content.append((str(path), hashlib.sha256(path.read_bytes()).digest()))
-            except FileNotFoundError:
-                content.append((str(path), None))
+        content.extend((str(path), _file_sha256_or_none(path)) for path in paths)
         checkpoints = []
         cp_dir = self.data_dir / "checkpoints"
         if cp_dir.is_dir():
@@ -186,15 +200,51 @@ class _RequestRead:
                 and self.task is _task_identity()
                 and self.data_dir == Path(data_dir).resolve())
 
+    @staticmethod
+    def _check_database(store, opened):
+        if store._conn is None:
+            return
+        # File metadata alone cannot detect an equal-size rewrite on Windows.
+        # Ignore only the identity of an absent/empty WAL, never committed bytes.
+        current = _full_db_wal_signature(store.db_path)
+        if (opened is None or current is None or opened[:4] != current[:4]
+                or (opened[2] is not None and opened[4] != current[4])):
+            raise CanonicalReadConflict("CANONICAL_REVISION_MISMATCH")
+
     def check_current(self):
-        if self.generation is not None and self._generation() != self.generation:
+        if self.generation is None:
+            return
+        projection, index = self.session.projection, self.session.fts
+        self._check_database(projection, projection._ro_pin_signature)
+        self._check_database(index, index._ro_marker)
+        if self._generation() != self.generation:
             raise CanonicalReadConflict("CANONICAL_REVISION_MISMATCH")
 
     def borrow(self, tokenizer):
         if self.session is None:
-            self.generation = self._generation()
-            self.session = CanonicalSession(self.data_dir, tokenizer, _owned=True)
-            self.session.open()
+            generation = self._generation(opening=True)
+            session = CanonicalSession(self.data_dir, tokenizer, _owned=True)
+            try:
+                session.open()
+                content = generation[0]
+                if Path(content[0][0]).parent == self.data_dir / "events.jsonl":
+                    segments = session._engine.journal._segments
+                    if segments is None:
+                        raise CanonicalReadConflict("CANONICAL_REVISION_MISMATCH")
+                    n = len(segments.files)
+                    marker = self.data_dir / "journal-layout.json"
+                    if ([str(p) for p in segments.files] != [p for p, _ in content[:n]]
+                            or len(segments.scanned_sealed) != n - 1
+                            or content[n] != (str(marker), hashlib.sha256(segments._marker()).digest())):
+                        raise CanonicalReadConflict("CANONICAL_REVISION_MISMATCH")
+                    hashes = [digest for digest, _ in segments.scanned_sealed]
+                    hashes.append(segments.active.digest())
+                    content[:n] = list(zip(map(str, segments.files), hashes))
+                self.generation = generation
+                self.session = session
+            except BaseException:
+                session.close()
+                raise
         elif self.session._tokenizer != tokenizer:
             raise CanonicalReadConflict("READ_VIEW_TOKENIZER_MISMATCH")
         return self.session
@@ -317,7 +367,17 @@ class CanonicalSession:
         if (pr.get("path") == "DIRECT_RESTORE"
                 and identity.get("source_canonical_revision") == self._engine.canonical_revision()):
             self._authority_digest_cache = identity.get("state_digest")
+        elif pr.get("path") == "RESTORE_PLUS_TAIL":
+            # open_canonical checked the final H4 after applying the tail.
+            # identity still describes the old prefix, never reuse its digest.
+            tip = self._engine.checkpoints.latest
+            if (tip is not None and pr.get("checkpoint_id") == tip["checkpoint_id"]
+                    and pr.get("canonical_revision") == self._engine.canonical_revision()
+                    and tip["last_event_sequence"] == self._engine.head["last_event_sequence"]
+                    and tip["last_event_digest"] == self._engine.head["last_event_digest"]):
+                self._authority_digest_cache = tip["state_digest"]
         self._projection = SQLiteProjection(self.data_dir, read_only=True)
+        self._projection._replay_state = self._engine.state
         self._projection.open()
         self._fts = Fts5DiscoveryIndex(self.data_dir, projection=self._projection,
                                        tokenizer=self._tokenizer, read_only=True,
@@ -551,13 +611,8 @@ class CanonicalSession:
              证明挡不住后两者中除"插入"之外的情形。
           2. 逐行 digest 自洽（保留原检查，用于给出更具体的诊断定位）。
 
-        缓存（**可以优化复用，不能缩小证明范围**）：
-          * 键包含**权威聚合**与**投影内容聚合**两侧，因此：
-            - Journal 前进而投影未跟上 -> 权威侧变化 -> 键变 -> 重算；
-            - 投影被增删改（哪怕主库文件元数据未变，例如 WAL-only 提交）
-              -> 投影内容聚合变化 -> 键变 -> 重算。
-          * 键**不再**把"主库文件 mtime/size"当作完整性权威，只在键里作为
-            辅助失效见证之一；权威性来自两侧聚合的相等，而不是文件元数据。
+        在固定的 SQLite 读事务内一次完成逐行与聚合校验。不可用跨连接的
+        data_version 或文件时间戳替代逐行证明。
         """
         if self._verified_attestation is not None:
             return dict(self._verified_attestation)
@@ -567,36 +622,15 @@ class CanonicalSession:
             return {"projection_content_verified": False,
                     "projection_content_reason": "AUTHORITY_STATE_UNAVAILABLE",
                     "authority_error": type(exc).__name__}
-        # ---- 已尝试并**否决**的优化：用 PRAGMA data_version 复用证明 ----
-        #
-        # 我一度在此处以 `(data_version, seq, authority)` 作为廉价缓存键，跳过全表
-        # 聚合。**实测证明它会把漏洞放回来**：本机 6 用例攻击矩阵中，删除一行、
-        # 插入一行、等数量替换、改内容并重算摘要 —— 4 例重新变成 `OK`。
-        #
-        # 根因：`data_version` 是**每连接**的计数器。读门的投影连接在每次请求
-        # 结束时关闭，下一次请求新开连接，其计数可能与被关闭的连接相同，于是命中
-        # 了那条陈旧证明。跨连接它根本不能当版本标识。
-        #
-        # 因此本门**不使用**它，代价是全表聚合留在读路径上（828 实体热态约 54 ms，
-        # 见 handoff 的成本表）。卡片要求"可以优化证明的复用方式，不能降低证明
-        # 覆盖范围"——我选择不降低覆盖范围。
         try:
+            # A successful verify also binds the independently computed H4 to
+            # this pinned transaction. The FTS health check can reuse it.
+            verified, _ = self._projection.verify()
             projection_digest = self._projection.state_digest()
         except Exception as exc:  # noqa: BLE001
             return {"projection_content_verified": False,
                     "projection_content_reason": "PROJECTION_DIGEST_UNAVAILABLE",
                     "projection_error": type(exc).__name__}
-        try:
-            stat = os.stat(self._projection.db_path)
-            file_witness = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        except OSError:
-            file_witness = None
-        cache_key = ("full", str(self._projection.db_path), file_witness,
-                     meta.get("last_applied_sequence"),
-                     authority, projection_digest)
-        cached = _PROJECTION_ATTESTATION_CACHE.get(cache_key)
-        if cached is not None:
-            return dict(cached)
 
         detail = {
             "authority_state_digest": authority,
@@ -611,7 +645,8 @@ class CanonicalSession:
         else:
             # 权威对照已通过；逐行自洽检查保留，用于给出更具体的诊断定位。
             try:
-                rows_ok, row_problems = self._projection.verify_rows()
+                # Preserve the row-specific diagnosis on an unverified projection.
+                rows_ok, row_problems = (True, ()) if verified else self._projection.verify_rows()
             except Exception as exc:  # noqa: BLE001
                 result = {"projection_content_verified": False,
                           "projection_content_reason": "PROJECTION_VERIFY_ROWS_RAISED",
@@ -625,9 +660,6 @@ class CanonicalSession:
                                                    for p in (row_problems or [])][:5],
                     **detail,
                 }
-        if len(_PROJECTION_ATTESTATION_CACHE) >= _PROJECTION_ATTESTATION_CACHE_MAX:
-            _PROJECTION_ATTESTATION_CACHE.clear()
-        _PROJECTION_ATTESTATION_CACHE[cache_key] = dict(result)
         if self._verified_witness_key is not None and result.get("projection_content_verified"):
             self._verified_attestation = dict(result)
             with _READONLY_CANONICAL_CACHE_LOCK:
@@ -652,11 +684,14 @@ class CanonicalSession:
         return self._engine.head["last_event_sequence"]
 
     def entities_by_type(self, entity_type):
-        out = []
-        for row in self._projection.entities():
-            if row["entity_type"] == entity_type:
-                out.append(json.loads(row["canonical_json"]))
-        return out
+        return self._projection.entities_by_type(entity_type)
+
+    def memory_candidates(self, *, policy=False, statuses=(), superseded_ids=()):
+        return self._projection.memory_candidates(
+            policy=policy, statuses=statuses, superseded_ids=superseded_ids)
+
+    def iter_fields(self, entity_type, fields):
+        return self._projection.iter_fields(entity_type, fields)
 
     def get_entity(self, entity_id):
         row = self._projection.get_entity(entity_id)

@@ -116,25 +116,28 @@ class ReceiptDelivery:
             raise
 
     def query(self, gateway, source, actor):
+        confirming = None
+        result = None
         try:
             key, fingerprint = request_identity(source, actor)
-            # Recheck membership even for a retained rejection or success.
-            gateway.require_project_access(actor, key[1], allow_sole_binding=False)
-            with self.lock:
-                entry = self.entries.get(key)
-                if entry is not None and (entry["state"] in ("PROCESSING", "CONFIRMING")
-                                          or self.clock()-entry["at"] < self.ttl):
-                    if entry["fingerprint"] != fingerprint:
-                        return pending("IDEMPOTENCY_KEY_PAYLOAD_MISMATCH")
-                    if entry["state"] in ("PROCESSING", "CONFIRMING"):
-                        return pending("RECEIPT_"+entry["state"], entry["state"])
-                    if entry["state"] == "COMPLETE":
-                        return deepcopy(entry["result"])
-            # Expired/missing reply: read only the old receipt and its effect.
-            self.begin(source, actor, "CONFIRMING")
-            result = self._recover(gateway, source, key, fingerprint)
-            self.remember(source, actor, result)
-            return result
+            with gateway.bootstrap_read_scope(key[1], actor_id=actor):
+                # Recheck membership even for a retained rejection or success.
+                gateway.require_project_access(actor, key[1], allow_sole_binding=False)
+                with self.lock:
+                    entry = self.entries.get(key)
+                    if entry is not None and (entry["state"] in ("PROCESSING", "CONFIRMING")
+                                              or self.clock()-entry["at"] < self.ttl):
+                        if entry["fingerprint"] != fingerprint:
+                            return pending("IDEMPOTENCY_KEY_PAYLOAD_MISMATCH")
+                        if entry["state"] in ("PROCESSING", "CONFIRMING"):
+                            return pending("RECEIPT_"+entry["state"], entry["state"])
+                        if entry["state"] == "COMPLETE":
+                            return deepcopy(entry["result"])
+                    if self.begin(source, actor, "CONFIRMING") is not None:
+                        confirming = self.entries[key]
+                recovered = self._recover(gateway, source, key, fingerprint)
+            # Leaving the read scope checks that the observed generation held.
+            result = recovered
         except GatewayError:
             # Authentication/membership failures belong to the query envelope,
             # never to the original write's retained result.
@@ -144,8 +147,17 @@ class ReceiptDelivery:
                 ReceiptError, EnvelopeError, EngineError, JournalError, OSError,
                 ValueError, TypeError, KeyError):
             result = pending("RECEIPT_RESULT_EVIDENCE_UNAVAILABLE")
-            self.remember(source, actor, result)
-            return result
+        finally:
+            if confirming is not None:
+                with self.lock:
+                    # A simultaneous write may have replaced this reservation.
+                    if self.entries.get(key) is not confirming:
+                        result = pending("RECEIPT_RESULT_EVIDENCE_UNAVAILABLE")
+                    elif result is None:
+                        del self.entries[key]
+                    else:
+                        self.remember(source, actor, result)
+        return result
 
     def _recover(self, gateway, source, key, fingerprint):
         if "producer_input_version" in source:

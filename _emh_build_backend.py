@@ -1,12 +1,15 @@
 """Zero-dependency PEP 517 build backend driven strictly by private_runtime_manifest.json.
 
-Guarantees single-source-of-truth parity between EMH's private runtime manifest
-and standard PEP 427 wheel builds while failing closed on missing declared files
-or forbidden operational/host artifacts.
+The two public distributions share a file allowlist derived from the private
+runtime manifest. Exclude its deployment-only launcher from both packages.
 """
 import base64
+import gzip
 import hashlib
+import io
 import json
+import tarfile
+import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -14,12 +17,25 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 
+def _source_path(rel: str) -> Path:
+    """Package explicit regular files under the source tree, including in sdists."""
+    if (any(part in ("", ".", "..") for part in rel.split("/"))
+            or any(char in rel for char in "\\:,\n\r")):
+        raise ValueError(f"Invalid distribution path: {rel!r}")
+    path = ROOT / rel
+    if path.resolve() != path:
+        raise ValueError(f"Indirect distribution path: {rel!r}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Declared distribution file missing: {rel}")
+    return path
+
+
 def _load_project_config():
-    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    data = tomllib.loads(_source_path("pyproject.toml").read_text(encoding="utf-8"))
     proj = data["project"]
     manifest_rel = data["tool"]["emh"]["packaging"]["manifest"]
-    manifest = json.loads((ROOT / manifest_rel).read_text(encoding="utf-8"))
-    return proj, manifest
+    manifest = json.loads(_source_path(manifest_rel).read_bytes())
+    return proj, manifest, manifest_rel
 
 
 def _wheel_member_path(repo_rel: str) -> str:
@@ -28,7 +44,7 @@ def _wheel_member_path(repo_rel: str) -> str:
         return repo_rel[len("console/"):]
     if repo_rel.startswith("console/client_templates/"):
         return repo_rel[len("console/"):]
-    if repo_rel in ("console/emh.py", "console/legacy_tunnel_launcher.py"):
+    if repo_rel == "console/emh.py":
         return repo_rel[len("console/"):]
     return repo_rel
 
@@ -41,13 +57,13 @@ def _collect_declared_files(manifest: dict) -> list[tuple[str, str, bytes]]:
     for section in ("application_files", "schemas"):
         for entry in manifest.get(section) or ():
             rel = entry["path"]
+            if rel == "console/legacy_tunnel_launcher.py":
+                continue  # Requires an isolated private Windows deployment.
             if any(rel.startswith(pref) for pref in forbidden_prefixes):
                 raise RuntimeError(f"Forbidden prefix in manifest: {rel}")
             if Path(rel).name in forbidden_names:
                 raise RuntimeError(f"Forbidden filename in manifest: {rel}")
-            src = ROOT / rel
-            if not src.is_file():
-                raise FileNotFoundError(f"Manifest-declared file missing on disk: {rel}")
+            src = _source_path(rel)
             target = _wheel_member_path(rel)
             if target in seen_targets:
                 raise RuntimeError(f"Duplicate wheel member target: {target}")
@@ -71,23 +87,17 @@ def _write_member(archive: zipfile.ZipFile, name: str, content: bytes) -> None:
 
 
 def _collect_license_files(proj: dict) -> list[tuple[str, bytes]]:
-    out = []
-    for rel in proj.get("license-files") or ():
-        src = ROOT / rel
-        if not src.is_file():
-            raise FileNotFoundError(f"Declared license file missing on disk: {rel}")
-        out.append((rel, src.read_bytes()))
-    return out
+    return [(rel, _source_path(rel).read_bytes()) for rel in proj.get("license-files", ())]
 
 
 def _readme_text(proj: dict) -> tuple[str | None, str | None]:
     readme = proj.get("readme")
     if not readme:
         return None, None
+    if isinstance(readme, dict) and "text" in readme:
+        return readme["content-type"], readme["text"]
     rel = readme["file"] if isinstance(readme, dict) else str(readme)
-    src = ROOT / rel
-    if not src.is_file():
-        raise FileNotFoundError(f"Declared readme file missing on disk: {rel}")
+    src = _source_path(rel)
     content_type = "text/markdown" if rel.lower().endswith(".md") else "text/plain"
     if isinstance(readme, dict) and readme.get("content-type"):
         content_type = str(readme["content-type"])
@@ -102,6 +112,12 @@ def _metadata_bytes(proj: dict) -> bytes:
         f"Summary: {proj['description']}",
         f"Requires-Python: {proj['requires-python']}",
     ]
+    if proj.get("authors"):
+        lines.append("Author: " + ", ".join(author["name"] for author in proj["authors"]))
+    if proj.get("keywords"):
+        lines.append("Keywords: " + ",".join(proj["keywords"]))
+    for label, url in proj.get("urls", {}).items():
+        lines.append(f"Project-URL: {label}, {url}")
     lic = proj.get("license")
     if isinstance(lic, str) and lic.strip():
         lines.append(f"License-Expression: {lic.strip()}")
@@ -144,8 +160,48 @@ def get_requires_for_build_wheel(config_settings=None):
     return []
 
 
+def get_requires_for_build_sdist(config_settings=None):
+    return []
+
+
+def build_sdist(sdist_directory, config_settings=None):
+    """Include only the public build inputs needed to reproduce this wheel."""
+    project, manifest, manifest_rel = _load_project_config()
+    prefix = project["name"].replace("-", "_") + "-" + project["version"]
+    filename = prefix + ".tar.gz"
+    sources = ["pyproject.toml", "_emh_build_backend.py", manifest_rel]
+    readme = project.get("readme")
+    if isinstance(readme, str):
+        sources.append(readme)
+    elif readme and "file" in readme:
+        sources.append(readme["file"])
+    members = [(name, _source_path(name).read_bytes()) for name in sources]
+    members.extend(_collect_license_files(project))
+    members.extend((rel, data) for rel, _, data in _collect_declared_files(manifest))
+    members.append(("PKG-INFO", _metadata_bytes(project)))
+    if len({name.casefold() for name, _ in members}) != len(members):
+        raise ValueError("Duplicate source distribution path")
+
+    # Suppress the output filename and wall clock in the gzip header. TarInfo
+    # keeps ownership and timestamps independent of the checkout and build host.
+    with tempfile.TemporaryDirectory(dir=sdist_directory) as staging:
+        archive_path = Path(staging) / filename
+        with (
+            archive_path.open("wb") as output,
+            gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as stream,
+            tarfile.open(fileobj=stream, mode="w", format=tarfile.PAX_FORMAT) as archive,
+        ):
+            for rel, content in sorted(members):
+                info = tarfile.TarInfo(f"{prefix}/{rel}")
+                info.size = len(content)
+                info.mode = 0o644
+                archive.addfile(info, io.BytesIO(content))
+        archive_path.replace(Path(sdist_directory) / filename)
+    return filename
+
+
 def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
-    proj, _ = _load_project_config()
+    proj, _, _ = _load_project_config()
     dist_name = proj["name"].replace("-", "_")
     dist_info = f"{dist_name}-{proj['version']}.dist-info"
     out = Path(metadata_directory) / dist_info
@@ -163,7 +219,7 @@ def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
-    proj, manifest = _load_project_config()
+    proj, manifest, _ = _load_project_config()
     dist_name = proj["name"].replace("-", "_")
     version = proj["version"]
     whl_name = f"{dist_name}-{version}-py3-none-any.whl"
