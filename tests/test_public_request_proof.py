@@ -22,7 +22,7 @@ else:
 
 class RequestProofTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
     def test_ordered_full_content_key_and_short_reads(self):
         width = 1 << 20
