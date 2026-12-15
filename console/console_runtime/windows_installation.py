@@ -1261,7 +1261,16 @@ def boot_identity():
 
 # Source contract: Microsoft KUSER_SHARED_DATA and MSRC user-mode mapping.
 # The published windows-sys 0.52.0 C binding fixes this prefix's widths/array.
-# Only the separately qualified 26200/AMD64 layout is admitted here.
+# Keep the qualification list exact. Both OS observations must also agree.
+_BOOT_SESSION_VERSIONS = ((10, 0, 26200), (10, 0, 26300))
+
+
+def _qualified_boot_version(version):
+    return (type(version) is tuple and len(version) == 3
+            and all(type(part) is int for part in version)
+            and version in _BOOT_SESSION_VERSIONS)
+
+
 class _BootSessionPrefix(ctypes.Structure):
     _fields_ = [
         ("tick_low", ctypes.c_uint32), ("tick_multiplier", ctypes.c_uint32),
@@ -1298,7 +1307,7 @@ def _boot_session_observation():
 
     need(os.name == "nt" and ctypes.sizeof(ctypes.c_void_p) == 8)
     version = tuple(sys.getwindowsversion()[:3])
-    need(version == (10, 0, 26200))
+    need(_qualified_boot_version(version))
     need((ctypes.sizeof(_BootSessionPrefix), ctypes.alignment(_BootSessionPrefix),
           _BootSessionPrefix.boot_id.offset, ctypes.sizeof(MemoryInfo),
           ctypes.sizeof(FileIdInfo)) == (712, 8, 708, 48, 24))
@@ -1374,14 +1383,15 @@ def boot_session_identity():
         observed = _boot_session_observation()
         counter, volume = observed["boot_counter"], observed["volume_serial"]
         file_id, guid = observed["directory_file_id"], uuid.UUID(observed["volume_guid"])
-        if (observed["version"] != (10, 0, 26200)
+        version = observed["version"]
+        if (not _qualified_boot_version(version)
                 or type(counter) is not int or not 0 < counter < 0xFFFFFFFF
                 or type(volume) is not int or not 0 < volume < 2**64
                 or not isinstance(file_id, bytes) or len(file_id) != 16
                 or not any(file_id) or guid.int == 0):
             raise WindowsInstallationError("BOOT_SESSION_IDENTITY_UNAVAILABLE")
-        return ("EMH_BOOT_SESSION_V1:KUSD:AMD64:10.0.26200:%s:%016x:%s:%08x"
-                % (guid.hex, volume, file_id.hex(), counter))
+        return ("EMH_BOOT_SESSION_V1:KUSD:AMD64:%d.%d.%d:%s:%016x:%s:%08x"
+                % (*version, guid.hex, volume, file_id.hex(), counter))
     except WindowsInstallationError:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:

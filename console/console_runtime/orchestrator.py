@@ -895,7 +895,7 @@ class OrchestratorGateway:
                 gaps.add("APPROVAL_UNKNOWN")
             if not safe_refs(json.dumps(conditions)):
                 conditions = {"status": "NOT_VERIFIED"}
-            claim = sanitize_remote(mem["claim"])
+            claim = sanitize_remote(mem["claim"], "claim")
             if not safe_refs(claim):
                 claim = "[WITHHELD]"
             cap = available // (len(ids) - len(notes))

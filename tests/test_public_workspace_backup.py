@@ -124,6 +124,27 @@ class PublicWorkspaceBackup(unittest.TestCase):
         asyncio.run((client or self.target).recall(
             url, receipt["submission_key"], receipt["facts"][0]["fact"], committed["receipt_id"]))
 
+    def test_long_task_claim_in_history_after_restart(self):
+        receipt = observation(self.source)
+        reason = "恢复归档需要独立证据校验，仅凭文件名无法确认内容完整。"
+        receipt["decisions"] = [{"decision": "恢复前核对摘要", "reason": reason}]
+        with self.source.gateway() as url:
+            committed = asyncio.run(self.source.write(url, receipt))
+
+        async def read_history(url):
+            async with journey.session(url, self.source.token) as client:
+                return await journey.call(client, "emh_inspect", kind="epistemic",
+                                          project_id=journey.PROJECT, history_query="独立证据校验")
+
+        with self.source.gateway() as url:
+            self.recall(url, receipt, committed, client=self.source)
+            history = asyncio.run(read_history(url))["result"]["decision_history"]
+        note, = history["notes"]
+        self.assertTrue(note["text_complete"])
+        self.assertNotIn("INCOMPLETE_TEXT", history["gaps"])
+        self.assertIn(receipt["task_id"], note["claim"])
+        self.assertIn(reason, note["claim"])
+
     def test_offline_restore_without_original_path(self):
         receipt = observation(self.source)
         with self.source.gateway() as url:
