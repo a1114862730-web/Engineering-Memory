@@ -88,7 +88,7 @@ class PublicJourney(unittest.TestCase):
             self.env[key] = str(self.root / "config")
         for key in ("TEMP", "TMP", "TMPDIR"):
             self.env[key] = str(self.root / "tmp")
-        self.env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
+        self.env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", EMH_UPDATE_CHECK="0",
                         PYTHONIOENCODING="utf-8", PYTHON_COLORS="0", NO_COLOR="1")
         if USE_INSTALLED:
             name = "emh.exe" if os.name == "nt" else "emh"

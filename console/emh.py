@@ -494,6 +494,7 @@ def cmd_mcp_serve(args):
         locator_path=str(locator_path),
         cli_entry=Path(__file__).resolve(),
         standalone_local_writes=bool(args.standalone_local_writes),
+        check_updates=not args.no_update_check,
     )
     return 0
 
@@ -1170,6 +1171,7 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     from console_runtime.workspace_backup import register as register_backup
     register_backup(sub)
+    sub.add_parser("update-check", help="检查已安装 Wheel 的 GitHub 更新，输出 JSON，不下载或安装")
     sub.add_parser("installation", help="受信制品选择、恢复与当前用户安装控制（无需 resident）")
 
     sub.add_parser("status", help="系统健康").set_defaults(fn=cmd_status)
@@ -1253,6 +1255,8 @@ def build_parser():
     p.set_defaults(fn=cmd_discover)
     p = sub.add_parser(
         "mcp-serve", help="针对显式本机工作区启动回环 MCP Gateway（支持优雅 stop-file 停服）")
+    p.add_argument("--no-update-check", action="store_true",
+                   help="关闭公开 Wheel 启动后及每日的 GitHub 更新检查，亦可设置 EMH_UPDATE_CHECK=0")
     location = p.add_mutually_exclusive_group(required=True)
     location.add_argument("--state-root")
     location.add_argument("--workspace", type=Path,
@@ -1577,6 +1581,9 @@ def main(argv=None):
         return installation_main(values[1:])
     parser = build_parser()
     args = parser.parse_args(values)
+    if args.command == "update-check":
+        from console_runtime.update_check import main as check_updates
+        return check_updates()
     if args.command == "backup":
         from console_runtime.workspace_backup import main as run_backup
         return run_backup(args)

@@ -1735,6 +1735,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                      projection_restore_enabled=False, root_routes=None,
                      installation_control_root=None,
                      diagnostic_control_root=None,
+                     update_monitor=None,
                      standalone_local_writes=False):
     loopback_only(host)
     validate_auth_mode(auth_mode)
@@ -2233,10 +2234,14 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
                                     idempotentHint=True, openWorldHint=False))
     @execution.run(observation=True)
     def emh_actor_context(ctx: Context) -> dict[str, Any]:
-        return authenticated_call(
+        body = authenticated_call(
             "emh_actor_context", ctx,
             lambda actor: observation_gateway.actor_context(actor),
             observation=True)
+        if update_monitor is not None and body.get("status") == "OK":
+            if notice := update_monitor.notice:
+                body["warnings"].append(notice)
+        return body
 
     @mcp.tool(
         name="emh_project_context", structured_output=True,
@@ -2828,7 +2833,7 @@ def _build_startup_warmup(control_root, receipt_observation, *,
 
 
 def _run_uvicorn(app, *, host, port, stop_file=None, stop_identity=None,
-                 startup_warmup=None):
+                 startup_warmup=None, startup_timeout=30.0):
     """Run Uvicorn, optionally honoring a same-runtime graceful-stop file."""
     import uvicorn
     if stop_file is None:
@@ -2863,9 +2868,9 @@ def _run_uvicorn(app, *, host, port, stop_file=None, stop_identity=None,
     if callable(startup_warmup):
         def _wait_and_warmup():
             try:
-                deadline = time.monotonic() + 30.0
+                deadline = time.monotonic() + startup_timeout if startup_timeout is not None else None
                 while not finished.is_set() and not getattr(server, "started", False):
-                    if time.monotonic() >= deadline:
+                    if deadline is not None and time.monotonic() >= deadline:
                         return
                     if finished.wait(0.1):
                         return
@@ -2887,7 +2892,8 @@ def _run_uvicorn(app, *, host, port, stop_file=None, stop_identity=None,
 
 
 def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
-         installation_control_root=None, standalone_local_writes=False, cli_entry=None):
+         installation_control_root=None, standalone_local_writes=False, cli_entry=None,
+         check_updates=False):
     if os.environ.get("EMH_EXPLICIT_PRODUCER_ROOTS") == "1":
         from .paths import validate_producer_environment
         validate_producer_environment()
@@ -2960,6 +2966,10 @@ def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
         handlers=[RotatingFileHandler(
             log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")])
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+    update_monitor = None
+    if check_updates and selected_control is None:
+        from .update_check import automatic_monitor
+        update_monitor = automatic_monitor()
     app, _gateway, _mcp = build_mcp_application(
         canonical_root_dir=args.canonical_root, run_dir_path=args.run_dir,
         readmodel_dir_path=args.readmodel_dir,
@@ -2968,6 +2978,7 @@ def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
         projection_restore_enabled=args.projection_restore,
         root_routes=root_routes, installation_control_root=installation_control_root,
         diagnostic_control_root=verified_diagnostic_root,
+        update_monitor=update_monitor,
         standalone_local_writes=effective_standalone)
     publish_discovery_locator(host=args.host, port=args.port,
                               locator_path=locator_path, cli_entry=cli_entry)
@@ -2997,6 +3008,10 @@ def main(argv=None, *, root_routes=None, stop_identity=None, locator_path=None,
             run_kwargs["stop_identity"] = stop_identity
         if startup_warmup is not None:
             run_kwargs["startup_warmup"] = startup_warmup
+        elif update_monitor is not None:
+            # Wait for the listener even on a slow start. The background
+            # check shares the existing worker's shutdown event.
+            run_kwargs.update(startup_warmup=update_monitor.run, startup_timeout=None)
         _run_uvicorn(app, **run_kwargs)
     finally:
         try:
