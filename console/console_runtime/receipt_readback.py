@@ -117,16 +117,30 @@ def _strings(value):
             yield from _strings(item)
 
 
-def _checked_text(canon, room, value, admitted):
+def _report_safety(receipt, admitted):
+    # Only the whole, already bound report can confirm an INTERNAL marker
+    # outside the requested section. Scan once per read, even for a composite.
+    if admitted["class"] == INTERNAL and admitted["canonical"] == INTERNAL:
+        return classify_structured_source(receipt, source_type="AGENT_REPORT")
+    return None
+
+
+def _checked_text(canon, room, value, admitted, *, report_safety=None):
     # Always check the complete structured section before cutting it. Withhold
     # a changed section rather than labeling a redaction as original evidence.
     safety = classify_structured_source(value)
-    reviewed = (safety["classification"] == UNKNOWN_REVIEW_REQUIRED
-                and admitted["class"] == UNKNOWN_REVIEW_REQUIRED
-                and admitted["canonical"] == INTERNAL)
-    if (safety["decision"] != SEMANTIC_SAFE
-            or (not reviewed and safety["classification"] not in (PUBLIC_SAFE, INTERNAL))
-            or sanitize_remote(value, receipt_item=True) != value):
+    if safety["decision"] != SEMANTIC_SAFE or sanitize_remote(value, receipt_item=True) != value:
+        _gap()
+    if safety["classification"] == UNKNOWN_REVIEW_REQUIRED:
+        if admitted["canonical"] != INTERNAL:
+            _gap()
+        if admitted["class"] == INTERNAL:
+            if (not report_safety or report_safety["decision"] != SEMANTIC_SAFE
+                    or report_safety["classification"] != INTERNAL):
+                _gap()
+        elif admitted["class"] != UNKNOWN_REVIEW_REQUIRED:
+            _gap()
+    elif safety["classification"] not in (PUBLIC_SAFE, INTERNAL):
         _gap()
     for text in _strings(value):
         if _LOCAL.search(text) or sanitize_remote(text, receipt_item=True) != text:
@@ -196,11 +210,13 @@ def read_section(gateway, canon, project, room, identifier, section, cursor):
                       committed_revision=candidate["canonical_refs"]["canonical_revision"])
         if section is None and cursor is None:
             return dict(result, sections=list(fields), views=[_VIEW])
+        admitted = candidate["sensitivity"]
+        report_safety = _report_safety(receipt, admitted)
         if section == _VIEW:
             # One source, never join by topic or infer which test proves which claim.
             # Screen every member before returning any text or member fingerprints.
             parts = {name: fields[name] for name in _MATERIALS if name in fields}
-            hashes = {name: _hash(_checked_text(canon, room, value, candidate["sensitivity"]))
+            hashes = {name: _hash(_checked_text(canon, room, value, admitted, report_safety=report_safety))
                       for name, value in parts.items()}
             gaps = ["EMPTY_" + name.upper() for name in ("decisions", "verification", "evidence")
                     if not parts[name]]
@@ -209,7 +225,7 @@ def read_section(gateway, canon, project, room, identifier, section, cursor):
             return _page(result, canonical_json(parts), section, cursor)
         if section not in fields:
             _gap()
-        text = _checked_text(canon, room, fields[section], candidate["sensitivity"])
+        text = _checked_text(canon, room, fields[section], admitted, report_safety=report_safety)
         return _page(result, text, section, cursor)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         _gap()

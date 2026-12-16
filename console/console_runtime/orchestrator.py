@@ -162,6 +162,33 @@ def _public_recall_pack(pack):
     return public
 
 
+def _public_epistemic(value):
+    """Apply receipt screening only to already bound declarations."""
+    public = sanitize_remote(value)
+    if "assessment" in value:
+        pairs = [(value["assessment"], public["assessment"])]
+    else:
+        pairs = zip(value.get("notes", ()), public.get("notes", ()))
+    for source, target in pairs:
+        conditions = source.get("source_conditions") or {}
+        if (conditions.get("status") != "VERIFIED"
+                or conditions.get("verification_scope") != "SOURCE_BINDING_ONLY"):
+            continue
+        # Generic screening can misread the SK- inside a task identifier.
+        # Never present altered content as a verified declaration.
+        checked = sanitize_remote(conditions["applicability"], receipt_item=True)
+        if checked != conditions["applicability"]:
+            target["source_conditions"] = {"status": "NOT_VERIFIED"}
+            continue
+        target["source_conditions"]["applicability"] = checked
+        # The identifier view also shows a subset parsed from claim headers.
+        declared = source.get("applicability", {}).get("declared_applicability") or {}
+        for key, item in declared.items():
+            if key in checked and checked[key] == item:
+                target["applicability"]["declared_applicability"][key] = checked[key]
+    return public
+
+
 class OrchestratorGateway:
     def bootstrap_read_scope(self, project_id, *, actor_id=None):
         return bootstrap_read_scope(
@@ -648,7 +675,7 @@ class OrchestratorGateway:
 
     def _source_conditions(self, canon, assessment, project_id, *, approval=None):
         """Verify one approved source, never the truth or currency of its claims."""
-        from .receipt_readback import _checked_text
+        from .receipt_readback import _checked_text, _report_safety
 
         gap = {"status": "NOT_VERIFIED"}
         app = assessment["applicability"]
@@ -670,7 +697,7 @@ class OrchestratorGateway:
             conditions = receipt["extensions"].get("applicability")
             if not conditions or any(conditions.get(k) != v for k, v in app["declared_applicability"].items()):
                 return gap
-            _checked_text(canon, room, conditions, admitted)
+            _checked_text(canon, room, conditions, admitted, report_safety=_report_safety(receipt, admitted))
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return gap
         return {"status": "VERIFIED", "verification_scope": "SOURCE_BINDING_ONLY",
@@ -911,7 +938,8 @@ class OrchestratorGateway:
                               outside_filter=mid not in eligible, created_at=mem["created_at"],
                               claim=claim, text_complete=claim == mem["claim"], approval=approval,
                               source_conditions=conditions, conflict_status=conflicts["conflict_status"],
-                              verification=mem.get("verification_status"), freshness=mem.get("freshness_status")))
+                              verification=assessment["evidence_qualification"]["verification_summary"],
+                              freshness=mem.get("freshness_status")))
         return dict(notes=notes, relations=list(edges.values()), gaps=sorted(gaps),
                     time_window={k: validated_filters[k] for k in ("after", "before") if k in validated_filters},
                     time_basis=validated_filters.get("time_basis", "observed")
@@ -985,7 +1013,7 @@ class OrchestratorGateway:
                                 clues=history_clues)
                         body = response(status="EVIDENCE_GAP" if history["gaps"] else "OK",
                                         project=project, scope=scope, canonical_revision=snapshot["revision"],
-                                        result={"decision_history": sanitize_remote(history)})
+                                        result={"decision_history": _public_epistemic(history)})
                         if len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > 16000:
                             raise GatewayError("HISTORY_RESPONSE_LIMIT", "narrow the history query")
                     self.require_project_access(transport_actor, project_id)
@@ -1187,7 +1215,7 @@ class OrchestratorGateway:
                              else "OK")
             body = response(status=result_status, project=project, scope=scope,
                             canonical_revision=snapshot["revision"],
-                            result=sanitize_remote(result))
+                            result=_public_epistemic(result) if kind == "epistemic" else sanitize_remote(result))
             if kind == "exact_lookup":
                 body = self._bound_exact_lookup_response(body)
             return body

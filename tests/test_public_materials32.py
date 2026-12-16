@@ -26,6 +26,93 @@ class MaterialTests(unittest.TestCase):
                 await check(client, write["receipt_id"])
         asyncio.run(run())
 
+    def test_internal_report_has_consistent_source_and_evidence_states(self):
+        self.receipt.update(facts=[{"fact": "greenhouse 内部检查"}], decisions=[{"rule": "通风"}],
+                            verification=[{"check": "ventilation"}], evidence=[{"value": 1}])
+        self.receipt["extensions"] = {"applicability": {
+            "version": "EMH_APPLICABILITY_SCOPE_V1", "scope": "TASK-GARDEN-ROOT-REVIEW-01",
+            "exclusions": ["TASK-GARDEN-SOIL-SURVEY-07"]}}
+
+        async def check(cli, rid):
+            mid = (await rb.inspect(cli, rid))["result"]["memory_id"]
+            direct = await rb.journey.call(cli, "emh_inspect", kind="epistemic", identifier=mid)
+            assessment = direct["result"]["assessment"]
+            history = await rb.journey.call(cli, "emh_inspect", kind="epistemic", history_query="greenhouse")
+            note, = history["result"]["decision_history"]["notes"]
+            recall = await rb.journey.call(cli, "emh_recall", query="greenhouse", intent="HISTORY",
+                                           include_history=True, include_provenance=True)
+            row, = recall["result"]["included"]["memories"]
+            self.assertEqual(note["entity_id"], mid)
+            self.assertEqual(note["approval"]["status"], "APPROVED")
+            self.assertEqual(note["source_conditions"], assessment["source_conditions"])
+            conditions = note["source_conditions"]
+            self.assertEqual(conditions["status"], "VERIFIED")
+            self.assertEqual(conditions["verification_scope"], "SOURCE_BINDING_ONLY")
+            self.assertEqual(conditions["applicability"]["exclusions"],
+                             self.receipt["extensions"]["applicability"]["exclusions"])
+            self.assertEqual(assessment["applicability"]["declared_applicability"]["scope"],
+                             self.receipt["extensions"]["applicability"]["scope"])
+            self.assertEqual(note["verification"], "UNVERIFIED")
+            self.assertEqual(note["verification"], assessment["evidence_qualification"]["verification_summary"])
+            self.assertEqual(note["verification"], row["epistemic"]["verification"])
+            original = await rb.inspect(cli, rid, "applicability")
+            view = await rb.inspect(cli, mid, VIEW)
+            self.assertEqual(original["status"], "OK")
+            self.assertEqual(view["status"], "OK")
+            self.assertEqual(json.loads(original["result"]["text"]), conditions["applicability"])
+            self.assertEqual(json.loads(view["result"]["text"])["applicability"], conditions["applicability"])
+            self.assertFalse(view["result"]["support_assessed"])
+            self.assertEqual(view["result"]["action_permission"], "NONE")
+        self.exercise(check)
+
+    def test_no_declared_scope_keeps_approval_separate_from_verification(self):
+        async def check(cli, rid):
+            mid = (await rb.inspect(cli, rid))["result"]["memory_id"]
+            direct = await rb.journey.call(cli, "emh_inspect", kind="epistemic", identifier=mid)
+            history = await rb.journey.call(cli, "emh_inspect", kind="epistemic", history_query="disposable")
+            note, = history["result"]["decision_history"]["notes"]
+            self.assertEqual(note["approval"]["status"], "APPROVED")
+            self.assertEqual(note["source_conditions"], {"status": "NOT_VERIFIED"})
+            self.assertEqual(note["source_conditions"], direct["result"]["assessment"]["source_conditions"])
+            self.assertEqual(note["verification"], "UNVERIFIED")
+        self.exercise(check)
+
+    def test_unavailable_exclusion_blocks_whole_declaration_in_all_views(self):
+        ref = "MEM-" + "0" * 26
+        self.receipt["facts"] = [{"fact": "greenhouse internal test"}]
+        self.receipt["extensions"] = {"applicability": {
+            "version": "EMH_APPLICABILITY_SCOPE_V1", "scope": "sandbox", "exclusions": [ref]}}
+
+        async def check(cli, rid):
+            mid = (await rb.inspect(cli, rid))["result"]["memory_id"]
+            direct = await rb.journey.call(cli, "emh_inspect", kind="epistemic", identifier=mid)
+            history = await rb.journey.call(cli, "emh_inspect", kind="epistemic", history_query="greenhouse")
+            note, = history["result"]["decision_history"]["notes"]
+            self.assertEqual(note["approval"]["status"], "APPROVED")
+            for view in (direct["result"]["assessment"], note):
+                self.assertEqual(view["source_conditions"], {"status": "NOT_VERIFIED"})
+                self.assertNotIn(ref, json.dumps(view))
+            self.assert_withheld(await rb.inspect(cli, rid, "applicability"))
+            self.assert_withheld(await rb.inspect(cli, mid, VIEW))
+        self.exercise(check)
+
+    def test_report_recheck_must_match_and_cannot_override_section_screening(self):
+        from console_runtime.gateway_contracts import GatewayError
+        from console_runtime.receipt_readback import _checked_text, _report_safety
+        from ingestion.sensitivity import INTERNAL
+
+        admitted = {"class": INTERNAL, "canonical": INTERNAL}
+        app = {"scope": "sandbox"}
+        for text in ("ordinary", "confidential", "internal api_key=sample"):
+            safety = _report_safety({"facts": [text], "applicability": app}, admitted)
+            with self.assertRaises(GatewayError):
+                _checked_text(None, "ROOM", app, admitted, report_safety=safety)
+        for text in ("TASK-SK-" + "X" * 20, "Bearer sample", "C:/sample/file", "confidential"):
+            value = {"scope": "sandbox", "exclusions": [text]}
+            safety = _report_safety({"facts": ["internal"], "applicability": value}, admitted)
+            with self.assertRaises(GatewayError):
+                _checked_text(None, "ROOM", value, admitted, report_safety=safety)
+
     def test_context_and_exact_fields(self):
         self.receipt.update(decisions=[{"rule": "试点"}], verification=[{"command": "emh --help"}],
                             evidence=[{"exit_code": 0}], unresolved=[{"note": "缺少业务验证"}],
