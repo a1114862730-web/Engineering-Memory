@@ -19,7 +19,8 @@ from .goal_projection import canonical_sequences
 from .contracts import DEFAULT_RECALL_BUDGET
 from .gateway_contracts import (
     ACTOR, GatewayError, MAX_INLINE_EVIDENCE_BYTES, public_candidate,
-    public_error_message, public_evidence, response, sanitize_remote,
+    public_error_message, public_evidence, response, sanitize_remote, ScopedMemoryReferences,
+    scoped_projection,
     validate_payload_shape,
 )
 from .health import build_health, build_projection_health
@@ -79,12 +80,7 @@ _EXACT_LOOKUP_DEEP_HISTORY_GUIDANCE = (
 
 
 def _visible_history_refs(canon, allowed_rooms, text):
-    for mid in set(re.findall(r"MEM-[A-Z0-9]{26}", text)):
-        item = canon.get_entity(mid) or {}
-        if (item.get("memory_id") != mid or item.get("room_id") not in allowed_rooms
-                or item.get("sensitivity_class") not in ("PUBLIC", "INTERNAL")):
-            return False
-    return True
+    return ScopedMemoryReferences(canon, allowed_rooms).safe(text)
 
 
 class _ProjectionInputSnapshot:
@@ -210,7 +206,7 @@ class OrchestratorGateway:
         self.read_only = bool(read_only)
         self._source_lookup_lock = Lock()
         self.policy = PolicyEngine(delegation_mode)
-        self.recall_engine = RecallEngine(self.data_dir)
+        self.recall_engine = RecallEngine(self.data_dir, client_view=True)
         self._write_loop = None
         self._receipts = None
         self.relations = RelationWork(
@@ -834,13 +830,7 @@ class OrchestratorGateway:
         if len(seeds) > 3:
             gaps.add("MORE_MATCHES")
         ids = seeds[:3]
-        def visible(mid):
-            mem = canon.get_entity(mid) or {}
-            return (mem.get("memory_id") == mid and mem.get("room_id") in allowed_rooms
-                    and mem.get("sensitivity_class") in ("PUBLIC", "INTERNAL"))
-
-        def safe_refs(text):
-            return all(visible(ref) for ref in set(re.findall(r"MEM-[A-Z0-9]{26}", text)))
+        references = ScopedMemoryReferences(canon, allowed_rooms)
 
         links = {}
         for rel in canon.entities_by_type("RELATION"):
@@ -853,7 +843,7 @@ class OrchestratorGateway:
             for rel in links.get(mid, ()):
                 new, old = rel["from_entity_id"], rel["to_entity_id"]
                 other = old if mid == new else new
-                if not visible(other):
+                if not references.visible(other):
                     continue
                 if not rel.get("provenance_refs"):
                     gaps.add("LINK_NOT_VERIFIED")
@@ -893,13 +883,15 @@ class OrchestratorGateway:
             conditions = self._source_conditions(canon, assessment, project_id, approval=approval)
             if approval["status"] == "UNKNOWN":
                 gaps.add("APPROVAL_UNKNOWN")
-            if not safe_refs(json.dumps(conditions)):
+            if not references.safe(json.dumps(conditions)):
                 conditions = {"status": "NOT_VERIFIED"}
-            claim = sanitize_remote(mem["claim"], "claim")
-            if not safe_refs(claim):
-                claim = "[WITHHELD]"
+            claim = references.claim(mem["claim"])
             cap = available // (len(ids) - len(notes))
-            claim = claim.encode("utf-8")[:cap].decode("utf-8", errors="ignore")
+            full = claim.encode("utf-8")
+            if len(full) > cap:
+                claim = full[:cap].decode("utf-8", errors="ignore")
+                # Avoid reclassifying a partial task token as a secret on egress.
+                claim = re.sub(r"TASK-[A-Z0-9_-]*\Z", "", claim)
             available -= len(claim.encode("utf-8"))
             if claim != mem["claim"]:
                 gaps.add("INCOMPLETE_TEXT")
@@ -909,7 +901,7 @@ class OrchestratorGateway:
             if kind not in RECEIPT_SEMANTIC_PROFILES:
                 kind = "UNKNOWN"
             obs_target = header.get("observation_target") or None
-            if obs_target and not safe_refs(obs_target):
+            if obs_target and not references.safe(obs_target):
                 obs_target = None
                 gaps.add("INCOMPLETE_TEXT")
             notes.append(dict(entity_id=mid, scope=mem["authority_scope"], stored_status=mem["status"],
@@ -1098,6 +1090,8 @@ class OrchestratorGateway:
                                 if transport_actor else {"status": "NOT_VERIFIED"})
                     elif not identifier and epistemic_result and transport_actor:
                         epistemic_result["history_catalog"] = self._history_catalog(canon, allowed)
+                    if epistemic_result:
+                        epistemic_result = ScopedMemoryReferences(canon, allowed).project(epistemic_result)
                 if epistemic_result is None:
                     raise GatewayError(
                         "ENTITY_NOT_FOUND",
@@ -1184,6 +1178,8 @@ class OrchestratorGateway:
                     result = rows[-limit:]
             else:
                 raise GatewayError("UNKNOWN_INSPECTION", "unknown inspect kind")
+            if kind in ("goal_current", "goal_history", "goal_evidence"):
+                result = scoped_projection(result, self.data_dir, scope["room_ids"], snapshot["revision"])
             result_status = (result.get("status")
                              if kind in (
                                  "goal_current", "goal_history", "goal_evidence")

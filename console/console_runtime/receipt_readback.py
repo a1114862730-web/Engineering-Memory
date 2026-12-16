@@ -11,7 +11,7 @@ from ingestion.sensitivity import (
 )
 from runtime.jcs import canonical_json
 
-from .gateway_contracts import GatewayError, sanitize_remote
+from .gateway_contracts import EMBEDDED_MEMORY_REF, GatewayError, sanitize_remote
 from .receipt_schema import CONTENT_SECTIONS
 from .submission_identity import _bound_commit_evidence
 
@@ -126,15 +126,17 @@ def _checked_text(canon, room, value, admitted):
                 and admitted["canonical"] == INTERNAL)
     if (safety["decision"] != SEMANTIC_SAFE
             or (not reviewed and safety["classification"] not in (PUBLIC_SAFE, INTERNAL))
-            or sanitize_remote(value) != value):
+            or sanitize_remote(value, receipt_item=True) != value):
         _gap()
     for text in _strings(value):
-        if _LOCAL.search(text) or sanitize_remote(text) != text:
+        if _LOCAL.search(text) or sanitize_remote(text, receipt_item=True) != text:
             _gap()
     text = canonical_json(value)
-    for mid in set(_MEMORY.findall(text)):
+    for mid in set(EMBEDDED_MEMORY_REF.findall(text)):
+        if not _MEMORY.fullmatch(mid):
+            _gap()
         mem = canon.get_entity(mid) or {}
-        if (mem.get("room_id") != room or mem.get("status") != "ACTIVE"
+        if (mem.get("memory_id") != mid or mem.get("room_id") != room or mem.get("status") != "ACTIVE"
                 or mem.get("authority_scope") != "ROOM"
                 or mem.get("sensitivity_class") not in ("PUBLIC", "INTERNAL")):
             _gap()

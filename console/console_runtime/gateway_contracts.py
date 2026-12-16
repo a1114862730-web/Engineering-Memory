@@ -97,6 +97,9 @@ def public_candidate(candidate):
     """Candidate response allowlist; envelope/source bytes/absolute paths stay local."""
     if candidate is None:
         return None
+    # A draft has no verified canonical read snapshot. Its own binding below
+    # remains available, but pasted references cannot grant access to a target.
+    refs = ScopedMemoryReferences(None, ())
     evidence = candidate.get("evidence") or {}
     public = {
         "candidate_id": candidate.get("candidate_id"),
@@ -116,16 +119,19 @@ def public_candidate(candidate):
             "attachments": sanitize_remote(
                 list(candidate.get("evidence_attachments") or [])),
         },
-        "review_packet": sanitize_remote(candidate.get("review_packet")),
+        "review_packet": refs.project(candidate.get("review_packet")),
         "review_packet_digest": candidate.get("review_packet_digest"),
         "canonical_refs": sanitize_remote(candidate.get("canonical_refs")),
         "created_at": candidate.get("created_at"),
         "updated_at": candidate.get("updated_at"),
         "errors": sanitize_remote(list(candidate.get("errors") or [])),
         "revision": candidate.get("revision"),
-        "revision_history": sanitize_remote(
+        "revision_history": refs.project(
             list(candidate.get("revision_history") or [])),
     }
+    if isinstance(public["claim"], str) and not refs.safe(public["claim"]):
+        public["claim"] = refs.claim(public["claim"])
+        public["text_complete"] = False
     return sanitize_remote(public)
 
 
@@ -152,7 +158,36 @@ _RECEIPT_TASK_HEADER = re.compile(
 )
 
 
-def sanitize_remote(value, key=""):
+_RECEIPT_HEADER = re.compile(
+    r"\AENGINEERING_FACT_RECEIPT_V1\ngoal_id=[^\r\n]*\ntask_id=[^\r\n]*\n"
+    r"receipt_type=[A-Z_]+\noutcome=[A-Z_]+(?:\n|$)"
+)
+_BODY_TASK = re.compile(
+    r"(?<![A-Za-z0-9_-])TASK-(?=[A-Z0-9]+(?:[-_][A-Z0-9]+){2,}(?![A-Za-z0-9_-]))"
+)
+EMBEDDED_MEMORY_REF = re.compile(r"MEM-[A-Z0-9]{26}", re.ASCII | re.IGNORECASE)
+
+
+def _secret_scan_text(value, key, receipt_item):
+    # Ignore only the SK- inside an independent, multi-part task prefix.
+    # Scan the entire suffix (including nested SK-), all other tokens and
+    # unstructured text as before. Never change the returned evidence.
+    if receipt_item:
+        return _BODY_TASK.sub("TA   ", value)
+    if key != "claim":
+        return value
+    scan = value
+    if header := _RECEIPT_TASK_HEADER.match(value):
+        scan = value[:header.end() - 3] + " " + value[header.end():]
+    if "TASK-" in scan and _RECEIPT_HEADER.match(value):
+        fields = ("- ", "resulting_state=", "observation_target=", "observation_target_revision=",
+                  "applicability_scope=", "applicability_environment=", "applicability_version=")
+        scan = "\n".join(_BODY_TASK.sub("TA   ", line) if line.startswith(fields) else line
+                         for line in scan.split("\n"))
+    return scan
+
+
+def sanitize_remote(value, key="", *, receipt_item=False):
     """Recursive egress allow/scrub layer for machine-readable tool results."""
     lowered = key.casefold()
     if any(fragment in lowered for fragment in (
@@ -160,17 +195,12 @@ def sanitize_remote(value, key=""):
             "authorization", "source_bytes", "source_text", "envelope")):
         return "[REDACTED]"
     if isinstance(value, dict):
-        return {str(k): sanitize_remote(v, str(k)) for k, v in value.items()
+        return {str(k): sanitize_remote(v, str(k), receipt_item=receipt_item) for k, v in value.items()
                 if str(k).casefold() not in ("payload", "intake_source")}
     if isinstance(value, list):
-        return [sanitize_remote(item, key) for item in value[:MAX_TOOL_LIST_ITEMS]]
+        return [sanitize_remote(item, key, receipt_item=receipt_item) for item in value[:MAX_TOOL_LIST_ITEMS]]
     if isinstance(value, str):
-        # A structural TASK- prefix ends in SK-. Ignore only that delimiter in
-        # a receipt claim. Still scan the full suffix, other fields and body.
-        scan = value
-        if lowered == "claim" and (header := _RECEIPT_TASK_HEADER.match(value)):
-            scan = value[:header.end() - 3] + " " + value[header.end():]
-        if _SECRET_VALUE.search(scan):
+        if _SECRET_VALUE.search(_secret_scan_text(value, lowered, receipt_item)):
             return "[REDACTED]"
         if ("path" in lowered or "root" in lowered or lowered == "source_ref"):
             return opaque_local_reference(value)
@@ -180,6 +210,81 @@ def sanitize_remote(value, key=""):
                 value.encode("utf-8")).hexdigest()
         return value[:MAX_TOOL_STRING_CHARS]
     return value
+
+
+class ScopedMemoryReferences:
+    """Screen embedded memory references against the current read snapshot."""
+
+    def __init__(self, canon, rooms):
+        self.canon = canon
+        self.rooms = frozenset(rooms)
+        self._visible = {}
+
+    def visible(self, mid):
+        if self.canon is None:
+            return False
+        if mid not in self._visible:
+            mem = self.canon.get_entity(mid) or {}
+            self._visible[mid] = (
+                mem.get("memory_id") == mid and mem.get("room_id") in self.rooms
+                and mem.get("sensitivity_class") in ("PUBLIC", "INTERNAL"))
+        return self._visible[mid]
+
+    def safe(self, text):
+        return all(self.visible(m.group()) for m in EMBEDDED_MEMORY_REF.finditer(text))
+
+    def claim(self, text):
+        # Screen the full value before removing rows or clipping the result.
+        # A receipt bullet is one JSON line. Never expose any portion of an
+        # out-of-scope line or disclose whether its target exists.
+        checked = sanitize_remote(text, "claim")
+        if checked != text[:MAX_TOOL_STRING_CHARS] or self.safe(text):
+            return checked
+        lines = []
+        for line in text.split("\n"):
+            if self.safe(line):
+                lines.append(line)
+            elif line.startswith(("goal_id=", "task_id=")):
+                lines.append(line.partition("=")[0] + "=[WITHHELD]")
+            else:
+                lines.append("[WITHHELD]")
+        return "\n".join(lines)[:MAX_TOOL_STRING_CHARS]
+
+    def project(self, value):
+        """Return detached presentation data without changing stored entities."""
+        if isinstance(value, list):
+            return [self.project(item) for item in value]
+        if isinstance(value, str):
+            return value if self.safe(value) else "[WITHHELD]"
+        if not isinstance(value, dict):
+            return value
+        result = {}
+        for key, item in value.items():
+            if isinstance(key, str) and not self.safe(key):
+                continue
+            if key == "claim" and isinstance(item, str):
+                result[key] = self.claim(item)
+            else:
+                result[key] = self.project(item)
+        if isinstance(value.get("claim"), str) and result["claim"] != value["claim"]:
+            result["text_complete"] = False
+        # Search snippets can truncate or highlight part of a withheld ID.
+        if isinstance(result.get("fts"), dict) and (
+                result.get("text_complete") is False or result.get("claim_truncated")):
+            result["fts"]["excerpt"] = ""
+        return result
+
+
+def scoped_projection(value, data_dir, rooms, revision):
+    """Resolve pasted references in derived fields only at the source revision."""
+    if not EMBEDDED_MEMORY_REF.search(str(value)):
+        return value
+    from .canonical import CanonicalSession
+    with CanonicalSession(data_dir) as canon:
+        canon.require_current_projection()
+        if canon.canonical_revision() != revision:
+            raise GatewayError("RECEIPT_VIEW_CHANGED", "read snapshot changed")
+        return ScopedMemoryReferences(canon, rooms).project(value)
 
 
 def public_error_message(exc):

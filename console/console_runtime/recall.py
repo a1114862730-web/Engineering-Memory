@@ -22,6 +22,7 @@ import re
 from datetime import datetime, timezone
 
 from runtime.fts5_discovery import (
+    SEARCH_FIELD_POLICY,
     FTS_HEALTH_EMPTY, FTS_HEALTH_LAGGING, FTS_HEALTH_REBUILD_REQUIRED,
     FTS_HEALTH_UNAVAILABLE,
 )
@@ -41,6 +42,7 @@ from .contracts import (
     receipt_type_from_claim,
 )
 from .candidate_store import now_iso
+from .gateway_contracts import EMBEDDED_MEMORY_REF, ScopedMemoryReferences, sanitize_remote
 from .canonical import CanonicalSession
 from .epistemic import (
     EpistemicIndex,
@@ -466,9 +468,10 @@ def validate_recall_request(request):
 class RecallEngine:
     """Recall / Context Pack 组装（read-only；无 canonical 副作用）。"""
 
-    def __init__(self, data_dir, tokenizer="trigram"):
+    def __init__(self, data_dir, tokenizer="trigram", *, client_view=False):
         self.data_dir = data_dir
         self._tokenizer = tokenizer
+        self._client_view = client_view
 
     # ======================================================================
     # 公开入口
@@ -532,8 +535,6 @@ class RecallEngine:
                 superseded_ids, content_budget=content_budget,
                 why_reserved=why_reserved))
             self._attach_epistemic(canon, epistemic_index, pack, req.get("eligible_ids"))
-            if req["intent"] == "CURRENT_CONTEXT" and not deep:
-                self._compact_current_context_pack(pack)
             if req["intent"] == "PROVENANCE":
                 pack["provenance"] = self._provenance_search(
                     canon, req, scope_rooms, pack)
@@ -548,12 +549,26 @@ class RecallEngine:
                     **({"eligible_ids": req["eligible_ids"]} if "eligible_ids" in req else {}))
                 if "history_filter" in req:
                     pack["explanation"].setdefault("warnings", []).append(FILTERED_HISTORY_NOTICE)
+            pack = self._scoped_pack(canon, scope_rooms, pack)
+            if req["intent"] == "CURRENT_CONTEXT" and not deep:
+                self._compact_current_context_pack(pack)
             pack["context_chars"] = self._context_chars(pack)
             pack["budget_report"]["context_chars"] = pack["context_chars"]
             pack["budget_report"]["overflow"] = bool(
                 pack["budget_report"]["overflow_count"])
             pack["generated_at"] = now_iso()  # 唯一时间戳字段（deterministic 验证排除）
             return self._bound_context_pack(pack, req)
+
+    def _scoped_pack(self, canon, rooms, pack):
+        view = ScopedMemoryReferences(canon, rooms).project(pack)
+        if not self._client_view:
+            # The in-process diagnostic contract retains the identities of
+            # hits and rejected candidates. Never restore pasted references.
+            view["excluded"]["wrong_project"] = pack["excluded"]["wrong_project"]
+            for bucket, rows in pack["included"].items():
+                for source, item in zip(rows, view["included"][bucket]):
+                    item["entity_id"] = source["entity_id"]
+        return view
 
     @staticmethod
     def _bounded_text(value, limit=512):
@@ -1688,8 +1703,18 @@ class RecallEngine:
             })
             item["recall_semantic"] = "INCIDENT"
         if candidate is not None:
+            # Snippets can split identifiers or secrets across highlights.
+            # Screen full indexed inputs, even fields omitted from this view.
+            excerpt = candidate["excerpt"]
+            if excerpt:
+                for field in SEARCH_FIELD_POLICY[etype]:
+                    source = entity.get(field)
+                    if source and (EMBEDDED_MEMORY_REF.search(str(source))
+                                   or sanitize_remote(source, field) != source):
+                        excerpt = ""
+                        break
             item["fts"] = {"score": candidate["score"], "rank": candidate["rank"],
-                           "excerpt": candidate["excerpt"],
+                           "excerpt": excerpt,
                            "query_source": candidate.get("query_source", "user_query")}
             if candidate.get("upgrade_timeout") and candidate.get("query_source") == "experience_hint":
                 # Keep the original outcome and state together even at the default

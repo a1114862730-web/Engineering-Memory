@@ -320,7 +320,7 @@ def create_app(canonical_root_dir=None, run_dir_path=None,
                          readmodel_dir_path=str(rm_dir))
 
     def get_recall():
-        return RecallEngine(data_dir, tokenizer=tokenizer)
+        return RecallEngine(data_dir, tokenizer=tokenizer, client_view=True)
 
     def get_store():
         return CandidateStore(run_path / "candidates.jsonl")

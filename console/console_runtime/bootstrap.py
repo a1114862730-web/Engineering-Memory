@@ -356,6 +356,10 @@ def _ready_response(gateway, project_context, recall, projection):
         read_gateway, recall=recall, project_id=project["project_id"],
         canonical_revision=project_context["canonical_revision"],
         canonical_decision=latest_decision)
+    from .gateway_contracts import scoped_projection
+    projected = scoped_projection(projected, getattr(read_gateway, "data_dir", None),
+                                  project_context["scope"].get("room_ids", ()),
+                                  project_context["canonical_revision"])
     evidence_gaps.extend(projected["evidence_gaps"])
     latest_decision, evidence_gaps = _reconcile_latest_decision(
         latest_decision, projected["projection"], evidence_gaps)

@@ -1384,6 +1384,13 @@ def build_write_frontdoor_contract(section="INDEX"):
         return {
             **metadata,
             "relation_confirmation_route": full["relation_confirmation_route"],
+            "review_guidance": (
+                "Relation evidence requires at least one provenance reference and "
+                "all must be VERIFIED. A committed receipt can have UNVERIFIED "
+                "provenance. Incomplete evidence requires trusted local confirmation "
+                "even for same-project RELATES_TO. Inspect the original operation. "
+                "If its baseline changed, do not resubmit or reuse confirmation. "
+                "Start a fresh review against the current baseline."),
         }
     if section == "SECURITY":
         return {
