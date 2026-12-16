@@ -4,7 +4,7 @@
 
 EMH gives AI tools a local project memory. Record a decision and its evidence once, then ask an authorized MCP client in a fresh session what the team decided and why.
 
-[下载预发布版 · Download v0.40.0.dev35](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev35) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
+[下载预发布版 · Download v0.40.0.dev36](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev36) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
 
 ## First recall
 
@@ -18,7 +18,7 @@ To try this in English, record the command, exit code and one actual output line
 ## Requirements
 
 - Python `>= 3.11`
-- The gateway uses the Python MCP SDK 1.x API. The dev35 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
+- The gateway uses the Python MCP SDK 1.x API. The dev36 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
 - 下列完整操作示例使用 Windows PowerShell。私有 Windows x64 嵌入式运行时另有平台清单。Linux/macOS 的虚拟环境安装命令只涵盖安装步骤；macOS 上的完整客户端旅程仍待验证。
 
 ## Installation
@@ -37,44 +37,44 @@ python3 -m venv .venv
 source .venv/bin/activate
 ```
 
-在已激活的环境中运行下列命令，直接安装 dev35 预发布版。pip 会核对 Wheel 的 SHA-256。手动下载请在 [GitHub Release](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev35) 选择 `.whl`。同页的 `engineering_memory_hub-0.40.0.dev35.tar.gz` 是 Python 源码发行包，GitHub 自动生成的 Source code 压缩包是仓库快照。
+在已激活的环境中运行下列命令，直接安装 dev36 预发布版。pip 会核对 Wheel 的 SHA-256。手动下载请在 [GitHub Release](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev36) 选择 `.whl`。同页的 `engineering_memory_hub-0.40.0.dev36.tar.gz` 是 Python 源码发行包，GitHub 自动生成的 Source code 压缩包是仓库快照。
 
-In the activated environment, install the dev35 wheel from GitHub. The URL pins its SHA-256. For manual verification, see [SHA256SUMS.txt](https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev35/SHA256SUMS.txt).
+In the activated environment, install the dev36 wheel from GitHub. The URL pins its SHA-256. For manual verification, see [SHA256SUMS.txt](https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev36/SHA256SUMS.txt).
 
 ```text
-python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev35/engineering_memory_hub-0.40.0.dev35-py3-none-any.whl#sha256=543931cc239b7422d17757e09b69faaca00b0c48f3e6fc566c376edd74dbedc9"
+python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev36/engineering_memory_hub-0.40.0.dev36-py3-none-any.whl#sha256=0f5f5094cb97f49d0391b7f72f98158f8ea3722d8d7cc40487cf2a41589dee56"
 python -m pip check
 python -c "from importlib.metadata import version; print(version('engineering-memory-hub'))"
 emh --help
 ```
 
-看到版本号 `0.40.0.dev35` 和帮助信息后，继续[初始化工作区](#quickstart)。已安装 Wheel 的用户可以跳过源码构建。
+看到版本号 `0.40.0.dev36` 和帮助信息后，继续[初始化工作区](#quickstart)。已安装 Wheel 的用户可以跳过源码构建。
 
-When the version prints `0.40.0.dev35` and the CLI shows its help, continue to [Quickstart](#quickstart).
+When the version prints `0.40.0.dev36` and the CLI shows its help, continue to [Quickstart](#quickstart).
 
 ### 更新提醒 · Update notifications
 
-已装 dev33 或更早版本的用户只需手动升级一次。先正常停止独立网关，在原虚拟环境中运行上面的安装命令，再用原启动命令连接已有工作区。保留原凭据，无需重新初始化。
+从旧版本升级时，请先正常停止独立网关，在原虚拟环境中运行上面的安装命令，再用原启动命令连接已有工作区。保留原凭据，无需重新初始化或重新提交回执。
 
 从 dev34 起，通过公开 Wheel 安装的独立网关会在启动监听后和持续运行期间每天检查一次 [GitHub Releases](https://github.com/a1114862730-web/Engineering-Memory/releases)。发现已上传对应 Wheel 的新版后，终端会显示版本和发布页。已认证的 AI 调用 `emh_actor_context` 时也能在 `warnings` 中看到提醒。预发布用户可以收到后续预发布和正式版的提醒，正式版用户仅收到正式版提醒。
 
 - 运行 `emh update-check` 可立即检查。检查只读取公开发行列表，不发送记忆、项目名或凭据，不下载或安装更新。
 - 完全离线使用时，启动前设置环境变量 `EMH_UPDATE_CHECK=0`，或给单次 `emh mcp-serve` 加上 `--no-update-check`。检查失败不阻塞读写，网关会在一小时后重试。
 
-To upgrade from dev33 or earlier, stop the standalone gateway, run the installation command above in the same virtual environment, then restart with your original command and credentials. Keep your existing workspace.
+To upgrade, stop the standalone gateway, run the installation command above in the same virtual environment, then restart with your original command and credentials. Keep your workspace and existing receipts.
 
 The public wheel's standalone gateway checks GitHub Releases after it starts listening and daily while running. A newer release with an uploaded wheel appears in the terminal and in authenticated `emh_actor_context` warnings. Stable installations skip prereleases. Checks send no workspace data or credentials and never install updates. Failed checks retry in an hour. Run `emh update-check` for an immediate check, set `EMH_UPDATE_CHECK=0` to disable checks, or pass `--no-update-check` to disable them for one gateway run.
 
 ### Build and test from source · 从源码构建与测试（可选）
 
-以下命令需要包含 `tests/` 的 [dev35 仓库快照](https://github.com/a1114862730-web/Engineering-Memory/tree/v0.40.0.dev35)。请在仓库根目录另建虚拟环境并激活。
+以下命令需要包含 `tests/` 的 [dev36 仓库快照](https://github.com/a1114862730-web/Engineering-Memory/tree/v0.40.0.dev36)。请在仓库根目录另建虚拟环境并激活。
 
-Run these commands from the root of a v0.40.0.dev35 checkout in a fresh virtual environment. The journey test uses a disposable workspace and a real MCP client.
+Run these commands from the root of a v0.40.0.dev36 checkout in a fresh virtual environment. The journey test uses a disposable workspace and a real MCP client.
 
 ```powershell
 python -m pip install build
 python -m build
-python -m pip install ./dist/engineering_memory_hub-0.40.0.dev35-py3-none-any.whl
+python -m pip install ./dist/engineering_memory_hub-0.40.0.dev36-py3-none-any.whl
 python -m pip check
 python -B -m unittest discover -s tests
 python -B tests/test_public_connection.py --installed
@@ -163,7 +163,7 @@ emh mcp-serve `
   --standalone-local-writes
 ```
 
-Keep this terminal open. The standalone command defaults to port `18790`; the managed lifecycle command defaults to `8790` and uses managed installation state. Connect to the address of the gateway you actually started. In dev35, `emh discover --state-root "$ROOT\state"` shows the address configured for that standalone workspace (or use `--locator-path` if you specified a custom path). The published dev0 CLI can read the same address with PowerShell: `(Get-Content -Raw "$ROOT\state\run\discovery.json" | ConvertFrom-Json).gateway`. A locator describes configuration. A successful MCP handshake confirms a live connection.
+Keep this terminal open. The standalone command defaults to port `18790`; the managed lifecycle command defaults to `8790` and uses managed installation state. Connect to the address of the gateway you actually started. In dev36, `emh discover --state-root "$ROOT\state"` shows the address configured for that standalone workspace (or use `--locator-path` if you specified a custom path). The published dev0 CLI can read the same address with PowerShell: `(Get-Content -Raw "$ROOT\state\run\discovery.json" | ConvertFrom-Json).gateway`. A locator describes configuration. A successful MCP handshake confirms a live connection.
 
 > **Security boundary**: `--standalone-local-writes` applies ONLY to an Owner-authorized standalone workspace that is physically disjoint from any managed EMH installation. It never degrades a managed installation into standalone mode, and v1 standalone mode admits only `emh_submit_engineering_receipt` (high-impact `emh_memory_work` and `emh_relation_work` writes remain behind existing review boundaries).
 
@@ -230,6 +230,10 @@ Close this window when finished. A managed installation selects its roots from i
 
 Recall and history inspection preserve recognized multi-part task IDs in receipt entries. A line referencing memory outside the visible scope or with an unknown target is withheld. Other lines remain readable. Treat `text_complete=false` as a partial view. Original section reads still require every reference to pass the stricter same-room checks.
 
+从 dev36 起，按编号检查和查询历史使用相同的来源核验规则。`source_conditions.status=VERIFIED` 和 `verification_scope=SOURCE_BINDING_ONLY` 表示适用条件与原回执一致。事实本身仍可能是 `UNVERIFIED`。如果原回执没有声明适用范围，或条件中有无法核实的记忆引用，结果会保留 `NOT_VERIFIED`。
+
+In dev36, identifier and history lookups use the same source checks. When `source_conditions.status=VERIFIED` and `verification_scope=SOURCE_BINDING_ONLY`, the conditions match the original receipt. The reported facts may still be `UNVERIFIED`. Missing scope or an unavailable memory reference in the conditions leaves the binding `NOT_VERIFIED`.
+
 回执已接纳并不代表来源已经核验。同项目的 `RELATES_TO` 若缺少已核验来源，仍需要可信本地确认。基线变化时请重新复核，不要重投或复用旧确认。
 
 A committed receipt can have unverified provenance. Check `emh_write_contract(section="RELATION")` for confirmation requirements. A changed baseline requires a fresh review.
@@ -279,7 +283,7 @@ Set-Content -Path "$ROOT\state\run\gateway-stop.request" -Value "{}" -Encoding U
 2. After a clean exit (`exit code 0`), rerun the **entire startup command in step 2**, with the original state, install and resource paths, port, delegation mode and standalone-write flag.
 3. Open a fresh client session with the same token. Verify the project binding and write admission again, then recall your unique term with provenance. Compare the result with the original command, output and record source. This checks recovery after an orderly process restart. Sudden power-loss durability remains `BEST_EFFORT_NOT_PROVEN`.
 
-For the standard directory layout above, dev35 can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
+For the standard directory layout above, dev36 can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
 
 ```powershell
 $ROOT = Join-Path $HOME ".emh-workspace"
