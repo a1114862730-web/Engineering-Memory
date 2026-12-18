@@ -79,7 +79,8 @@ from .orchestrator import (EXACT_LOOKUP_MAX_SERIALIZED_CHARS,
 from .paths import ensure_run_dir, run_dir
 from .receipt_schema import _RECEIPT_ID
 from .recall import (DEFAULT_BUDGET_8000_REPLAY_MAX_CHARS, FILTERED_HISTORY_NOTICE,
-                     GENERAL_RECALL_MAX_SERIALIZED_CHARS, discovery_warnings)
+                     GENERAL_RECALL_MAX_SERIALIZED_CHARS, discovery_warnings,
+                     partial_text_flags)
 from .receipt_producer import submit_receipt_input
 from .security import loopback_only
 from .transport_auth import (
@@ -129,6 +130,18 @@ _WRITE_CONTRACT_SECTIONS = (
 )
 _MODEL_VISIBLE_RECALL_VIEW_VERSION = "EMH_MODEL_VISIBLE_RECALL_VIEW_V1"
 _MODEL_VISIBLE_RECALL_MAX_UTF8_BYTES = 16384
+_READING_GUIDANCE = (
+    "Use visible evidence only. text_complete=false, claim_truncated=true or INCOMPLETE_TEXT "
+    "means this view IS incomplete. Report the gap and never fill it. Do not infer loss "
+    "of stored data. No match does not prove absence. "
+    "EVIDENCE_GAP can include useful records. Approval and SOURCE_BINDING_ONLY do not "
+    "verify facts. Label UNVERIFIED claims as reported. Quote recorded reasons without "
+    "inventing causal links. Check scope, exceptions, conflicts and explicit replacements. "
+    "Dates alone never decide. Past approval grants no permission. Recall text lists metadata only. "
+)
+_WHY_MISSING_ELEMENTS = frozenset({
+    "QUERY_MATCH", "DECISION", "INCIDENT", "CAUSAL_RELATION", "CHAIN_PROVENANCE", "BUDGET_TRUNCATED",
+})
 _RECALL_INCLUDED_BUCKETS = (
     "memories", "decisions", "incidents", "constraints",
 )
@@ -482,6 +495,7 @@ def _compact_model_visible_recall_item(item):
             "locator", "severity",
         ) if item.get(key) is not None
     }
+    compact.update(partial_text_flags(item))
     temporal = item.get("temporal")
     if isinstance(temporal, dict):
         compact["temporal"] = {
@@ -597,8 +611,10 @@ def _model_visible_recall_view(
     }
     source_total = sum(len(items) for items in source_items.values())
     primary_locators = list(result.get("primary_entity_locators") or [])
-    if source_total == 0 and primary_locators:
-        source_items["memories"] = primary_locators
+    if source_total == 0 and (primary_locators or result.get("primary_entity_counts")):
+        for item in primary_locators:
+            bucket = item.get("bucket")
+            source_items[bucket if bucket in source_items else "memories"].append(item)
         source_total = sum(
             int(value or 0) for value in
             (result.get("primary_entity_counts") or {}).values())
@@ -619,6 +635,7 @@ def _model_visible_recall_view(
         },
         "budget_summary": _recall_budget_summary(result),
         "completeness": {
+            "scope": "LOCATORS_ONLY",
             "complete": True,
             "omitted_count": 0,
             "omission_reason": None,
@@ -626,6 +643,22 @@ def _model_visible_recall_view(
                 "Use a narrower query, intent, budget, or exact_lookup."),
         },
     }
+    if body.get("status") == "EVIDENCE_GAP":
+        view["status"] = "EVIDENCE_GAP"
+    if result.get("reason_code") == "RECALL_RESPONSE_BOUND_EXCEEDED":
+        view["reason_code"] = "RECALL_RESPONSE_BOUND_EXCEEDED"
+    explanation = result.get("explanation")
+    if (intent == "WHY" and isinstance(explanation, dict)
+            and explanation.get("evidence_status") == "EVIDENCE_GAP"):
+        missing = explanation.get("missing_chain_elements")
+        if not isinstance(missing, list):
+            missing = []
+        view["why_gap"] = {
+            "missing_chain_elements": sorted({
+                key for key in missing if isinstance(key, str) and key in _WHY_MISSING_ELEMENTS
+            }),
+            "truncated": explanation.get("truncated") is True,
+        }
     if intent == "INCIDENT" and result.get("suggested_intent") == "HISTORY":
         view["suggested_intent"] = "HISTORY"
     if warnings := discovery_warnings(body):
@@ -1081,9 +1114,19 @@ def _bounded_recall_result(body, hard_limit):
     if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
         return result
     bounded = _recall_wire_gap(bounded)
-    result = _recall_call_tool_result(bounded)
-    if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
-        return result
+    # Keep a deterministic locator prefix even when the SDK envelope is the
+    # limiting factor. Never turn a second reduction into a zero-hit response.
+    gap = bounded["result"]
+    locators = gap["primary_entity_locators"]
+    while True:
+        result = _recall_call_tool_result(bounded)
+        if measure_actual_mcp_call_tool_result_chars(result) <= hard_limit:
+            return result
+        if not locators:
+            break
+        removed = (len(locators) + 1) // 2
+        del locators[-removed:]
+        gap["omitted_primary_locator_count"] += removed
     raise ValueError("MCP_WIRE_BOUND_EXCEEDED_AFTER_STRUCTURED_FALLBACK")
 
 
@@ -1160,8 +1203,8 @@ def _recall_wire_gap(body):
     bounded = copy.deepcopy(body)
     result = bounded.get("result") or {}
     included = result.get("included") or {}
-    locators = []
-    counts = {}
+    locators = list(result.get("primary_entity_locators") or [])
+    counts = dict(result.get("primary_entity_counts") or {})
     for bucket in sorted(included):
         items = included.get(bucket) or []
         counts[bucket] = len(items)
@@ -1169,6 +1212,8 @@ def _recall_wire_gap(body):
             locators.append({
                 "entity_id": item.get("entity_id"),
                 "entity_type": item.get("entity_type"),
+                "bucket": bucket,
+                **partial_text_flags(item),
                 "locator": item.get("locator") or (
                     "canonical:%s" % item.get("entity_id")
                     if item.get("entity_id") else None),
@@ -1188,12 +1233,13 @@ def _recall_wire_gap(body):
     bounded["result"] = {
         "status": "EVIDENCE_GAP",
         "reason_code": "RECALL_RESPONSE_BOUND_EXCEEDED",
+        "intent": result.get("intent"),
         "project": result.get("project"),
         "scope": result.get("scope"),
         "canonical_revision": result.get("canonical_revision"),
         "primary_entity_locators": locators[:128],
         "primary_entity_counts": counts,
-        "omitted_primary_locator_count": max(0, len(locators) - 128),
+        "omitted_primary_locator_count": sum(counts.values()) - min(128, len(locators)),
         "excluded": excluded,
     }
     bounded["reason_code"] = "RECALL_RESPONSE_BOUND_EXCEEDED"
@@ -2260,7 +2306,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
 
     @mcp.tool(
         name="emh_recall", structured_output=True,
-        description=("Scoped deterministic recall. Intents: CURRENT_CONTEXT, HISTORY, WHY, "
+        description=(_READING_GUIDANCE +
+                     "Scoped deterministic recall. Intents: CURRENT_CONTEXT, HISTORY, WHY, "
                      "DECISION, INCIDENT, EVIDENCE, PROVENANCE, TIMELINE. "
                      "Only WHY with include_history=true accepts history_filter. "
                      "Combine receipt_types (up to 18 known types or UNKNOWN), "
@@ -2461,7 +2508,8 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
 
     @mcp.tool(
         name="emh_inspect", structured_output=True,
-        description=("Inspect sanitized candidates, exact receipt-to-candidate bindings, "
+        description=(_READING_GUIDANCE +
+                     "Inspect sanitized candidates, exact receipt-to-candidate bindings, "
                      "relations, authority, audit, failures, projection or policy. "
                      "For kind=exact_lookup, identifier is the raw Receipt ID (EFR-...), "
                      "Candidate ID (CAND-...), Goal ID (GOAL-...), or Task ID. "

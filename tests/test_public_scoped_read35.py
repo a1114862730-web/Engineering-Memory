@@ -40,6 +40,46 @@ class ScopedReads(unittest.TestCase):
         with patch.object(RecallEngine, "recall", render):
             self.assertNotIn(UNRESOLVED, json.dumps(preview(api.RecallPreview(query="fixture"))))
 
+    def test_client_reading_guidance(self):
+        async def run():
+            async with fixture.client_for(self.app(), self.token) as client:
+                tools = {t.name: t for t in (await client.list_tools()).tools}
+                for name in ("emh_recall", "emh_inspect"):
+                    for phrase in ("INCOMPLETE_TEXT", "never fill", "EVIDENCE_GAP",
+                                   "this view IS incomplete", "loss of stored data",
+                                   "SOURCE_BINDING_ONLY", "UNVERIFIED", "causal links",
+                                   "replacements", "Past approval", "metadata only"):
+                        self.assertIn(phrase, tools[name].description)
+        asyncio.run(run())
+
+    def test_bound_exact_task_id_in_structured_and_text_views(self):
+        async def run():
+            task = "TASK-ORCHARD-GATE-REVIEW-S05-12"
+            self.receipt["task_id"] = task
+            async with fixture.client_for(self.app(), self.token) as client:
+                write = await journey.call(client, journey.SUBMIT, receipt=self.receipt)
+                self.assertEqual(write["canonical_effect"], "CANONICAL_COMMITTED")
+            async with fixture.client_for(self.app(), self.token) as client:
+                for identifier in (task, write["receipt_id"], write["candidate_id"]):
+                    reply = await client.call_tool("emh_inspect", dict(
+                        kind="exact_lookup", identifier=identifier, project_id=journey.PROJECT))
+                    self.assertFalse(reply.isError)
+                    for body in (reply.structuredContent, json.loads(reply.content[0].text)):
+                        result = body["result"]
+                        self.assertEqual(result["match_status"], "FOUND")
+                        self.assertEqual(result["identifier"], identifier)
+                        self.assertEqual(result["target"]["task_id"], task)
+                        self.assertIn("task:" + task, result["related_locators"])
+                    denied = await journey.call(client, "emh_inspect", kind="exact_lookup",
+                                                identifier=identifier, project_id="project:unrelated")
+                    self.assertNotEqual(denied["status"], "OK")
+                    self.assertNotIn(task, json.dumps(denied))
+                missing = await journey.call(client, "emh_inspect", kind="exact_lookup",
+                                             identifier=task + "-OTHER", project_id=journey.PROJECT)
+                self.assertEqual(missing["result"]["match_status"], "NOT_FOUND")
+                self.assertNotIn(task, json.dumps(missing))
+        asyncio.run(run())
+
     def test_body_task_reference(self):
         asyncio.run(self.exercise(False))
 
@@ -62,8 +102,22 @@ class ScopedReads(unittest.TestCase):
         async with fixture.client_for(self.app(), self.token) as client:
             recall = await journey.call(client, "emh_recall", query=marker, intent="HISTORY",
                                         include_history=True, include_provenance=True)
-            why = await journey.call(client, "emh_recall", query=marker, intent="WHY",
-                                     include_history=True, include_provenance=True)
+            reply = await client.call_tool("emh_recall", dict(
+                query=marker, intent="WHY", include_history=True, include_provenance=True))
+            self.assertFalse(reply.isError)
+            why = reply.structuredContent
+            view = json.loads(reply.content[0].text)
+            self.assertEqual(view["completeness"]["scope"], "LOCATORS_ONLY")
+            self.assertEqual(view["status"], "EVIDENCE_GAP")
+            self.assertIn("CAUSAL_RELATION", view["why_gap"]["missing_chain_elements"])
+            locator, = view["included"]["memories"]
+            self.assertNotIn("claim", locator)
+            self.assertNotIn(marker, reply.content[0].text)
+            if hidden:
+                self.assertIs(locator["text_complete"], False)
+                self.assertNotIn(UNRESOLVED, reply.content[0].text)
+            else:
+                self.assertNotIn("text_complete", locator)
             inspect = await journey.call(client, "emh_inspect", kind="epistemic",
                                          project_id=journey.PROJECT, history_query=marker)
             denied = await journey.call(client, "emh_recall", query=marker,
@@ -101,6 +155,47 @@ class ScopedReads(unittest.TestCase):
 
 
 class ReceiptScan(unittest.TestCase):
+    def test_bound_task_screening_stays_local_and_conservative(self):
+        from console_runtime.orchestrator import _safe_bound_task_id
+
+        task = "TASK-ORCHARD-GATE-REVIEW-S05-12"
+        self.assertTrue(_safe_bound_task_id(task))
+        self.assertEqual(sanitize_remote(task, "task_id"), "[REDACTED]")
+        for value in ("TASK-AKIA" + "X" * 16 + "-AB-03", "TASK-MEM-" + "1" * 26 + "-08",
+                      "TASK-FIELD-SK-ABCDEF-123456", "TASK-FIELD-GLPAT-SAMPLE-07",
+                      "TASK-MIXED-aBcD-123", "TASK-LOG-" + "X" * 12 + "-07",
+                      "TASK-FIELD-TOKEN-123", "TASK-FIELD-RESTRICTED-01"):
+            self.assertFalse(_safe_bound_task_id(value))
+
+    def test_locator_only_reduction_preserves_missing_text_and_counts(self):
+        from console_runtime import mcp_server
+        from console_runtime.recall import RecallEngine
+
+        engine = RecallEngine("fixture")
+        item = dict(entity_type="MEMORY", entity_id="MEM-A", claim="some facts",
+                    text_complete=False, claim_truncated=True)
+        compact = engine._compact_current_context_item(item)
+        self.assertIs(compact["text_complete"], False)
+        self.assertIs(compact["claim_truncated"], True)
+        self.assertNotIn("claim", compact)
+        rows = [dict(item, entity_id=f"MEM-{n:04}") for n in range(64)]
+        pack = dict(intent="HISTORY", included=dict(memories=rows))
+        limited = engine._response_bound_gap(pack, 32768)
+        again = engine._response_bound_gap(limited, 32768)
+        self.assertEqual(again["primary_entity_locators"], limited["primary_entity_locators"])
+        body = dict(status="EVIDENCE_GAP", result=again)
+        reply = mcp_server._bounded_recall_result(body, 4096)
+        self.assertLessEqual(mcp_server.measure_actual_mcp_call_tool_result_chars(reply), 4096)
+        view = json.loads(reply.content[0].text)
+        self.assertEqual(view["status"], "EVIDENCE_GAP")
+        self.assertEqual(view["reason_code"], "RECALL_RESPONSE_BOUND_EXCEEDED")
+        self.assertEqual(view["completeness"]["scope"], "LOCATORS_ONLY")
+        shown = view["included"]["memories"]
+        self.assertEqual(len(shown) + view["completeness"]["omitted_count"], 64)
+        self.assertIs(shown[0]["claim_truncated"], True)
+        self.assertIs(shown[0]["text_complete"], False)
+        self.assertNotIn("some facts", reply.content[0].text)
+
     def test_derived_values_use_same_revision_and_hide_unknown_dictionary_keys(self):
         from console_runtime.gateway_contracts import GatewayError, scoped_projection
         payload = {"next_action": {"context-" + UNRESOLVED: "private detail",

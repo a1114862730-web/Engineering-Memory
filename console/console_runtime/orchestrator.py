@@ -18,7 +18,7 @@ from .goal_projection import GoalTreeProjection
 from .goal_projection import canonical_sequences
 from .contracts import DEFAULT_RECALL_BUDGET
 from .gateway_contracts import (
-    ACTOR, GatewayError, MAX_INLINE_EVIDENCE_BYTES, public_candidate,
+    ACTOR, EMBEDDED_MEMORY_REF, GatewayError, MAX_INLINE_EVIDENCE_BYTES, public_candidate,
     public_error_message, public_evidence, response, sanitize_remote, ScopedMemoryReferences,
     scoped_projection,
     validate_payload_shape,
@@ -123,6 +123,31 @@ def incident_fragment_fts(record):
     fts = record.get("fts") if isinstance(record, dict) else None
     if isinstance(fts, dict) and fts.get("query_source") == "query_fragment":
         return fts
+
+
+def _safe_bound_task_id(task):
+    """Check a task field only after the normal result scrub has hidden it."""
+    # TASK- ends in SK-. Never exempt a free-form value or an opaque segment
+    # long enough to trigger the original 12-character credential screen.
+    if (not isinstance(task, str) or len(task) > 256 or EMBEDDED_MEMORY_REF.search(task)
+            or not re.fullmatch(r"TASK-[A-Z0-9]{1,11}(?:[-_][A-Z0-9]{1,11}){2,}", task)):
+        return False
+    suffix = task.removeprefix("TASK-")
+    if (sanitize_remote(suffix) != suffix or re.search(
+            r"(?:^|[-_])(?:SK|PK|GH[POU]|GLPAT|XOX[BAPRS]|GITHUB[-_]PAT|BEARER|"
+            r"API[-_]?KEY|ACCESS[-_]?KEY|SECRET|PASSWORD|PASSWD|TOKEN|CONFIDENTIAL|RESTRICTED)"
+            r"(?:[-_]|$)", suffix)):
+        return False
+    try:
+        from ingestion.sensitivity import (
+            INTERNAL, PUBLIC_SAFE, SEMANTIC_SAFE, UNKNOWN_REVIEW_REQUIRED,
+            classify_structured_source,
+        )
+        safety = classify_structured_source(suffix)
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+    return (isinstance(safety, dict) and safety.get("decision") == SEMANTIC_SAFE
+            and safety.get("classification") in (PUBLIC_SAFE, INTERNAL, UNKNOWN_REVIEW_REQUIRED))
 
 
 def _public_recall_pack(pack):
@@ -1213,14 +1238,55 @@ class OrchestratorGateway:
                                  "goal_current", "goal_history", "goal_evidence")
                              and isinstance(result, dict)
                              else "OK")
+            if kind == "exact_lookup":
+                public = self._public_exact_lookup(result, project["project_id"], scope["room_ids"])
+            else:
+                public = _public_epistemic(result) if kind == "epistemic" else sanitize_remote(result)
             body = response(status=result_status, project=project, scope=scope,
-                            canonical_revision=snapshot["revision"],
-                            result=_public_epistemic(result) if kind == "epistemic" else sanitize_remote(result))
+                            canonical_revision=snapshot["revision"], result=public)
             if kind == "exact_lookup":
                 body = self._bound_exact_lookup_response(body)
             return body
         except Exception as exc:
             return self._error(exc, project_id=project_id)
+
+    def _public_exact_lookup(self, result, project_id, rooms):
+        """Restore only a single approved receipt's task field and its exact aliases."""
+        public = sanitize_remote(result)
+        target = public.get("target") or {}
+        kind = result.get("identity_type")
+        if (result.get("match_status") != "FOUND" or kind not in ("TASK", "RECEIPT", "CANDIDATE")
+                or target.get("task_id") != "[REDACTED]" or target.get("candidate_status") != "APPROVED"):
+            return public
+        task = result["target"]["task_id"]
+        rid, cid = target.get("receipt_id"), target.get("candidate_id")
+        if (not rid or not cid or not _safe_bound_task_id(task)
+                or result["identifier"] != {"TASK": task, "RECEIPT": rid, "CANDIDATE": cid}[kind]):
+            return public
+        # Candidate lookup can otherwise fall back to a *different* candidate
+        # carrying the same receipt ID. Never use that fallback to lift a mask.
+        with self._source_lookup_lock:
+            rows = self.read_candidate_store().by_receipt_id(rid)
+        if len(rows) != 1:
+            return public
+        candidate = rows[0]
+        sensitivity = candidate.get("sensitivity") or {}
+        if (candidate.get("project_id") != project_id or candidate.get("room_id") not in rooms
+                or candidate.get("candidate_id") != cid or candidate.get("status") != "APPROVED"
+                or sensitivity.get("canonical") not in ("PUBLIC", "INTERNAL")
+                or sensitivity.get("class") not in ("PUBLIC_SAFE", "INTERNAL", "UNKNOWN_REVIEW_REQUIRED")):
+            return public
+        receipt = self.goal_ledger._resolve_receipt(candidate, require_goal=False)
+        if (not receipt or receipt.get("receipt_id") != rid or receipt.get("project_id") != project_id
+                or receipt.get("task_id") != task):
+            return public
+        target["task_id"] = task
+        if kind == "TASK":
+            public["identifier"] = task
+        for index, value in enumerate(public["related_locators"]):
+            if value == "[REDACTED]" and result["related_locators"][index] == "task:" + task:
+                public["related_locators"][index] = "task:" + task
+        return public
 
     def _exact_lookup(self, project_id, identifier, limit=50):
         if (not isinstance(identifier, str) or not identifier

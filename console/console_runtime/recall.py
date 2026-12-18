@@ -86,6 +86,16 @@ _EXCLUDED_REFERENCE_LIMIT = 32
 _PRIMARY_LOCATOR_LIMIT = 128
 
 
+def partial_text_flags(item):
+    """Carry only actual loss signals across views, never a claim of completeness."""
+    flags = {}
+    if item.get("text_complete") is False:
+        flags["text_complete"] = False
+    if item.get("claim_truncated") is True:
+        flags["claim_truncated"] = True
+    return flags
+
+
 # INCIDENT discovery tests short literal substrings independently. Bounding the
 # batch limits SQLite MATCH operations even at the maximum request length.
 _MAX_INCIDENT_FRAGMENTS = 12
@@ -597,6 +607,7 @@ class RecallEngine:
             ) if key in item
         }
         if item.get("entity_type") == "MEMORY":
+            compact.update(partial_text_flags(item))
             compact["receipt_identity"] = self._receipt_identity_from_claim(
                 item.get("claim"))
         elif item.get("entity_type") == "DECISION":
@@ -1569,8 +1580,9 @@ class RecallEngine:
         return self._response_bound_gap(pack, hard_limit)
 
     def _response_bound_gap(self, pack, hard_limit):
-        primary = []
-        counts = {}
+        # The gateway can have to bound an already reduced engine response.
+        primary = list(pack.get("primary_entity_locators") or [])
+        counts = dict(pack.get("primary_entity_counts") or {})
         for bucket, items in (pack.get("included") or {}).items():
             counts[bucket] = len(items)
             for item in items:
@@ -1580,6 +1592,7 @@ class RecallEngine:
                     "locator": self._entity_locator(
                         item.get("entity_type"), item.get("entity_id")),
                     "bucket": bucket,
+                    **partial_text_flags(item),
                 })
         returned = primary[:_PRIMARY_LOCATOR_LIMIT]
         excluded_counts = {
@@ -1611,7 +1624,7 @@ class RecallEngine:
             "reason_code": "RECALL_RESPONSE_BOUND_EXCEEDED",
             "primary_entity_locators": returned,
             "primary_entity_counts": counts,
-            "omitted_primary_locator_count": len(primary) - len(returned),
+            "omitted_primary_locator_count": sum(counts.values()) - len(returned),
             "excluded": excluded_counts,
             "why_excluded": {
                 "summary": "Secondary diagnostics omitted to preserve hard bound.",
@@ -1622,7 +1635,7 @@ class RecallEngine:
             "response_bound": {
                 "hard_limit": hard_limit,
                 "serialized_chars": 0,
-                "structured_response_complete": True,
+                "structured_response_complete": False,
             },
         }
         if warnings := discovery_warnings(pack):
