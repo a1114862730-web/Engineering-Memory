@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "engineering-memory-hub"
-version = "0.40.0.dev36"
+version = "0.40.0.dev37"
 description = "Local project memory for AI assistants with verifiable decisions and evidence over MCP."
 authors = [{ name = "Engineering Memory Hub contributors" }]
 keywords = ["mcp", "ai-agents", "engineering-memory", "local-first", "provenance"]
