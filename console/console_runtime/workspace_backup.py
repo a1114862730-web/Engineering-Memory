@@ -25,11 +25,15 @@ from runtime.segments import create_layout, journal_files
 from runtime.state_commitment import COMMITMENT_EVENT
 from runtime.writer_lock import WriterLock
 from . import setup
+from .projects import (ProjectRegistry, ProjectRegistryError, archived_directory,
+                       plan_project_remap)
 from .paths import ResolvedEmhRoots
 from .submission_identity import VERSION
 
 
 FORMAT = "EMH_STANDALONE_BACKUP_V1"
+MULTI_FORMAT = "EMH_STANDALONE_BACKUP_V2"
+REGISTRY = "config/" + setup.PROJECT_REGISTRY
 CHUNK = 1024 * 1024
 INDEXES = {"data/canonical-main/canonical_projection.sqlite3",
            "data/canonical-main/fts5_discovery.sqlite3"}
@@ -55,11 +59,16 @@ def register(commands):
         if action in ("create", "restore"):
             sub.add_argument("--resume", action="store_true",
                              help="Reuse matching files from a previous interrupted copy")
+        if action in ("create", "verify", "restore"):
+            sub.add_argument("--require-manifest", metavar="SHA256",
+                             help="Match an independently saved backup manifest digest")
         if action in ("verify", "restore"):
             sub.add_argument("--require-revision", action="append", metavar="journal:SHA256",
                              help="Require one independently saved receipt revision in the history")
         if action == "restore":
             sub.add_argument("--dry-run", action="store_true")
+            sub.add_argument("--map", action="append", dest="mappings", metavar="PROJECT_ID=PATH",
+                             help="Existing absolute destination for each previously mapped project")
             mode = sub.add_mutually_exclusive_group()
             mode.add_argument("--segment-bytes", type=int, metavar="N",
                               help="Convert a single journal in the new copy, soft limit 4096..1073741824")
@@ -206,9 +215,12 @@ def _operations(directory):
             if not isinstance(result, dict) or result.get("canonical_effect") not in (
                     "CANONICAL_COMMITTED", "EXISTING_CANONICAL"):
                 raise Blocked("RECONCILE_SUBMISSIONS_FIRST")
-            if working_dir:
-                raise Blocked("NONPORTABLE_SUBMISSION")
             compiled = json.loads(receipt)
+            # The completed operation is read back by identity. Its original
+            # Git root is historical evidence, never a live locator to resolve.
+            if working_dir is not None and (
+                    not archived_directory(working_dir) or not (compiled.get("git") or {}).get("after")):
+                raise Blocked("NONPORTABLE_SUBMISSION")
             if (key in operations or compiled.get("extensions", {}).get("producer_operation")
                     != {"identity": key, "payload": digest, "version": VERSION}):
                 raise Blocked("SUBMISSION_LEDGER_INVALID")
@@ -216,29 +228,8 @@ def _operations(directory):
     return operations
 
 
-def _owner(roots):
-    import re
-
-    projects = setup.ProjectRegistry(roots.config_root, lock_root=roots.lock_path("project-registry"))._load()
-    actors = setup.ActorRegistry(config_root=roots.config_root, lock_root=roots.lock_path("actor-registry"))._load()
-    if len(projects) != 1 or len(actors) != 1:
-        raise Blocked("SINGLE_OWNER_PROJECT_REQUIRED")
-    project, actor = next(iter(projects)), next(iter(actors))
-    record = actors[actor]
-    if (projects[project].get("directories") or record.get("onboarding_status") != "ENABLED"
-            or record.get("actor_id") != actor or record.get("agent_id") != actor):
-        raise Blocked("UNSUPPORTED_PROJECT_OR_ACTOR")
-    bindings = setup.ActorProjectBindings(
-        config_root=roots.config_root, lock_root=roots.lock_path("actor-project-bindings"))
-    if len(bindings._load()) != 1 or not bindings.check(actor, project):
-        raise Blocked("OWNER_PROJECT_BINDING_INVALID")
-    # Only validate the local registry format here. Proof of the original
-    # credential remains mandatory when the owner rebinds on the new machine.
-    for field, length in (("credential_salt", 32), ("credential_verifier", 64)):
-        value = record.get(field)
-        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{%d}" % length, value):
-            raise Blocked("OWNER_VERIFIER_INVALID")
-    return project, actor
+def _registry(roots):
+    return ProjectRegistry(roots.config_root, lock_root=roots.lock_path("project-registry"))
 
 
 def _commit_index(history):
@@ -378,14 +369,32 @@ def _observe(state, history):
     from ingestion.envelope import validate_envelope
 
     roots = _roots(state)
-    project, actor = _owner(roots)
+    projects = _registry(roots).load_for_registration(archived=True)
+    if not projects:
+        raise Blocked("PROJECT_IDENTITY_CONFLICT")
     try:
-        report = setup._observe_setup_write_state(roots, project_id=project, history=history)
+        report = setup._observe_setup_write_state(roots, project_id=min(projects), history=history)
     except setup.StateGenesisError as exc:
         if exc.code == "SETUP_WRITE_STATE_NOT_COMPLETE":
             codes = exc.evidence.get("reason_codes")
             raise Blocked(codes[0] if codes else exc.code) from exc
         raise
+    actor, genesis, rooms = setup._portable_project_identity(roots, history)
+    report.update(project_id=genesis, room_id=rooms[genesis])
+    actors = setup.ActorRegistry(config_root=roots.config_root,
+                                 lock_root=roots.lock_path("actor-registry"))._load()
+    bindings = setup.ActorProjectBindings(config_root=roots.config_root,
+        lock_root=roots.lock_path("actor-project-bindings"))._load()
+    scopes = {pid: dict(project_id=pid, room_id=room,
+                        directories=len(projects[pid]["directories"]),
+                        members=sum(b["project_id"] == pid for b in bindings),
+                        ingestions=0)
+              for pid, room in sorted(rooms.items())}
+    if any(s["directories"] > 1 for s in scopes.values()):
+        raise Blocked("PROJECT_REMAP_MULTIPLE_DIRECTORIES")
+    if len(scopes) > 1 or len(actors) > 1 or projects[genesis]["directories"]:
+        report.update(projects=list(scopes.values()), actor_count=len(actors),
+                      binding_count=len(bindings))
     operations = _operations(roots.candidate_store_path.parent)
     ingestion = str(roots.canonical_root / "ingestion")
     store = EvidenceStore(ingestion)
@@ -419,18 +428,24 @@ def _observe(state, history):
         if not envelope or key not in candidates:
             raise Blocked("INGESTION_EVIDENCE_INCOMPLETE")
         validate_envelope(envelope)
-        revision = _check_commit(row, receipt, checkpoints, events.pop(key, None))
-        if (any(envelope.get(field) != row.get(field) for field in (
+        committed_events = events.pop(key, None)
+        revision = _check_commit(row, receipt, checkpoints, committed_events)
+        candidate = candidates.pop(key)
+        scope = scopes.get(candidate.get("project_id"))
+        if (not scope or candidate.get("room_id") != scope["room_id"]
+                or any(event["payload"]["entity"].get("room_id") != scope["room_id"]
+                       for event in committed_events if event["payload"]["entity_type"] == "MEMORY")
+                or any(envelope.get(field) != row.get(field) for field in (
                 "ingestion_id", "source_content_hash", "source_ref", "source_revision", "requested_room_id"))
-                or envelope["requested_room_id"] != report["room_id"]
+                or envelope["requested_room_id"] != scope["room_id"]
                 or receipt.get("envelope", {}).get("source_content_hash") != digest):
             raise Blocked("INGESTION_EVIDENCE_INCOMPLETE")
-        candidate = candidates.pop(key)
+        scope["ingestions"] += 1
         committed.add(key)
         envelopes.add(key)
         _check_receipt_evidence(ingestion, receipt, digest, evidence, envelopes)
         if str(row.get("source_revision", "")).startswith("EFR-"):
-            _check_operation(operations, envelope, candidate, report, revision)
+            _check_operation(operations, envelope, candidate, scope, revision)
     if operations or candidates or events:
         raise Blocked("UNMATCHED_SUBMISSION_HISTORY")
     _check_attempts(ingestion, committed, envelopes)
@@ -474,7 +489,9 @@ def _require_revision(history, revision):
 def _snapshot(state, *, portable=False, manifest_path=None, required_revision=None):
     entries = _inventory(state, portable=portable)
     history = {}
-    snapshot = {"format": FORMAT, "history": _observe(state, history), "entries": entries}
+    report = _observe(state, history)
+    snapshot = {"format": MULTI_FORMAT if "projects" in report else FORMAT,
+                "history": report, "entries": entries}
     # A damaged archive must never be reported as a valid but older copy.
     if (manifest_path is not None
             and _hash(manifest_path)["sha256"] != hashlib.sha256(_encode(snapshot)).hexdigest()):
@@ -671,7 +688,45 @@ def _check_proof_copy(source, root, manifest, actual, checkpoint):
             raise Blocked("JOURNAL_COPY_MISMATCH")
 
 
-def _publish(source, target, manifest, *, restore, resume, locks=None,
+def _mapping(stack, archive, target, mappings):
+    """Plan against the sealed registry, never against the machine that wrote it."""
+    before = _registry(_roots(archive / "state")).load_for_registration(archived=True)
+    if not mappings and not any(row["directories"] for row in before.values()):
+        return None
+    roots = _roots(target)
+    reserved = (archive, target, target.with_name(target.name + ".emh-partial"),
+                roots.install_root, roots.resource_root)
+    try:
+        after, identities = plan_project_remap(before, mappings, protected=reserved, stack=stack)
+    except ProjectRegistryError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise Blocked("INVALID_PROJECT_DIRECTORY") from exc
+    for pid in identities:
+        setup._assert_disjoint_from_managed_installation(_roots(Path(after[pid]["directories"][0])))
+    return before, after, identities
+
+
+def _apply_mapping(roots, mapping, expected):
+    """Only the registry in the private, unpublished copy is mutable here."""
+    before, after, identities = mapping
+    registry = _registry(roots)
+    if registry.load_for_registration(archived=True) != before or _hash(registry.path) != expected[REGISTRY]:
+        raise Blocked("RESTORED_STATE_INVALID")
+    if before != after:
+        # The exclusive plan lock covers the entire staging tree. No gateway
+        # or authority exists there. Publish exactly one atomic registry image.
+        registry._write_locked(after)
+        sync_directory(registry.path.parent)
+    if registry.load_for_registration() != after:
+        raise Blocked("PROJECT_REMAP_READBACK_FAILED")
+    current = _inventory(roots.state_root)
+    if current != {**expected, REGISTRY: _hash(registry.path)}:
+        raise Blocked("RESTORED_STATE_INVALID")
+    return {"mapped_projects": sorted(identities), "registry_sha256": current[REGISTRY]["sha256"]}
+
+
+def _publish(source, target, manifest, *, restore, resume, locks=None, mapping=None,
              segment_bytes=None, refresh=False, required_revision=None):
     stage = target.with_name(target.name + ".emh-partial")
     marker = stage / "plan.json"
@@ -686,6 +741,8 @@ def _publish(source, target, manifest, *, restore, resume, locks=None,
     if required_revision is not None:
         # Bind resumption without activating conversion or changing the V1 archive.
         plan["required_revision"] = required_revision
+    if mapping:
+        plan["mapping_sha256"] = hashlib.sha256(_encode(mapping[1:])).hexdigest()
     expected = _encode(plan)
     saved_indexes = False
     details = {}
@@ -710,7 +767,7 @@ def _publish(source, target, manifest, *, restore, resume, locks=None,
         if os.path.lexists(payload):
             _inspect(payload, directory=True)
             if restore and os.path.lexists(payload / "run"):
-                if segmented:
+                if segmented or mapping:
                     # An interrupted conversion can contain an incomplete marker,
                     # a new proof, or a partially rebuilt cache. Keep it intact.
                     _inspect(payload / "run", directory=True)
@@ -763,6 +820,15 @@ def _publish(source, target, manifest, *, restore, resume, locks=None,
                 details["proof_appended"] = checkpoint is not None
             elif actual != manifest:
                 raise Blocked("RESTORED_STATE_INVALID")
+            if mapping:
+                # Recheck after potentially long copying and projection rebuilds.
+                pairs = [pid + "=" + mapping[1][pid]["directories"][0] for pid in mapping[2]]
+                if _mapping(guards, source.parent, target, pairs) != mapping:
+                    raise Blocked("PROJECT_REMAP_CHANGED")
+                details.update(_apply_mapping(roots, mapping, actual["entries"]))
+            if (_inventory(source, portable=True) != manifest["entries"]
+                    or _hash(source.parent / "manifest.json")["sha256"] != plan["manifest_sha256"]):
+                raise Blocked("BACKUP_INTEGRITY_MISMATCH")
         # A cached NTFS change notification inside the verified copy prevents
         # Windows from renaming its parent. Keep the source watcher intact.
         release_checkpoint_watchers(_roots(payload).canonical_root)
@@ -833,13 +899,32 @@ def _run(args, stack):
         manifest = _verify(source, required_revision=required)
     files = [v for v in manifest["entries"].values() if v is not None]
     total = sum(v["bytes"] for v in files)
-    report = {"status": "OK", "action": args.action, "files": len(files),
+    report = {"status": "OK", "action": args.action, "files": len(files), "format": manifest["format"],
               "payload_bytes": total, "history": manifest["history"],
               "manifest_sha256": hashlib.sha256(_encode(manifest)).hexdigest()}
+    pinned = getattr(args, "require_manifest", None)
+    if pinned is not None and report["manifest_sha256"] != pinned:
+        raise Blocked("BACKUP_MANIFEST_PIN_MISMATCH")
+    report["required_mappings"] = [s["project_id"] for s in manifest["history"].get("projects", [])
+                                   if s["directories"]]
     if not exporting:
         report["revision_check"] = "INCLUDED" if required else "NO_REFERENCE"
     if target is None:
         return report
+    if exporting:
+        # Compare lexically. A disconnected project volume must stay offline.
+        projects = _registry(_roots(source)).load_for_registration(archived=True)
+        for row in projects.values():
+            for value in row["directories"]:
+                old = Path(value)
+                for path in (target, target.with_name(target.name + ".emh-partial")):
+                    if path.is_relative_to(old) or old.is_relative_to(path):
+                        raise Blocked("PROJECT_STATE_PATH_CONFLICT")
+    mapping = None
+    if not exporting:
+        mapping = _mapping(stack, source, target, getattr(args, "mappings", None) or ())
+        if mapping:
+            report["mapped_projects"] = sorted(mapping[2])
     free = shutil.disk_usage(target.parent).free
     report.update(free_bytes=free, destination_writes_enabled=False)
     limit = getattr(args, "segment_bytes", None)
@@ -864,7 +949,7 @@ def _run(args, stack):
         report["dry_run"] = True
         return report
     report.update(_publish(source if exporting else source / "state", target, manifest,
-                           restore=not exporting, resume=args.resume,
+                           restore=not exporting, resume=args.resume, mapping=mapping,
                            locks=locks if exporting else None, segment_bytes=limit, refresh=refresh,
                            required_revision=required))
     if not exporting:
@@ -879,12 +964,14 @@ def main(args):
     except Exception as exc:
         # Avoid serializing file names, registry data, exception messages or secrets.
         reason = (str(exc) if isinstance(exc, Blocked) else
-                  exc.code if isinstance(exc, setup.StateGenesisError) else
+                  exc.code if isinstance(exc, (setup.StateGenesisError, ProjectRegistryError)) else
                   "BACKUP_IO_ERROR" if isinstance(exc, OSError) else "INVALID_WORKSPACE_OR_BACKUP")
         result = {"status": "BLOCKED", "reason_code": reason}
         if reason == "REQUIRED_REVISION_NOT_FOUND":
             result["revision_check"] = "NOT_INCLUDED"
         if reason == "TARGET_PUBLISHED_CHECK_REQUIRED":
             result["next_step"] = "Target already published. Verify it before any further action."
+        if reason == "PROJECT_REMAP_INCOMPLETE":
+            result["next_step"] = "Check backup verify required_mappings, then supply --map PROJECT_ID=PATH for each."
     print(json.dumps(result, ensure_ascii=True))
     return 0 if result["status"] == "OK" else 2

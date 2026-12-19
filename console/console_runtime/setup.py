@@ -307,8 +307,16 @@ def _persistent_material_in_product_root(root):
 
 
 def _read_registry(path, version, collection, *, version_field="registry_version"):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise _ClassificationIssue(
+                "INVALID_REGISTRY", "REGISTRY_DUPLICATE_KEY",
+                {"registry": Path(path).name})
+        return result
+
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        value = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
     except json.JSONDecodeError as exc:
         raise _ClassificationIssue(
             "INVALID_REGISTRY", "REGISTRY_INVALID_JSON",
@@ -334,7 +342,7 @@ def _read_registry(path, version, collection, *, version_field="registry_version
     return body
 
 
-def _validate_registries(config_root):
+def _validate_registries(config_root, *, snapshot=None):
     required = (
         (PROJECT_REGISTRY, PROJECT_REGISTRY_VERSION, "projects"),
         (ACTOR_REGISTRY, AGENT_REGISTRY_VERSION, "actors"),
@@ -416,6 +424,8 @@ def _validate_registries(config_root):
                 "CONFLICTING_CANONICAL_IDENTITY", "BINDING_IDENTITY_CONFLICT",
                 {"registry": BINDING_FILENAME})
         seen.add(identity)
+    if snapshot is not None:
+        snapshot.update(loaded)
     return True
 
 
@@ -1067,6 +1077,7 @@ def _replay_identity(canonical_root, *, include_index=False):
         identity = {
             "events": events,
             "rooms": rooms,
+            "current_rooms": engine.state.room_entities(),
             "revision": engine.canonical_revision(),
             "checkpoint": engine.checkpoints.latest,
         }
@@ -1111,7 +1122,92 @@ def _assert_genesis_partial_identity(roots, project_id, actor_id):
     return identity
 
 
-def _assert_complete_identity(roots, project_id, actor_id, credential):
+def _portable_project_identity(roots, history):
+    """Prove the original Owner and current project scopes from one verified replay.
+
+    A directory is a machine-local locator. Never open a prior project directory
+    or infer a membership from a Room's creation event during recovery.
+    """
+    snapshot = {}
+    try:
+        if not _validate_registries(roots.config_root, snapshot=snapshot):
+            raise StateGenesisError("INVALID_REGISTRY", "portable registries are incomplete")
+    except _ClassificationIssue as exc:
+        raise StateGenesisError(exc.reason_code, "portable registries are inconsistent") from exc
+    projects = snapshot[PROJECT_REGISTRY]
+    actors = snapshot[ACTOR_REGISTRY]
+    bindings = snapshot[BINDING_FILENAME]
+    creation = [event for event in history["events"]
+                if event["event_type"] == "ENTITY_CREATED"
+                and event["payload"]["entity_type"] == "ROOM"]
+    current = history["current_rooms"]
+    if (not creation or creation[0] != history["events"][0]
+            or len(creation) != len(current) or len(current) != len(projects)):
+        raise StateGenesisError("PROJECT_IDENTITY_CONFLICT", "project inventory mismatch")
+    owner = creation[0]["actor"]
+    genesis = creation[0]["payload"]["entity"]["project_id"]
+    room_ids = {}
+    for event in creation:
+        payload = event["payload"]
+        room_id = payload["entity_id"]
+        original = payload["entity"]
+        project = original.get("project_id")
+        room = current.get(room_id, {})
+        if (event["producer"] != "SYSTEM" or event["actor"] != owner
+                or project not in projects or project in room_ids
+                or original.get("room_type") != "PROJECT" or original.get("room_id") != room_id
+                or room.get("room_type") != "PROJECT" or room.get("room_id") != room_id
+                or room.get("project_id") != project or room.get("title") != projects[project].get("title")
+                or room.get("status") != "ACTIVE" or room.get("default_detail_search") is not True):
+            raise StateGenesisError("PROJECT_IDENTITY_CONFLICT", "project Room binding mismatch")
+        room_ids[project] = room_id
+    if actors.get(owner, {}).get("onboarding_status") != "ENABLED":
+        raise StateGenesisError("UNSUPPORTED_PROJECT_OR_ACTOR", "original Owner is unavailable")
+    for key, record in actors.items():
+        if (normalize_actor_id(key) != key or record.get("agent_id") != key
+                or record.get("actor_id") != key
+                or record.get("onboarding_status") not in ("ENABLED", "DISABLED")):
+            raise StateGenesisError("ACTOR_IDENTITY_CONFLICT", "invalid actor identity")
+        salt, verifier = record.get("credential_salt"), record.get("credential_verifier")
+        if (key != owner and record.get("registration_source") == "BUILTIN_COMPATIBILITY"
+                and salt is None and verifier is None):
+            continue
+        if (not isinstance(salt, str) or not re.fullmatch(r"[0-9a-f]{32}", salt)
+                or not isinstance(verifier, str) or not _HISTORY_HASH.fullmatch(verifier)):
+            code = "OWNER_VERIFIER_INVALID" if key == owner else "ACTOR_VERIFIER_INVALID"
+            raise StateGenesisError(code, "invalid credential verifier")
+    if not any(b["project_id"] == genesis and b["actor_id"] == owner for b in bindings):
+        raise StateGenesisError("OWNER_PROJECT_BINDING_INVALID", "original Owner binding absent")
+    return owner, genesis, room_ids
+
+
+def _assert_complete_identity(roots, project_id, actor_id, credential, *, standalone=False):
+    if standalone:
+        # The restored files can have changed since backup verification. Use
+        # the same full replay for the journal tail, Candidate and Owner checks.
+        identity = {}
+        try:
+            _observe_setup_write_state(roots, project_id=project_id, history=identity)
+        except StateGenesisError as exc:
+            if exc.code != "SETUP_WRITE_PROJECT_CONFLICT":
+                raise
+            raise StateGenesisError(
+                "PROJECT_IDENTITY_CONFLICT", "original project required") from exc
+        owner, genesis, _ = _portable_project_identity(roots, identity)
+        if project_id != genesis:
+            raise StateGenesisError("PROJECT_IDENTITY_CONFLICT", "original project required")
+        if actor_id != owner:
+            raise StateGenesisError("ACTOR_IDENTITY_CONFLICT", "original Owner required")
+        actors = ActorRegistry(
+            config_root=roots.config_root, lock_root=roots.lock_path("actor-registry"))
+        try:
+            authenticated = actors.authenticate(credential)
+        except ActorRegistryError as exc:
+            raise StateGenesisError(
+                "ACTOR_CREDENTIAL_CONFLICT", "original Owner credential required") from exc
+        if authenticated["actor_id"] != owner:
+            raise StateGenesisError("ACTOR_CREDENTIAL_CONFLICT", "original Owner credential required")
+        return identity
     identity = _load_canonical_identity(roots)
     active = [
         room for room in identity["rooms"]
@@ -1808,7 +1904,7 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
         _assert_partial_registries(roots, project_id, actor_id, credential)
     elif state_before == "RECOGNIZED_COMPLETE_EMH":
         identity = _assert_complete_identity(
-            roots, project_id, actor_id, credential)
+            roots, project_id, actor_id, credential, standalone=enable_standalone_local_writes)
         derived_changed = _ensure_derived(roots)
         standalone_changed = False
         if enable_standalone_local_writes:
@@ -1816,7 +1912,8 @@ def initialize_setup_state(roots, *, project_id, actor_id, actor_role,
                 raise StateGenesisError("STANDALONE_OWNER_ROLE_REQUIRED", "OWNER role required")
             auth_path = roots.config_root / STANDALONE_WRITE_AUTHORITY_FILE
             if auth_path.is_file():
-                verify_standalone_write_authority(roots)
+                if verify_standalone_write_authority(roots).get("provisioned_by_actor") != actor_id:
+                    raise StateGenesisError("STANDALONE_OWNER_MISMATCH", "authority Owner mismatch")
             else:
                 provision_standalone_write_authority(roots, actor_id=actor_id)
                 standalone_changed = True

@@ -107,7 +107,8 @@ def _result(status, project_id, actor_id, room, engine):
     return {"status": status, "project_id": project_id, "actor_id": actor_id,
             "room_id": room["room_id"] if room else None,
             "canonical_revision": engine.canonical_revision(),
-            "backup_limit": "SINGLE_OWNER_PROJECT_REQUIRED",
+            "backup_format": "EMH_STANDALONE_BACKUP_V2",
+            "restore_requires_directory_map": True,
             "bound": status in ("CREATED", "EXISTS")}
 
 

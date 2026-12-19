@@ -193,7 +193,7 @@ class ProjectRegistry:
         finally:
             self._lock.release()
 
-    def load_for_registration(self):
+    def load_for_registration(self, *, archived=False):
         """Read a writable V1 snapshot. The forgiving discovery reader is read-only."""
         def unique(pairs):
             result = dict(pairs)
@@ -217,7 +217,7 @@ class ProjectRegistry:
             raise ProjectRegistryError("PROJECT_REGISTRY_INVALID",
                                        "registration requires a V1 project registry")
         for pid, entry in body["projects"].items():
-            _check_registration_entry(pid, entry)
+            _check_registration_entry(pid, entry, archived=archived)
         return body["projects"]
 
     def register_locked(self, projects, entry):
@@ -594,12 +594,28 @@ def _valid_directory(value):
                         for part in path.parts[1:]))
 
 
-def _check_registration_entry(pid, entry):
-    if (not _valid_id(pid) or not isinstance(entry, dict)
+def archived_directory(value):
+    """Validate a historical absolute path lexically, even on a different OS."""
+    from pathlib import PurePosixPath, PureWindowsPath
+    if not isinstance(value, str) or not value.isprintable() or not value.strip():
+        return False
+    path = PurePosixPath(value) if value.startswith("/") else PureWindowsPath(value)
+    return (path.is_absolute() and path != path.parent and not path.as_posix().startswith("//")
+            and ".." not in path.parts and not any(part.endswith((" ", ".")) or ":" in part
+            or "\\" in part for part in path.parts[1:]))
+
+
+def _check_registration_entry(pid, entry, *, archived=False):
+    valid_path = archived_directory if archived else _valid_directory
+    # setup init predates the lower-case registration grammar. Only accept
+    # its exact unmapped record here, never relax live project creation.
+    legacy = (archived and isinstance(pid, str) and pid.startswith("project:")
+              and entry == {"project_id": pid, "title": pid, "directories": []})
+    if (not (legacy or _valid_id(pid)) or not isinstance(entry, dict)
             or set(entry) - {"project_id", "title", "directories", "aliases"}
             or entry.get("project_id", pid) != pid or not _valid_title(entry.get("title"))
             or not isinstance(entry.get("directories"), list)
-            or not all(_valid_directory(value) for value in entry["directories"])
+            or not all(valid_path(value) for value in entry["directories"])
             or not isinstance(entry.get("aliases", []), list)
             or not all(_valid_title(alias) for alias in entry.get("aliases", []))):
         raise ProjectRegistryError("PROJECT_REGISTRY_INVALID",
@@ -660,6 +676,59 @@ def _check_registration_directory(projects, project_id, directory):
     except (OSError, RuntimeError, ValueError) as exc:
         raise ProjectRegistryError("INVALID_PROJECT_DIRECTORY",
                                    "project directory could not be verified") from exc
+
+
+def plan_project_remap(projects, mappings, *, protected, stack):
+    """Replace all supplied paths together. Old paths are data, never filesystem inputs."""
+    targets = {}
+    for pair in mappings:
+        pid, sep, path = pair.partition("=")
+        if not sep or pid not in projects or pid in targets or not _valid_directory(path):
+            raise ProjectRegistryError("PROJECT_REMAP_INVALID",
+                                       "supply each known project and absolute directory once")
+        targets[pid] = path
+    if not targets or any(row["directories"] and pid not in targets
+                          for pid, row in projects.items()):
+        raise ProjectRegistryError("PROJECT_REMAP_INCOMPLETE",
+                                   "include every project with an existing mapping")
+    if any(len(row["directories"]) > 1 for row in projects.values()):
+        raise ProjectRegistryError("PROJECT_REMAP_MULTIPLE_DIRECTORIES",
+                                   "cannot silently discard additional project directories")
+
+    reserved = [Path(path).resolve() for path in protected]
+    checked, identities = {}, {}
+    for pid, value in targets.items():
+        target = Path(value)
+        _plain_registration_path(target)
+        if os.name == "nt":
+            # Hold ordinary project locations against rename, without requiring
+            # the restrictive ACL used by the separate EMH control root.
+            import win32file
+            for part in (*reversed(target.parents), target):
+                handle = win32file.CreateFile(str(part), 0x81, 3, None, 3,
+                                              0x02000000 | 0x00200000, None)
+                stack.callback(handle.Close)
+                _plain_registration_path(part)
+        target = target.resolve(strict=True)
+        if (any(target.is_relative_to(p) or p.is_relative_to(target) for p in reserved)
+                or any(".emh-partial" in p.name.casefold()
+                       or os.path.lexists(p / "config/project-registry.json")
+                       or os.path.lexists(p / "data/canonical-main/events.jsonl")
+                       or (os.path.lexists(p / "manifest.json") and os.path.lexists(p / "state"))
+                       for p in (target, *target.parents))):
+            raise ProjectRegistryError("PROJECT_STATE_PATH_CONFLICT",
+                                       "workspace or backup is not a project directory")
+        # Check only the new paths. Never resolve a detached old path, even
+        # when two projects exchange directories in one operation.
+        directory = _check_registration_directory(checked, pid, str(target))
+        info = target.stat()
+        identity = info.st_dev, info.st_ino
+        if identity in identities.values():
+            raise ProjectRegistryError("PROJECT_DIRECTORY_IDENTITY_CONFLICT",
+                                       "directory already mapped")
+        identities[pid] = identity
+        checked[pid] = dict(projects[pid], directories=[directory])
+    return {**projects, **checked}, identities
 
 
 def validate_project_registration(projects, *, project_id, title, directory, rooms):

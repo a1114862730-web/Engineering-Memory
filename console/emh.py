@@ -389,8 +389,6 @@ def cmd_project_create(args):
     from console_runtime import project_creation
     from console_runtime.setup import project_creation_scope
     try:
-        if args.apply and not args.ack_backup_limit:
-            raise ValueError("PROJECT_BACKUP_LIMIT_ACK_REQUIRED")
         scope = project_creation_scope(
             args.state_root, actor_id=args.actor_id, apply=args.apply,
             install_root=args.install_root, resource_root=args.resource_root)
@@ -1362,8 +1360,7 @@ def build_parser():
     pc.add_argument("--state-root", required=True, help="已启用独立本机写入的工作区绝对路径")
     pc.add_argument("--install-root", default=_WORKSPACE)
     pc.add_argument("--resource-root", default=_WORKSPACE)
-    pc.add_argument("--ack-backup-limit", action="store_true",
-                    help="确认多项目工作区不受当前单项目备份工具支持")
+    pc.add_argument("--ack-backup-limit", action="store_true", help=argparse.SUPPRESS)
     pc.add_argument("--project-id", required=True)
     pc.add_argument("--title", required=True)
     pc.add_argument("--directory", required=True)

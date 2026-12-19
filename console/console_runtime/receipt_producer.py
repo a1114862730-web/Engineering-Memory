@@ -218,7 +218,9 @@ class ReceiptInputCompiler:
         try:
             binding = validate_project_worktree(
                 project_id, working_dir=working_dir,
-                run_dir_path=str(self.gateway.run_dir))
+                # Split workspaces keep project mappings in config. A legacy
+                # gateway without a separate config root uses its run folder.
+                run_dir_path=str(getattr(self.gateway, "config_root", self.gateway.run_dir)))
         except ProjectResolutionError as exc:
             raise ReceiptProducerError(
                 ("PROJECT_GIT_ROOT_UNAVAILABLE" if working_dir is None
