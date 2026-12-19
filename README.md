@@ -4,7 +4,7 @@
 
 EMH gives AI tools a local project memory. Record a decision and its evidence once, then ask an authorized MCP client in a fresh session what the team decided and why.
 
-[下载预发布版 · Download v0.40.0.dev38](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev38) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
+[下载预发布版 · Download v0.40.0.dev39](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev39) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
 
 ## First recall
 
@@ -18,7 +18,7 @@ To try this in English, record the command, exit code and one actual output line
 ## Requirements
 
 - Python `>= 3.11`
-- The gateway uses the Python MCP SDK 1.x API. The dev38 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
+- The gateway uses the Python MCP SDK 1.x API. The dev39 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
 - 下列完整操作示例使用 Windows PowerShell。私有 Windows x64 嵌入式运行时另有平台清单。Linux/macOS 的虚拟环境安装命令只涵盖安装步骤；macOS 上的完整客户端旅程仍待验证。
 
 ## Installation
@@ -37,20 +37,20 @@ python3 -m venv .venv
 source .venv/bin/activate
 ```
 
-在已激活的环境中运行下列命令，直接安装 dev38 预发布版。pip 会核对 Wheel 的 SHA-256。手动下载请在 [GitHub Release](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev38) 选择 `.whl`。同页的 `engineering_memory_hub-0.40.0.dev38.tar.gz` 是 Python 源码发行包，GitHub 自动生成的 Source code 压缩包是仓库快照。
+在已激活的环境中运行下列命令，直接安装 dev39 预发布版。pip 会核对 Wheel 的 SHA-256。手动下载请在 [GitHub Release](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev39) 选择 `.whl`。同页的 `engineering_memory_hub-0.40.0.dev39.tar.gz` 是 Python 源码发行包，GitHub 自动生成的 Source code 压缩包是仓库快照。
 
-In the activated environment, install the dev38 wheel from GitHub. The URL pins its SHA-256. For manual verification, see [SHA256SUMS.txt](https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev38/SHA256SUMS.txt).
+In the activated environment, install the dev39 wheel from GitHub. The URL pins its SHA-256. For manual verification, see [SHA256SUMS.txt](https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev39/SHA256SUMS.txt).
 
 ```text
-python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev38/engineering_memory_hub-0.40.0.dev38-py3-none-any.whl#sha256=b4628b470972d11799b3cf76ffb2c81d7a93b338e867236d9fd5dec5b0ef12a1"
+python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev39/engineering_memory_hub-0.40.0.dev39-py3-none-any.whl#sha256=0b8e98fd01a4106411fb0cb60ae8a13d6f1ef886f7964446b3278ef4d9ec8fe6"
 python -m pip check
 python -c "from importlib.metadata import version; print(version('engineering-memory-hub'))"
 emh --help
 ```
 
-看到版本号 `0.40.0.dev38` 和帮助信息后，继续[初始化工作区](#quickstart)。已安装 Wheel 的用户可以跳过源码构建。
+看到版本号 `0.40.0.dev39` 和帮助信息后，继续[初始化工作区](#quickstart)。已安装 Wheel 的用户可以跳过源码构建。
 
-When the version prints `0.40.0.dev38` and the CLI shows its help, continue to [Quickstart](#quickstart).
+When the version prints `0.40.0.dev39` and the CLI shows its help, continue to [Quickstart](#quickstart).
 
 ### 更新提醒 · Update notifications
 
@@ -67,14 +67,14 @@ The public wheel's standalone gateway checks GitHub Releases after it starts lis
 
 ### Build and test from source · 从源码构建与测试（可选）
 
-以下命令需要包含 `tests/` 的 [dev38 仓库快照](https://github.com/a1114862730-web/Engineering-Memory/tree/v0.40.0.dev38)。请在仓库根目录另建虚拟环境并激活。
+以下命令需要包含 `tests/` 的 [dev39 仓库快照](https://github.com/a1114862730-web/Engineering-Memory/tree/v0.40.0.dev39)。请在仓库根目录另建虚拟环境并激活。
 
-Run these commands from the root of a v0.40.0.dev38 checkout in a fresh virtual environment. The journey test uses a disposable workspace and a real MCP client.
+Run these commands from the root of a v0.40.0.dev39 checkout in a fresh virtual environment. The journey test uses a disposable workspace and a real MCP client.
 
 ```powershell
 python -m pip install build
 python -m build
-python -m pip install ./dist/engineering_memory_hub-0.40.0.dev38-py3-none-any.whl
+python -m pip install ./dist/engineering_memory_hub-0.40.0.dev39-py3-none-any.whl
 python -m pip check
 python -B -m unittest discover -s tests
 python -B tests/test_public_connection.py --installed
@@ -163,7 +163,7 @@ emh mcp-serve `
   --standalone-local-writes
 ```
 
-Keep this terminal open. The standalone command defaults to port `18790`; the managed lifecycle command defaults to `8790` and uses managed installation state. Connect to the address of the gateway you actually started. In dev38, `emh discover --state-root "$ROOT\state"` shows the address configured for that standalone workspace (or use `--locator-path` if you specified a custom path). The published dev0 CLI can read the same address with PowerShell: `(Get-Content -Raw "$ROOT\state\run\discovery.json" | ConvertFrom-Json).gateway`. A locator describes configuration. A successful MCP handshake confirms a live connection.
+Keep this terminal open. The standalone command defaults to port `18790`; the managed lifecycle command defaults to `8790` and uses managed installation state. Connect to the address of the gateway you actually started. In dev39, `emh discover --state-root "$ROOT\state"` shows the address configured for that standalone workspace (or use `--locator-path` if you specified a custom path). The published dev0 CLI can read the same address with PowerShell: `(Get-Content -Raw "$ROOT\state\run\discovery.json" | ConvertFrom-Json).gateway`. A locator describes configuration. A successful MCP handshake confirms a live connection.
 
 > **Security boundary**: `--standalone-local-writes` applies ONLY to an Owner-authorized standalone workspace that is physically disjoint from any managed EMH installation. It never degrades a managed installation into standalone mode, and v1 standalone mode admits only `emh_submit_engineering_receipt` (high-impact `emh_memory_work` and `emh_relation_work` writes remain behind existing review boundaries).
 
@@ -234,9 +234,9 @@ Recall and history inspection preserve recognized multi-part task IDs in receipt
 
 In dev36, identifier and history lookups use the same source checks. When `source_conditions.status=VERIFIED` and `verification_scope=SOURCE_BINDING_ONLY`, the conditions match the original receipt. The reported facts may still be `UNVERIFIED`. Missing scope or an unavailable memory reference in the conditions leaves the binding `NOT_VERIFIED`.
 
-dev38 的精简召回会标注 `completeness.scope=LOCATORS_ONLY`。即使定位符已列全，`text_complete=false` 仍表示这次可见的正文不完整，不能据此推断原始记录丢失。`WHY` 可以列出缺少的依据。可以引用记录中的理由，实际效果仍需独立核实。
+dev39 的精简召回会标注 `completeness.scope=LOCATORS_ONLY`。即使定位符已列全，`text_complete=false` 仍表示这次可见的正文不完整，不能据此推断原始记录丢失。`WHY` 可以列出缺少的依据。可以引用记录中的理由，实际效果仍需独立核实。
 
-In dev38, `completeness.scope=LOCATORS_ONLY` applies to the list of references. A complete list can include a record with `text_complete=false`. The visible text is incomplete. This alone says nothing about data loss. A `WHY` response can identify missing evidence. A recorded reason does not prove the outcome.
+In dev39, `completeness.scope=LOCATORS_ONLY` applies to the list of references. A complete list can include a record with `text_complete=false`. The visible text is incomplete. This alone says nothing about data loss. A `WHY` response can identify missing evidence. A recorded reason does not prove the outcome.
 
 按任务、回执或候选编号调用 `exact_lookup` 时，系统会核对项目范围、唯一已批准候选、原回执与敏感内容检查结果。满足条件的规范多段任务编号会显示在 `target.task_id`，无法核实的值仍会隐藏。
 
@@ -291,7 +291,7 @@ Set-Content -Path "$ROOT\state\run\gateway-stop.request" -Value "{}" -Encoding U
 2. After a clean exit (`exit code 0`), rerun the **entire startup command in step 2**, with the original state, install and resource paths, port, delegation mode and standalone-write flag.
 3. Open a fresh client session with the same token. Verify the project binding and write admission again, then recall your unique term with provenance. Compare the result with the original command, output and record source. This checks recovery after an orderly process restart. Sudden power-loss durability remains `BEST_EFFORT_NOT_PROVEN`.
 
-For the standard directory layout above, dev38 can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
+For the standard directory layout above, dev39 can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
 
 ```powershell
 $ROOT = Join-Path $HOME ".emh-workspace"
@@ -300,25 +300,43 @@ emh mcp-serve --workspace "$ROOT" --delegation-mode DELEGATED --standalone-local
 
 ### 5. Offline backup and recovery · 离线备份与迁盘
 
-Use this with a standalone workspace created as above, with one Owner and one project, no registered project directories and no unresolved writes. Stop the gateway and all writers first. Save the original Owner token separately. Use a trusted local filesystem and private, absolute paths. The backup contains **unencrypted** memory, evidence and a credential verifier. SHA-256 checks for damage. It cannot authenticate a backup supplied by someone else.
+**一次备份整个独立工作区。** 迁盘前，按项目记下一条能复查的记忆、来源、原始提交和回执号。保管好最初的 Owner 凭据。先核对未决写入，再停止网关和所有写入程序。另行迁移代码、Git 仓库和项目文件，准备好各自的新目录。旧工作区与备份都先保留。
 
-先在旧工作区记下可核对的一条原文、来源和原始提交，再停服。保留旧目录，只向新位置恢复。以下示例假设 `$ROOT` 是原工作区，备份和恢复的父目录都已创建且仅本人可访问。每一步确认退出码为 0 和 `status=OK` 再继续。正式迁盘时可以把 `$Backup` 换成另一个本地卷上的新目录。
+Back up the whole standalone workspace, including project memberships and receipt history. Keep the original Owner token separately. Stop writers and resolve uncertain submissions first. The backup holds **unencrypted** memories, evidence, historical paths and credential verifiers. Use private storage. Compare the manifest digest against a trusted copy saved separately. A matching digest alone cannot authenticate an unfamiliar backup.
+
+以下 PowerShell 示例使用已存在的私有父目录。备份目录和恢复目标必须是新位置，不能放进工作区或已登记的项目目录。每步检查退出码和 `status=OK`。先预检空间和项目清单，单独保存输出中的 `manifest_sha256`，再用于后续命令。
 
 ```powershell
 $Backup = Join-Path $HOME "emh-backup-01"
 $New = Join-Path $HOME ".emh-restored-01"
 New-Item -ItemType Directory -Path $New -ErrorAction Stop | Out-Null
 emh backup plan --state-root "$ROOT\state" --to "$Backup"
-emh backup create --state-root "$ROOT\state" --to "$Backup"
-emh backup verify --backup "$Backup"
-emh backup restore --backup "$Backup" --to "$New\state" --dry-run
-emh backup restore --backup "$Backup" --to "$New\state"
+if ($LASTEXITCODE -ne 0) { throw "Check the source and available space" }
+$Pin = Read-Host "manifest_sha256"
+if ($Pin -cnotmatch '^[a-f0-9]{64}$') { throw "Check the saved digest" }
+emh backup create --state-root "$ROOT\state" --to "$Backup" --require-manifest "$Pin"
+if ($LASTEXITCODE -ne 0) { throw "Check the backup result" }
+emh backup verify --backup "$Backup" --require-manifest "$Pin"
+if ($LASTEXITCODE -ne 0) { throw "Backup check failed" }
+```
+
+查看 `required_mappings`。列表为空时保留下面的空数组。如果列出了第 7 步的 `project:design`，取消示例行的注释并替换为真实新目录。有多个项目时每个编号各加一行。目录必须已存在，彼此不能相同或嵌套。一个项目原来绑定多个目录时会停止，避免漏迁。
+
+Supply one `--map` for each listed project using an existing absolute destination. Keep the same project IDs. The old drive can be offline. An unmapped project can remain unmapped. Existing single-project V1 backups are still supported. Use dev39 or newer for the multi-project V2 format.
+
+```powershell
+$MapArgs = @()
+# $MapArgs += @("--map", "project:design=$(Join-Path $HOME 'Design')")
+emh backup restore --backup "$Backup" --to "$New\state" --require-manifest "$Pin" @MapArgs --dry-run
+if ($LASTEXITCODE -ne 0) { throw "Check the mappings and destination" }
+emh backup restore --backup "$Backup" --to "$New\state" --require-manifest "$Pin" @MapArgs
+if ($LASTEXITCODE -ne 0) { throw "Inspect the destination before retrying" }
 emh setup status --state-root "$New\state" --install-root "$New\install" --resource-root "$New\resource"
 ```
 
 Compare `manifest_sha256` and `history` at each step. Allow extra space for rebuilt indexes beyond `payload_bytes`. If copying stops and the destination is absent, rerun the **same** create or restore command with `--resume`. Leave the adjacent `.emh-partial` directory intact. A different source, changed plan or damaged prefix requires investigation. Interrupted indexes can be retained separately under `.emh-partial.indexes-*`. If the destination already exists or the result is `TARGET_PUBLISHED_CHECK_REQUIRED`, inspect it with `backup verify` or `setup status` before taking further action.
 
-恢复后检查 `RECOGNIZED_COMPLETE_EMH`。恢复会重建索引，写权限和原网关地址不会随之迁移。将 `$ROOT` 设为 `$New`，按第 1 步用**原项目、原 Owner 和原凭据**重新授权，按第 2 步启动新网关。旧路径不可用时，按第 3 步核对原文和来源，并用未改动的原始提交加 `status_only=true` 确认原回执。重启网关后再查一次。确认结果前保留原目录和备份，避免两边同时写入。
+恢复后检查 `RECOGNIZED_COMPLETE_EMH`。恢复会重建索引，写权限和原网关地址不会随之迁移。将 `$ROOT` 设为 `$New`，按第 1 步用**最初初始化的项目、原 Owner 和原凭据**重新授权，按第 2 步启动新网关。旧路径不可用时，按第 3 步核对原文和来源，并用未改动的原始提交加 `status_only=true` 确认原回执。在新目录验证项目发现和一笔新写入。重启网关后再查一次，正常关机并重启电脑后再用日常客户端复查。确认结果前保留原目录和备份，避免两边同时写入。
 
 This workflow does not switch clients, migrate managed installations or remove old data. A process interruption test does not establish power-loss recovery.
 
@@ -334,11 +352,11 @@ Setup inspects the entire workspace. It counts ordinary files and directories se
 
 ```powershell
 $Revision = Read-Host "canonical_revision"
-emh backup verify --backup "$Backup" --require-revision "$Revision"
+emh backup verify --backup "$Backup" --require-manifest "$Pin" --require-revision "$Revision"
 if ($LASTEXITCODE -ne 0) { throw "Backup check failed" }
-emh backup restore --backup "$Backup" --to "$New\state" --require-revision "$Revision" --dry-run
+emh backup restore --backup "$Backup" --to "$New\state" --require-manifest "$Pin" @MapArgs --require-revision "$Revision" --dry-run
 if ($LASTEXITCODE -ne 0) { throw "Restore preview failed" }
-emh backup restore --backup "$Backup" --to "$New\state" --require-revision "$Revision"
+emh backup restore --backup "$Backup" --to "$New\state" --require-manifest "$Pin" @MapArgs --require-revision "$Revision"
 if ($LASTEXITCODE -ne 0) { throw "Check the restore result before proceeding" }
 ```
 
@@ -355,8 +373,8 @@ if ($LASTEXITCODE -ne 0) { throw "Check the restore result before proceeding" }
 常规恢复保持原日志格式。需要限制单个日志文件的大小时，在第 5 步备份核验通过后，**用下面两行替换原来的两条 restore 命令**。需要已有成功提交记录的单文件备份和全新目标。先预留额外空间，转换期间会同时保留一份日志副本、快照和重建索引。
 
 ```powershell
-emh backup restore --backup "$Backup" --to "$New\state" --segment-bytes 16777216 --dry-run
-emh backup restore --backup "$Backup" --to "$New\state" --segment-bytes 16777216
+emh backup restore --backup "$Backup" --to "$New\state" --require-manifest "$Pin" @MapArgs --segment-bytes 16777216 --dry-run
+emh backup restore --backup "$Backup" --to "$New\state" --require-manifest "$Pin" @MapArgs --segment-bytes 16777216
 ```
 
 The example targets 16 MiB per file. The allowed range is 4 KiB through 1 GiB. A single long record can exceed the limit. The new copy keeps the original history, rolls at record boundaries and adds a state proof and checkpoint if needed. Compare `history` (source) with `restored_history` (destination). When `proof_appended` is true, the event count increases by one and the head and revision change. Previous receipt revisions, project, room, candidate and submission counts must match. Complete the same owner rebind and recall checks as in step 5.
@@ -375,9 +393,9 @@ Subsequent backups include the segments and layout marker. They omit the disposa
 
 已有工作区可以直接登记另一个项目，普通文件夹也能用。请用初始化时启用的本机 Owner 身份。指定的目录只用于定位项目，建档不会导入目录中的文件，也不会自动提交记忆。
 
-**备份限制**　当前离线备份和迁盘命令只支持单项目且没有目录映射的工作区。增建后，这些命令会拒绝处理整个工作区。如果你依赖这套备份，先保留原工作区，在独立工作区试用。
+增建后，第 5 步会备份所有项目。恢复时按项目编号指定新目录。原有成员和撤销状态保持不变。
 
-Use the existing standalone Owner and an existing absolute directory. A Git repository is optional. The CLI registers the folder for discovery without importing files. **Adding a project makes the workspace ineligible for the single-project backup and recovery commands above.** Use a separate workspace if you rely on them.
+Use the existing standalone Owner and an existing absolute directory. Git is optional. The CLI registers the folder for discovery without importing its files. Step 5 backs up the workspace and shows how to map folders after a move.
 
 In PowerShell, replace the example path with your project folder. Preview first.
 
@@ -395,10 +413,10 @@ $project = @(
 emh project create @project
 ```
 
-预览返回 `READY` 后，核对上面指定的编号、目录和身份。确认接受备份限制后再执行下一行。成功返回 `CREATED`。用相同参数复查时，`EXISTS` 表示已有相符项目和成员绑定。
+预览返回 `READY` 后，核对上面指定的编号、目录和身份。确认无误后再执行下一行。成功返回 `CREATED`。用相同参数复查时，`EXISTS` 表示已有相符项目和成员绑定。
 
 ```powershell
-emh project create @project --apply --ack-backup-limit
+emh project create @project --apply
 ```
 
 After `CREATED`, ask your connected client to use `emh_project_discover` with the folder, title and project ID separately. Check that all three find the same verified project and that membership is `BOUND`. Then use `emh_bootstrap` with its ID.
