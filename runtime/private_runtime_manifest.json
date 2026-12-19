@@ -70,6 +70,7 @@
     {"path": "console/console_runtime/paths.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/policy.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/preflight.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
+    {"path": "console/console_runtime/project_creation.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/projects.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/protocol_conformance.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},
     {"path": "console/console_runtime/readiness_validation.py", "source_identity_rule": "GIT_BLOB_AT_SOURCE_COMMIT"},

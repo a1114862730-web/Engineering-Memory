@@ -11,6 +11,7 @@ import argparse
 import os
 import getpass
 import json
+import re
 import sys
 from contextvars import ContextVar
 from pathlib import Path
@@ -381,6 +382,34 @@ def cmd_actor(args):
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
+
+
+def cmd_project_create(args):
+    """Owner-only CLI. Never forward a request or a credential to MCP."""
+    from console_runtime import project_creation
+    from console_runtime.setup import project_creation_scope
+    try:
+        if args.apply and not args.ack_backup_limit:
+            raise ValueError("PROJECT_BACKUP_LIMIT_ACK_REQUIRED")
+        scope = project_creation_scope(
+            args.state_root, actor_id=args.actor_id, apply=args.apply,
+            install_root=args.install_root, resource_root=args.resource_root)
+        with scope as roots:
+            result = project_creation.create_project(
+                roots, project_id=args.project_id, title=args.title,
+                directory=args.directory, actor_id=args.actor_id, apply=args.apply)
+    except Exception as exc:
+        # Preserve only machine codes. Never echo path, input or traceback.
+        code = getattr(exc, "code", None)
+        if type(exc) is ValueError and len(exc.args) == 1:
+            code = exc.args[0]
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", code):
+            code = ("PROJECT_CREATION_RECONCILE_REQUIRED" if args.apply
+                    else "PROJECT_CREATION_PREFLIGHT_FAILED")
+        result = {"status": "BLOCKED", "reason_code": code}
+    print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+    return 0 if result.get("status") in (
+        "READY", "RESUME_REGISTRATION", "EXISTS", "CREATED") else 2
 
 
 def cmd_project_actor(args):
@@ -1327,8 +1356,20 @@ def build_parser():
     ad.add_argument("actor_id")
     ad.set_defaults(fn=cmd_actor)
 
-    p = sub.add_parser("project", help="现有 Project 的 Actor binding 控制面")
+    p = sub.add_parser("project", help="本机项目建档和 Actor 绑定")
     psub = p.add_subparsers(dest="project_action", required=True)
+    pc = psub.add_parser("create", allow_abbrev=False, help="预检新项目，显式 --apply 才建档")
+    pc.add_argument("--state-root", required=True, help="已启用独立本机写入的工作区绝对路径")
+    pc.add_argument("--install-root", default=_WORKSPACE)
+    pc.add_argument("--resource-root", default=_WORKSPACE)
+    pc.add_argument("--ack-backup-limit", action="store_true",
+                    help="确认多项目工作区不受当前单项目备份工具支持")
+    pc.add_argument("--project-id", required=True)
+    pc.add_argument("--title", required=True)
+    pc.add_argument("--directory", required=True)
+    pc.add_argument("--actor-id", required=True)
+    pc.add_argument("--apply", action="store_true", help="确认创建并绑定现有 Actor")
+    pc.set_defaults(fn=cmd_project_create)
     pb = psub.add_parser("bind-actor", help="将稳定 Actor 加入现有 Project")
     pb.add_argument("actor_id")
     pb.add_argument("project_id")
@@ -1587,6 +1628,9 @@ def main(argv=None):
     if args.command == "backup":
         from console_runtime.workspace_backup import main as run_backup
         return run_backup(args)
+    if args.command == "project" and args.project_action == "create":
+        # Only the explicit standalone workspace is eligible for this operation.
+        return args.fn(args)
     previous = _SELECTED_ROOT_ROUTES
     previous_gateway = _CLI_BUSINESS_GATEWAY.set(None)
     route_environment = {key: os.environ.get(key) for key in (

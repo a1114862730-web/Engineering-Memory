@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 
 from ingestion.ids import ING_ID_RE
@@ -21,6 +22,7 @@ from runtime.segments import journal_files
 from runtime.fts5_discovery import Fts5DiscoveryIndex
 from runtime.readmodel_v2_sharded import ReadModelBuilderV2
 from runtime.sqlite_projection import SQLiteProjection
+from runtime.writer_lock import WriterAlreadyActiveError, WriterLock
 
 from .actor_project_bindings import BINDING_FILENAME, BINDING_REGISTRY_VERSION
 from .actor_project_bindings import ActorProjectBindingError, ActorProjectBindings
@@ -963,7 +965,7 @@ def _observe_setup_write_state(roots, *, project_id, require_genesis=False,
                and events[0]["payload"].get("entity") == active[0])
     if require_genesis and (exists or not genesis):
         raise StateGenesisError("SETUP_WRITE_REQUIRES_CURRENT_GENESIS", "forward initialization refused")
-    if not exists and not genesis:
+    if not exists and not genesis and not _only_registered_project_rooms(roots, events):
         raise StateGenesisError("SETUP_WRITE_MISSING_CANDIDATES", "business state has no candidate store")
     if not genesis:
         from ingestion.approval import entity_digest
@@ -988,6 +990,35 @@ def _observe_setup_write_state(roots, *, project_id, require_genesis=False,
             "candidate_count": len(snapshot[0]),
             "genesis_event_digest": events[0]["event_digest"],
             "head_sha256": hashlib.sha256(head).hexdigest()}
+
+
+def _only_registered_project_rooms(roots, events):
+    """Additional Owner-created Rooms can precede the first Candidate."""
+    if len(events) < 2:
+        return False
+    projects = ProjectRegistry(
+        roots.config_root, lock_root=roots.lock_path("project-registry"))._load()
+    # Creation history outlives directory moves and membership revocation.
+    # Current visibility still requires separate registry and binding checks.
+    seen = set()
+    for index, event in enumerate(events):
+        payload = event["payload"]
+        room = payload.get("entity") or {}
+        project = room.get("project_id")
+        extensions = room.get("extensions") or {}
+        intent = extensions.get("local_creation_v1") if isinstance(extensions, dict) else None
+        if (event["event_type"] != "ENTITY_CREATED" or event["producer"] != "SYSTEM"
+                or not event.get("actor")
+                or payload.get("entity_type") != "ROOM"
+                or payload.get("entity_id") != room.get("room_id")
+                or room.get("room_type") != "PROJECT" or room.get("status") != "ACTIVE"
+                or room.get("default_detail_search") is not True
+                or (index and (not isinstance(intent, str)
+                               or not re.fullmatch(r"[a-f0-9]{64}", intent)))
+                or project in seen):
+            return False
+        seen.add(project)
+    return seen == set(projects)
 
 
 def _now_iso():
@@ -1167,20 +1198,85 @@ def _guard_for_step(roots, project_id, actor_id, credential, allowed):
     return result
 
 
+def _check_project_write_paths(roots, candidate_lock):
+    """Reject link aliases before even opening a lock file for writing."""
+    locks = [roots.lock_path(name) for name in (
+        "actor-registry", "project-registry", "actor-project-bindings")]
+    targets = [roots.lock_root, roots.readmodel_root.parent, roots.readmodel_root,
+               roots.canonical_root, candidate_lock, *locks]
+    targets.extend(path / "writer.lock" for path in (candidate_lock, *locks))
+    targets.extend(roots.canonical_root.iterdir())
+    for path in targets:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not (stat.S_ISDIR(info.st_mode)
+                        or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1))):
+            raise ValueError("PROJECT_STORAGE_ALIAS_REJECTED")
+
+
+@contextmanager
+def project_creation_scope(state_root, *, actor_id, apply, install_root, resource_root):
+    """Local Owner operation, never a new standalone MCP write capability."""
+    from . import installation
+    if installation._explicit_control_root() is not None:
+        raise ValueError("STANDALONE_BLOCKED_BY_MANAGED_CONTROL_ROOT")
+    # Resolve only after checking the spelling supplied by the operator.
+    # ResolvedEmhRoots.resolve would otherwise hide a link into another tree.
+    state = Path(state_root)
+    if not state.is_absolute() or ".." in state.parts:
+        raise ValueError("STANDALONE_EXPLICIT_ROUTES_REQUIRED")
+    for path in (*reversed(state.parents), state, state / "config",
+                 state / "run", state / "data"):
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("PROJECT_STORAGE_ALIAS_REJECTED")
+    roots = ResolvedEmhRoots.resolve(
+        state_root=state, install_root=install_root, resource_root=resource_root)
+    lock_root = roots.lock_path("candidates")
+    with ExitStack() as stack:
+        _enter_standalone_path_guards(stack, roots)
+        authority = verify_standalone_write_authority(roots)
+        if authority.get("provisioned_by_actor") != normalize_actor_id(actor_id):
+            raise ValueError("STANDALONE_OWNER_ACTOR_REQUIRED")
+        if classify_setup_state(roots)["state_class"] != "RECOGNIZED_COMPLETE_EMH":
+            raise ValueError("PROJECT_WORKSPACE_NOT_READY")
+        _check_project_write_paths(roots, lock_root)
+        if apply:
+            lock = WriterLock(str(lock_root))
+            try:
+                lock.acquire()
+            except WriterAlreadyActiveError as exc:
+                raise ValueError("PROJECT_CANDIDATE_BUSY") from exc
+            stack.callback(lock.release)
+            if verify_standalone_write_authority(roots) != authority:
+                raise ValueError("STANDALONE_AUTHORITY_CHANGED")
+            _check_project_write_paths(roots, lock_root)
+        yield roots
+
+
+def append_project_room(engine, room, actor_id):
+    """Publish a system-created Room using the caller's held canonical writer."""
+    event = engine.append_event(
+        event_id=new_event_id(), event_type="ENTITY_CREATED",
+        producer="SYSTEM", actor=actor_id,
+        payload={
+            "entity_type": "ROOM",
+            "entity_id": room["room_id"],
+            "entity": room,
+        })
+    return event, engine.create_checkpoint()
+
+
 def _create_canonical_genesis(roots, project_id, actor_id):
     engine = JournalEngine(str(roots.canonical_root))
     try:
         engine.open()
         room = _project_room(project_id, "ROOM-" + ulid())
-        event = engine.append_event(
-            event_id=new_event_id(), event_type="ENTITY_CREATED",
-            producer="SYSTEM", actor=actor_id,
-            payload={
-                "entity_type": "ROOM",
-                "entity_id": room["room_id"],
-                "entity": room,
-            })
-        checkpoint = engine.create_checkpoint()
+        event, checkpoint = append_project_room(engine, room, actor_id)
         return {
             "event_id": event["event_id"],
             "room_id": room["room_id"],

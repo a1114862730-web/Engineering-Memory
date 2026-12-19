@@ -8,6 +8,8 @@
 """
 import json
 import os
+import re
+import stat
 import subprocess
 import time
 from collections.abc import Mapping
@@ -19,6 +21,7 @@ from tempfile import NamedTemporaryFile
 from runtime.writer_lock import WriterAlreadyActiveError, WriterLock
 
 from .contracts import PROJECT_CONTEXT_REQUIRED
+from .gateway_contracts import sanitize_remote
 from .paths import run_dir
 
 # 兼容名称供现有调用方读取。产品源码不携带开发机路径；
@@ -189,6 +192,53 @@ class ProjectRegistry:
             return result
         finally:
             self._lock.release()
+
+    def load_for_registration(self):
+        """Read a writable V1 snapshot. The forgiving discovery reader is read-only."""
+        def unique(pairs):
+            result = dict(pairs)
+            if len(pairs) != len(result):
+                raise ValueError("duplicate registry key")
+            return result
+
+        try:
+            try:
+                _plain_registration_path(self.path, file=True)
+            except FileNotFoundError:
+                # Only a missing file can be created. Broken links fail lstat checks.
+                return {}
+            body = json.loads(self.path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        except (OSError, ValueError, RecursionError) as exc:
+            raise ProjectRegistryError("PROJECT_REGISTRY_INVALID",
+                                       "project registry cannot be safely read") from exc
+        if (not isinstance(body, dict) or set(body) != {"registry_version", "projects"}
+                or body.get("registry_version") != PROJECT_REGISTRY_VERSION
+                or not isinstance(body["projects"], dict)):
+            raise ProjectRegistryError("PROJECT_REGISTRY_INVALID",
+                                       "registration requires a V1 project registry")
+        for pid, entry in body["projects"].items():
+            _check_registration_entry(pid, entry)
+        return body["projects"]
+
+    def register_locked(self, projects, entry):
+        """Publish one validated mapping under the caller's onboarding locks."""
+        if not self._lock.held:
+            raise ProjectRegistryError("PROJECT_REGISTRY_LOCK_REQUIRED",
+                                       "registration requires the project registry lock")
+        if self.load_for_registration() != projects:
+            raise ProjectRegistryError("PROJECT_REGISTRY_CHANGED",
+                                       "project registry changed since preview")
+        pid = entry["project_id"]
+        _check_registration_entry(pid, entry)
+        if len(entry["directories"]) != 1:
+            raise ProjectRegistryError("INVALID_PROJECT_DIRECTORY",
+                                       "registration requires exactly one directory")
+        _check_registration_directory(projects, pid, entry["directories"][0])
+        if pid in projects:
+            _require_same_registration(projects[pid], entry)
+            return False
+        self._write_locked({**projects, pid: entry})
+        return True
 
     def register(self, project_id, *, title=None, directories=()):
         if not isinstance(project_id, str) or not project_id.startswith("project:"):
@@ -506,6 +556,157 @@ def validate_project_worktree(project_id, *, working_dir=None,
         "registered_root": registered[0]["root"],
         "resolution_method": method,
     }
+
+
+def _plain_registration_path(path, *, file=False):
+    """Check each existing component before resolving it, including Windows junctions."""
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError("linked path")
+        if file and part == path:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("aliased registry file")
+        elif not stat.S_ISDIR(info.st_mode):
+            raise ValueError("directory required")
+
+
+def _valid_id(pid):
+    return (isinstance(pid, str)
+            and re.fullmatch(r"project:[a-z0-9][a-z0-9._-]{0,119}", pid) is not None
+            and sanitize_remote(pid) == pid)
+
+
+def _valid_title(title):
+    return (isinstance(title, str) and 0 < len(title) <= 128
+            and title == title.strip() and title.isprintable() and title.strip(" -")
+            and not any(char in title for char in "/\\")
+            and sanitize_remote(title) == title)
+
+
+def _valid_directory(value):
+    if not isinstance(value, str) or not value.isprintable() or not value.strip():
+        return False
+    path = Path(value)
+    return (path.is_absolute() and path != path.parent and ".." not in path.parts
+            and not path.as_posix().startswith("//") and not path.is_reserved()
+            and not any(part.endswith((" ", ".")) or ":" in part or "\\" in part
+                        for part in path.parts[1:]))
+
+
+def _check_registration_entry(pid, entry):
+    if (not _valid_id(pid) or not isinstance(entry, dict)
+            or set(entry) - {"project_id", "title", "directories", "aliases"}
+            or entry.get("project_id", pid) != pid or not _valid_title(entry.get("title"))
+            or not isinstance(entry.get("directories"), list)
+            or not all(_valid_directory(value) for value in entry["directories"])
+            or not isinstance(entry.get("aliases", []), list)
+            or not all(_valid_title(alias) for alias in entry.get("aliases", []))):
+        raise ProjectRegistryError("PROJECT_REGISTRY_INVALID",
+                                   "project registry contains an invalid entry")
+
+
+def _require_same_registration(existing, expected):
+    if (existing["title"] != expected["title"]
+            or not any(_normalized_path(root) == _normalized_path(expected["directories"][0])
+                       for root in existing["directories"])):
+        raise ProjectRegistryError("PROJECT_IDENTITY_CONFLICT",
+                                   "registration cannot rename or relocate a project")
+
+
+def _registration_repository(root):
+    """Only Git roots that discovery can subsequently verify are registrable."""
+    marker = root / ".git"
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return None
+    if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+            or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+        raise ValueError("invalid Git marker")
+    key = _normalized_path(root)
+    if (_normalized_path(_git(root, "rev-parse", "--show-toplevel")) != key
+            or _git(root, "rev-parse", "--is-inside-work-tree") != "true"
+            or sum(not row["prunable"] and _normalized_path(row["path"]) == key
+                   for row in _worktree_entries(root)) != 1):
+        raise ValueError("unverified Git working directory")
+    return _normalized_path(_git(root, "rev-parse", "--path-format=absolute",
+                                 "--git-common-dir"))
+
+
+def _check_registration_directory(projects, project_id, directory):
+    if not _valid_directory(directory):
+        raise ProjectRegistryError("INVALID_PROJECT_DIRECTORY",
+                                   "an absolute local project directory is required")
+    try:
+        target = Path(directory)
+        _plain_registration_path(target)
+        target = target.resolve(strict=True)
+        repository = _registration_repository(target)
+        if not repository and any(os.path.lexists(p / ".git") for p in target.parents):
+            raise ValueError("project directory must be a repository root")
+        for pid, row in projects.items():
+            if pid == project_id:
+                continue
+            for value in row["directories"]:
+                root = Path(value).resolve()
+                if (root.is_relative_to(target) or target.is_relative_to(root)
+                        or (repository and repository == _registration_repository(root))):
+                    raise ProjectRegistryError("PROJECT_DIRECTORY_IDENTITY_CONFLICT",
+                                               "directory or repository already registered")
+        return str(target)
+    except ProjectRegistryError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ProjectRegistryError("INVALID_PROJECT_DIRECTORY",
+                                   "project directory could not be verified") from exc
+
+
+def validate_project_registration(projects, *, project_id, title, directory, rooms):
+    """Plan a single local mapping without changing discovery, rooms or permissions."""
+    if not _valid_id(project_id):
+        raise ProjectRegistryError("INVALID_PROJECT_ID", "invalid project identifier")
+    if not _valid_title(title):
+        raise ProjectRegistryError("INVALID_PROJECT_TITLE", "invalid project title")
+    by_id = {}
+    for room in rooms:
+        if room.get("room_type") == "PROJECT":
+            by_id.setdefault(room.get("project_id"), []).append(room)
+    for pid, row in projects.items():
+        _check_registration_entry(pid, row)
+        if pid not in by_id:
+            raise ProjectRegistryError("PROJECT_REGISTRY_DANGLING",
+                                       "registered project has no canonical project room")
+    matches = by_id.get(project_id, [])
+    if matches and (len(matches) != 1
+                    or (project_id not in projects and matches[0].get("title") != title)
+                    or matches[0].get("status") != "ACTIVE"
+                    or matches[0].get("default_detail_search") is not True):
+        raise ProjectRegistryError("PROJECT_IDENTITY_CONFLICT",
+                                   "canonical project identity does not match")
+
+    # Discovery matches aliases as substrings. Preserve both the new title's
+    # resolution and every existing title's resolution after registration.
+    aliases = set(_title_aliases({"title": title}))
+    if not any(a in title.lower() for a in aliases):
+        raise ProjectRegistryError("INVALID_PROJECT_TITLE", "title is not discoverable")
+    names = [(pid, room) for pid, group in by_id.items() for room in group]
+    names.extend((pid, {"aliases": list(values)})
+                 for pid, values in _BUILTIN_PROJECT_QUERY_ALIASES.items() if pid not in projects)
+    for pid, other in [*projects.items(), *names]:
+        if pid == project_id:
+            continue
+        existing = set(_title_aliases(other))
+        if (aliases & existing or any(a in title.casefold() for a in existing)
+                or any(a in other.get("title", "").casefold() for a in aliases)):
+            raise ProjectRegistryError("PROJECT_TITLE_CONFLICT",
+                                       "title conflicts with a project name or alias")
+    directory = _check_registration_directory(
+        projects, project_id, str(directory) if isinstance(directory, Path) else directory)
+    entry = {"project_id": project_id, "title": title, "directories": [directory]}
+    if project_id in projects:
+        _require_same_registration(projects[project_id], entry)
+    return entry
 
 
 def detect_project_from_query(query):
