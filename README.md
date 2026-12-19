@@ -4,7 +4,7 @@
 
 EMH gives AI tools a local project memory. Record a decision and its evidence once, then ask an authorized MCP client in a fresh session what the team decided and why.
 
-[下载预发布版 · Download v0.40.0.dev39](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev39) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
+[下载预发布版 · Download v0.40.0.dev40](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev40) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
 
 ## First recall
 
@@ -18,7 +18,7 @@ To try this in English, record the command, exit code and one actual output line
 ## Requirements
 
 - Python `>= 3.11`
-- The gateway uses the Python MCP SDK 1.x API. The dev39 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
+- The gateway uses the Python MCP SDK 1.x API. The dev40 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
 - 下列完整操作示例使用 Windows PowerShell。私有 Windows x64 嵌入式运行时另有平台清单。Linux/macOS 的虚拟环境安装命令只涵盖安装步骤；macOS 上的完整客户端旅程仍待验证。
 
 ## Installation
@@ -37,20 +37,20 @@ python3 -m venv .venv
 source .venv/bin/activate
 ```
 
-在已激活的环境中运行下列命令，直接安装 dev39 预发布版。pip 会核对 Wheel 的 SHA-256。手动下载请在 [GitHub Release](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev39) 选择 `.whl`。同页的 `engineering_memory_hub-0.40.0.dev39.tar.gz` 是 Python 源码发行包，GitHub 自动生成的 Source code 压缩包是仓库快照。
+在已激活的环境中运行下列命令，直接安装 dev40 预发布版。pip 会核对 Wheel 的 SHA-256。手动下载请在 [GitHub Release](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev40) 选择 `.whl`。同页的 `engineering_memory_hub-0.40.0.dev40.tar.gz` 是 Python 源码发行包，GitHub 自动生成的 Source code 压缩包是仓库快照。
 
-In the activated environment, install the dev39 wheel from GitHub. The URL pins its SHA-256. For manual verification, see [SHA256SUMS.txt](https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev39/SHA256SUMS.txt).
+In the activated environment, install the dev40 wheel from GitHub. The URL pins its SHA-256. For manual verification, see [SHA256SUMS.txt](https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev40/SHA256SUMS.txt).
 
 ```text
-python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev39/engineering_memory_hub-0.40.0.dev39-py3-none-any.whl#sha256=0b8e98fd01a4106411fb0cb60ae8a13d6f1ef886f7964446b3278ef4d9ec8fe6"
+python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev40/engineering_memory_hub-0.40.0.dev40-py3-none-any.whl#sha256=505d3903022066ee576358164d2e9a59152c2f56e61ba6dd9e8aca9e399a069a"
 python -m pip check
 python -c "from importlib.metadata import version; print(version('engineering-memory-hub'))"
 emh --help
 ```
 
-看到版本号 `0.40.0.dev39` 和帮助信息后，继续[初始化工作区](#quickstart)。已安装 Wheel 的用户可以跳过源码构建。
+看到版本号 `0.40.0.dev40` 和帮助信息后，继续[初始化工作区](#quickstart)。已安装 Wheel 的用户可以跳过源码构建。
 
-When the version prints `0.40.0.dev39` and the CLI shows its help, continue to [Quickstart](#quickstart).
+When the version prints `0.40.0.dev40` and the CLI shows its help, continue to [Quickstart](#quickstart).
 
 ### 更新提醒 · Update notifications
 
@@ -67,14 +67,14 @@ The public wheel's standalone gateway checks GitHub Releases after it starts lis
 
 ### Build and test from source · 从源码构建与测试（可选）
 
-以下命令需要包含 `tests/` 的 [dev39 仓库快照](https://github.com/a1114862730-web/Engineering-Memory/tree/v0.40.0.dev39)。请在仓库根目录另建虚拟环境并激活。
+以下命令需要包含 `tests/` 的 [dev40 仓库快照](https://github.com/a1114862730-web/Engineering-Memory/tree/v0.40.0.dev40)。请在仓库根目录另建虚拟环境并激活。
 
-Run these commands from the root of a v0.40.0.dev39 checkout in a fresh virtual environment. The journey test uses a disposable workspace and a real MCP client.
+Run these commands from the root of a v0.40.0.dev40 checkout in a fresh virtual environment. The journey test uses a disposable workspace and a real MCP client.
 
 ```powershell
 python -m pip install build
 python -m build
-python -m pip install ./dist/engineering_memory_hub-0.40.0.dev39-py3-none-any.whl
+python -m pip install ./dist/engineering_memory_hub-0.40.0.dev40-py3-none-any.whl
 python -m pip check
 python -B -m unittest discover -s tests
 python -B tests/test_public_connection.py --installed
@@ -163,7 +163,7 @@ emh mcp-serve `
   --standalone-local-writes
 ```
 
-Keep this terminal open. The standalone command defaults to port `18790`; the managed lifecycle command defaults to `8790` and uses managed installation state. Connect to the address of the gateway you actually started. In dev39, `emh discover --state-root "$ROOT\state"` shows the address configured for that standalone workspace (or use `--locator-path` if you specified a custom path). The published dev0 CLI can read the same address with PowerShell: `(Get-Content -Raw "$ROOT\state\run\discovery.json" | ConvertFrom-Json).gateway`. A locator describes configuration. A successful MCP handshake confirms a live connection.
+Keep this terminal open. The standalone command defaults to port `18790`; the managed lifecycle command defaults to `8790` and uses managed installation state. Connect to the address of the gateway you actually started. In dev40, `emh discover --state-root "$ROOT\state"` shows the address configured for that standalone workspace (or use `--locator-path` if you specified a custom path). The published dev0 CLI can read the same address with PowerShell: `(Get-Content -Raw "$ROOT\state\run\discovery.json" | ConvertFrom-Json).gateway`. A locator describes configuration. A successful MCP handshake confirms a live connection.
 
 > **Security boundary**: `--standalone-local-writes` applies ONLY to an Owner-authorized standalone workspace that is physically disjoint from any managed EMH installation. It never degrades a managed installation into standalone mode, and v1 standalone mode admits only `emh_submit_engineering_receipt` (high-impact `emh_memory_work` and `emh_relation_work` writes remain behind existing review boundaries).
 
@@ -234,9 +234,9 @@ Recall and history inspection preserve recognized multi-part task IDs in receipt
 
 In dev36, identifier and history lookups use the same source checks. When `source_conditions.status=VERIFIED` and `verification_scope=SOURCE_BINDING_ONLY`, the conditions match the original receipt. The reported facts may still be `UNVERIFIED`. Missing scope or an unavailable memory reference in the conditions leaves the binding `NOT_VERIFIED`.
 
-dev39 的精简召回会标注 `completeness.scope=LOCATORS_ONLY`。即使定位符已列全，`text_complete=false` 仍表示这次可见的正文不完整，不能据此推断原始记录丢失。`WHY` 可以列出缺少的依据。可以引用记录中的理由，实际效果仍需独立核实。
+dev40 的精简召回会标注 `completeness.scope=LOCATORS_ONLY`。即使定位符已列全，`text_complete=false` 仍表示这次可见的正文不完整，不能据此推断原始记录丢失。`WHY` 可以列出缺少的依据。可以引用记录中的理由，实际效果仍需独立核实。
 
-In dev39, `completeness.scope=LOCATORS_ONLY` applies to the list of references. A complete list can include a record with `text_complete=false`. The visible text is incomplete. This alone says nothing about data loss. A `WHY` response can identify missing evidence. A recorded reason does not prove the outcome.
+In dev40, `completeness.scope=LOCATORS_ONLY` applies to the list of references. A complete list can include a record with `text_complete=false`. The visible text is incomplete. This alone says nothing about data loss. A `WHY` response can identify missing evidence. A recorded reason does not prove the outcome.
 
 按任务、回执或候选编号调用 `exact_lookup` 时，系统会核对项目范围、唯一已批准候选、原回执与敏感内容检查结果。满足条件的规范多段任务编号会显示在 `target.task_id`，无法核实的值仍会隐藏。
 
@@ -291,7 +291,7 @@ Set-Content -Path "$ROOT\state\run\gateway-stop.request" -Value "{}" -Encoding U
 2. After a clean exit (`exit code 0`), rerun the **entire startup command in step 2**, with the original state, install and resource paths, port, delegation mode and standalone-write flag.
 3. Open a fresh client session with the same token. Verify the project binding and write admission again, then recall your unique term with provenance. Compare the result with the original command, output and record source. This checks recovery after an orderly process restart. Sudden power-loss durability remains `BEST_EFFORT_NOT_PROVEN`.
 
-For the standard directory layout above, dev39 can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
+For the standard directory layout above, dev40 can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
 
 ```powershell
 $ROOT = Join-Path $HOME ".emh-workspace"
@@ -334,7 +334,13 @@ if ($LASTEXITCODE -ne 0) { throw "Inspect the destination before retrying" }
 emh setup status --state-root "$New\state" --install-root "$New\install" --resource-root "$New\resource"
 ```
 
-Compare `manifest_sha256` and `history` at each step. Allow extra space for rebuilt indexes beyond `payload_bytes`. If copying stops and the destination is absent, rerun the **same** create or restore command with `--resume`. Leave the adjacent `.emh-partial` directory intact. A different source, changed plan or damaged prefix requires investigation. Interrupted indexes can be retained separately under `.emh-partial.indexes-*`. If the destination already exists or the result is `TARGET_PUBLISHED_CHECK_REQUIRED`, inspect it with `backup verify` or `setup status` before taking further action.
+每一步都核对 `manifest_sha256` 和 `history`，并为索引重建预留空间。中断后保留相邻的 `.emh-partial` 目录。只有确认目标不存在，原始数据、计划和项目映射均未变化时，才可在原命令后加 `--resume`。如果目标已出现、结果不确定或提示 `TARGET_PUBLISHED_CHECK_REQUIRED`，先用 `backup verify` 或 `setup status` 检查目标，勿覆盖或反复重试。
+
+Compare `manifest_sha256` and `history` at each step. Allow extra space for rebuilt indexes beyond `payload_bytes`. Keep the adjacent `.emh-partial` directory. Resume with the same command plus `--resume` only if the target is absent and the original data, plan and mappings still match. If the target exists, the outcome is uncertain or you see `TARGET_PUBLISHED_CHECK_REQUIRED`, check the target with `backup verify` or `setup status` before taking further action.
+
+**Windows** · 移动临时目录受阻时，查看 `step`、`winerror` 和 `next_step`。保留中断副本时，路径过长会自动尝试短目录名。索引副本以 `i` 开头，转换副本以 `c` 开头，后接 6 个随机字符和 `.emh-partial`。若仍提示 `RETENTION_PATH_TOO_LONG`，保留现场，从已核验的备份恢复到更短的全新路径。
+
+On Windows, check `step`, `winerror` and `next_step` if a staging move fails. Interrupted indexes normally go under `.emh-partial.indexes-*`. To fit long paths, retained copies can use `i` (indexes) or `c` (conversion) followed by six random characters and `.emh-partial`. If you see `RETENTION_PATH_TOO_LONG`, keep the original files and restore the verified backup to a shorter, unused path.
 
 恢复后检查 `RECOGNIZED_COMPLETE_EMH`。恢复会重建索引，写权限和原网关地址不会随之迁移。将 `$ROOT` 设为 `$New`，按第 1 步用**最初初始化的项目、原 Owner 和原凭据**重新授权，按第 2 步启动新网关。旧路径不可用时，按第 3 步核对原文和来源，并用未改动的原始提交加 `status_only=true` 确认原回执。在新目录验证项目发现和一笔新写入。重启网关后再查一次，正常关机并重启电脑后再用日常客户端复查。确认结果前保留原目录和备份，避免两边同时写入。
 
@@ -379,7 +385,7 @@ emh backup restore --backup "$Backup" --to "$New\state" --require-manifest "$Pin
 
 The example targets 16 MiB per file. The allowed range is 4 KiB through 1 GiB. A single long record can exceed the limit. The new copy keeps the original history, rolls at record boundaries and adds a state proof and checkpoint if needed. Compare `history` (source) with `restored_history` (destination). When `proof_appended` is true, the event count increases by one and the head and revision change. Previous receipt revisions, project, room, candidate and submission counts must match. Complete the same owner rebind and recall checks as in step 5.
 
-分段后只用支持该布局的版本打开新库。保留旧库和备份，旧程序无法打开新格式。切换后新增的记录不会回到旧库。中断时保留现场，使用相同参数加 `--resume`。已开始转换的临时副本会单独保存在相邻的 `.emh-partial.conversion-*` 目录，恢复会从核验过的备份重新复制。临时副本也含未加密数据。
+分段后只用支持该布局的版本打开新库。保留旧库和备份，旧程序无法打开新格式。切换后新增的记录不会回到旧库。中断时保留现场，使用相同参数加 `--resume`。已开始转换的临时副本会单独保存在相邻的 `.emh-partial.conversion-*` 目录或上述 Windows 短名目录，恢复会从核验过的备份重新复制。临时副本也含未加密数据。
 
 Subsequent backups include the segments and layout marker. They omit the disposable replay snapshot. Ordinary restore rebuilds it from the last checkpointed proof and preserves subsequent events. To shorten a growing tail, restore a **segmented** backup to another fresh destination with `--refresh-snapshot` instead of `--segment-bytes`. Check the result and rebind again. Neither mode switches a running client or deletes history. If a segment or its marker fails verification, stop writes, retain all files and inspect the last verified backup before recovery.
 
