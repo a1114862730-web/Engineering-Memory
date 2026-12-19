@@ -1,7 +1,8 @@
 """Disposable multi-project backups. Do not use the host's discovery or credentials."""
 import argparse
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -193,6 +194,146 @@ class MultiBackup(unittest.TestCase):
         result = self.command("restore", "--map", self.locator, "--resume")
         self.assertIn("interrupted_conversion_retained", result)
         self.assertEqual(self.command("verify")["history"], result["history"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows checkpoint change notifications")
+    def test_failed_validation_releases_staged_watchers_before_same_process_resume(self):
+        from runtime import checkpoint as cp
+
+        def watched(state):
+            root = backup._roots(state).canonical_root
+            key = os.path.normcase(str(root / cp.CHECKPOINT_DIR))
+            return key in cp._cp_watcher_cache
+
+        export = self.root / "archive.emh-partial/archive/state"
+        restore = self.root / "recovered.emh-partial/state"
+        for state in (self.src, self.archive / "state", export, restore):
+            self.addCleanup(cp.release_checkpoint_watchers, backup._roots(state).canonical_root)
+        self.enterContext(patch.object(cp, "_cp_watcher_min_count", 1))
+        verify = backup._verify
+
+        def interrupt(folder):
+            verify(folder)
+            self.assertTrue(watched(export))
+            raise OSError("after staged verification")
+
+        with patch.object(backup, "_verify", interrupt), self.assertRaises(OSError):
+            self.command("create")
+        self.assertTrue(watched(self.src))
+        self.assertFalse(watched(export))
+        plan = self.command("create", "--resume")
+        remap = backup._apply_mapping
+
+        def interrupt_mapping(*args):
+            remap(*args)
+            self.assertTrue(watched(restore))
+            raise OSError("after staged remapping")
+
+        with patch.object(backup, "_apply_mapping", interrupt_mapping), self.assertRaises(OSError):
+            self.command("restore", "--map", self.locator)
+        self.assertTrue(watched(self.archive / "state"))
+        self.assertFalse(watched(restore))
+        # Reading the interrupted workspace can repopulate the cache before resume.
+        backup._snapshot(restore)
+        self.assertTrue(watched(restore))
+        result = self.command("restore", "--map", self.locator, "--resume")
+        self.assertTrue((self.root / result["interrupted_conversion_retained"]).is_dir())
+        self.assertEqual(result["history"], plan["history"])
+        self.assertTrue(watched(self.archive / "state"))
+        self.assertFalse(watched(restore))
+
+    def test_directory_rename_failures_are_diagnostic_and_never_blindly_retried(self):
+        rename = backup._rename_new
+
+        def fail(action, step, code, *, moved=False, displaced=False, resume=False):
+            args = (["create", "--state-root", self.src, "--to", self.archive]
+                    if action == "create" else
+                    ["restore", "--backup", self.archive, "--to", self.dest, "--map", self.locator])
+            if resume:
+                args.append("--resume")
+            parsed = self.parser.parse_args(["backup", *map(str, args)])
+
+            def injected(src, dst):
+                if moved:
+                    rename(src, dst)
+                if displaced:
+                    rename(src, self.root / "unexpected-location")
+                exc = OSError("private diagnostic", str(src))
+                exc.winerror = code
+                raise exc
+
+            output = StringIO()
+            with patch.object(backup, "_rename_new", side_effect=injected) as move, redirect_stdout(output):
+                self.assertEqual(backup.main(parsed), 2)
+            move.assert_called_once()
+            self.assertNotIn("private diagnostic", output.getvalue())
+            self.assertNotIn(self.root.name, output.getvalue())
+            report = json.loads(output.getvalue())
+            self.assertEqual(report["reason_code"], "BACKUP_IO_ERROR")
+            self.assertEqual(report["winerror"], code)
+            self.assertEqual(report["step"], step)
+            return report["next_step"]
+
+        self.assertIn("--resume", fail("create", "publish", 5))
+        self.assertFalse(self.archive.exists())
+        plan = self.command("create", "--resume")
+        self.assertIn("--resume", fail("restore", "publish", 32))
+        self.assertFalse(self.dest.exists())
+        self.assertIn("--resume", fail("restore", "retain_conversion", 33, resume=True))
+        self.assertFalse(self.dest.exists())
+        self.command("restore", "--map", self.locator, "--resume")
+        self.assertEqual(self.command("verify")["history"], plan["history"])
+        self.archive = self.root / "lost-reply"
+        self.assertNotIn("--resume", fail("create", "publish", 5, moved=True))
+        self.assertEqual(self.command("verify")["history"], plan["history"])
+        with self.assertRaisesRegex(backup.Blocked, "TARGET_EXISTS"):
+            self.command("create", "--resume")
+        self.archive = self.root / "missing-stage"
+        self.assertNotIn("--resume", fail("create", "publish", 32, displaced=True))
+        self.assertFalse(self.archive.exists())
+        self.assertTrue((self.root / "unexpected-location").is_dir())
+
+    @unittest.skipUnless(os.name == "nt", "Windows path length")
+    def test_resume_keeps_deep_conversion_readable_and_refuses_name_collision(self):
+        self.command("create")
+        partial = self.root / "recovered.emh-partial/state"
+        with patch.object(backup, "_apply_mapping", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.command("restore", "--map", self.locator)
+
+        # A longer name can make the evidence unreadable even if rename succeeds.
+        prefix = partial / "data"
+        length = len(str(prefix).encode("utf-16-le")) // 2
+        leaf = "📁" * 10 + "a" * (256 - length - 21)
+        original = prefix / leaf
+        original.write_bytes(b"preserve the interrupted conversion")
+        before = {p.relative_to(partial): p.read_bytes() for p in partial.rglob("*") if p.is_file()}
+        self.assertIn(original.relative_to(partial), before)
+        collision = self.root / "c123456.emh-partial"
+        collision.mkdir()
+        (collision / "prior").write_bytes(b"prior")
+        with patch.object(backup.secrets, "token_urlsafe", return_value="123456"), self.assertRaisesRegex(
+                backup.Blocked, "TARGET_EXISTS"):
+            self.command("restore", "--map", self.locator, "--resume")
+        self.assertFalse(self.dest.exists())
+        self.assertEqual((collision / "prior").read_bytes(), b"prior")
+        self.assertEqual(original.read_bytes(), before[original.relative_to(partial)])
+        result = self.command("restore", "--map", self.locator, "--resume")
+        saved = self.root / result["interrupted_conversion_retained"]
+        self.assertRegex(saved.name, r"^c[-_a-zA-Z0-9]{6}\.emh-partial$")
+        self.assertEqual({p.relative_to(saved): p.read_bytes() for p in saved.rglob("*") if p.is_file()}, before)
+        self.assertTrue(self.dest.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows path length")
+    def test_interrupted_indexes_stay_readable_under_a_short_name(self):
+        payload = self.root / "recovered.emh-partial/state"
+        model = payload / "data/readmodel"
+        model.mkdir(parents=True)
+        (payload / "run").mkdir()
+        leaf = "b" * (257 - len(str(model).encode("utf-16-le")) // 2)
+        (model / leaf).write_bytes(b"interrupted index")
+        with patch.object(backup.secrets, "token_urlsafe", return_value="abcdef"):
+            self.assertTrue(backup._restart_indexes(payload, {"data": None}, target=self.dest))
+        saved = self.root / "iabcdef.emh-partial/readmodel"
+        self.assertEqual((saved / leaf).read_bytes(), b"interrupted index")
 
     def test_legacy_unmapped_setup_id_is_not_rewritten(self):
         self.src = self.root / "legacy"

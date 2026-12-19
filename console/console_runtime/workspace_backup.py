@@ -47,6 +47,14 @@ class Blocked(Exception):
     pass
 
 
+class _StageMoveBlocked(Blocked):
+    def __init__(self, step, winerror, retained):
+        super().__init__("BACKUP_IO_ERROR")
+        self.step = step
+        self.winerror = winerror
+        self.retained = retained
+
+
 def register(commands):
     cmd = commands.add_parser("backup", help="Offline standalone backup and recovery")
     actions = cmd.add_subparsers(dest="action", required=True)
@@ -581,7 +589,31 @@ def _metadata(path, data, *, lock_stack=None, require_complete=False):
     sync_directory(path.parent)
 
 
-def _restart_indexes(payload, entries):
+def _retention_path(payload, kind):
+    stage = payload.parent
+    saved = stage.with_name(stage.name + "." + kind + "-" + secrets.token_hex(6))
+    if os.name != "nt":
+        return saved
+
+    # A rename may succeed even when some children then exceed MAX_PATH.
+    # Count UTF-16 units, including the separator and room for directory \*.
+    def units(path):
+        return len(str(path).encode("utf-16-le", "surrogatepass")) // 2
+
+    limit = 247  # allow CreateDirectory on hosts without long path support
+    for child, folder in _walk(payload):
+        limit = min(limit, (257 if folder else 259) - 1 - units(child.relative_to(payload)))
+    if units(saved) > limit:
+        # At most the length of the shortest possible x.emh-partial\state.
+        saved = stage.with_name(kind[0] + secrets.token_urlsafe(4) + ".emh-partial")
+        if units(saved) > limit:
+            raise Blocked("RETENTION_PATH_TOO_LONG")
+    if os.path.lexists(saved):
+        raise Blocked("TARGET_EXISTS")
+    return saved
+
+
+def _restart_indexes(payload, entries, *, target):
     # run is created only after the complete portable copy has been verified.
     # Never trust an interrupted SQLite build, even if a health check would
     # accept it. Keep those files separate and regenerate from the journal.
@@ -595,10 +627,9 @@ def _restart_indexes(payload, entries):
         if not os.path.lexists(path):
             continue
         if saved is None:
-            stage = payload.parent
-            saved = stage.with_name(stage.name + ".indexes-" + secrets.token_hex(6))
+            saved = _retention_path(payload, "indexes")
             _mkdir(saved)
-        path.rename(saved / path.name)
+        _move_staged_entry(path, saved / path.name, step="retain_indexes", final_target=target)
     (payload / "run").rmdir()  # only the empty staging directory
     return saved is not None
 
@@ -621,6 +652,34 @@ def _rename_new(source, target):
         raise Blocked("EXCLUSIVE_RENAME_UNAVAILABLE")
     if result:
         raise OSError(ctypes.get_errno(), "exclusive rename failed")
+
+
+def _missing(path):
+    # lexists() also returns False when the directory cannot be inspected.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _move_staged_entry(source, target, *, step="publish", final_target=None):
+    before = _inspect(source)
+    try:
+        _rename_new(source, target)
+    except OSError as exc:
+        code = getattr(exc, "winerror", None)
+        if type(code) is not int:
+            raise
+        # No blind retry. An error can arrive after the move took effect.
+        try:
+            retained = (os.path.samestat(before, _inspect(source)) and _missing(target)
+                        and (final_target is None or _missing(final_target)))
+        except (Blocked, OSError):
+            retained = False
+        raise _StageMoveBlocked(step, code, retained) from exc
 
 
 def _prove_copy(roots, history, segment_bytes):
@@ -775,13 +834,19 @@ def _publish(source, target, manifest, *, restore, resume, locks=None, mapping=N
                             or any(p.name != "original.jsonl" for p in (payload / "run").iterdir())):
                         raise Blocked("UNEXPECTED_PARTIAL_CONTENT")
                     _offline(payload, None)
-                    saved = stage.with_name(stage.name + ".conversion-" + secrets.token_hex(6))
+                    saved = _retention_path(payload, "conversion")
                     _guard(guards, saved, new=True)
-                    _rename_new(payload, saved)
+                    # A same-process inspection may have reopened the interrupted tree.
+                    release_checkpoint_watchers(_roots(payload).canonical_root)
+                    _move_staged_entry(payload, saved, step="retain_conversion", final_target=target)
                     details["interrupted_conversion_retained"] = saved.name
                 else:
-                    saved_indexes = _restart_indexes(payload, manifest["entries"])
+                    saved_indexes = _restart_indexes(payload, manifest["entries"], target=target)
         reused = _copy(source, payload, manifest["entries"])
+        # Verification can leave an NTFS change notification open even on
+        # failure. Release only this copy, while we still own the plan lock.
+        watchers = guards.enter_context(ExitStack())
+        watchers.callback(release_checkpoint_watchers, _roots(payload).canonical_root)
         if restore:
             if _snapshot(payload, portable=True) != manifest:
                 raise Blocked("WORKSPACE_CHANGED")
@@ -829,10 +894,8 @@ def _publish(source, target, manifest, *, restore, resume, locks=None, mapping=N
             if (_inventory(source, portable=True) != manifest["entries"]
                     or _hash(source.parent / "manifest.json")["sha256"] != plan["manifest_sha256"]):
                 raise Blocked("BACKUP_INTEGRITY_MISMATCH")
-        # A cached NTFS change notification inside the verified copy prevents
-        # Windows from renaming its parent. Keep the source watcher intact.
-        release_checkpoint_watchers(_roots(payload).canonical_root)
-        _rename_new(output, target)
+        watchers.close()
+        _move_staged_entry(output, target)
     try:
         sync_directory(target.parent)
         marker.unlink()
@@ -967,10 +1030,21 @@ def main(args):
                   exc.code if isinstance(exc, (setup.StateGenesisError, ProjectRegistryError)) else
                   "BACKUP_IO_ERROR" if isinstance(exc, OSError) else "INVALID_WORKSPACE_OR_BACKUP")
         result = {"status": "BLOCKED", "reason_code": reason}
+        if isinstance(exc, _StageMoveBlocked):
+            result.update(step=exc.step, winerror=exc.winerror)
+            result["next_step"] = (
+                "Keep the partial copy. Only use --resume if the target is still absent "
+                "and the original source, plan and mappings still match."
+                if exc.retained else
+                "The move outcome is uncertain. Check the target and keep the partial copy. "
+                "Do not retry or overwrite it.")
         if reason == "REQUIRED_REVISION_NOT_FOUND":
             result["revision_check"] = "NOT_INCLUDED"
         if reason == "TARGET_PUBLISHED_CHECK_REQUIRED":
             result["next_step"] = "Target already published. Verify it before any further action."
+        if reason == "RETENTION_PATH_TOO_LONG":
+            result["next_step"] = ("Keep the interrupted copy. Restore from the verified backup "
+                                   "to a shorter, unused local path without --resume.")
         if reason == "PROJECT_REMAP_INCOMPLETE":
             result["next_step"] = "Check backup verify required_mappings, then supply --map PROJECT_ID=PATH for each."
     print(json.dumps(result, ensure_ascii=True))
