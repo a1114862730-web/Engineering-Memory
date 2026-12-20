@@ -318,12 +318,21 @@ def _stat_id(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+_WINDOWS_HANDLE_TIMES = os.name == "nt"
+
+
 def _pre_snapshot_marker(db_path):
     """Capture pre-BEGIN main-file stat and full WAL SHA-256 (returns None if indeterminate)."""
     try:
         if os.path.exists(db_path + "-journal"):
             return None
-        db_id = _stat_id(os.stat(db_path))
+        if _WINDOWS_HANDLE_TIMES:
+            # Compare handle ChangeTime with the later handle-based signatures.
+            # On Windows, stat(path) can report creation time in the same field.
+            with open(db_path, "rb") as df:
+                db_id = _stat_id(os.fstat(df.fileno()))
+        else:
+            db_id = _stat_id(os.stat(db_path))
     except OSError:
         return None
     wal_path = db_path + "-wal"

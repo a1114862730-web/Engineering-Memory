@@ -1,6 +1,8 @@
 """Lazy projection reads keep replay, writer and search proofs independent."""
 from contextlib import closing
 import json
+import os
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -38,6 +40,40 @@ class FastProjectionTests(unittest.TestCase):
         reader._replay_state = proof.restore_proven_snapshot(
             proof.snapshot(state, 2), events, state._schema_gate)[0]
         return reader, fixture
+
+    def test_snapshot_marker_uses_the_same_clock_as_the_pinned_handle(self):
+        reader, _ = self.replay()
+        path = reader.db_path
+        stat = os.stat
+        actual = stat(path)
+        with open(path, "rb") as stream:
+            expected = db._stat_id(os.fstat(stream.fileno()))
+
+        def creation_time(name, *args, **kwargs):
+            if name != path:
+                return stat(name, *args, **kwargs)
+            # Windows can return creation time here and ChangeTime on the handle.
+            return SimpleNamespace(st_dev=actual.st_dev, st_ino=actual.st_ino,
+                                   st_size=actual.st_size, st_mtime_ns=actual.st_mtime_ns,
+                                   st_ctime_ns=expected[-1] - 1)
+
+        with patch.object(db, "_WINDOWS_HANDLE_TIMES", True), patch.object(os, "stat", creation_time):
+            marker = db._pre_snapshot_marker(path)
+            self.assertEqual(marker[0], expected)
+            reader.open()
+        self.assertIsNotNone(reader._ro_pin_signature)
+        self.assertTrue(reader.verify()[0])
+
+    def test_handle_change_after_marker_prevents_reusing_the_pin(self):
+        reader, _ = self.replay()
+        marker = db._pre_snapshot_marker(reader.db_path)
+        self.assertIsNotNone(marker)
+        main, wal, digest = marker
+        changed = (*main[:4], main[4] + 1)
+        with patch.object(db, "_pre_snapshot_marker", return_value=(changed, wal, digest)):
+            reader.open()
+        self.assertIsNone(reader._ro_pin_signature)
+        self.assertIsNone(reader._ro_verified_entry)
 
     def test_same_snapshot_reuses_only_untouched_h1_and_rechecks_rows(self):
         reader, fixture = self.replay()
