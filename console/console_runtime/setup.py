@@ -658,6 +658,28 @@ def _validate_descriptor_acl(descriptor, *, owner_sid=None, private=False):
             raise InstallationError("CROSS_USER_WRITABLE_PATH")
 
 
+def _windows_handle_identity(handle):
+    """Use Python's full lstat identity format without opening the path again."""
+    import msvcrt
+    import win32api
+    import win32con
+
+    process = win32api.GetCurrentProcess()
+    duplicate = win32api.DuplicateHandle(
+        process, handle, process, 0, False, win32con.DUPLICATE_SAME_ACCESS)
+    try:
+        fd = msvcrt.open_osfhandle(int(duplicate), os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        duplicate.Close()
+        raise
+    duplicate.Detach()  # The descriptor now owns only the duplicate.
+    try:
+        opened = os.fstat(fd)
+        return opened.st_dev, opened.st_ino
+    finally:
+        os.close(fd)
+
+
 def _read_verified_single_object(path, *, max_bytes, code, private_owner_sid=None):
     """Verify file identity, non-alias/non-reparse, ACL, and read bytes on ONE opened object."""
     from .installation import InstallationError
@@ -675,6 +697,8 @@ def _read_verified_single_object(path, *, max_bytes, code, private_owner_sid=Non
         try:
             (attrs, _ct, _at, _wt, vol_serial, size_hi, size_lo,
              nlinks, idx_hi, idx_lo) = win32file.GetFileInformationByHandle(handle)
+            # Preserve the historical credential record. Its 32-bit volume
+            # serial cannot be compared to Python 3.12's wider st_dev.
             vol_u32 = vol_serial & 0xFFFFFFFF
             file_size = ((size_hi & 0xFFFFFFFF) << 32) | (size_lo & 0xFFFFFFFF)
             file_index = ((idx_hi & 0xFFFFFFFF) << 32) | (idx_lo & 0xFFFFFFFF)
@@ -683,7 +707,7 @@ def _read_verified_single_object(path, *, max_bytes, code, private_owner_sid=Non
                     or nlinks != 1
                     or file_size <= 0
                     or file_size > max_bytes
-                    or (vol_u32, file_index) != (lstat_info.st_dev, lstat_info.st_ino)):
+                    or _windows_handle_identity(handle) != (lstat_info.st_dev, lstat_info.st_ino)):
                 raise InstallationError(code)
             descriptor = security.GetSecurityInfo(
                 handle, security.SE_FILE_OBJECT,

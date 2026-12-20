@@ -19,6 +19,7 @@ WRITER_MODEL（冻结架构）：
 锁文件 writer.lock 常驻（不删除），持有者元数据仅作诊断信息，不是 authority。
 分布式锁 / 多机器 writer / leader election 明确不在本包范围。
 """
+import errno
 import json
 import os
 import sys
@@ -132,7 +133,18 @@ class WriterLock:
     # ---- 内部 ----
     def _ensure_nonempty(self, fd):
         """锁定前确保文件至少 1 字节（msvcrt.locking 要求锁定范围不超出 EOF）。"""
-        if os.fstat(fd).st_size == 0 and os.write(fd, b"\n") != 1:
+        if os.fstat(fd).st_size:
+            return
+        try:
+            written = os.write(fd, b"\n")
+        except PermissionError as exc:
+            # Another Windows writer may have initialized and locked byte 0
+            # since fstat. Recheck this descriptor, then compete for the OS
+            # lock as usual. An empty file still means initialization failed.
+            if sys.platform != "win32" or exc.errno != errno.EACCES or not os.fstat(fd).st_size:
+                raise
+            return
+        if written != 1:
             raise OSError("Incomplete writer lock initialization")
 
     def _write_meta(self, meta):

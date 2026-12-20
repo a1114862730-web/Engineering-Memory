@@ -56,6 +56,36 @@ class PublicLockLifecycleTests(unittest.TestCase):
             take.assert_not_called()
         self.check_reusable()
 
+    @unittest.skipUnless(os.name == "nt", "Windows byte range lock")
+    def test_other_writer_wins_between_size_check_and_initial_write(self):
+        other = WriterLock(self.root)
+        self.addCleanup(other.release)
+        write = os.write
+
+        def other_first(fd, data):
+            with patch("runtime.writer_lock.os.write", write):
+                other.acquire("winner")
+            return write(fd, data)
+
+        with patch("runtime.writer_lock.os.write", side_effect=other_first):
+            with self.assertRaises(WriterAlreadyActiveError):
+                self.lock.acquire("second")
+        self.assertTrue(other.held)
+        self.assertEqual(other.writer_id, "winner")
+        self.assertFalse(self.lock.held)
+        other.release()
+        self.check_reusable()
+
+    def test_empty_file_access_denied_is_not_contention(self):
+        denied = PermissionError(errno.EACCES, "cannot initialize")
+        with patch("runtime.writer_lock.os.write", side_effect=denied), \
+                patch.object(self.lock, "_platform_lock") as take:
+            with self.assertRaises(PermissionError) as caught:
+                self.lock.acquire()
+            self.assertIs(caught.exception, denied)
+            take.assert_not_called()
+        self.check_reusable()
+
     def test_metadata_failure_releases_os_lock(self):
         for error in (OSError(errno.EIO, "metadata"), KeyboardInterrupt()):
             with self.subTest(error=type(error).__name__):

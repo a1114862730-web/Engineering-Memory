@@ -59,14 +59,16 @@ jobs:
           python -m pip check
           emh --help
       - name: Run public regressions
-        if: matrix.python == '3.11'
+        if: matrix.python == '3.11' || runner.os == 'Windows'
         run: python -B -m unittest discover -s tests -v
       - name: Verify the installed CLI and MCP journey
         run: python -B tests/test_public_journey.py --installed -v
-      - name: Check Windows file identity, tail recovery and segmented restores
+      - name: Check installed Windows connections, tail recovery and segmented restores
         if: runner.os == 'Windows' && matrix.python == '3.12'
         shell: pwsh
         run: |
+          python -B tests/test_public_connection.py --installed -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B tests/test_public_segmented_journey.py --installed -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B -m unittest discover -s tests -p test_public_recovery27.py -v

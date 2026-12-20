@@ -50,7 +50,7 @@ In the activated environment, install the dev41 wheel from GitHub. The URL pins 
 如果发布页暂未列出该版本，请从[已发布版本](https://github.com/a1114862730-web/Engineering-Memory/releases)选择已有安装包并使用该版本的指南。If this build is pending, use a published release and its matching guide.
 
 ```text
-python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev41/engineering_memory_hub-0.40.0.dev41-py3-none-any.whl#sha256=02cae40725160675be800011fd23a336bfc3a6cbd7ce81d0de6302f67ac28346"
+python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev41/engineering_memory_hub-0.40.0.dev41-py3-none-any.whl#sha256=4f66a9d62ae3722cff549e9ca089c1bfac0c91096c3bfe5161587e46f5c6ce07"
 python -m pip check
 python -c "from importlib.metadata import version; print(version('engineering-memory-hub'))"
 emh --help

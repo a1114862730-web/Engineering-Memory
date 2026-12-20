@@ -4,7 +4,9 @@ import json
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import test_public_journey as journey
 
@@ -98,6 +100,33 @@ class PublicConnection(unittest.TestCase):
             self.assertEqual(report["project_id"], journey.PROJECT)
             self.assertIs(report["writable"], False)
             self.assertTrue(report["denial_reason_code"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows file identity")
+    def test_windows_handle_identity_and_legacy_record(self):
+        import win32file
+        paths = [] if journey.USE_INSTALLED else [
+            str(journey.SOURCE_CLI.parent), str(journey.SOURCE_CLI.parents[1])]
+        with patch.object(sys, "path", paths + sys.path):
+            from console_runtime import setup
+            from console_runtime.installation import InstallationError
+
+        path = self.root / "locator.json"
+        path.write_bytes(b"{}")
+        handle = win32file.CreateFile(str(path), 0x80, 7, None, 3, 0x00200000, None)
+        try:
+            info = win32file.GetFileInformationByHandle(handle)
+        finally:
+            handle.Close()
+        legacy = [info[4] & 0xFFFFFFFF, ((info[8] & 0xFFFFFFFF) << 32) | (info[9] & 0xFFFFFFFF)]
+        read = setup._read_verified_single_object
+        self.assertEqual(read(path, max_bytes=32, code="INVALID"), (b"{}", legacy))
+        stat = path.lstat()
+        for volume, index in ((stat.st_dev ^ (1 << 32), stat.st_ino),
+                              (stat.st_dev, stat.st_ino ^ 1)):
+            named = SimpleNamespace(st_dev=volume, st_ino=index)
+            with patch.object(setup, "_assert_regular_non_alias", return_value=named), \
+                    self.assertRaises(InstallationError):
+                read(path, max_bytes=32, code="INVALID")
 
     def test_untrusted_locator_and_redirect(self):
         self.initialize()
