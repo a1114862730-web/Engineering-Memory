@@ -1,0 +1,156 @@
+name: Publish verified distributions
+
+# Configure both environments with a master-only branch policy and Owner review
+# before registering this workflow separately on TestPyPI and PyPI.
+# After any upload error inspect the index and publisher first. Dispatch a new
+# run for confirmed missing files only. Do not re-run the old upload job.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Destination
+        required: true
+        type: choice
+        options: [testpypi, pypi]
+      ci_run:
+        description: Successful Public wheel regression run ID for the tagged master commit
+        required: true
+        type: string
+      manifest_sha:
+        description: Independently checked SHA-256 of SHA256SUMS.txt
+        required: true
+        type: string
+      resume:
+        description: Confirmed a partial upload on the index and reviewed its publisher
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: public-index-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'a1114862730-web/Engineering-Memory' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      upload: ${{ steps.stage.outputs.upload }}
+      payload: ${{ steps.stage.outputs.payload }}
+    steps:
+      - name: Validate inputs
+        env:
+          RUN_ID: ${{ inputs.ci_run }}
+          MANIFEST: ${{ inputs.manifest_sha }}
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$MANIFEST" =~ ^[a-f0-9]{64}$ ]]
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: public-distributions
+          path: dist
+          run-id: ${{ inputs.ci_run }}
+          github-token: ${{ github.token }}
+      - name: Check commit, tag, CI, channel and existing files
+        id: stage
+        env:
+          CI_RUN: ${{ inputs.ci_run }}
+          MANIFEST_SHA: ${{ inputs.manifest_sha }}
+          CHANNEL: ${{ inputs.channel }}
+          RESUME: ${{ inputs.resume }}
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/release.py stage
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: steps.stage.outputs.upload == 'yes'
+        with:
+          name: pending-${{ github.run_id }}-${{ github.run_attempt }}
+          path: upload/
+          if-no-files-found: error
+      - name: Prove the TestPyPI wheel installs and works before production
+        if: inputs.channel == 'pypi'
+        env:
+          MANIFEST_SHA: ${{ inputs.manifest_sha }}
+        run: python .github/scripts/release.py test-install
+
+  testpypi:
+    needs: prepare
+    if: inputs.channel == 'testpypi' && needs.prepare.outputs.upload == 'yes'
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: pending-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist
+      - name: Verify the exact approved subset
+        working-directory: dist
+        env:
+          APPROVED: ${{ needs.prepare.outputs.payload }}
+        run: |
+          export LC_ALL=C
+          test "$(sha256sum -- * | sha256sum | cut -d' ' -f1)" = "$APPROVED"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  pypi:
+    needs: prepare
+    if: inputs.channel == 'pypi' && needs.prepare.outputs.upload == 'yes'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: pending-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist
+      - name: Verify the exact approved subset
+        working-directory: dist
+        env:
+          APPROVED: ${{ needs.prepare.outputs.payload }}
+        run: |
+          export LC_ALL=C
+          test "$(sha256sum -- * | sha256sum | cut -d' ' -f1)" = "$APPROVED"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  readback:
+    needs: [prepare, testpypi, pypi]
+    if: >-
+      always() && !cancelled() && needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.upload == 'no' ||
+      needs.testpypi.result != 'skipped' || needs.pypi.result != 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: public-distributions
+          path: dist
+          run-id: ${{ inputs.ci_run }}
+          github-token: ${{ github.token }}
+      - name: Compare anonymous downloads and test the index wheel
+        env:
+          MANIFEST_SHA: ${{ inputs.manifest_sha }}
+          CHANNEL: ${{ inputs.channel }}
+        run: python .github/scripts/release.py confirm

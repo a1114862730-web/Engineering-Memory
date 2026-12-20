@@ -5,8 +5,8 @@ backend-path = ["."]
 
 [project]
 name = "engineering-memory-hub"
-version = "0.40.0.dev40"
-description = "Local project memory for AI assistants with verifiable decisions and evidence over MCP."
+version = "0.40.0.dev41"
+description = "Development preview of a local engineering ledger for AI clients to share project decisions and evidence over MCP."
 authors = [{ name = "Engineering Memory Hub contributors" }]
 keywords = ["mcp", "ai-agents", "engineering-memory", "local-first", "provenance"]
 license = "Apache-2.0"
@@ -31,21 +31,51 @@ dependencies = [
 
 [project.readme]
 content-type = "text/markdown"
-text = """
-# Engineering Memory Hub
+text = '''
+# Engineering Memory Hub · 开发预览版 / Development preview
 
-EMH keeps project decisions, engineering facts and their evidence in a local workspace.
-An authorized MCP client can record a result and another session can retrieve it
-with its sources. Project permissions govern what each client can read and write.
+把工程决策和依据留在本机。换一个 AI 或会话，仍可用有权访问该项目的 MCP 客户端查回原记录和出处。
+Record a decision locally. In a fresh session, an authorized MCP client can retrieve it with its sources.
 
-After installation, run `emh --help` to see the available commands.
-Follow the [workspace setup guide](https://github.com/a1114862730-web/Engineering-Memory#quickstart)
-to connect a client and [verify recall across sessions](https://github.com/a1114862730-web/Engineering-Memory#first-recall).
-"""
+- 请先用独立虚拟环境和空白工作区试用。Use a fresh Python 3.11+ venv and a disposable workspace.
+- 备份未加密，不含项目源文件。Backups are unencrypted and exclude project files. Keep the original Owner token and your code separately.
+- 独立网关启动后及每天会检查 GitHub 更新，不自动安装。The standalone gateway checks GitHub Releases at startup and daily. It sends no workspace data or credentials. Set `EMH_UPDATE_CHECK=0` before startup to disable checks.
+
+## Install · 安装
+
+Create and activate the environment first. 先创建并激活虚拟环境。
+
+```powershell
+# Windows PowerShell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+```bash
+# macOS / Linux
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+```text
+python -m pip install "engineering-memory-hub==0.40.0.dev41"
+python -m pip check
+emh --help
+```
+
+[创建新工作区 · Set up a workspace](https://github.com/a1114862730-web/Engineering-Memory/blob/v0.40.0.dev41/README.md#quickstart)
+and [换会话查回依据 · Verify recall](https://github.com/a1114862730-web/Engineering-Memory/blob/v0.40.0.dev41/README.md#first-recall).
+升级前停止网关，保留原工作区和凭据。For upgrades, stop the gateway and reuse your existing workspace and credentials.
+
+## Windows · Python 3.12
+
+dev41 修复了 Windows 文件时间差异引起的初始化和日志恢复误报。已有工作区无须转换格式。
+This preview corrects file identity checks during setup, journal recovery and snapshot reads. Existing workspaces keep their storage format.
+'''
 
 [project.urls]
 Repository = "https://github.com/a1114862730-web/Engineering-Memory"
-Documentation = "https://github.com/a1114862730-web/Engineering-Memory#quickstart"
+Documentation = "https://github.com/a1114862730-web/Engineering-Memory/blob/v0.40.0.dev41/README.md#quickstart"
 Issues = "https://github.com/a1114862730-web/Engineering-Memory/issues"
 Changelog = "https://github.com/a1114862730-web/Engineering-Memory/releases"
 

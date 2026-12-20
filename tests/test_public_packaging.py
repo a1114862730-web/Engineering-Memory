@@ -23,6 +23,31 @@ import _emh_build_backend as backend
 
 
 class PublicPackagingTests(unittest.TestCase):
+    def test_index_description_contains_preview_limits_and_versioned_guides(self):
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        version = project["version"]
+        with tempfile.TemporaryDirectory() as directory:
+            with zipfile.ZipFile(Path(directory) / backend.build_wheel(directory)) as wheel:
+                meta = BytesParser().parsebytes(wheel.read(
+                    f"engineering_memory_hub-{version}.dist-info/METADATA"))
+        self.assertIn("Development preview", meta["Summary"])
+        description = meta.get_payload(decode=True).decode("utf-8")
+        intro, heading, instructions = description.partition("## Install")
+        self.assertTrue(heading)
+        for item in ("开发预览版", "Development preview", "venv", "unencrypted",
+                     "exclude project files", "Owner", "GitHub", "EMH_UPDATE_CHECK=0"):
+            with self.subTest(item=item):
+                self.assertIn(item, intro)
+        self.assertIn(f"engineering-memory-hub=={version}", instructions)
+        self.assertIn("emh --help", instructions)
+        guide = f'{project["urls"]["Repository"]}/blob/v{version}/README.md'
+        self.assertEqual(project["urls"]["Documentation"], guide + "#quickstart")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for anchor, target in (("quickstart", '<a name="quickstart">'),
+                               ("first-recall", "## First recall")):
+            self.assertIn(f"({guide}#{anchor})", description)
+            self.assertIn(target, readme)
+
     def test_cli_imports_available_in_public_wheel(self):
         # Check source dependencies independently of the manifest. A missing
         # entry would otherwise be absent from both sides of the comparison.

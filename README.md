@@ -4,7 +4,13 @@
 
 EMH gives AI tools a local project memory. Record a decision and its evidence once, then ask an authorized MCP client in a fresh session what the team decided and why.
 
-[下载预发布版 · Download v0.40.0.dev40](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev40) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
+> **开发预览版 · Development preview**
+>
+> 请先用独立虚拟环境和空白工作区试用。备份未加密，不包含项目源文件，请另存代码和原始 Owner 凭据。独立网关启动后及每天检查 GitHub 更新，设置 `EMH_UPDATE_CHECK=0` 可关闭。
+>
+> Try a fresh venv and workspace first. Backups are unencrypted and exclude project files. Keep your code and original Owner token separately. The standalone gateway checks GitHub at startup and daily. Set `EMH_UPDATE_CHECK=0` to disable checks.
+
+[下载预发布版 · Download v0.40.0.dev41](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev41) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
 
 ## First recall
 
@@ -18,7 +24,7 @@ To try this in English, record the command, exit code and one actual output line
 ## Requirements
 
 - Python `>= 3.11`
-- The gateway uses the Python MCP SDK 1.x API. The dev40 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
+- The gateway uses the Python MCP SDK 1.x API. The dev41 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
 - 下列完整操作示例使用 Windows PowerShell。私有 Windows x64 嵌入式运行时另有平台清单。Linux/macOS 的虚拟环境安装命令只涵盖安装步骤；macOS 上的完整客户端旅程仍待验证。
 
 ## Installation
@@ -37,22 +43,28 @@ python3 -m venv .venv
 source .venv/bin/activate
 ```
 
-在已激活的环境中运行下列命令，直接安装 dev40 预发布版。pip 会核对 Wheel 的 SHA-256。手动下载请在 [GitHub Release](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev40) 选择 `.whl`。同页的 `engineering_memory_hub-0.40.0.dev40.tar.gz` 是 Python 源码发行包，GitHub 自动生成的 Source code 压缩包是仓库快照。
+在已激活的环境中运行下列命令，直接安装 dev41 预发布版。pip 会核对 Wheel 的 SHA-256。手动下载请在 [GitHub Release](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev41) 选择 `.whl`。同页的 `engineering_memory_hub-0.40.0.dev41.tar.gz` 是 Python 源码发行包，GitHub 自动生成的 Source code 压缩包是仓库快照。
 
-In the activated environment, install the dev40 wheel from GitHub. The URL pins its SHA-256. For manual verification, see [SHA256SUMS.txt](https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev40/SHA256SUMS.txt).
+In the activated environment, install the dev41 wheel from GitHub. The URL pins its SHA-256. For manual verification, see [SHA256SUMS.txt](https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev41/SHA256SUMS.txt).
+
+如果发布页暂未列出该版本，请从[已发布版本](https://github.com/a1114862730-web/Engineering-Memory/releases)选择已有安装包并使用该版本的指南。If this build is pending, use a published release and its matching guide.
 
 ```text
-python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev40/engineering_memory_hub-0.40.0.dev40-py3-none-any.whl#sha256=505d3903022066ee576358164d2e9a59152c2f56e61ba6dd9e8aca9e399a069a"
+python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev41/engineering_memory_hub-0.40.0.dev41-py3-none-any.whl#sha256=02cae40725160675be800011fd23a336bfc3a6cbd7ce81d0de6302f67ac28346"
 python -m pip check
 python -c "from importlib.metadata import version; print(version('engineering-memory-hub'))"
 emh --help
 ```
 
-看到版本号 `0.40.0.dev40` 和帮助信息后，继续[初始化工作区](#quickstart)。已安装 Wheel 的用户可以跳过源码构建。
+看到版本号 `0.40.0.dev41` 和帮助信息后，继续[初始化工作区](#quickstart)。已安装 Wheel 的用户可以跳过源码构建。
 
-When the version prints `0.40.0.dev40` and the CLI shows its help, continue to [Quickstart](#quickstart).
+When the version prints `0.40.0.dev41` and the CLI shows its help, continue to [Quickstart](#quickstart).
 
 ### 更新提醒 · Update notifications
+
+dev41 修正了 Windows 上 Python 3.12 读取文件时间时产生的初始化、日志恢复和快照误报。账本格式不变。若之前初始化中断，请先检查原工作区状态并保留原目录。
+
+dev41 corrects Windows file time comparisons during setup, journal recovery and snapshot reads on Python 3.12. The storage format is unchanged. After an interrupted setup, retain the original directory and inspect the workspace status before proceeding.
 
 从旧版本升级时，请先正常停止独立网关，在原虚拟环境中运行上面的安装命令，再用原启动命令连接已有工作区。保留原凭据，无需重新初始化或重新提交回执。
 
@@ -67,14 +79,14 @@ The public wheel's standalone gateway checks GitHub Releases after it starts lis
 
 ### Build and test from source · 从源码构建与测试（可选）
 
-以下命令需要包含 `tests/` 的 [dev40 仓库快照](https://github.com/a1114862730-web/Engineering-Memory/tree/v0.40.0.dev40)。请在仓库根目录另建虚拟环境并激活。
+以下命令需要包含 `tests/` 的 [dev41 仓库快照](https://github.com/a1114862730-web/Engineering-Memory/tree/v0.40.0.dev41)。请在仓库根目录另建虚拟环境并激活。
 
-Run these commands from the root of a v0.40.0.dev40 checkout in a fresh virtual environment. The journey test uses a disposable workspace and a real MCP client.
+Run these commands from the root of a v0.40.0.dev41 checkout in a fresh virtual environment. The journey test uses a disposable workspace and a real MCP client.
 
 ```powershell
 python -m pip install build
 python -m build
-python -m pip install ./dist/engineering_memory_hub-0.40.0.dev40-py3-none-any.whl
+python -m pip install ./dist/engineering_memory_hub-0.40.0.dev41-py3-none-any.whl
 python -m pip check
 python -B -m unittest discover -s tests
 python -B tests/test_public_connection.py --installed
@@ -163,7 +175,7 @@ emh mcp-serve `
   --standalone-local-writes
 ```
 
-Keep this terminal open. The standalone command defaults to port `18790`; the managed lifecycle command defaults to `8790` and uses managed installation state. Connect to the address of the gateway you actually started. In dev40, `emh discover --state-root "$ROOT\state"` shows the address configured for that standalone workspace (or use `--locator-path` if you specified a custom path). The published dev0 CLI can read the same address with PowerShell: `(Get-Content -Raw "$ROOT\state\run\discovery.json" | ConvertFrom-Json).gateway`. A locator describes configuration. A successful MCP handshake confirms a live connection.
+Keep this terminal open. The standalone command defaults to port `18790`; the managed lifecycle command defaults to `8790` and uses managed installation state. Connect to the address of the gateway you actually started. In dev41, `emh discover --state-root "$ROOT\state"` shows the address configured for that standalone workspace (or use `--locator-path` if you specified a custom path). The published dev0 CLI can read the same address with PowerShell: `(Get-Content -Raw "$ROOT\state\run\discovery.json" | ConvertFrom-Json).gateway`. A locator describes configuration. A successful MCP handshake confirms a live connection.
 
 > **Security boundary**: `--standalone-local-writes` applies ONLY to an Owner-authorized standalone workspace that is physically disjoint from any managed EMH installation. It never degrades a managed installation into standalone mode, and v1 standalone mode admits only `emh_submit_engineering_receipt` (high-impact `emh_memory_work` and `emh_relation_work` writes remain behind existing review boundaries).
 
@@ -234,9 +246,9 @@ Recall and history inspection preserve recognized multi-part task IDs in receipt
 
 In dev36, identifier and history lookups use the same source checks. When `source_conditions.status=VERIFIED` and `verification_scope=SOURCE_BINDING_ONLY`, the conditions match the original receipt. The reported facts may still be `UNVERIFIED`. Missing scope or an unavailable memory reference in the conditions leaves the binding `NOT_VERIFIED`.
 
-dev40 的精简召回会标注 `completeness.scope=LOCATORS_ONLY`。即使定位符已列全，`text_complete=false` 仍表示这次可见的正文不完整，不能据此推断原始记录丢失。`WHY` 可以列出缺少的依据。可以引用记录中的理由，实际效果仍需独立核实。
+dev41 的精简召回会标注 `completeness.scope=LOCATORS_ONLY`。即使定位符已列全，`text_complete=false` 仍表示这次可见的正文不完整，不能据此推断原始记录丢失。`WHY` 可以列出缺少的依据。可以引用记录中的理由，实际效果仍需独立核实。
 
-In dev40, `completeness.scope=LOCATORS_ONLY` applies to the list of references. A complete list can include a record with `text_complete=false`. The visible text is incomplete. This alone says nothing about data loss. A `WHY` response can identify missing evidence. A recorded reason does not prove the outcome.
+In dev41, `completeness.scope=LOCATORS_ONLY` applies to the list of references. A complete list can include a record with `text_complete=false`. The visible text is incomplete. This alone says nothing about data loss. A `WHY` response can identify missing evidence. A recorded reason does not prove the outcome.
 
 按任务、回执或候选编号调用 `exact_lookup` 时，系统会核对项目范围、唯一已批准候选、原回执与敏感内容检查结果。满足条件的规范多段任务编号会显示在 `target.task_id`，无法核实的值仍会隐藏。
 
@@ -291,7 +303,7 @@ Set-Content -Path "$ROOT\state\run\gateway-stop.request" -Value "{}" -Encoding U
 2. After a clean exit (`exit code 0`), rerun the **entire startup command in step 2**, with the original state, install and resource paths, port, delegation mode and standalone-write flag.
 3. Open a fresh client session with the same token. Verify the project binding and write admission again, then recall your unique term with provenance. Compare the result with the original command, output and record source. This checks recovery after an orderly process restart. Sudden power-loss durability remains `BEST_EFFORT_NOT_PROVEN`.
 
-For the standard directory layout above, dev40 can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
+For the standard directory layout above, dev41 can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
 
 ```powershell
 $ROOT = Join-Path $HOME ".emh-workspace"
