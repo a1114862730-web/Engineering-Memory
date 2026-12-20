@@ -5,8 +5,10 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from runtime import replay_snapshot, segments
 from runtime.engine import EngineError, JournalEngine
 from runtime.journal import CorruptionError, JournalStore
 from runtime.segments import SegmentError, create_layout, journal_files
@@ -30,6 +32,67 @@ class PublicSegmentTests(unittest.TestCase):
             self.checkpoint = writer.create_checkpoint()
         shutil.copytree(self.source, self.target, ignore=shutil.ignore_patterns("events.jsonl"))
         return create_layout(self.target, self.original, 4096)
+
+    def test_rewritten_files_keep_a_consistent_identity_across_apis(self):
+        paths = self.convert()
+        snapshot = self.root / "replay-snapshot.json"
+        snapshot.write_bytes(b"first")
+        snapshot.write_bytes(b"again")
+        for path in paths:
+            path.write_bytes(path.read_bytes())
+        # On Windows a path query can still report creation time as ctime
+        # after a write, while a handle reports the metadata change time.
+        with closing(JournalEngine(self.target)) as writer:
+            writer.open()
+            append_room(writer, 14)
+        self.assertEqual(len(JournalStore(self.target).load(read_only=True)[0]), 14)
+        with snapshot.open("rb") as stream:
+            baseline = replay_snapshot._ordinary_file(snapshot), os.fstat(stream.fileno())
+            replay_snapshot._same_file(snapshot, stream, baseline)
+        good = self.original.read_bytes()
+        self.original.write_bytes(good + b'{"unfinished":')
+        JournalStore(self.source).load()
+        self.assertEqual(self.original.read_bytes(), good)
+
+    def test_path_and_handle_clocks_are_checked_independently(self):
+        path = self.root / "sample"
+        path.write_bytes(b"sample")
+
+        def metadata(**changes):
+            fields = dict(st_mode=path.stat().st_mode, st_nlink=1, st_dev=1, st_ino=2,
+                          st_size=6, st_mtime_ns=30, st_ctime_ns=10, st_birthtime_ns=10)
+            return SimpleNamespace(**{**fields, **changes})
+
+        first = metadata()
+        handle = metadata(st_ctime_ns=40)
+        with patch.object(segments, "_WINDOWS_FILE_TIMES", True), \
+                patch.object(Path, "lstat", return_value=first), \
+                patch.object(os, "fstat", return_value=handle):
+            self.assertEqual(segments._file_identity(path).st_ctime_ns, 40)
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_birthtime_ns",
+                      "st_nlink", "st_ctime_ns", "st_file_attributes"):
+            other = metadata(**{field: segments.stat.FILE_ATTRIBUTE_REPARSE_POINT
+                                if field == "st_file_attributes" else 99})
+            with self.subTest(changed=field), patch.object(segments, "_WINDOWS_FILE_TIMES", True), \
+                    patch.object(Path, "lstat", side_effect=[first, other]), \
+                    patch.object(os, "fstat", return_value=handle), self.assertRaises(SegmentError):
+                segments._file_identity(path)
+            if field != "st_ctime_ns":
+                with self.subTest(handle=field), patch.object(segments, "_WINDOWS_FILE_TIMES", True), \
+                        patch.object(Path, "lstat", return_value=first), \
+                        patch.object(os, "fstat", return_value=other), self.assertRaises(SegmentError):
+                    segments._file_identity(path)
+
+    def test_same_size_and_mtime_cannot_hide_a_changed_handle_stamp(self):
+        path = self.root / "sample"
+        path.write_bytes(b"sample")
+        with path.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            shifted = SimpleNamespace(**{k: getattr(before, k) for k in dir(before) if k.startswith("st_")})
+            shifted.st_ctime_ns += 1
+            with patch.object(os, "fstat", return_value=shifted), self.assertRaises(
+                    replay_snapshot.SnapshotRejected):
+                replay_snapshot._same_file(path, stream, (path.lstat(), before))
 
     def test_reopen_append_and_checkpoints_preserve_logical_offsets(self):
         paths = self.convert()

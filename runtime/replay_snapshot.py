@@ -18,6 +18,7 @@ from .atomic_files import replace_synced_file
 from .content_witness import block_digest
 from .engine import CheckpointMismatchError, EngineError
 from .jcs import canonical_json
+from .segments import _file_stamp, _matches_path
 from .state import CanonicalState
 from .state_commitment import (COMMITMENT_EVENT, _Document, _resident_document, _unique_object,
                                restore_proven_snapshot, snapshot, verify_prefix, verify_state)
@@ -176,11 +177,12 @@ def _publish(engine, events, cp, state):
         Path(temp).unlink(missing_ok=True)
 
 
-def _same_file(path, stream, info):
-    def identity(st):
-        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
-
-    if not identity(info) == identity(os.fstat(stream.fileno())) == identity(_ordinary_file(path)):
+def _same_file(path, stream, baseline):
+    info, opened = baseline
+    current = os.fstat(stream.fileno())
+    entry = _ordinary_file(path)
+    if (_file_stamp(opened) != _file_stamp(current) or _file_stamp(info) != _file_stamp(entry)
+            or not _matches_path(opened, info) or not _matches_path(current, entry)):
         raise SnapshotRejected("SNAPSHOT_INVALID")
 
 
@@ -372,19 +374,20 @@ def _read(path, journal_bytes, candidate=None, *, prepare_limit=None):
         if info.st_size > 4 * journal_bytes + 4096:
             raise SnapshotRejected("SNAPSHOT_INVALID")
         with path.open("rb") as stream:
-            _same_file(path, stream, info)
+            baseline = info, os.fstat(stream.fileno())
+            _same_file(path, stream, baseline)
             resident = (candidate if candidate is not None and candidate.size == info.st_size
                         else _resident_document(info.st_size))
             if resident is not None:
                 # Hash the complete current file. Never treat the stat tuple
                 # as proof. Keep the read bounded even if the file grows.
                 digest = _document_digest(stream, info.st_size)
-                _same_file(path, stream, info)
+                _same_file(path, stream, baseline)
                 if digest == resident.digest:
                     return resident
                 stream.seek(0)
             data = stream.read(info.st_size + 1)
-            _same_file(path, stream, info)
+            _same_file(path, stream, baseline)
             if len(data) != info.st_size:
                 raise SnapshotRejected("SNAPSHOT_INVALID")
             file_digest = _document_digest(io.BytesIO(data), len(data))

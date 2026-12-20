@@ -30,7 +30,7 @@ _SCAN_KEY_LIMIT = 256
 _SCAN_KEY_CHARS = 64
 
 from .atomic_files import replace_synced_file, sync_directory
-from .segments import SegmentError, SegmentedJournal, _HashedReader, _file_stamp
+from .segments import SegmentError, SegmentedJournal, _HashedReader, _file_stamp, _matches_path
 
 from .envelope import (
     EVENT_TYPES, EVENT_SCHEMA_VERSION, PRODUCERS, REQUIRED_ENVELOPE_FIELDS,
@@ -716,8 +716,8 @@ class JournalStore:
         with open(self.events_path, "r+b") as f:
             def unchanged():
                 info = os.fstat(f.fileno())
-                return (info.st_nlink == 1 and _file_stamp(info) == stamp
-                        and _file_stamp(os.lstat(self.events_path)) == stamp)
+                return (_file_stamp(info) == stamp
+                        and _matches_path(info, os.lstat(self.events_path)))
 
             if (not unchanged() or hashlib.file_digest(f, "sha256").digest() != expected
                     or not unchanged()):

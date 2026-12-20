@@ -24,6 +24,7 @@ class SegmentError(ValueError):
 
 LAYOUT_FILENAME = "journal-layout.json"
 _FORMAT = "EMH_SEGMENTED_JOURNAL_V1"
+_WINDOWS_FILE_TIMES = os.name == "nt" and hasattr(os.stat_result, "st_birthtime_ns")
 
 
 def _limit(value):
@@ -36,11 +37,17 @@ def _path(root, number):
     return root / "events.jsonl" / ("%016d.jsonl" % number)
 
 
+def _is_plain(info, *, directory=False):
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    if directory:
+        return stat.S_ISDIR(info.st_mode)
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
 def _plain(path, *, directory=False):
     info = path.lstat()
-    expected = (stat.S_ISDIR(info.st_mode) if directory else
-                stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
-    if not expected or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+    if not _is_plain(info, directory=directory):
         raise SegmentError("Linked or unexpected journal entry: %s" % path.name)
     return info
 
@@ -52,6 +59,33 @@ def _directory_stamp(directory):
 
 def _file_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _matches_path(handle, entry):
+    """Compare a handle with a plain path without mixing Windows clock domains."""
+    if not _is_plain(handle) or not _is_plain(entry):
+        return False
+    if not _WINDOWS_FILE_TIMES:
+        return _file_stamp(handle) == _file_stamp(entry)
+    # Windows Python 3.12 can report creation time for lstat().st_ctime_ns
+    # and ChangeTime for fstat().st_ctime_ns. Keep full ctime in all stored
+    # stamps. Use the explicit creation time only across the two APIs.
+    return (_file_stamp(handle)[:4] == _file_stamp(entry)[:4]
+            and handle.st_birthtime_ns == entry.st_birthtime_ns)
+
+
+def _file_identity(path):
+    """Return a stamp source comparable with the segment's original handle."""
+    before = _plain(path)
+    if not _WINDOWS_FILE_TIMES:
+        return before
+    with open(path, "rb") as stream:
+        handle = os.fstat(stream.fileno())
+        after = _plain(path)
+        if (_file_stamp(before) != _file_stamp(after)
+                or not _matches_path(handle, before) or not _matches_path(handle, after)):
+            raise SegmentError("Journal segment changed during identity check")
+        return handle
 
 
 def _encode(obj):
@@ -341,7 +375,7 @@ class SegmentedJournal:
                     count, result.size, partial = consume(reader, length, result.size)
                 if partial is not None or (path != files[-1] and reader.last != b"\n"):
                     raise SegmentError("Incomplete record in segmented journal")
-                if _file_stamp(info) != _file_stamp(_plain(path)):
+                if _file_stamp(info) != _file_stamp(_file_identity(path)):
                     raise SegmentError("Journal segment changed during verification")
                 if path != files[-1]:
                     result.sealed.update(reader.digest.digest())
@@ -367,10 +401,10 @@ class SegmentedJournal:
                     or (_directory_stamp(current.parent) != self.directory_stamp
                         and _inspect(self.root) != (self.files, self.limit, self._marker()))):
                 raise SegmentError("Journal layout changed under writer")
-            if _file_stamp(_plain(current)) != _file_stamp(self.identity):
+            if _file_stamp(_file_identity(current)) != _file_stamp(self.identity):
                 raise SegmentError("Active journal changed under writer")
             for path, stamp in self.sealed_stamps.items():
-                if _file_stamp(_plain(path)) != stamp:
+                if _file_stamp(_file_identity(path)) != stamp:
                     raise SegmentError("Sealed journal segment changed under writer")
         except OSError as exc:
             raise SegmentError("Journal layout unavailable under writer") from exc
@@ -396,7 +430,7 @@ class SegmentedJournal:
                 self.size += len(data)
         if roll:
             # The old active file may have just received an LF separator.
-            self.sealed_stamps[current] = _file_stamp(_plain(current) if data else self.identity)
+            self.sealed_stamps[current] = _file_stamp(_file_identity(current) if data else self.identity)
             current = _path(self.root, len(self.files) + 1)
             with current.open("xb") as out:
                 _write(out, line)
@@ -408,7 +442,7 @@ class SegmentedJournal:
             self.active_size = len(line)
             self.size += len(line)
         self.separator = b""
-        self.identity = _plain(current)
+        self.identity = _file_identity(current)
         self.directory_stamp = _directory_stamp(current.parent)
         # A torn append, extra file or stale marker after interruption is
         # rejected on reopen. Never trim or guess which bytes were accepted.
