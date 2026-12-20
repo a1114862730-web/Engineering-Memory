@@ -50,7 +50,7 @@ In the activated environment, install the dev41 wheel from GitHub. The URL pins 
 如果发布页暂未列出该版本，请从[已发布版本](https://github.com/a1114862730-web/Engineering-Memory/releases)选择已有安装包并使用该版本的指南。If this build is pending, use a published release and its matching guide.
 
 ```text
-python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev41/engineering_memory_hub-0.40.0.dev41-py3-none-any.whl#sha256=4f66a9d62ae3722cff549e9ca089c1bfac0c91096c3bfe5161587e46f5c6ce07"
+python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev41/engineering_memory_hub-0.40.0.dev41-py3-none-any.whl#sha256=76bb6cb760c91bec411f8ddd20cb258a5f7c1988070fde4032b818e4c645ded8"
 python -m pip check
 python -c "from importlib.metadata import version; print(version('engineering-memory-hub'))"
 emh --help
@@ -62,9 +62,9 @@ When the version prints `0.40.0.dev41` and the CLI shows its help, continue to [
 
 ### 更新提醒 · Update notifications
 
-dev41 修正了 Windows 上 Python 3.12 读取文件时间时产生的初始化、日志恢复和快照误报。账本格式不变。若之前初始化中断，请先检查原工作区状态并保留原目录。
+dev41 修正了 Windows 上 Python 3.12 的初始化、日志恢复、快照和连接检查误报，并处理了首次写锁竞争。Windows CLI 重定向的标准输出使用 UTF-8。账本格式不变。若之前初始化中断，请先检查原工作区状态并保留原目录。
 
-dev41 corrects Windows file time comparisons during setup, journal recovery and snapshot reads on Python 3.12. The storage format is unchanged. After an interrupted setup, retain the original directory and inspect the workspace status before proceeding.
+dev41 fixes Windows file checks during setup, journal recovery, snapshot reads and connection diagnostics on Python 3.12. It also handles first-writer contention and uses UTF-8 for redirected CLI output on Windows. The storage format is unchanged. After an interrupted setup, retain the original directory and inspect the workspace status before proceeding.
 
 从旧版本升级时，请先正常停止独立网关，在原虚拟环境中运行上面的安装命令，再用原启动命令连接已有工作区。保留原凭据，无需重新初始化或重新提交回执。
 

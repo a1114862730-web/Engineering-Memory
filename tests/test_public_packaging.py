@@ -6,6 +6,7 @@ from email.parser import BytesParser
 import hashlib
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -23,6 +24,22 @@ import _emh_build_backend as backend
 
 
 class PublicPackagingTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows redirected CLI output")
+    def test_windows_help_pipe_is_utf8_on_western_code_pages(self):
+        def help_bytes(encoding):
+            result = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "console/emh.py"), "--help"],
+                env=dict(os.environ, PYTHONUTF8="0", PYTHONIOENCODING=encoding,
+                         EMH_UPDATE_CHECK="0", NO_COLOR="1"),
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+            self.assertEqual(result.returncode, 0, result.stderr[-512:])
+            return result.stdout
+
+        reference = help_bytes("utf-8")
+        self.assertIn("--help", reference.decode("utf-8"))
+        self.assertFalse(reference.isascii())
+        self.assertEqual(help_bytes("cp1252"), reference)
+
     def test_index_description_contains_preview_limits_and_versioned_guides(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
         version = project["version"]

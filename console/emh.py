@@ -1598,6 +1598,11 @@ def build_parser():
 
 def main(argv=None):
     global _SELECTED_ROOT_ROUTES
+    # Windows pipes can default to a code page that cannot encode CLI help
+    # or project text. Leave consoles, host-supplied streams and stdin alone.
+    if (sys.platform == "win32" and argv is None and sys.stdout is not None
+            and sys.stdout is sys.__stdout__ and not sys.stdout.isatty()):
+        sys.stdout.reconfigure(encoding="utf-8")
     if os.environ.get("EMH_EXPLICIT_PRODUCER_ROOTS") == "1":
         from console_runtime.paths import validate_producer_environment
         try:
