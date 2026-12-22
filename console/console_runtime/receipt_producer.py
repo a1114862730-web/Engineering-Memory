@@ -351,8 +351,10 @@ def submit_receipt_input(gateway, raw_input, *, transport="MCP",
         result["candidate_created"] = False
         result["canonical_effect"] = "NONE"
         diagnostic = result.get("diagnostic") or {}
+        field_path = diagnostic.get("field_path")
         result["diagnostic"] = {
-            "field_path": diagnostic.get("field_path"),
+            **(diagnostic if field_path == "actor" else {}),
+            "field_path": "executor.actor" if field_path == "actor" else field_path,
             "rule_id": diagnostic.get("rule_id") or result["reason_code"],
         }
     return result

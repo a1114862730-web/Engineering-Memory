@@ -187,19 +187,19 @@ class PublicJourney(unittest.TestCase):
         self.assertTrue(committed["candidate_id"].startswith("CAND-"))
         return committed
 
-    async def recall(self, url, search_term, fact, receipt_id):
+    async def recall(self, url, search_term, fact, receipt_id, *, actor=ACTOR):
         # Only the search term and project identify the record on the wire.
         async with session(url, self.token) as client:
             response = await call(client, "emh_recall", query=search_term,
                                   project_id=PROJECT, intent="CURRENT_CONTEXT",
                                   include_history=True, include_provenance=True)
         self.assertEqual(response["status"], "OK")
-        self.assertEqual(response["actor"]["actor_id"], ACTOR)
+        self.assertEqual(response["actor"]["actor_id"], actor)
         result = response["result"]
         self.assertTrue(any(fact in item.get("claim", "")
                             for item in result["included"]["memories"]),
                         "Fresh session did not return the observed command, exit code and stdout")
-        self.assertTrue(any(source.get("source_ref") == f"agent-report://{ACTOR}/{receipt_id}"
+        self.assertTrue(any(source.get("source_ref") == f"agent-report://{actor}/{receipt_id}"
                             and source.get("source_revision") == receipt_id
                             for source in result["provenance"]),
                         "Fresh session did not return provenance for the committed receipt")
@@ -211,6 +211,89 @@ class PublicJourney(unittest.TestCase):
         self.assertEqual(response["result"]["canonical_effect"], expected_effect)
         for key in ("receipt_id", "candidate_id", "canonical_revision"):
             self.assertEqual(response["result"][key], committed[key], key)
+
+    def test_first_write_with_custom_actor(self):
+        actor = "FIRST_CLIENT_" + secrets.token_hex(4).upper()
+        self.cli_run("setup", "init", *self.roots, "--project-id", PROJECT,
+                     "--actor-id", actor, "--actor-role", "OWNER",
+                     "--enable-standalone-local-writes", "--credential-stdin",
+                     stdin=self.token + "\n")
+        self.check_status()
+        term = "setupcheck" + secrets.token_hex(5)
+        fact = f"{term} initialized a disposable workspace and verified setup status."
+        unknown = "UNREGISTERED_CLIENT"
+
+        async def examples(client, expected):
+            samples = {}
+            for section in ("RECEIPT_PRODUCER", "RECEIPT_FIRST", "FULL"):
+                contract = await call(client, "emh_write_contract", section=section)
+                self.assertEqual(contract["status"], "OK", section)
+                result = contract["result"]
+                if section != "RECEIPT_FIRST":
+                    producer = result["receipt_producer"]["request_shape"]["receipt"]
+                    with self.subTest(section=section, expected=expected, field="executor.actor"):
+                        self.assertEqual(producer["executor"]["actor"], expected)
+                    if section == "RECEIPT_PRODUCER":
+                        samples["producer"] = producer
+                if section != "RECEIPT_PRODUCER":
+                    full = result["receipt_first"]["request_shape"]["receipt"]
+                    with self.subTest(section=section, expected=expected, field="actor"):
+                        self.assertEqual(full["actor"], expected)
+                    if section == "RECEIPT_FIRST":
+                        samples["full"] = full
+            return samples
+
+        async def exercise(url):
+            async with session(url, None) as client:
+                await examples(client, "YOUR_ACTOR_ID")
+            async with session(url, self.token) as client:
+                context = await call(client, "emh_actor_context")
+                identity = context["result"]["actor"]
+                self.assertEqual(identity["actor_id"], actor)
+                self.assertIs(identity["registered"], True)
+                self.assertEqual(identity["onboarding_status"], "ENABLED")
+                contract = await call(client, "emh_write_contract")
+                self.assertIn(SUBMIT, contract["result"]["write_admission"]["admitted_write_tools"])
+                samples = await examples(client, actor)
+                producer = dict(samples["producer"], project_id=PROJECT, task_id="TASK-SETUP",
+                                goal_id="GOAL-FIRST-RECALL", facts=[{"fact": fact}],
+                                outcome={"result": "PASS", "resulting_state": {"initialized": True}},
+                                constraints=[], next_actions=[])
+                bad = dict(producer, executor={"actor": unknown, "actor_role": "CONSTRUCTOR"})
+                bad.pop("submission_key")
+                full = dict(samples["full"], project_id=PROJECT, actor=unknown)
+                for kind, data, field in (
+                    ("keyed", dict(bad, submission_key=term + "-invalid"), "executor.actor"),
+                    ("unkeyed", bad, "executor.actor"),
+                    ("full", full, "actor"),
+                ):
+                    result = await call(client, SUBMIT, receipt=data)
+                    self.assertEqual(result["reason_code"], "ACTOR_NOT_REGISTERED")
+                    self.assertIs(result["candidate_created"], False)
+                    self.assertEqual(result["canonical_effect"], "NONE")
+                    with self.subTest(input_kind=kind):
+                        self.assertFalse(unknown in json.dumps(result), "Invalid actor echoed")
+                        diagnostic = result.get("diagnostic") or {}
+                        self.assertEqual(diagnostic.get("field_path"), field)
+                        self.assertEqual(diagnostic.get("suggested_tool"), "emh_actor_context")
+                        self.assertIs(diagnostic.get("automatic_retry"), False)
+
+                # These were distinct, definitive refusals. Attribute this new
+                # operation to the actual initializer, never a model display name.
+                context = await call(client, "emh_actor_context")
+                executor = context["result"]["actor"]["actor_id"]
+                self.assertEqual(executor, actor)
+                receipt = dict(producer, submission_key=term,
+                               executor={"actor": executor, "actor_role": "CONSTRUCTOR"})
+                committed = await call(client, SUBMIT, receipt=receipt)
+                self.assertEqual(committed.get("canonical_effect"), "CANONICAL_COMMITTED",
+                                 committed.get("reason_code") or committed.get("status"))
+                self.assertEqual(committed["receipt_executor"], receipt["executor"])
+            await self.confirm(url, receipt, committed, "CANONICAL_COMMITTED")
+            await self.recall(url, term, fact, committed["receipt_id"], actor=actor)
+
+        with self.gateway() as url:
+            asyncio.run(exercise(url))
 
     def test_first_recall_and_restart(self):
         help_result = self.cli_run("--help")

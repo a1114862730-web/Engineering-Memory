@@ -2381,7 +2381,7 @@ def build_mcp_server(*, canonical_root_dir=None, run_dir_path=None,
             actor_id = optional_transport_actor(ctx)
             def _contract_with_admission():
                 contract_body = _stamp_transport_actor(
-                    read_gateway.write_contract(section), actor_id)
+                    read_gateway.write_contract(section, example_actor=actor_id), actor_id)
                 if (section != "RECEIPT_FIRST"
                         and isinstance(contract_body, dict)
                         and contract_body.get("status") == "OK"

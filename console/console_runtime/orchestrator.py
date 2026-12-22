@@ -334,7 +334,7 @@ class OrchestratorGateway:
     # ------------------------------------------------------------------
     # Read surface
     # ------------------------------------------------------------------
-    def write_contract(self, section="INDEX"):
+    def write_contract(self, section="INDEX", *, example_actor=None):
         if section not in WRITE_CONTRACT_SECTIONS:
             body = response(
                 status="REJECTED", project={}, scope={}, canonical_revision=None,
@@ -347,7 +347,7 @@ class OrchestratorGateway:
         else:
             body = response(
                 status="OK", project={}, scope={}, canonical_revision=None,
-                result=build_write_frontdoor_contract(section))
+                result=build_write_frontdoor_contract(section, example_actor=example_actor))
         body["tool_access_context"] = {
             "mode": "CONTEXT_FREE_PUBLIC_READ",
             "authentication_required": False,

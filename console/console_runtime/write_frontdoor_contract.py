@@ -108,13 +108,19 @@ _ACTION_PURPOSES = {
 }
 
 
-def _receipt_example():
+_EXECUTOR_GUIDANCE = (
+    "Use the enabled, registered ID of the actual executor. Check emh_actor_context "
+    "for your own ID only when you did the work. Never guess a model name or borrow an ID."
+)
+
+
+def _receipt_example(example_actor):
     return {
         "receipt_version": RECEIPT_VERSION,
         "project_id": "project:example",
         "goal_id": "GOAL-EXAMPLE",
         "task_id": None,
-        "actor": "WEB_CHATGPT",
+        "actor": example_actor,
         "actor_role": "ORCHESTRATOR",
         "receipt_type": "CONSTRUCTION",
         "baseline": {"revision": None, "starting_state": {}},
@@ -124,7 +130,7 @@ def _receipt_example():
         },
         "facts": [{"fact": "Bounded engineering work completed."}],
         "decisions": [],
-        "friction": [{"incident": "EXAMPLE_ENGINEERING_FRICTION"}],
+        "friction": [],
         "verification": [],
         "unresolved": [],
         "next_actions": [{"action": "INDEPENDENT_REVIEW"}],
@@ -134,13 +140,13 @@ def _receipt_example():
     }
 
 
-def _producer_input_example():
+def _producer_input_example(example_actor):
     return {
         "producer_input_version": PRODUCER_INPUT_VERSION,
         "project_id": "project:example",
         "goal_id": "GOAL-EXAMPLE",
         "task_id": "TASK-EXAMPLE",
-        "executor": {"actor": "CODEX", "actor_role": "CONSTRUCTOR"},
+        "executor": {"actor": example_actor, "actor_role": "CONSTRUCTOR"},
         "receipt_type": "CONSTRUCTION",
         "outcome": {
             "result": "PASS",
@@ -160,7 +166,7 @@ def _producer_input_example():
     }
 
 
-def _receipt_producer_contract():
+def _receipt_producer_contract(example_actor):
     return {
         "input_version": PRODUCER_INPUT_VERSION,
         "same_tool": "emh_submit_engineering_receipt",
@@ -176,7 +182,7 @@ def _receipt_producer_contract():
             "after_restart": "EXISTING_RECEIPT_AND_VERIFIED_COMMIT_EVIDENCE",
             "missing_result": "NOT_PROOF_OF_NO_EFFECT",
         },
-        "request_shape": {"receipt": _producer_input_example()},
+        "request_shape": {"receipt": _producer_input_example(example_actor)},
         "required_fields": sorted(PRODUCER_REQUIRED_FIELDS),
         "optional_fields": sorted(PRODUCER_OPTIONAL_FIELDS),
         "submission_key_semantics": {
@@ -823,6 +829,7 @@ def _section_index():
     return {
         **_section_metadata("INDEX"),
         "primary_receipt_route": {
+            "executor_guidance": _EXECUTOR_GUIDANCE,
             "tool": "emh_submit_engineering_receipt",
             "request_shape": {"receipt": {"producer_input_version": PRODUCER_INPUT_VERSION}},
             "producer_input_discriminator": "producer_input_version",
@@ -1039,8 +1046,9 @@ def _compact_git_contract():
     }
 
 
-def build_write_frontdoor_contract(section="INDEX"):
-    """Return a fresh JSON-compatible discovery contract with no runtime state."""
+def build_write_frontdoor_contract(section="INDEX", *, example_actor=None):
+    """Render a per-request example. Never infer or rewrite submitted provenance."""
+    example_actor = example_actor or "YOUR_ACTOR_ID"
     actions = {
         action: _candidate_action_contract(action)
         for action in (
@@ -1048,7 +1056,7 @@ def build_write_frontdoor_contract(section="INDEX"):
             "reject", "prepare", "approve", "ingest",
         )
     }
-    receipt_example = _receipt_example()
+    receipt_example = _receipt_example(example_actor)
     full = {
         "contract_version": WRITE_FRONTDOOR_CONTRACT_VERSION,
         "tool_identity": {
@@ -1132,7 +1140,7 @@ def build_write_frontdoor_contract(section="INDEX"):
             "identity_separation": {
                 "transport_actor": (
                     "authenticated MCP client identity resolved from a local credential"),
-                "executor_actor": "receipt.actor plus receipt.actor_role provenance",
+                "executor_actor": "Actual registered executor, self only for own work. Role describes work.",
                 "may_differ": True,
                 "transport_actor_rewrites_executor": False,
             },
@@ -1154,7 +1162,7 @@ def build_write_frontdoor_contract(section="INDEX"):
                 "chat_only_or_silent_omission": "FORBIDDEN",
             },
         },
-        "receipt_producer": _receipt_producer_contract(),
+        "receipt_producer": _receipt_producer_contract(example_actor),
         "observation_binding": _compact_observation_binding_contract(),
         "git_contract": _compact_git_contract(),
         "global_governance_route": {
@@ -1314,7 +1322,7 @@ def build_write_frontdoor_contract(section="INDEX"):
         receipt_first = dict(full["receipt_first"])
         receipt_first["receipt_semantics"] = _compact_receipt_semantics()
         example = dict(receipt_first["request_shape"]["receipt"])
-        example.update(project_id="project:example", goal_id=None, task_id="TASK", actor="CODEX",
+        example.update(project_id="project:example", goal_id=None, task_id="TASK",
                        outcome={"result": "PASS", "resulting_state": {}},
                        facts=[{"fact": "Example."}], friction=[],
                        next_actions=[], constraints=[])
@@ -1322,16 +1330,16 @@ def build_write_frontdoor_contract(section="INDEX"):
         receipt_first["identity_separation"] = {
             **receipt_first["identity_separation"],
             "transport_actor": "credential-authenticated Actor",
-            "executor_actor": "receipt.actor/actor_role provenance",
+            "executor_actor": "Actual registered executor. Self only for own work.",
         }
         # Keep every field and machine rule while fitting the focused budget.
         # FULL retains its detailed prose; the same observation binding is used.
         receipt_first["result_meaning"] = {
-            "REVIEW_REQUIRED": "MANUAL/high-impact review; no Canonical effect.",
-            "ACCEPTED": "EMH_MACHINE_CONTRACT commit or approved idempotent fact.",
-            "CONFLICT": "Baseline/Git/identity conflict; do not overwrite.",
-            "REJECTED": "Contract/project/sensitivity/policy/prepare refusal.",
-            "RETRYABLE_ERROR": "Transport friction; no ingestion terminal state.",
+            "REVIEW_REQUIRED": "Manual/high-impact review. No commit.",
+            "ACCEPTED": "Check canonical_effect for commit/replay.",
+            "CONFLICT": "Do not overwrite.",
+            "REJECTED": "Refused.",
+            "RETRYABLE_ERROR": "Unresolved. Check status.",
         }
         receipt_first["receipt_semantics"]["rules"].update({
             "incident": "INCIDENT_HISTORY/ENGINEERING_USAGE_FRICTION -> INCIDENT -> MEMORY/EVENT -> INCIDENT/HISTORY.",
@@ -1343,7 +1351,7 @@ def build_write_frontdoor_contract(section="INDEX"):
         # Only focused descriptive text/example values change, never identity.
         routes = {name: dict(route) for name, route in full["intent_routes"].items()}
         routes["record_engineering_result_or_friction"]["reason"] = (
-            "Receipt-first; machine-contract promotion.")
+            "Receipt first.")
         return {
             **metadata,
             "intent_routes": routes,
@@ -1353,7 +1361,8 @@ def build_write_frontdoor_contract(section="INDEX"):
     if section == "RECEIPT_PRODUCER":
         return {
             **metadata,
-            "receipt_producer": full["receipt_producer"],
+            "receipt_producer": {**full["receipt_producer"],
+                                 "executor_guidance": _EXECUTOR_GUIDANCE},
             "identity_separation": full["receipt_first"]["identity_separation"],
         }
     if section == "GIT":

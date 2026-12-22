@@ -328,6 +328,8 @@ def _proof(gateway, receipt, candidate, *, result_query=False):
 
 def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
     """Recheck access before lookup; hold native ownership through durable ACK."""
+    from .receipt_gateway import ExecutorIdentityError
+
     lock = None
     try:
         key = normalize_submission_key(source["submission_key"])
@@ -352,6 +354,8 @@ def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
         lock.acquire()
     except WriterAlreadyActiveError:
         return _failure("SUBMISSION_IN_PROGRESS", unknown=True)
+    except ExecutorIdentityError as exc:
+        return {**_failure(exc.code), "diagnostic": exc.diagnostic("executor.actor")}
     except (SubmissionIdentityError, ReceiptValidationError, InstallationError) as exc:
         return _failure(exc.code)
     except BaseException:
@@ -431,6 +435,11 @@ def submit_keyed(gateway, source, *, transport, transport_actor, compiler):
                 transport_actor=transport_actor, working_dir=selected_root)
         finally:
             _AUTHORIZED_RECEIPT.reset(token)
+        # Registration can change between preflight and final admission.
+        # Preserve the producer field path in the durable reply too.
+        if (isinstance(result, dict) and result.get("ingestion_status") == "REJECTED"
+                and (result.get("diagnostic") or {}).get("field_path") == "actor"):
+            result["diagnostic"] = {**result["diagnostic"], "field_path": "executor.actor"}
         # Serialization and durable completion happen before returning to MCP.
         try:
             encoded = _encode_outcome(result)

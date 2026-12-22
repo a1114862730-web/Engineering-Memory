@@ -337,6 +337,24 @@ def _resident_receipt_request():
     return open_request, recover, bind_and_check, absent, final_check
 
 
+class ExecutorIdentityError(ReceiptValidationError):
+    """An attribution error, distinct from a failed transport identity check."""
+
+    def diagnostic(self, field_path):
+        return {
+            "field_path": field_path,
+            "rule_id": self.code,
+            "suggested_tool": "emh_actor_context",
+            "next_action": ("CONTACT_OWNER" if self.code == "ACTOR_DISABLED"
+                            else "CHECK_EXECUTOR_IDENTITY"),
+            "guidance": ("Ask the owner to verify the actual executor. Do not substitute another ID."
+                         if self.code == "ACTOR_DISABLED" else
+                         "Use result.actor.actor_id only for your own work. For another executor, "
+                         "ask the owner for their registered ID. Do not use a model name."),
+            "automatic_retry": False,
+        }
+
+
 class ReceiptGateway:
     """Validate, bind and commit routine engineering receipts through WriteLoop."""
 
@@ -579,6 +597,10 @@ class ReceiptGateway:
                 reason_code=exc.code,
                 message=str(exc))
             body["candidate_created"] = False
+            if isinstance(exc, ExecutorIdentityError):
+                body["diagnostic"] = exc.diagnostic("actor")
+                # This field was rejected before the sensitivity checks.
+                return self._stamp_identity(body, None, transport_actor, transport, None)
             return self._stamp_identity(
                 body, receipt, transport_actor, transport, None)
 
@@ -1366,7 +1388,7 @@ class ReceiptGateway:
     def _validate_registered_actor(self, receipt):
         partner = self.actor_registry.show(receipt.get("actor"))
         if partner["onboarding_status"] != ENABLED:
-            raise ReceiptValidationError(
+            raise ExecutorIdentityError(
                 "ACTOR_DISABLED" if partner["registered"] else
                 "ACTOR_NOT_REGISTERED",
                 "receipt actor is not a registered enabled AI Partner")

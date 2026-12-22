@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "engineering-memory-hub"
-version = "0.40.0.dev41"
+version = "0.40.0.dev42"
 description = "Development preview of a local engineering ledger for AI clients to share project decisions and evidence over MCP."
 authors = [{ name = "Engineering Memory Hub contributors" }]
 keywords = ["mcp", "ai-agents", "engineering-memory", "local-first", "provenance"]
@@ -58,24 +58,29 @@ source .venv/bin/activate
 ```
 
 ```text
-python -m pip install "engineering-memory-hub==0.40.0.dev41"
+python -m pip install "engineering-memory-hub==0.40.0.dev42"
 python -m pip check
 emh --help
 ```
 
-[创建新工作区 · Set up a workspace](https://github.com/a1114862730-web/Engineering-Memory/blob/v0.40.0.dev41/README.md#quickstart)
-and [换会话查回依据 · Verify recall](https://github.com/a1114862730-web/Engineering-Memory/blob/v0.40.0.dev41/README.md#first-recall).
+[创建新工作区 · Set up a workspace](https://github.com/a1114862730-web/Engineering-Memory/blob/v0.40.0.dev42/README.md#quickstart)
+and [换会话查回依据 · Verify recall](https://github.com/a1114862730-web/Engineering-Memory/blob/v0.40.0.dev42/README.md#first-recall).
 升级前停止网关，保留原工作区和凭据。For upgrades, stop the gateway and reuse your existing workspace and credentials.
 
-## Windows · Python 3.12
+## 首次写入 · First write in dev42
 
-dev41 修复了 Windows 文件时间差异引起的初始化和日志恢复误报。已有工作区无须转换格式。
-This preview corrects file identity checks during setup, journal recovery and snapshot reads. Existing workspaces keep their storage format.
+先调用 `emh_actor_context` 和 `emh_write_contract(section="RECEIPT_PRODUCER")`。`executor.actor` 填实际执行者已注册且启用的 ID。只有当前身份执行了工作，才用 `emh_actor_context` 返回的 `result.actor.actor_id`。不要照搬示例、模型名或 `LOCAL_OWNER`。`executor.actor_role` 描述工作，不授予权限。
+
+Check `emh_actor_context` and `emh_write_contract(section="RECEIPT_PRODUCER")`. Use the actual executor’s registered, enabled ID for `executor.actor`. Use `result.actor.actor_id` from `emh_actor_context` only if that identity did the work. Never assume an example ID, a model name or `LOCAL_OWNER` applies. `executor.actor_role` describes the work and grants no permissions.
+
+遇到 `ACTOR_NOT_REGISTERED` 或 `ACTOR_DISABLED` 时请核对身份。若确实未登记或已停用，停下并联系负责人，不借用其他身份。结果不明时，用相同身份和完整原回执单独传入 `status_only=true` 查询，不重投。
+
+On `ACTOR_NOT_REGISTERED` or `ACTOR_DISABLED`, check the identity and ask the owner for help if needed. Never borrow another identity. If delivery is uncertain, keep the same identity and unchanged receipt, pass `status_only=true` separately and do not resubmit.
 '''
 
 [project.urls]
 Repository = "https://github.com/a1114862730-web/Engineering-Memory"
-Documentation = "https://github.com/a1114862730-web/Engineering-Memory/blob/v0.40.0.dev41/README.md#quickstart"
+Documentation = "https://github.com/a1114862730-web/Engineering-Memory/blob/v0.40.0.dev42/README.md#quickstart"
 Issues = "https://github.com/a1114862730-web/Engineering-Memory/issues"
 Changelog = "https://github.com/a1114862730-web/Engineering-Memory/releases"
 
