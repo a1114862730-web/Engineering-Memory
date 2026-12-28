@@ -87,16 +87,23 @@ class ReceiptProducerError(ValueError):
 
 
 def _producer_failure(error):
+    diagnostic = {"field_path": error.field_path, "rule_id": error.rule_id}
+    if error.rule_id == "BASELINE_STARTING_STATE_OBJECT":
+        # Only constant guidance may cross the boundary. Never echo the input.
+        diagnostic.update(
+            expected_type="object", optional=True, automatic_retry=False,
+            next_action="STOP_AND_REVIEW_INPUT",
+            guidance=(
+                "Stop. Do not resubmit automatically. For a new request, omit "
+                "baseline_starting_state when unused or supply a JSON object "
+                "such as {}. Do not send a string, array or null."))
     return {
         "transport_status": "OK",
         "ingestion_status": "REJECTED",
         "producer_status": "PRODUCER_REJECTED",
         "producer_stage": error.stage,
         "reason_code": error.code,
-        "diagnostic": {
-            "field_path": error.field_path,
-            "rule_id": error.rule_id,
-        },
+        "diagnostic": diagnostic,
         "candidate_id": None,
         "candidate_created": False,
         "canonical_effect": "NONE",

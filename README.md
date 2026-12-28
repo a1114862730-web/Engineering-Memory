@@ -10,7 +10,7 @@ EMH gives AI tools a local project memory. Record a decision and its evidence on
 >
 > Try a fresh venv and workspace first. Backups are unencrypted and exclude project files. Keep your code and original Owner token separately. The standalone gateway checks GitHub at startup and daily. Set `EMH_UPDATE_CHECK=0` to disable checks.
 
-[下载预发布版 · Download v0.40.0.dev42](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev42) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
+[下载预发布版 · Download v0.40.0.dev43](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev43) · [安装 · Install](#installation) · [第一次验证 · First recall](#first-recall)
 
 ## First recall
 
@@ -28,7 +28,7 @@ Ask the authorized client to run `emh --help`, check `emh_write_contract(section
 ## Requirements
 
 - Python `>= 3.11`
-- The gateway uses the Python MCP SDK 1.x API. The dev42 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
+- The gateway uses the Python MCP SDK 1.x API. The dev43 wheel installs a compatible SDK automatically. If you use the older dev0 wheel, install `mcp>=1.26,<2` in its virtual environment.
 - 下列完整操作示例使用 Windows PowerShell。私有 Windows x64 嵌入式运行时另有平台清单。Linux/macOS 的虚拟环境安装命令只涵盖安装步骤；macOS 上的完整客户端旅程仍待验证。
 
 ## Installation
@@ -52,17 +52,17 @@ source .venv/bin/activate
 **PyPI**
 
 ```text
-python -m pip install "engineering-memory-hub==0.40.0.dev42"
+python -m pip install "engineering-memory-hub==0.40.0.dev43"
 ```
 
-**GitHub** · 下方链接固定了 Wheel 的 SHA-256。手动下载请在 [GitHub Release](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev42) 选择 `.whl`。同页的 `engineering_memory_hub-0.40.0.dev42.tar.gz` 是 Python 源码发行包，GitHub 自动生成的 Source code 压缩包是仓库快照。
+**GitHub** · 下方链接固定了 Wheel 的 SHA-256。手动下载请在 [GitHub Release](https://github.com/a1114862730-web/Engineering-Memory/releases/tag/v0.40.0.dev43) 选择 `.whl`。同页的 `engineering_memory_hub-0.40.0.dev43.tar.gz` 是 Python 源码发行包，GitHub 自动生成的 Source code 压缩包是仓库快照。
 
-The GitHub URL pins the wheel SHA-256. For manual verification, see [SHA256SUMS.txt](https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev42/SHA256SUMS.txt).
+The GitHub URL pins the wheel SHA-256. For manual verification, see [SHA256SUMS.txt](https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev43/SHA256SUMS.txt).
 
 如果发布页暂未列出该版本，请从[已发布版本](https://github.com/a1114862730-web/Engineering-Memory/releases)选择已有安装包并使用该版本的指南。If this build is pending, use a published release and its matching guide.
 
 ```text
-python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev42/engineering_memory_hub-0.40.0.dev42-py3-none-any.whl#sha256=6b554bb42f64314eb2a947fe03c17e889150767f410c7a78877b3bc29b50b85a"
+python -m pip install --upgrade "https://github.com/a1114862730-web/Engineering-Memory/releases/download/v0.40.0.dev43/engineering_memory_hub-0.40.0.dev43-py3-none-any.whl#sha256=872b96a96362e9692fc70bbe63d6a4a38d1461e054e8c78d00da3774620fc889"
 ```
 
 安装后核对版本和依赖。Verify either installation.
@@ -73,15 +73,19 @@ python -c "from importlib.metadata import version; print(version('engineering-me
 emh --help
 ```
 
-看到版本号 `0.40.0.dev42` 和帮助信息后，继续[初始化工作区](#quickstart)。已安装 Wheel 的用户可以跳过源码构建。
+看到版本号 `0.40.0.dev43` 和帮助信息后，继续[初始化工作区](#quickstart)。已安装 Wheel 的用户可以跳过源码构建。
 
-When the version prints `0.40.0.dev42` and the CLI shows its help, continue to [Quickstart](#quickstart).
+When the version prints `0.40.0.dev43` and the CLI shows its help, continue to [Quickstart](#quickstart).
 
 ### 更新提醒 · Update notifications
 
-dev42 在首写示例中提示如何核对执行者身份。遇到 `ACTOR_NOT_REGISTERED` 或 `ACTOR_DISABLED` 时，先用 `emh_actor_context` 复核身份和项目绑定。若执行者未登记或已停用，停下并联系项目负责人，不要借用其他身份或自动重试。
+dev43 修正了部分长任务编号在精确查询中被误遮的问题。只有唯一获批且与原回执、项目和房间一致的候选，才可能显示通过检查的任务号。未识别的长串、敏感内容和越界引用仍受保护。
 
-dev42 helps you check the executor ID before writing. On `ACTOR_NOT_REGISTERED` or `ACTOR_DISABLED`, check `emh_actor_context` for identity and project bindings. If the executor is unregistered or disabled, stop and ask the project owner. Never borrow an identity or retry automatically.
+dev43 can display a bound task ID containing long engineering terms such as `REGISTRATION` after checking the approved candidate, original receipt and scope. Unknown long segments and sensitive values remain masked.
+
+遇到 `ACTOR_NOT_REGISTERED` 或 `ACTOR_DISABLED` 时，先用 `emh_actor_context` 复核身份和项目绑定。若执行者未登记或已停用，停下并联系项目负责人，不要借用其他身份或自动重试。
+
+On `ACTOR_NOT_REGISTERED` or `ACTOR_DISABLED`, check `emh_actor_context` for identity and project bindings. If the executor is unregistered or disabled, stop and ask the project owner. Never borrow an identity or retry automatically.
 
 从旧版本升级时，请先正常停止独立网关，在原虚拟环境中任选上面一种安装方式，再用原启动命令连接已有工作区。保留原凭据，无需重新初始化或重新提交回执。
 
@@ -96,14 +100,14 @@ The public wheel's standalone gateway checks GitHub Releases after it starts lis
 
 ### Build and test from source · 从源码构建与测试（可选）
 
-以下命令需要包含 `tests/` 的 [dev42 仓库快照](https://github.com/a1114862730-web/Engineering-Memory/tree/v0.40.0.dev42)。请在仓库根目录另建虚拟环境并激活。
+以下命令需要包含 `tests/` 的 [dev43 仓库快照](https://github.com/a1114862730-web/Engineering-Memory/tree/v0.40.0.dev43)。请在仓库根目录另建虚拟环境并激活。
 
-Run these commands from the root of a v0.40.0.dev42 checkout in a fresh virtual environment. The journey test uses a disposable workspace and a real MCP client.
+Run these commands from the root of a v0.40.0.dev43 checkout in a fresh virtual environment. The journey test uses a disposable workspace and a real MCP client.
 
 ```powershell
 python -m pip install build
 python -m build
-python -m pip install ./dist/engineering_memory_hub-0.40.0.dev42-py3-none-any.whl
+python -m pip install ./dist/engineering_memory_hub-0.40.0.dev43-py3-none-any.whl
 python -m pip check
 python -B -m unittest discover -s tests
 python -B tests/test_public_connection.py --installed
@@ -192,7 +196,7 @@ emh mcp-serve `
   --standalone-local-writes
 ```
 
-Keep this terminal open. The standalone command defaults to port `18790`; the managed lifecycle command defaults to `8790` and uses managed installation state. Connect to the address of the gateway you actually started. In dev42, `emh discover --state-root "$ROOT\state"` shows the address configured for that standalone workspace (or use `--locator-path` if you specified a custom path). The published dev0 CLI can read the same address with PowerShell: `(Get-Content -Raw "$ROOT\state\run\discovery.json" | ConvertFrom-Json).gateway`. A locator describes configuration. A successful MCP handshake confirms a live connection.
+Keep this terminal open. The standalone command defaults to port `18790`; the managed lifecycle command defaults to `8790` and uses managed installation state. Connect to the address of the gateway you actually started. In dev43, `emh discover --state-root "$ROOT\state"` shows the address configured for that standalone workspace (or use `--locator-path` if you specified a custom path). The published dev0 CLI can read the same address with PowerShell: `(Get-Content -Raw "$ROOT\state\run\discovery.json" | ConvertFrom-Json).gateway`. A locator describes configuration. A successful MCP handshake confirms a live connection.
 
 > **Security boundary**: `--standalone-local-writes` applies ONLY to an Owner-authorized standalone workspace that is physically disjoint from any managed EMH installation. It never degrades a managed installation into standalone mode, and v1 standalone mode admits only `emh_submit_engineering_receipt` (high-impact `emh_memory_work` and `emh_relation_work` writes remain behind existing review boundaries).
 
@@ -236,6 +240,17 @@ For example, in the VS Code **user** MCP configuration, enter the saved token at
 3. **Record a lesson** — Use `result.receipt_producer.request_shape.receipt` as a template. Follow the [executor check](#first-recall), fill in the actual project and observations, and save the full input before calling `emh_submit_engineering_receipt`.
 4. **Recall across sessions**: call `emh_recall(project_id="project:demo", query="...", intent="CURRENT_CONTEXT", include_history=True, include_provenance=True)` to retrieve prior lessons, subsequent corrections, and verifiable evidence.
 
+通过身份和写入准入检查后，首次组装回执时查看 `RECEIPT_PRODUCER` 专节的 `result.receipt_producer.first_write` 和 `request_shape.receipt`。保留必填数组，未用的填 `[]`。每次新操作生成并保存唯一的 `submission_key` 和完整输入。没有起始状态时省略 `baseline_starting_state`，提供时须为 JSON 对象。若被拒绝，先停下查看 `diagnostic`，不自动重投。
+
+After checking the actor, project binding and write admission, use `first_write` and `request_shape.receipt` in the producer section. Keep unused required arrays as `[]`. Save the exact input and a unique `submission_key` before attempting the write. Omit `baseline_starting_state` unless you have a JSON object to supply. On rejection, stop and inspect `diagnostic`. Do not retry automatically.
+
+| 操作 / Operation | 读取位置 / Where to read |
+|---|---|
+| 首次提交 / Submit | `structuredContent` 顶层的 `ingestion_status`、`reason_code` 和 `canonical_effect`。Read the top level even if `result` is absent. |
+| 原请求查态 / Status only | 先查 `query_status`。`RESOLVED` 后再核对 `result` 内的原结果，包括可能的拒绝。Check the original outcome inside `result`. A resolved query can report a refusal. |
+
+两种响应的字段示例见 `emh_write_contract(section="RECEIPT_PRODUCER")` 返回的 `result.receipt_producer.response_examples`。A client parsing error leaves the outcome uncertain. Do not issue another write.
+
 如果提交超时或效果不明，用相同身份调用 `emh_submit_engineering_receipt`，保留原 `receipt` 全部字段（包括项目、执行者和 `submission_key`），单独传入 `status_only=true`。只查状态，不重投。
 
 After a timeout or an uncertain result, call `emh_submit_engineering_receipt` under the same identity with the entire original `receipt` unchanged, including the project, executor and `submission_key`. Set the separate argument `status_only=true`. Do not resubmit.
@@ -267,9 +282,13 @@ Recall and history inspection preserve recognized multi-part task IDs in receipt
 
 In dev36, identifier and history lookups use the same source checks. When `source_conditions.status=VERIFIED` and `verification_scope=SOURCE_BINDING_ONLY`, the conditions match the original receipt. The reported facts may still be `UNVERIFIED`. Missing scope or an unavailable memory reference in the conditions leaves the binding `NOT_VERIFIED`.
 
-dev42 的精简召回会标注 `completeness.scope=LOCATORS_ONLY`。即使定位符已列全，`text_complete=false` 仍表示这次可见的正文不完整，不能据此推断原始记录丢失。`WHY` 可以列出缺少的依据。可以引用记录中的理由，实际效果仍需独立核实。
+候选获批说明这笔回执已按相应流程接纳。`SOURCE_BINDING_ONLY` 只核实适用条件和来源的关联。`NOT_VERIFIED` 可能表示没有识别到适用条件，也可能是其他核验未通过。`UNVERIFIED` 的事实仍需独立核验。详见 `emh_write_contract(section="EPISTEMIC")`。
 
-In dev42, `completeness.scope=LOCATORS_ONLY` applies to the list of references. A complete list can include a record with `text_complete=false`. The visible text is incomplete. This alone says nothing about data loss. A `WHY` response can identify missing evidence. A recorded reason does not prove the outcome.
+Approval, source binding and factual verification answer different questions. Cite an `UNVERIFIED` observation as a report. Check the evidence before treating it as established.
+
+dev43 的精简召回会标注 `completeness.scope=LOCATORS_ONLY`。即使定位符已列全，`text_complete=false` 仍表示这次可见的正文不完整，不能据此推断原始记录丢失。`WHY` 可以列出缺少的依据。可以引用记录中的理由，实际效果仍需独立核实。
+
+In dev43, `completeness.scope=LOCATORS_ONLY` applies to the list of references. A complete list can include a record with `text_complete=false`. The visible text is incomplete. This alone says nothing about data loss. A `WHY` response can identify missing evidence. A recorded reason does not prove the outcome.
 
 按任务、回执或候选编号调用 `exact_lookup` 时，系统会核对项目范围、唯一已批准候选、原回执与敏感内容检查结果。满足条件的规范多段任务编号会显示在 `target.task_id`，无法核实的值仍会隐藏。
 
@@ -324,7 +343,7 @@ Set-Content -Path "$ROOT\state\run\gateway-stop.request" -Value "{}" -Encoding U
 2. After a clean exit (`exit code 0`), rerun the **entire startup command in step 2**, with the original state, install and resource paths, port, delegation mode and standalone-write flag.
 3. Open a fresh client session with the same token. Verify the project binding and write admission again, then recall your unique term with provenance. Compare the result with the original command, output and record source. This checks recovery after an orderly process restart. Sudden power-loss durability remains `BEST_EFFORT_NOT_PROVEN`.
 
-For the standard directory layout above, dev42 can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
+For the standard directory layout above, dev43 can reuse the three roots on the next start. Keep the same port and delegation mode. Use the original explicit command for custom layouts.
 
 ```powershell
 $ROOT = Join-Path $HOME ".emh-workspace"

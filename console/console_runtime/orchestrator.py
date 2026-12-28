@@ -125,14 +125,25 @@ def incident_fragment_fts(record):
         return fts
 
 
+# Only literal public engineering terms can exceed the opaque segment limit.
+# Never learn exemptions from receipt text or from the caller's search input.
+_LONG_TASK_TERMS = frozenset({
+    "APPLICABILITY", "CONFIGURATION", "CONSTRUCTION", "DISTRIBUTION",
+    "IMPLEMENTATION", "INITIALIZATION", "RECONCILIATION", "REGISTRATION",
+    "VERIFICATION",
+})
+
+
 def _safe_bound_task_id(task):
-    """Check a task field only after the normal result scrub has hidden it."""
-    # TASK- ends in SK-. Never exempt a free-form value or an opaque segment
-    # long enough to trigger the original 12-character credential screen.
+    """Screen a structured task field. The caller must still verify its binding."""
+    # The SK- in TASK- triggers the generic credential screen. Ignore that
+    # prefix only, keeping the entire suffix subject to the original checks.
     if (not isinstance(task, str) or len(task) > 256 or EMBEDDED_MEMORY_REF.search(task)
-            or not re.fullmatch(r"TASK-[A-Z0-9]{1,11}(?:[-_][A-Z0-9]{1,11}){2,}", task)):
+            or not re.fullmatch(r"TASK-[A-Z0-9]+(?:[-_][A-Z0-9]+){2,}", task)):
         return False
     suffix = task.removeprefix("TASK-")
+    if any(len(part) >= 12 and part not in _LONG_TASK_TERMS for part in re.split("[-_]", suffix)):
+        return False
     if (sanitize_remote(suffix) != suffix or re.search(
             r"(?:^|[-_])(?:SK|PK|GH[POU]|GLPAT|XOX[BAPRS]|GITHUB[-_]PAT|BEARER|"
             r"API[-_]?KEY|ACCESS[-_]?KEY|SECRET|PASSWORD|PASSWD|TOKEN|CONFIDENTIAL|RESTRICTED)"

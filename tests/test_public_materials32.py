@@ -67,11 +67,24 @@ class MaterialTests(unittest.TestCase):
 
     def test_no_declared_scope_keeps_approval_separate_from_verification(self):
         async def check(cli, rid):
+            contract = await rb.journey.call(cli, "emh_write_contract", section="EPISTEMIC")
+            guidance = contract["result"]["epistemic_contract"]["evidence_qualification"]
+            self.assertIn("has_declared_applicability=false implies NOT_VERIFIED", guidance["source_conditions"])
+            self.assertIn("Other checks can also cause NOT_VERIFIED", guidance["source_conditions"])
+            self.assertIn("SOURCE_BINDING_ONLY confirms provenance linkage only", guidance["source_conditions"])
+            self.assertIn("Approval and source binding do not verify facts", guidance["verification_summary"])
+            self.assertIn("Treat UNVERIFIED claims as reported", guidance["verification_summary"])
+
             mid = (await rb.inspect(cli, rid))["result"]["memory_id"]
             direct = await rb.journey.call(cli, "emh_inspect", kind="epistemic", identifier=mid)
+            assessment = direct["result"]["assessment"]
+            self.assertIs(assessment["applicability"]["has_declared_applicability"], False)
+            self.assertNotIn("source_conditions", assessment["evidence_qualification"])
+            self.assertEqual(assessment["evidence_qualification"]["verification_summary"], "UNVERIFIED")
             history = await rb.journey.call(cli, "emh_inspect", kind="epistemic", history_query="disposable")
             note, = history["result"]["decision_history"]["notes"]
             self.assertEqual(note["approval"]["status"], "APPROVED")
+            self.assertEqual(note["approval"]["scope"], "CANDIDATE_STORE_BINDING_ONLY")
             self.assertEqual(note["source_conditions"], {"status": "NOT_VERIFIED"})
             self.assertEqual(note["source_conditions"], direct["result"]["assessment"]["source_conditions"])
             self.assertEqual(note["verification"], "UNVERIFIED")
@@ -89,6 +102,8 @@ class MaterialTests(unittest.TestCase):
             history = await rb.journey.call(cli, "emh_inspect", kind="epistemic", history_query="greenhouse")
             note, = history["result"]["decision_history"]["notes"]
             self.assertEqual(note["approval"]["status"], "APPROVED")
+            self.assertIs(direct["result"]["assessment"]["applicability"]["has_declared_applicability"], True)
+            self.assertEqual(note["verification"], "UNVERIFIED")
             for view in (direct["result"]["assessment"], note):
                 self.assertEqual(view["source_conditions"], {"status": "NOT_VERIFIED"})
                 self.assertNotIn(ref, json.dumps(view))

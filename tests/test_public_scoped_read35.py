@@ -53,9 +53,15 @@ class ScopedReads(unittest.TestCase):
         asyncio.run(run())
 
     def test_bound_exact_task_id_in_structured_and_text_views(self):
+        self.check_task_views("TASK-ORCHARD-GATE-REVIEW-S05-12")
+
+    def test_long_bound_task_across_readers(self):
+        self.check_task_views("TASK-ORCHARD-REGISTRATION-PLAN-07")
+
+    def check_task_views(self, task):
         async def run():
-            task = "TASK-ORCHARD-GATE-REVIEW-S05-12"
-            self.receipt["task_id"] = task
+            marker = "orchardtrial43"
+            self.receipt.update(task_id=task, facts=[{"fact": marker + " checked the display"}])
             async with fixture.client_for(self.app(), self.token) as client:
                 write = await journey.call(client, journey.SUBMIT, receipt=self.receipt)
                 self.assertEqual(write["canonical_effect"], "CANONICAL_COMMITTED")
@@ -78,6 +84,25 @@ class ScopedReads(unittest.TestCase):
                                              identifier=task + "-OTHER", project_id=journey.PROJECT)
                 self.assertEqual(missing["result"]["match_status"], "NOT_FOUND")
                 self.assertNotIn(task, json.dumps(missing))
+                details = await journey.call(client, "emh_inspect", kind="candidates",
+                                             identifier=write["candidate_id"], project_id=journey.PROJECT)
+                reply = await client.call_tool("emh_recall", dict(
+                    project_id=journey.PROJECT, query=marker, intent="HISTORY",
+                    include_history=True, include_provenance=True))
+                self.assertFalse(reply.isError)
+                compact = json.loads(reply.content[0].text)
+                self.assertEqual(compact["completeness"]["scope"], "LOCATORS_ONLY")
+                self.assertNotIn(marker, reply.content[0].text)
+                row, = reply.structuredContent["result"]["included"]["memories"]
+                history = await journey.call(client, "emh_inspect", kind="epistemic",
+                                             project_id=journey.PROJECT, history_query=marker)
+                note, = history["result"]["decision_history"]["notes"]
+                self.assertIs(note["text_complete"], True)
+                self.assertIn(task, row["claim"])
+                self.assertIn(marker, row["claim"])
+                self.assertEqual(details["result"]["claim"], row["claim"])
+                self.assertEqual(note["claim"], row["claim"])
+                self.assertEqual(note["source_conditions"], {"status": "NOT_VERIFIED"})
         asyncio.run(run())
 
     def test_body_task_reference(self):
@@ -161,7 +186,9 @@ class ReceiptScan(unittest.TestCase):
         task = "TASK-ORCHARD-GATE-REVIEW-S05-12"
         self.assertTrue(_safe_bound_task_id(task))
         self.assertEqual(sanitize_remote(task, "task_id"), "[REDACTED]")
-        for value in ("TASK-AKIA" + "X" * 16 + "-AB-03", "TASK-MEM-" + "1" * 26 + "-08",
+        self.assertTrue(_safe_bound_task_id("TASK-CLIENT_CONFIGURATION-07"))
+        for value in ("TASK-DEMO-ABQTZXKLMNOP-07", "TASK-LOG-REGISTRATION-TOKEN-08",
+                      "TASK-AKIA" + "X" * 16 + "-AB-03", "TASK-MEM-" + "1" * 26 + "-08",
                       "TASK-FIELD-SK-ABCDEF-123456", "TASK-FIELD-GLPAT-SAMPLE-07",
                       "TASK-MIXED-aBcD-123", "TASK-LOG-" + "X" * 12 + "-07",
                       "TASK-FIELD-TOKEN-123", "TASK-FIELD-RESTRICTED-01"):

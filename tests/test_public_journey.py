@@ -187,6 +187,74 @@ class PublicJourney(unittest.TestCase):
         self.assertTrue(committed["candidate_id"].startswith("CAND-"))
         return committed
 
+    async def check_response_examples(self, url, receipt, committed):
+        # Backup and migration journeys share write(). Keep this exercise
+        # separate so those tests send only their own planned requests.
+        async with session(url, self.token) as client:
+            contract = await call(client, "emh_write_contract")
+            section = contract["result"]["primary_receipt_route"]["response_examples_section"]
+            self.assertEqual(section, "RECEIPT_PRODUCER")
+            details = await call(client, "emh_write_contract", section=section)
+            producer = details["result"]["receipt_producer"]
+            self.assertIs(producer["response_handling"]["resubmit_while_unknown"], False)
+            examples = producer["response_examples"]
+            template = producer["request_shape"]["receipt"]
+            self.assertEqual(set(template), set(producer["required_fields"]) | {"submission_key"})
+            shape = producer["first_write"]
+            self.assertEqual(shape["baseline_starting_state"], {"type": "object", "required": False})
+            self.assertEqual(set(shape["arrays"]), {k for k, v in template.items() if isinstance(v, list)})
+            self.assertTrue(all(template[k] == [] for k in shape["arrays"] if k != "facts"))
+            self.assertIn("outcome.result", shape["strings"])
+            wrong = dict(receipt, submission_key=receipt["submission_key"] + "-baseline",
+                         baseline_starting_state="SYNTHETIC_WRONG_TYPE")
+            for check in (False, True):
+                response = await client.call_tool(SUBMIT, {"receipt": wrong, "status_only": check})
+                self.assertFalse(response.isError)
+                wire = response.structuredContent
+                if check:
+                    self.assertEqual(wire["query_status"], "RESOLVED")
+                error = wire["result"] if check else wire
+                self.assertEqual(error["reason_code"], "INVALID_PRODUCER_INPUT")
+                self.assertIs(error["candidate_created"], False)
+                self.assertEqual(error["canonical_effect"], "NONE")
+                self.assertNotIn("SYNTHETIC_WRONG_TYPE", json.dumps(wire))
+                detail = error["diagnostic"]
+                self.assertEqual(detail["field_path"], "baseline_starting_state")
+                self.assertEqual(detail["rule_id"], "BASELINE_STARTING_STATE_OBJECT")
+                self.assertEqual(detail["expected_type"], "object")
+                self.assertIs(detail["optional"], True)
+                self.assertIs(detail["automatic_retry"], False)
+                self.assertIn("omit", detail["guidance"].lower())
+                visible = json.loads(response.content[0].text)
+                self.assertEqual((visible["result"] if check else visible)["diagnostic"], detail)
+                self.assertNotIn("SYNTHETIC_WRONG_TYPE", response.content[0].text)
+
+            def check_excerpt(actual, excerpt):
+                for field, value in excerpt.items():
+                    if isinstance(value, dict):
+                        check_excerpt(actual[field], value)
+                    else:
+                        self.assertEqual(actual[field], value, field)
+
+            # Distinct synthetic inputs. A resolved query can also return a refusal.
+            unseen = dict(receipt, submission_key=receipt["submission_key"] + "-unseen")
+            pending = await call(client, SUBMIT, receipt=unseen, status_only=True)
+            check_excerpt(pending, examples["status_only_pending"])
+            self.assertEqual(pending["query_status"], "PENDING")
+            invalid = dict(receipt, submission_key=receipt["submission_key"] + "-invalid", undeclared=True)
+            rejected = await call(client, SUBMIT, receipt=invalid)
+            self.assertNotIn("result", rejected)
+            check_excerpt(rejected, examples["submit_rejected"])
+            refusal = await call(client, SUBMIT, receipt=invalid, status_only=True)
+            check_excerpt(refusal, examples["status_only_resolved_rejection"])
+            self.assertEqual(refusal["query_status"], "RESOLVED")
+            self.assertEqual(refusal["result"]["canonical_effect"], "NONE")
+            self.assertNotIn("result", committed)
+            check_excerpt(committed, examples["submit_accepted"])
+            resolved = await call(client, SUBMIT, receipt=receipt, status_only=True)
+            check_excerpt(resolved, examples["status_only_resolved"])
+            self.assertEqual(resolved["result"]["receipt_id"], committed["receipt_id"])
+
     async def recall(self, url, search_term, fact, receipt_id, *, actor=ACTOR):
         # Only the search term and project identify the record on the wire.
         async with session(url, self.token) as client:
@@ -213,7 +281,9 @@ class PublicJourney(unittest.TestCase):
             self.assertEqual(response["result"][key], committed[key], key)
 
     def test_first_write_with_custom_actor(self):
-        actor = "FIRST_CLIENT_" + secrets.token_hex(4).upper()
+        # Exercise both complete argument examples at the maximum actor length.
+        actor = "FIRST_CLIENT_" + "TEST_" * 8 + "ID_" + secrets.token_hex(4).upper()
+        self.assertEqual(len(actor), 64)
         self.cli_run("setup", "init", *self.roots, "--project-id", PROJECT,
                      "--actor-id", actor, "--actor-role", "OWNER",
                      "--enable-standalone-local-writes", "--credential-stdin",
@@ -234,7 +304,19 @@ class PublicJourney(unittest.TestCase):
                     with self.subTest(section=section, expected=expected, field="executor.actor"):
                         self.assertEqual(producer["executor"]["actor"], expected)
                     if section == "RECEIPT_PRODUCER":
+                        part = result["receipt_producer"]
+                        submit = part["request_shape"]
+                        check = part["result_confirmation"]["request"]
+                        self.assertEqual(set(submit), {"receipt"})
+                        self.assertEqual(check, {**submit, "status_only": True})
+                        self.assertIs(check["status_only"], True)
+                        guide = part["first_write"]["instructions"]
+                        self.assertIn("result_confirmation.request", guide)
+                        self.assertNotIn("request_shape.receipt", guide)
                         samples["producer"] = producer
+                        samples["submit"] = submit
+                        samples["check"] = check
+                        samples["version"] = part["result_confirmation"]["version"]
                 if section != "RECEIPT_PRODUCER":
                     full = result["receipt_first"]["request_shape"]["receipt"]
                     with self.subTest(section=section, expected=expected, field="actor"):
@@ -255,6 +337,12 @@ class PublicJourney(unittest.TestCase):
                 contract = await call(client, "emh_write_contract")
                 self.assertIn(SUBMIT, contract["result"]["write_admission"]["admitted_write_tools"])
                 samples = await examples(client, actor)
+                # These two common misreadings must fail at the tool boundary.
+                for malformed in (samples["producer"],
+                                  {"version": samples["version"], "request": samples["check"]}):
+                    rejected = await client.call_tool(SUBMIT, malformed)
+                    self.assertTrue(rejected.isError)
+                    self.assertFalse(rejected.structuredContent)
                 producer = dict(samples["producer"], project_id=PROJECT, task_id="TASK-SETUP",
                                 goal_id="GOAL-FIRST-RECALL", facts=[{"fact": fact}],
                                 outcome={"result": "PASS", "resulting_state": {"initialized": True}},
@@ -285,10 +373,13 @@ class PublicJourney(unittest.TestCase):
                 self.assertEqual(executor, actor)
                 receipt = dict(producer, submission_key=term,
                                executor={"actor": executor, "actor_role": "CONSTRUCTOR"})
-                committed = await call(client, SUBMIT, receipt=receipt)
+                committed = await call(client, SUBMIT, **dict(samples["submit"], receipt=receipt))
                 self.assertEqual(committed.get("canonical_effect"), "CANONICAL_COMMITTED",
                                  committed.get("reason_code") or committed.get("status"))
                 self.assertEqual(committed["receipt_executor"], receipt["executor"])
+                checked = await call(client, SUBMIT, **dict(samples["check"], receipt=receipt))
+                self.assertEqual(checked["query_status"], "RESOLVED")
+                self.assertEqual(checked["result"]["receipt_id"], committed["receipt_id"])
             await self.confirm(url, receipt, committed, "CANONICAL_COMMITTED")
             await self.recall(url, term, fact, committed["receipt_id"], actor=actor)
 
@@ -325,6 +416,7 @@ class PublicJourney(unittest.TestCase):
         self.check_status()
         with self.gateway() as url:
             committed = asyncio.run(self.write(url, receipt))
+            asyncio.run(self.check_response_examples(url, receipt, committed))
             asyncio.run(self.recall(url, search_term, fact, committed["receipt_id"]))
             asyncio.run(self.confirm(url, receipt, committed, "CANONICAL_COMMITTED"))
         self.check_status()

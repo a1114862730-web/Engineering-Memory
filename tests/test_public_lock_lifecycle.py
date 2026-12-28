@@ -9,6 +9,57 @@ from unittest.mock import patch
 from runtime.writer_lock import WriterAlreadyActiveError, WriterLock
 
 
+class LongWriterLockTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows local drive paths")
+    def test_long_directory_keeps_one_lock_and_reopens(self):
+        # Use an extended path for cleanup, even if this Python has MAX_PATH.
+        prefix = "\\\\?\\"
+        temp = os.path.abspath(tempfile.gettempdir()).removeprefix(prefix)
+        drive = os.path.splitdrive(temp)[0]
+        if len(drive) != 2 or not drive.endswith(":"):
+            self.skipTest("A local Windows drive is required")
+        with tempfile.TemporaryDirectory(dir=prefix + temp) as extended:
+            root = extended.removeprefix(prefix)
+            deep = os.path.join(root, *["folder-" + "a" * 32] * 6, "测试", "b" * 64)
+            self.assertGreater(len(deep), 260)
+            first = WriterLock(Path(deep))
+            other = WriterLock(prefix + deep)
+            self.assertEqual(first.path, os.path.join(deep, "writer.lock"))
+            try:
+                first.acquire("first")
+                before = os.stat(other.path)
+                self.assertEqual(first._read_holder()["writer_id"], "first")
+                with self.assertRaises(WriterAlreadyActiveError):
+                    other.acquire("second")
+                self.assertFalse(other.held)
+                first.release()
+                other.acquire("second")
+                with self.assertRaises(WriterAlreadyActiveError):
+                    first.acquire("third")
+                self.assertTrue(other.held)
+                self.assertTrue(os.path.samestat(before, os.stat(other.path)))
+            finally:
+                first.release()
+                other.release()
+
+    def test_lock_io_preserves_ambiguous_names(self):
+        from runtime.writer_lock import _lock_io_path
+        suffix = ("\\folder" * 40) + "\\writer.lock"
+        for base in ("relative", "C:relative", r"\rooted", r"\\host\share", r"\\.\C:",
+                     r"\\?\C:", r"C:\.", r"C:\..", "C:\\double\\", r"C:\A:stream",
+                     "C:\\folder ", "C:\\folder.", r"C:\NUL.txt", r"C:\COM1",
+                     "C:\\LPT²", "C:\\file*", "C:\\bad\x01"):
+            with self.subTest(base=base):
+                self.assertEqual(_lock_io_path(base + suffix), base + suffix)
+        self.assertEqual(_lock_io_path(r"C:\short\writer.lock"), r"C:\short\writer.lock")
+        for path in ("C:\\" + "a"*244 + "\\writer.lock",
+                     "C:\\" + "a"*245 + "\\writer.lock",
+                     "C:\\" + "\U0001f33f"*123 + "\\writer.lock"):
+            long = len(path.encode("utf-16-le")) >= 520
+            expected = "\\\\?\\" + path if os.name == "nt" and long else path
+            self.assertEqual(_lock_io_path(path), expected)
+
+
 class PublicLockLifecycleTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

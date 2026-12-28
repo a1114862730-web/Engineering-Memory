@@ -157,12 +157,37 @@ def _producer_input_example(example_actor):
         "friction": [],
         "verification": [],
         "unresolved": [],
-        "next_actions": [{"action": "INDEPENDENT_REVIEW"}],
-        "constraints": [{"constraint": "NO_DIRECT_CANONICAL_WRITE"}],
+        "next_actions": [],
+        "constraints": [],
         "evidence": [],
         "git_evidence_mode": "NOT_APPLICABLE",
-        "baseline_starting_state": {},
         "submission_key": "example-persist-once-8c17f360",
+    }
+
+
+def _receipt_response_examples(query_version):
+    """Selected fields from structuredContent, without any caller data."""
+    accepted = {
+        "receipt_gateway_version": "EMH_RECEIPT_GATEWAY_V1",
+        "transport_status": "OK", "ingestion_status": "ACCEPTED",
+        "reason_code": "MACHINE_CONTRACT_COMMITTED",
+        "canonical_effect": "CANONICAL_COMMITTED",
+    }
+    rejected = {
+        "transport_status": "OK", "ingestion_status": "REJECTED",
+        "reason_code": "UNKNOWN_PRODUCER_FIELD", "canonical_effect": "NONE",
+    }
+    resolved = {"receipt_result_query_version": query_version, "query_status": "RESOLVED"}
+    return {
+        "submit_accepted": accepted,
+        "submit_rejected": rejected,
+        "status_only_resolved": {**resolved, "result": dict(accepted)},
+        "status_only_resolved_rejection": {**resolved, "result": dict(rejected)},
+        "status_only_pending": {
+            "receipt_result_query_version": query_version, "query_status": "PENDING",
+            "result": {"result_state": "UNRESOLVED", "reason_code": "RECEIPT_RESULT_NOT_FOUND",
+                       "automatic_retry": False},
+        },
     }
 
 
@@ -172,6 +197,7 @@ def _receipt_producer_contract(example_actor):
         "same_tool": "emh_submit_engineering_receipt",
         "result_confirmation": {
             "version": "EMH_RECEIPT_RESULT_QUERY_V1",
+            "examples_section": "RECEIPT_PRODUCER",
             "request": {"receipt": "UNCHANGED_ORIGINAL_INPUT", "status_only": True},
             "read_only": True,
             "response": {"receipt_result_query_version": "EMH_RECEIPT_RESULT_QUERY_V1",
@@ -830,6 +856,10 @@ def _section_index():
         **_section_metadata("INDEX"),
         "primary_receipt_route": {
             "executor_guidance": _EXECUTOR_GUIDANCE,
+            "response_examples_section": "RECEIPT_PRODUCER",
+            "response_handling": (
+                "Read submit outcomes at the top level. For status_only check query_status "
+                "and result. If uncertain, query the unchanged request without resubmitting."),
             "tool": "emh_submit_engineering_receipt",
             "request_shape": {"receipt": {"producer_input_version": PRODUCER_INPUT_VERSION}},
             "producer_input_discriminator": "producer_input_version",
@@ -842,6 +872,7 @@ def _section_index():
             },
             "sequence": [
                 "READ_INDEX",
+                "READ_RECEIPT_PRODUCER",
                 "ASSEMBLE_CLOSED_PRODUCER_INPUT",
                 "SUBMIT_WITH_emh_submit_engineering_receipt",
                 "READBACK",
@@ -860,7 +891,7 @@ def _section_index():
             "INDEX": "Bounded closed section catalog.",
             "ONBOARDING": "Generic AI lifecycle, AUTH_PROBE, secrets and reload.",
             "RECEIPT_FIRST": "Primary engineering Receipt route and outcomes.",
-            "RECEIPT_PRODUCER": "Self-contained Producer input assembly contract.",
+            "RECEIPT_PRODUCER": "Start here for first write, types and status checks.",
             "GIT": "Git evidence shape, guards, nullability and actor roles.",
             "CANDIDATE": "Controlled Candidate exception route and lifecycle.",
             "RELATION": "Relation preparation and trusted confirmation boundary.",
@@ -965,7 +996,7 @@ def _compact_observation_binding_contract():
     }
 
 
-def _epistemic_contract():
+def _epistemic_contract(*, detailed=False):
     from .epistemic import (
         AUTHORITY_COMPARISON_RULE,
         EPISTEMIC_ASSESSMENT_VERSION,
@@ -974,6 +1005,14 @@ def _epistemic_contract():
         SYNTHETIC_AUTHORITY_LEVELS,
     )
     from .receipt_schema import APPLICABILITY_SCOPE_VERSION
+    qualification_notes = {
+        "source_conditions": (
+            "has_declared_applicability=false implies NOT_VERIFIED. Other checks can also "
+            "cause NOT_VERIFIED. SOURCE_BINDING_ONLY confirms provenance linkage only."),
+        "verification_summary": (
+            "Summarizes evidence for the claim. Approval and source binding do not verify "
+            "facts. Treat UNVERIFIED claims as reported."),
+    } if detailed else {}
     return {
         "assessment_version": EPISTEMIC_ASSESSMENT_VERSION,
         "canonical_schema_mutated": False,
@@ -990,6 +1029,7 @@ def _epistemic_contract():
             "claim_domains": ["INTERPRETATION", "POLICY", "RUNTIME", "SOURCE"],
             "verification_statuses": ["VERIFIED", "PARTIAL", "UNVERIFIED", "FAILED", "SYNTHETIC"],
             "agent_report_default": "OPERATIONAL_SECONDARY / INTERPRETATION / UNVERIFIED",
+            **qualification_notes,
         },
         "applicability_scope": {
             "observation_extension": "receipt.extensions.observation",
@@ -1133,7 +1173,7 @@ def build_write_frontdoor_contract(section="INDEX", *, example_actor=None):
                     "idempotent approved fact already exists."),
                 "CONFLICT": "Stop; do not overwrite baseline, Git, or identity conflict.",
                 "REJECTED": "Contract, project, sensitivity, policy, or prepare gate rejected.",
-                "RETRYABLE_ERROR": "Transport friction; no ingestion terminal state formed.",
+                "RETRYABLE_ERROR": "No terminal outcome. Query status_only.",
             },
             "receipt_semantics": _receipt_semantics_contract(),
             "field_semantics": _field_semantics(),
@@ -1309,7 +1349,7 @@ def build_write_frontdoor_contract(section="INDEX", *, example_actor=None):
         "candidate_lifecycle_detail_section": "CANDIDATE",
     }
     full.pop("repair_record", None)
-    full["epistemic_contract"] = _epistemic_contract()
+    full["epistemic_contract"] = _epistemic_contract(detailed=section == "EPISTEMIC")
     full.update(_section_metadata("FULL"))
     if section == "FULL":
         return full
@@ -1320,6 +1360,7 @@ def build_write_frontdoor_contract(section="INDEX", *, example_actor=None):
         return {**metadata, "generic_ai_onboarding": _compact_onboarding_contract()}
     if section == "RECEIPT_FIRST":
         receipt_first = dict(full["receipt_first"])
+        receipt_first["response_examples_section"] = "RECEIPT_PRODUCER"
         receipt_first["receipt_semantics"] = _compact_receipt_semantics()
         example = dict(receipt_first["request_shape"]["receipt"])
         example.update(project_id="project:example", goal_id=None, task_id="TASK",
@@ -1359,10 +1400,53 @@ def build_write_frontdoor_contract(section="INDEX", *, example_actor=None):
             "observation_binding": full["observation_binding"],
         }
     if section == "RECEIPT_PRODUCER":
+        producer = full["receipt_producer"]
+        example = producer["request_shape"]["receipt"]
         return {
             **metadata,
-            "receipt_producer": {**full["receipt_producer"],
-                                 "executor_guidance": _EXECUTOR_GUIDANCE},
+            "receipt_producer": {
+                **producer,
+                # Show complete tool arguments in this focused section. Keep the
+                # compact FULL contract and build independent example objects.
+                "result_confirmation": {
+                    **producer["result_confirmation"],
+                    "request": {"receipt": _producer_input_example(example_actor), "status_only": True},
+                },
+                "first_write": {
+                    "instructions": (
+                        "Check write_admission. "
+                        "Submit the whole request_shape. Its only key is receipt. "
+                        "Use real values and a new submission_key. Keep unused arrays as []. "
+                        "Omit unused optional fields. Do not stringify objects. Save the exact input. "
+                        "Check via result_confirmation.request only. Send the unchanged receipt "
+                        "and status_only=true at top level. Omit version and request. "
+                        "Stop on rejection, never auto-retry."),
+                    "objects": ["executor", "outcome"],
+                    "strings": [name for name, value in example.items() if isinstance(value, str)]
+                               + ["executor.actor", "executor.actor_role", "outcome.result", "facts[].fact"],
+                    "arrays": [name for name, value in example.items() if isinstance(value, list)],
+                    "baseline_starting_state": {"type": "object", "required": False},
+                },
+                "executor_guidance": _EXECUTOR_GUIDANCE,
+                "response_examples": _receipt_response_examples(
+                    producer["result_confirmation"]["version"]),
+                "response_handling": {
+                    "examples": "Selected structuredContent fields only.",
+                    "submit": (
+                        "Read ingestion_status, reason_code and canonical_effect at the top level. "
+                        "Do not require result. Early refusals can omit receipt_gateway_version."),
+                    "status_only": (
+                        "Check query_status. RESOLVED can include a refusal. Inspect "
+                        "result.ingestion_status, result.reason_code and result.canonical_effect "
+                        "before claiming success."),
+                    "commit_effects": ["CANONICAL_COMMITTED", "EXISTING_CANONICAL"],
+                    "unknown": (
+                        "For PENDING, lost or unreadable replies, or unknown effects, use "
+                        "status_only=true with the original actor, project and unchanged input "
+                        "including receipt_id or submission_key. Never resubmit while uncertain."),
+                    "resubmit_while_unknown": False,
+                },
+            },
             "identity_separation": full["receipt_first"]["identity_separation"],
         }
     if section == "GIT":

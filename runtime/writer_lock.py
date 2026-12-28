@@ -38,6 +38,29 @@ def _now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _lock_io_path(path):
+    """Use extended syntax only for unambiguous long local Windows names."""
+    if sys.platform != "win32" or len(path.encode("utf-16-le", "surrogatepass")) < 520:
+        return path
+    # Extended paths bypass Win32 normalization. Do not reinterpret namespaces,
+    # relative paths, device names, streams, dot components or trailing aliases.
+    normal = path.replace("/", "\\")
+    drive, tail = os.path.splitdrive(normal)
+    if not (len(drive) == 2 and drive[0].isascii() and drive[0].isalpha()
+            and drive[1] == ":" and tail.startswith("\\")):
+        return path
+    for part in tail[1:].split("\\"):
+        if not part or part.endswith((" ", ".")) or any(
+                ord(c) < 32 or c in '<>:"|?*' for c in part):
+            return path
+        stem = part.partition(".")[0].rstrip(" ").upper()
+        if (stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+                or (len(stem) == 4 and stem[:3] in ("COM", "LPT")
+                    and stem[3] in "0123456789¹²³")):
+            return path
+    return "\\\\?\\" + normal
+
+
 class WriterLock:
     """Journal Root 写所有权排他锁（平台原生文件锁 + 诊断元数据）。"""
 
@@ -62,8 +85,10 @@ class WriterLock:
         if self._fd is not None:
             raise WriterAlreadyActiveError(
                 "当前实例已持有该 journal root 的写所有权: %s" % self._writer_id)
-        os.makedirs(self.data_dir, exist_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
+        io_path = _lock_io_path(self.path)
+        directory = self.data_dir if io_path == self.path else os.path.dirname(io_path)
+        os.makedirs(directory, exist_ok=True)
+        fd = os.open(io_path, os.O_CREAT | os.O_RDWR, 0o644)
         try:
             self._ensure_nonempty(fd)
             try:
@@ -168,7 +193,7 @@ class WriterLock:
     def _read_holder(self):
         """读取持有者元数据（跳过被锁定的第 1 字节，从偏移 1 开始）。"""
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
+            with open(_lock_io_path(self.path), "r", encoding="utf-8") as f:
                 f.seek(1)
                 data = json.load(f)
             return data if isinstance(data, dict) else None
